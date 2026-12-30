@@ -520,8 +520,9 @@ MC_NOINLINE inline int kill_accounting(mc_combat_header* h, mc_combat_slot* ts, 
 /* ---------------------------------------------------------------- 一次攻击结算
  * 旧 combat.cpp 的 attack_impl() 逐字搬移（唯一改动：跨 TU 调用→内联、y 坐标
  * 不再无谓读取（旧实现读后立即 (void) 丢弃，不参与任何输出）、isfinite/sqrt 原语）。 */
-__forceinline int combat_attack(mc_bridge* b, int attacker_slot, int target_slot,
-                                float damage_f) noexcept {
+__forceinline int combat_attack_resolved(mc_bridge* b, int attacker_slot, int target_slot,
+                                         float damage_f, bool absorbed, double impulse,
+                                         bool grounded, double revive_health = 0.0) noexcept {
     mc_combat_state* st = combat_state();
     mc_combat_header* h = &st->header;
 
@@ -532,7 +533,7 @@ __forceinline int combat_attack(mc_bridge* b, int attacker_slot, int target_slot
         return MC_COMBAT_INVALID;
     }
     const double damage = static_cast<double>(damage_f);
-    if (!is_finite(damage) || damage <= 0.0) {
+    if (!is_finite(damage) || damage < 0.0 || (damage == 0.0 && !absorbed)) {
         h->last_result = static_cast<std::int32_t>(MC_COMBAT_BAD_PARAM);
         return MC_COMBAT_BAD_PARAM;
     }
@@ -565,7 +566,7 @@ __forceinline int combat_attack(mc_bridge* b, int attacker_slot, int target_slot
     const double d = sqrt_exact(dx * dx + dz * dz);
     double dirx = 0.0;
     double dirz = 1.0; /* 攻击者与目标水平重合：固定 +Z，保证确定性 */
-    if (d > 1.0e-4) {
+    if (d > (impulse >= 0.0 ? 1.0e-5 : 1.0e-4)) {
         dirx = dx / d;
         dirz = dz / d;
     }
@@ -575,9 +576,17 @@ __forceinline int combat_attack(mc_bridge* b, int attacker_slot, int target_slot
     } else if (factor > 1.0) {
         factor = 1.0;
     }
-    const double strength = 0.4 * factor;
+    // A resolved player hit already includes enchantments, sprinting and
+    // resistance. The exported four-argument combat API keeps its old impulse.
+    const bool resolved = impulse >= 0.0;
+    if (resolved && d <= 1.0e-5) {
+        dirx = 1.0;
+        dirz = 0.0;
+    }
+    const double strength = resolved ? impulse : 0.4 * factor;
+    const double upward = resolved ? (grounded ? (strength < 0.4 ? strength : 0.4) : 0.0) : 0.36;
     double vx = ts->velocity_x + dirx * strength;
-    double vy = ts->velocity_y + 0.36;
+    double vy = ts->velocity_y + upward;
     double vz = ts->velocity_z + dirz * strength;
 
     /* 速度封顶：先做平方比较快路（阈值严格小于 3.2²，sqrt 后必 <= 3.2 ⇒ 无需开方）；
@@ -605,6 +614,13 @@ __forceinline int combat_attack(mc_bridge* b, int attacker_slot, int target_slot
     const double hp = ts_slot->health - damage;
     ++h->attack_count;
     if (hp <= 0.0) {
+        // A cancelled Paper death still counts as an accepted attack. Never
+        // debit death counters, expose a dead slot or roll loot on this path.
+        if (revive_health > 0.0 && is_finite(revive_health)) {
+            ts_slot->health = revive_health;
+            h->last_result = static_cast<std::int32_t>(MC_COMBAT_HIT);
+            return MC_COMBAT_HIT;
+        }
         ts_slot->health = 0.0;
         ts_slot->dead = 1u;
         return kill_accounting(h, ts, target_slot, attacker_slot, now);
@@ -612,6 +628,11 @@ __forceinline int combat_attack(mc_bridge* b, int attacker_slot, int target_slot
     ts_slot->health = hp;
     h->last_result = static_cast<std::int32_t>(MC_COMBAT_HIT);
     return MC_COMBAT_HIT;
+}
+
+__forceinline int combat_attack(mc_bridge* b, int attacker_slot, int target_slot,
+                                float damage_f) noexcept {
+    return combat_attack_resolved(b, attacker_slot, target_slot, damage_f, false, -1.0, true);
 }
 
 /* ---------------------------------------------------------------- 攻击请求信箱

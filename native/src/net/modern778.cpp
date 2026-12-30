@@ -85,7 +85,8 @@ bool append_key_request(WriteBuffer& out, const KeyRequest& request) {
     return true;
 }
 
-bool append_login_success(WriteBuffer& out, const LoginSuccess& success) {
+bool append_login_success(WriteBuffer& out, const LoginSuccess& success, Release release) {
+    if (release == Release::v263 && success.options.flags) return false;
     const auto& profile = success.game_profile;
     if (!valid_string(profile.name, kPlayerNameUnits) || profile.properties.size() > kMaxProperties) {
         return false;
@@ -109,7 +110,7 @@ bool append_login_success(WriteBuffer& out, const LoginSuccess& success) {
         }
     }
     payload.append(success.session_id.data(), success.session_id.size());
-    payload.append_u8(success.options.flags);
+    if (release == Release::v264) payload.append_u8(success.options.flags);
     packet_append(out, kClientboundLoginSuccess, payload.raw());
     return true;
 }

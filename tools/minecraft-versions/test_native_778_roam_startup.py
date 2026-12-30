@@ -110,7 +110,7 @@ def main():
     cap = '--modern-preview-sessions'
     bad_cap = '--modern-preview-sessions requires an integer in 1..4'
     cap_conflict = 'max-players must match --modern-preview-sessions (default 1)'
-    read_only = '26.4 preview is a loopback offline, read-only listener without plugins or mods'
+    isolated = '26.4 preview is a loopback offline listener without plugins or mods'
     properties = out / 'online.properties'
     properties.write_text('online-mode=true\n', encoding='ascii')
     session_cases = [
@@ -124,10 +124,10 @@ def main():
         ('sessions_duplicate', [cap, '1', cap, '2'], bad_cap),
         ('regular_max_cannot_enable_sessions', ['--max-players', '2'], cap_conflict),
         ('sessions_conflicting_max', [cap, '2', '--max-players', '1'], cap_conflict),
-        ('sessions_public_bind', [cap, '2', '--bind-ip', '0.0.0.0'], read_only),
-        ('sessions_online', [cap, '2', '--server-properties', str(properties)], read_only),
-        ('sessions_plugins', [cap, '2', '--astrium-plugins', str(out)], read_only),
-        ('sessions_legacy_conflict', [cap, '2', '--legacy-world', str(clone)], read_only),
+        ('sessions_public_bind', [cap, '2', '--bind-ip', '0.0.0.0'], isolated),
+        ('sessions_online', [cap, '2', '--server-properties', str(properties)], isolated),
+        ('sessions_plugins', [cap, '2', '--astrium-plugins', str(out)], isolated),
+        ('sessions_legacy_conflict', [cap, '2', '--legacy-world', str(clone)], isolated),
     ]
     checks.update({name: rejection(out, name, natural_argv + tail, message)
                    for name, tail, message in session_cases})
@@ -136,6 +136,8 @@ def main():
     fixed = accept_preview(out, 'fixed_with_missing_outer_chunk', natural_argv + [roam, '0', cap, '1'], port, core_bundle)
     flat_argv = [str(host), '--modern-world', str(flat), '--modern-registry', str(flat_registry),
                  '--net-port', str(port + 1), '--hold-seconds', '6', roam, '1']
+    checks['projected_flat_rejected'] = rejection(out, 'projected_flat_rejected',
+        flat_argv + ['--modern-preview-26-3', str(flat_registry)], '26.3 terrain projection requires a 26.4 overworld')
     flat_roam = accept_preview(out, 'flat_roam_radius_one', flat_argv, port + 1, core_bundle,
                                b'[778] roam cache radius=1 chunks=49 ')
     flat_before = {p.name: hash_file(p) for p in (STAGE / 'native-778-flat-regression-03/frames').glob('chunk.*.bin')}

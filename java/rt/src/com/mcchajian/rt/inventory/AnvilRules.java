@@ -1,5 +1,7 @@
 package com.mcchajian.rt.inventory;
 
+import static com.mcchajian.rt.inventory.RepairResult.decode;
+import static com.mcchajian.rt.inventory.RepairResult.none;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -22,12 +24,11 @@ import com.mcchajian.rt.player.PlayerRegistry;
  * 经验成本与扣级。修理材料计数 {@code repairItemCountCost} 与 {@code onlyRenaming} 随结果
  * 头一起返回，供 native 在取走结果时正确消耗右槽。
  *
- * <p>边界（如实）：不持久化 {@code repair_cost}（累积修理惩罚）→ 成本不含既往工作惩罚；
+ * <p>成本与结果组件包含既往工作惩罚 {@code repair_cost}。
  * 不建模铁砧 12% 损坏概率；左槽按单件放置（避免原版"整叠重命名"的副本语义歧义）。
  */
 final class AnvilRules {
 
-    private static final int FLAG_ONLY_RENAME = 0x01;
     private static final Map<String, List<String>> REPAIR = buildRepair();
     private static final Map<String, Integer> ENCHANT_ID = buildEnchantIds();
 
@@ -56,41 +57,6 @@ final class AnvilRules {
         return out;
     }
 
-    private static ItemStack decode(final int itemId, final byte[] payload, final int count) {
-        if (itemId <= 0 || count <= 0) {
-            return null;
-        }
-        final String name = ItemRegistryIds.nameOf(itemId);
-        if (name == null || name.isEmpty()) {
-            return null;
-        }
-        try {
-            return ContainerStackCodec.decodeDiskStack(name.toLowerCase(Locale.ROOT), count,
-                    payload == null ? new byte[0] : payload);
-        } catch (final RuntimeException invalid) {
-            return null;
-        }
-    }
-
-    private static boolean commaContains(final String row, final String value) {
-        if (row == null || row.isEmpty()) {
-            return false;
-        }
-        int start = 0;
-        while (start <= row.length()) {
-            final int comma = row.indexOf(',', start);
-            final int end = comma < 0 ? row.length() : comma;
-            if (end - start == value.length() && row.regionMatches(start, value, 0, value.length())) {
-                return true;
-            }
-            if (comma < 0) {
-                break;
-            }
-            start = comma + 1;
-        }
-        return false;
-    }
-
     private static int maxDamage(final ItemStack stack) {
         return ItemComponentDefaults.maxDamage(stack.getType());
     }
@@ -108,47 +74,6 @@ final class AnvilRules {
                 dmg.resetDamage();
             }
         }
-    }
-
-    private static boolean compatible(final int a, final int b) {
-        if (a == b) {
-            return true;
-        }
-        return !commaContains(EnchantingData.CONFLICTS[a], EnchantingData.KEYS[b])
-                && !commaContains(EnchantingData.CONFLICTS[b], EnchantingData.KEYS[a]);
-    }
-
-    private static boolean supported(final int enchant, final ItemStack stack) {
-        if (stack.getType() == Material.ENCHANTED_BOOK) {
-            return true;
-        }
-        return commaContains(EnchantingData.SUPPORTED[enchant],
-                stack.getType().name().toLowerCase(Locale.ROOT));
-    }
-
-    private static byte[] pack(final int resultId, final int cost, final int consumeRight,
-                               final boolean onlyRename, final byte[] payload) {
-        final byte[] body = payload == null ? new byte[0] : payload;
-        final byte[] out = new byte[13 + body.length];
-        out[0] = (byte) (resultId >>> 24);
-        out[1] = (byte) (resultId >>> 16);
-        out[2] = (byte) (resultId >>> 8);
-        out[3] = (byte) resultId;
-        out[4] = (byte) (cost >>> 24);
-        out[5] = (byte) (cost >>> 16);
-        out[6] = (byte) (cost >>> 8);
-        out[7] = (byte) cost;
-        out[8] = (byte) (consumeRight >>> 24);
-        out[9] = (byte) (consumeRight >>> 16);
-        out[10] = (byte) (consumeRight >>> 8);
-        out[11] = (byte) consumeRight;
-        out[12] = (byte) (onlyRename ? FLAG_ONLY_RENAME : 0);
-        System.arraycopy(body, 0, out, 13, body.length);
-        return out;
-    }
-
-    private static byte[] none() {
-        return pack(0, -1, 0, false, null);
     }
 
     /**
@@ -172,13 +97,15 @@ final class AnvilRules {
         if (leftMeta == null) {
             return none();
         }
-        int cost = 1;
+        if (rightId > 0 && !hasRight) return none();
+        final int leftCost = ((ItemMetaImpl) leftMeta).getRepairCost();
+        final int rightCost = hasRight ? ((ItemMetaImpl) right.getItemMeta()).getRepairCost() : 0;
         int work = 0;
         int nameWork = 0;
         int repairCount = 0;
         final int maxD = maxDamage(left);
         final int leftDamage = damage(left);
-        final List<Enchantment> existing = new ArrayList<>(leftMeta.getEnchants().keySet());
+        final List<Enchantment> existing = new ArrayList<>(EnchantmentRules.crafting(leftMeta).keySet());
 
         if (hasRight) {
             final List<String> mats = REPAIR.get(leftName);
@@ -216,11 +143,11 @@ final class AnvilRules {
                     }
                 }
                 // 附魔合并（AnvilMenu.createResult 的 mutable 规则）
-                final Map<Enchantment, Integer> merged = new LinkedHashMap<>(leftMeta.getEnchants());
+                final Map<Enchantment, Integer> merged = new LinkedHashMap<>(EnchantmentRules.crafting(leftMeta));
                 final Map<Enchantment, Integer> rightEnch;
                 final ItemMeta rightMeta = right.getItemMeta();
                 rightEnch = rightMeta == null ? new LinkedHashMap<>()
-                        : new LinkedHashMap<>(rightMeta.getEnchants());
+                        : new LinkedHashMap<>(EnchantmentRules.crafting(rightMeta));
                 boolean anyOk = false;
                 boolean anyBad = false;
                 for (final Map.Entry<Enchantment, Integer> e : rightEnch.entrySet()) {
@@ -232,13 +159,14 @@ final class AnvilRules {
                     final int lvl = e.getValue().intValue();
                     final int current = merged.getOrDefault(ench, 0).intValue();
                     int next = current == lvl ? lvl + 1 : Math.max(lvl, current);
-                    boolean can = creative || supported(enchId.intValue(), left);
+                    boolean can = creative || left.getType() == Material.ENCHANTED_BOOK
+                            || EnchantmentRules.supported(enchId.intValue(), left);
                     for (final Enchantment other : existing) {
                         if (other.equals(ench)) {
                             continue;
                         }
                         final Integer otherId = ENCHANT_ID.get(other.getKey().getKey());
-                        if (otherId != null && !compatible(enchId.intValue(), otherId.intValue())) {
+                        if (otherId != null && !EnchantmentRules.compatible(enchId, otherId)) {
                             can = false;
                             work++;
                         }
@@ -249,6 +177,7 @@ final class AnvilRules {
                     }
                     anyOk = true;
                     next = Math.min(next, ench.getMaxLevel());
+                    if (current == 0) existing.add(ench);
                     merged.put(ench, Integer.valueOf(next));
                     int anvilCost = EnchantingData.ANVIL_COST[enchId.intValue()];
                     if (rightIsBook || right.getType() == Material.BOOK) {
@@ -262,10 +191,7 @@ final class AnvilRules {
                 if (anyBad && !anyOk) {
                     return none();
                 }
-                leftMeta.removeEnchantments();
-                for (final Map.Entry<Enchantment, Integer> e : merged.entrySet()) {
-                    leftMeta.addEnchant(e.getKey(), e.getValue().intValue(), true);
-                }
+                EnchantmentRules.replace(leftMeta, merged);
             }
         }
 
@@ -289,7 +215,7 @@ final class AnvilRules {
             return none();
         }
         boolean onlyRename = nameWork == work && nameWork > 0;
-        int total = work;  // 既往工作惩罚（repair_cost）未持久化 → l=0
+        int total = (int) Math.min(Integer.MAX_VALUE, (long) work + leftCost + rightCost);
         if (total < 0) {
             total = 0;
         }
@@ -299,6 +225,9 @@ final class AnvilRules {
         if (total >= 40 && !creative) {
             return none();
         }
+        final int prior = Math.max(leftCost, rightCost);
+        final int nextCost = onlyRename ? prior : RepairResult.increasedCost(prior);
+        if (nextCost > 0) ((ItemMetaImpl) leftMeta).setRepairCost(nextCost);
         if (!result.setItemMeta(leftMeta)) {
             return none();
         }
@@ -316,7 +245,8 @@ final class AnvilRules {
         if (hasRight) {
             consumeRight = repairCount > 0 ? repairCount : (onlyRename ? 0 : 1);
         }
-        return pack(resultId, total, consumeRight, onlyRename, payload);
+        return RepairResult.pack(resultId, total, consumeRight,
+                onlyRename ? RepairResult.ONLY_RENAME : 0, payload);
     }
 
     /** 取走结果前的等级检查：创造模式或 level >= cost。 */

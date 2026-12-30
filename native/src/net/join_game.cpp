@@ -91,6 +91,10 @@ constexpr std::size_t kJoinGameWorstBytes =
     + 1U;
 
 static_assert(kJoinGameWorstBytes == 125U, "Join Game 最坏字节数应为 125（3 维度平坦默认 113）");
+// Four spare bytes for a five-byte dimension type ID plus the largest
+// supported GlobalPos (one-byte string length, dimension key and packed xyz).
+static_assert(kJoinGameWorstBytes + 4U + 1U + kCurrentDimensionMaxNameLength + 8U <=
+              mc::net::kJoinGameWithDeathMaxBytes);
 static_assert(kJoinGameWorstBytes <= static_cast<std::size_t>(MC_NET_JOIN_GAME_MAX_BYTES),
               "MC_NET_JOIN_GAME_MAX_BYTES 必须覆盖最坏情况 payload");
 
@@ -386,7 +390,7 @@ std::size_t join_game_size(const mc_join_game_params& p) noexcept {
     n += 1U;  // 15. Previous Game Mode (i8)
     n += 1U;  // 16. Is Debug (bool)
     n += 1U;  // 17. Is Flat (bool)
-    n += 1U;  // 18. Has Death Location (bool = false)
+    n += 1U;  // 18. Has Death Location (optional payload sized by the caller)
     n += mc::net::varint_size(0U);  // 19. Portal Cooldown (VarInt = 0)
     n += mc::net::varint_size(static_cast<std::uint32_t>(p.sea_level));  // 20. Sea Level
     n += 1U;  // 21. Enforces Secure Chat (bool)
@@ -433,6 +437,12 @@ std::array<std::uint8_t, 32> mc::net::sha256_bytes(std::span<const std::uint8_t>
 // ===========================================================================
 extern "C" int mc_net_encode_join_game(const mc_join_game_params* p, uint8_t* out,
                                        size_t cap, size_t* out_len) {
+    return mc::net::encode_join_game_with_death(p, -1, 0, out, cap, out_len);
+}
+
+int mc::net::encode_join_game_with_death(const mc_join_game_params* p, int death_dimension,
+                                         int64_t death_position, uint8_t* out,
+                                         size_t cap, size_t* out_len) {
     if (out_len == nullptr) {
         return MC_JOIN_GAME_ERR_ARG;
     }
@@ -447,7 +457,9 @@ extern "C" int mc_net_encode_join_game(const mc_join_game_params* p, uint8_t* ou
     }
 
     // 1) 精确预检总长；cap 不足（或只查询大小）时一个字节都不写。
-    const std::size_t required = join_game_size(*p);
+    if (death_dimension < -1 || death_dimension > 2) return MC_JOIN_GAME_ERR_INVALID;
+    const auto* death = death_dimension < 0 ? nullptr : &kDimensionNames[death_dimension];
+    const std::size_t required = join_game_size(*p) + (death ? 1U + death->length + 8U : 0U);
     if (out == nullptr || cap < required) {
         *out_len = required;
         return MC_JOIN_GAME_ERR_BUFFER;
@@ -499,8 +511,13 @@ extern "C" int mc_net_encode_join_game(const mc_join_game_params* p, uint8_t* ou
     w.u8(bool_byte(p->is_debug));
     // 17. Is Flat (bool)
     w.u8(bool_byte(p->is_flat));
-    // 18. Has Death Location (bool = false)：false 时不跟 Global Pos 字段。
-    w.u8(0U);
+    // 18. Optional GlobalPos identifying the last death, independent of spawn dimension.
+    w.u8(death ? 1U : 0U);
+    if (death) {
+        w.varint(static_cast<std::uint32_t>(death->length));
+        w.bytes(death->data, death->length);
+        w.be64(static_cast<std::uint64_t>(death_position));
+    }
     // 19. Portal Cooldown (VarInt = 0)
     w.varint(0U);
     // 20. Sea Level (VarInt)：1.21.11/774 新增；普通世界 63，平坦世界 -63
@@ -525,11 +542,18 @@ extern "C" int mc_net_encode_join_game(const mc_join_game_params* p, uint8_t* ou
 extern "C" int mc_net_encode_sync_position(double x, double y, double z, float yaw,
                                            float pitch, int32_t teleport_id,
                                            uint8_t* out, size_t cap, size_t* out_len) {
+    return mc::net::encode_sync_position_velocity(x, y, z, yaw, pitch, teleport_id, 0, out, cap, out_len);
+}
+
+int mc::net::encode_sync_position_velocity(double x, double y, double z, float yaw, float pitch,
+                                           int32_t teleport_id, uint32_t relatives,
+                                           uint8_t* out, size_t cap, size_t* out_len) {
     if (out_len == nullptr) {
         return MC_JOIN_GAME_ERR_ARG;
     }
     *out_len = 0;
 
+    if ((relatives & ~kVelocityRelatives) != 0) return MC_JOIN_GAME_ERR_ARG;
     const int status = validate_sync_position(x, y, z, yaw, pitch, teleport_id);
     if (status != MC_JOIN_GAME_OK) {
         return status;
@@ -556,14 +580,13 @@ extern "C" int mc_net_encode_sync_position(double x, double y, double z, float y
     w.f64(x);
     w.f64(y);
     w.f64(z);
-    // Delta Movement：本实现是出生点/绝对传送，不使用相对速度（0,0,0）。
+    // A component marked relative adds zero to the old velocity, retaining it.
     w.f64(0.0);
     w.f64(0.0);
     w.f64(0.0);
     w.f32(yaw);
     w.f32(pitch);
-    // Relatives 位掩码：0 = 所有分量都是绝对值（与接口语义一致）。
-    w.be32(0U);
+    w.be32(relatives);
 
     if (!w.ok()) {
         *out_len = required;

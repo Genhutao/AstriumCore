@@ -62,7 +62,11 @@ public final class KillCommand implements BuiltinCommand {
             target = self;
         }
         try {
-            target.setHealth(0.0d);
+            final double health = target.getHealth();
+            if (health > 0.0d && !com.mcchajian.rt.player.PlayerDamage.command(
+                    target, org.bukkit.damage.DamageType.GENERIC_KILL, health, true)) {
+                return CommandSupport.error(sender, "Could not kill " + target.getName());
+            }
         } catch (IllegalStateException ex) {
             // 实体池不可用（宿主未导出池基址）：明确报错，不假装击杀。
             return CommandSupport.error(sender, "Cannot kill " + target.getName() + ": "

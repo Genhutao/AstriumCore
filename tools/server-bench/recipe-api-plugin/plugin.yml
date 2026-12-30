@@ -1,0 +1,7 @@
+name: BookProbe
+version: '1.0'
+main: probe.BookProbe
+api-version: '1.21'
+commands:
+  bookprobe:
+    description: Exercise recipe and player state APIs

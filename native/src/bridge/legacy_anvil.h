@@ -73,6 +73,17 @@ struct ReadResult {
 ReadResult decode_chunk(std::span<const std::uint8_t> nbt, std::int32_t x,
                         std::int32_t z, Dimension dimension);
 
+// A stable snapshot of one region, also suitable for validating the lifetime
+// of derived frames. A snapshot may outlive an atomic replacement on disk.
+struct RegionRead {
+    ReadStatus status;
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    std::string detail;
+};
+RegionRead open_region(const std::filesystem::path& region_dir, std::int32_t x, std::int32_t z);
+ReadResult decode_region_chunk(std::span<const std::uint8_t> file, std::int32_t x, std::int32_t z,
+                               Dimension dimension);
+
 // Read the exact chunk from a region directory (already dimension-specific).
 ReadResult read_region_chunk(const std::filesystem::path& region_dir, std::int32_t x,
                              std::int32_t z, Dimension dimension);

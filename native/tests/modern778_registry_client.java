@@ -114,7 +114,8 @@ final class Modern778RegistryClient {
             });
             tags.tags().forEach((key, payload) -> checkTags(access.lookupOrThrow(key), payload.tags()));
             var biomes = access.lookupOrThrow(Registries.BIOME);
-            require(biomes.get(42).orElseThrow().key().equals(Biomes.PLAINS), "Wrong plains palette ID");
+            int plains = net.minecraft.SharedConstants.getProtocolVersion() == 777 ? 41 : 42;
+            require(biomes.get(plains).orElseThrow().key().equals(Biomes.PLAINS), "Wrong plains palette ID");
         }
         return new Result(registries, entries);
     }
@@ -130,7 +131,7 @@ final class Modern778RegistryClient {
     }
 
     public static void main(String[] args) throws Exception {
-        Modern778RegistryMojang.bootstrap();
+        Modern778RegistryMojang.bootstrap(args.length == 2 ? Integer.parseInt(args[1]) : 778);
         Path output = Path.of(args[0]);
         var full = verify(output.resolve("full-nbt.hex"), false);
         var core = verify(output.resolve("matching-core.hex"), true);

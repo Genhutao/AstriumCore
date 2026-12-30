@@ -2,6 +2,8 @@ package com.mcchajian.rt.inventory;
 
 import com.mcchajian.rt.mixin.RealShadowRuntime;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import org.bukkit.Material;
 import org.bukkit.inventory.ItemStack;
 
 /**
@@ -51,6 +53,22 @@ public final class BlockHarvest {
 
     private static final float[] TIER_SPEED = {2.0f, 4.0f, 6.0f, 8.0f, 9.0f};
 
+    // The vanilla component rule set is immutable and keyed only by material. The
+    // original stack remains the source of instance-specific enchantments.
+    private static final class Vanilla {
+        static final AtomicReferenceArray<Held> CACHE = new AtomicReferenceArray<>(Material.values().length);
+
+        static Held lookup(Material type) {
+            int i = type.ordinal();
+            Held found = CACHE.get(i);
+            if (found != null) return found;
+            String name = type.name().toLowerCase(Locale.ROOT);
+            Held computed = new Held(true, false, name, kindOfName(name), tierOfName(name, 0),
+                    BlockHarvestData.TOOLS.get(name));
+            return CACHE.compareAndSet(i, null, computed) ? computed : CACHE.get(i);
+        }
+    }
+
     /** 解析主手物品；null/空 → {@link #EMPTY}。 */
     public static Held heldOf(final ItemStack stack) {
         if (stack == null || stack.isEmpty()) {
@@ -62,11 +80,7 @@ public final class BlockHarvest {
             final int tier = tierOfName(modId, 2);
             return new Held(true, true, null, kind, tier, null);
         }
-        final String name = stack.getType().name().toLowerCase(Locale.ROOT);
-        final BlockHarvestData.Tool tool = BlockHarvestData.TOOLS.get(name);
-        final String kind = kindOfName(name);
-        final int tier = tierOfName(name, 0);
-        return new Held(true, false, name, kind, tier, tool);
+        return Vanilla.lookup(stack.getType());
     }
 
     private static String kindOfName(final String raw) {
@@ -125,24 +139,28 @@ public final class BlockHarvest {
         return RealShadowRuntime.runtimeBlockStateRequiresTool(state);
     }
 
+    /** Material overloads avoid adding and immediately removing the vanilla namespace. */
+    public static float hardness(Material block) {
+        return BlockHarvestData.HARDNESS.getOrDefault(block.getKey().getKey(), -1.0f);
+    }
+
+    public static boolean isCorrectTool(Material block, Held held) {
+        return correctForVanilla(block.getKey().getKey(), held);
+    }
+
+    private static boolean correctForVanilla(String path, Held held) {
+        if (!BlockHarvestData.REQUIRES_TOOL.contains(path)) return true;
+        if (held == null || !held.present) return false;
+        if (held.mod) return modToolCorrectForVanilla(held, path);
+        return held.tool != null && toolCorrect(held.tool, path);
+    }
+
     /** 主手工具对方块是否为"正确工具"（掉落门控；未要求工具时恒 true）。 */
     public static boolean isCorrectTool(final String blockId, final int state, final Held held) {
-        if (!requiresCorrectTool(blockId, state)) {
-            return true;
-        }
-        if (held == null || !held.present) {
-            return false;
-        }
         final String path = vanillaPath(blockId);
-        if (path != null) {
-            if (held.mod) {
-                return modToolCorrectForVanilla(held, path);
-            }
-            if (held.tool == null) {
-                return false;  // 原版非工具物品（木棍/食物等）不是正确工具
-            }
-            return toolCorrect(held.tool, path);
-        }
+        if (path != null) return correctForVanilla(path, held);
+        if (!requiresCorrectTool(blockId, state)) return true;
+        if (held == null || !held.present) return false;
         // 模组方块：mineable/<kind> + needs_*_tool 层级
         if (held.kind == null) {
             return false;
@@ -201,28 +219,34 @@ public final class BlockHarvest {
         return tool.defaultSpeed;
     }
 
+    public static float miningSpeed(Material block, Held held) {
+        return vanillaSpeed(block.getKey().getKey(), held);
+    }
+
+    private static float vanillaSpeed(String path, Held held) {
+        if (held != null && held.present) {
+            if (held.mod) {
+                if (held.kind == null) return 1.0f;
+                final String needKind = BlockHarvestData.TOOL_KIND.get(path);
+                if (needKind != null && !needKind.equals(held.kind)) return 1.0f;
+                if (needKind == null && ("sword".equals(held.kind) || "mace".equals(held.kind)
+                        || "trident".equals(held.kind) || "shears".equals(held.kind))) {
+                    return 1.0f;
+                }
+                return tierSpeed(held.tier);
+            }
+            if (held.tool != null) {
+                final float s = toolSpeed(held.tool, path);
+                return s > 1.0f ? s : 1.0f;
+            }
+        }
+        return 1.0f;
+    }
+
     /** 有效挖掘速度（等价于原版 {@code Player.getDestroySpeed}：工具速度 > 1 才生效，否则 1）。 */
     public static float miningSpeed(final String blockId, final int state, final Held held) {
         final String path = vanillaPath(blockId);
-        if (path != null) {
-            if (held != null && held.present) {
-                if (held.mod) {
-                    if (held.kind == null) return 1.0f;
-                    final String needKind = BlockHarvestData.TOOL_KIND.get(path);
-                    if (needKind != null && !needKind.equals(held.kind)) return 1.0f;
-                    if (needKind == null && ("sword".equals(held.kind) || "mace".equals(held.kind)
-                            || "trident".equals(held.kind) || "shears".equals(held.kind))) {
-                        return 1.0f;
-                    }
-                    return tierSpeed(held.tier);
-                }
-                if (held.tool != null) {
-                    final float s = toolSpeed(held.tool, path);
-                    return s > 1.0f ? s : 1.0f;
-                }
-            }
-            return 1.0f;
-        }
+        if (path != null) return vanillaSpeed(path, held);
         // 模组方块：工具类型与 mineable/<kind> 一致时使用工具材质速度
         if (held != null && held.present && held.kind != null) {
             final String needKind = RealShadowRuntime.runtimeBlockToolType(blockId);
@@ -269,6 +293,11 @@ public final class BlockHarvest {
             speed = 1.0f;
         }
         final float perTick = speed / hardness / (correct ? 30.0f : 100.0f);
+        return ticksForProgress(perTick);
+    }
+
+    public static int ticksForProgress(float perTick) {
+        if (Float.isInfinite(perTick) && perTick > 0) return 0;
         if (!(perTick > 0.0f)) {
             return -1;
         }

@@ -1,24 +1,21 @@
 package com.mcchajian.rt.command.builtin;
 
 import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
-import java.util.regex.Pattern;
 
 import org.bukkit.Location;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
 import com.mcchajian.rt.bukkit.McPlayer;
+import com.mcchajian.rt.command.CommandResults;
 import com.mcchajian.rt.command.CommandStorage;
 import com.mcchajian.rt.command.Snbt;
+import com.mcchajian.rt.inventory.InventoryLayout;
 import com.mcchajian.rt.inventory.Nbt;
+import com.mcchajian.rt.inventory.PlayerInventoryImpl;
 
 /**
  * {@code /data <get|merge|modify|remove> <block|entity|storage> ...} —— NBT 数据命令（原版 1.21.11
@@ -27,11 +24,12 @@ import com.mcchajian.rt.inventory.Nbt;
  * <p><b>真实可用</b>：
  * <ul>
  *   <li>{@code storage <namespace:path>}：完整命令存储（{@code get}/{{@code merge}}/{{@code remove}}/
- *       {@code modify} 的 append/insert/merge/prepend/set + value/from 源；SNBT + NBT 路径；
+ *       {@code modify} 的 append/insert/merge/prepend/set + value/from/string 源；SNBT + NBT 路径；
  *       落盘 {@code <world>/data/command_storage_<ns>.dat}，重启保持）；</li>
  *   <li>{@code entity <player>}：玩家实体 NBT 只读子集（真实数据源：{@code Health}（实体池真实血量）、
  *       {@code Pos}、{@code Rotation}（真实位置/朝向）、{@code UUID}、{@code Dimension}
- *       = {@code "minecraft:overworld"}）；支持 {@code get [path] [scale]} 全套文案/错误
+ *       （来自 native 玩家当前维度）、背包 id/count/Slot、选中物品、食物和经验字段；
+ *       支持 {@code get [path] [scale]} 全套文案/错误
  *       （{@code %s has the following entity data: %s}、{@code %s on %s after scale factor of %.2f is %d}、
  *       {@code Can't get %s; tag doesn't exist}、{@code Can't get %s; only numeric tags are allowed}、
  *       {@code This argument accepts a single NBT value}）；{@code merge/modify/remove entity} 按原版
@@ -45,7 +43,7 @@ import com.mcchajian.rt.inventory.Nbt;
  * TransferCooldown/dispenser Triggered/熔炉 BurnTime+CookTime+CookTimeTotal/酿造台
  * BrewTime+Fuel）；物品只输出 Slot/id/count。
  * {@code merge/modify/remove block} 可写容器 {@code Items}（读-改-写：快照 → 现有
- * Snbt 操作 → 校验 → native 槽位写回；回复 {@code Modified block data of x, y, z}），
+ * Snbt 操作 → 校验 → native 版本检查和整批提交；回复 {@code Modified block data of x, y, z}），
  * 也支持 {@code modify ... from block <x> <y> <z> [path]} 作为读源；只允许改 {@code Items}，
  * 其它字段（id/x/y/z/计时等）任何变更都明确拒绝且不写任何槽；Items 条目必须恰为
  * {@code {Slot,id,count}}（slot 在容器范围内且不重复、id 合法、count 1..64；组件/额外 tag
@@ -54,20 +52,16 @@ import com.mcchajian.rt.inventory.Nbt;
  *
  * <p><b>明确不支持（如实报错，不伪造）</b>：
  * <ul>
- *   <li>玩家 NBT 仅上述子集（不含 Inventory/属性/PDC 等）；非玩家实体选择器（{@code @e}/生物）不在
+ *   <li>玩家 NBT 仅上述子集（不含物品组件/属性/PDC 等）；非玩家实体选择器（{@code @e}/生物）不在
  *       玩家选择器层内，报找不到实体；</li>
- *   <li>{@code modify} 的 {@code string} 源与路径复合过滤 {@code [{...}]}/引号键未实现；
- *       路径 {@code []} 仅用于 get/from 读取（写入/删除明确拒绝）。</li>
+ *   <li>{@code modify string} 仅转换字符串与数值。路径支持引号键、负下标、列表通配符和
+ *       列表复合过滤，类型数组下标只读。</li>
  * </ul>
  *
  * <p>权限：{@code minecraft.command.data}（默认 OP；vanilla 权限等级 2）。
  */
 public final class DataCommand implements BuiltinCommand {
 
-    private static final Pattern ITEM_ID_PATTERN =
-            Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
-    private static final String BLOCK_WRITE_FIELD_UNSUPPORTED =
-            "Block-entity NBT writes other than Items are not supported by this runtime";
     private static final String PLAYER_READONLY = "Unable to modify player data";
 
     public DataCommand() {
@@ -78,6 +72,7 @@ public final class DataCommand implements BuiltinCommand {
         McPlayer player;
         String storageId;
         int next;
+        int blockDimension;
         int blockX;
         int blockY;
         int blockZ;
@@ -98,22 +93,14 @@ public final class DataCommand implements BuiltinCommand {
         return String.format(Locale.ROOT, "%.2f", v);
     }
 
-    private static String pathString(final List<Snbt.PathNode> nodes) {
-        final StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < nodes.size(); i++) {
-            final Snbt.PathNode n = nodes.get(i);
-            if (n.key != null) {
-                if (i > 0) {
-                    sb.append('.');
-                }
-                sb.append(n.key);
-            } else if (n.all) {
-                sb.append("[]");
-            } else {
-                sb.append('[').append(n.index).append(']');
-            }
-        }
-        return sb.toString();
+    // A positioned execution source is a Player proxy. Entity queries still read the real
+    // player's coordinates and metadata, never the command cursor.
+    static McPlayer entityPlayer(final Player selected) {
+        final McPlayer actual = CommandSupport.networkPlayer(selected);
+        if (actual != null) return actual;
+        final Player live = CommandSupport.onlinePlayer(selected, selected.getName());
+        return live instanceof McPlayer player && player.getUniqueId().equals(selected.getUniqueId())
+                ? player : null;
     }
 
     /** 解析目标；失败返回 null 并在 err[0] 写入错误文本。 */
@@ -148,12 +135,11 @@ public final class DataCommand implements BuiltinCommand {
                             + " players; /data entity requires exactly one target)";
                     return null;
                 }
-                final Player p = found.get(0);
-                if (!(p instanceof McPlayer)) {
+                t.player = entityPlayer(found.getFirst());
+                if (t.player == null) {
                     err[0] = "No entity was found: " + token + " (unsupported player implementation)";
                     return null;
                 }
-                t.player = (McPlayer) p;
                 t.next = idx + 1;
                 return t;
             }
@@ -162,15 +148,16 @@ public final class DataCommand implements BuiltinCommand {
                     err[0] = "Usage: /data <get|merge|modify|remove> block <x> <y> <z> ...";
                     return null;
                 }
-                for (int i = 0; i < 3; i++) {
-                    if (CommandSupport.parseInt(args[idx + i]) == null) {
-                        err[0] = "Invalid coordinate: " + args[idx + i];
-                        return null;
-                    }
+                try {
+                    final Location pos = ExecuteCommand.containerPosition(sender, args, idx);
+                    t.blockDimension = ExecuteCommand.commandDimension(sender);
+                    t.blockX = pos.getBlockX();
+                    t.blockY = pos.getBlockY();
+                    t.blockZ = pos.getBlockZ();
+                } catch (final IllegalArgumentException ex) {
+                    err[0] = ex.getMessage();
+                    return null;
                 }
-                t.blockX = CommandSupport.parseInt(args[idx]);
-                t.blockY = CommandSupport.parseInt(args[idx + 1]);
-                t.blockZ = CommandSupport.parseInt(args[idx + 2]);
                 t.next = idx + 3;
                 return t;
             }
@@ -196,40 +183,109 @@ public final class DataCommand implements BuiltinCommand {
     }
 
     /** 玩家实体 NBT 只读子集（全部字段来自真实运行时状态）。 */
-    static Nbt.CompoundTag playerNbt(final McPlayer player) {
+    static Nbt.CompoundTag playerNbt(final McPlayer player, final String key) {
         final Nbt.CompoundTag root = new Nbt.CompoundTag();
-        try {
-            root.put("Health", new Nbt.FloatTag((float) player.getHealth()));
-        } catch (final RuntimeException ignored) {
-            // 实体池不可用（合成玩家）：该字段无真实数据源，不编造。
-        }
-        try {
-            final Location loc = player.getLocation();
-            final List<Nbt.Tag> pos = new ArrayList<Nbt.Tag>(3);
-            pos.add(new Nbt.DoubleTag(loc.getX()));
-            pos.add(new Nbt.DoubleTag(loc.getY()));
-            pos.add(new Nbt.DoubleTag(loc.getZ()));
-            root.put("Pos", new Nbt.ListTag(Nbt.TAG_DOUBLE, pos));
-            final List<Nbt.Tag> rot = new ArrayList<Nbt.Tag>(2);
-            rot.add(new Nbt.FloatTag(loc.getYaw()));
-            rot.add(new Nbt.FloatTag(loc.getPitch()));
-            root.put("Rotation", new Nbt.ListTag(Nbt.TAG_FLOAT, rot));
-        } catch (final RuntimeException ignored) {
-            // 同上：无位置数据源则不输出 Pos/Rotation。
-        }
-        try {
-            final UUID u = player.getUniqueId();
-            if (u != null) {
-                root.put("UUID", new Nbt.IntArrayTag(new int[] {
-                        (int) (u.getMostSignificantBits() >>> 32), (int) u.getMostSignificantBits(),
-                        (int) (u.getLeastSignificantBits() >>> 32),
-                        (int) u.getLeastSignificantBits()}));
+        if (key == null || "Health".equals(key)) {
+            try {
+                root.put("Health", new Nbt.FloatTag((float) player.getHealth()));
+            } catch (final RuntimeException ignored) {
+                // 实体池不可用（合成玩家）：该字段无真实数据源，不编造。
             }
-        } catch (final RuntimeException ignored) {
-            // 无 UUID 数据源则不输出。
         }
-        root.put("Dimension", new Nbt.StringTag("minecraft:overworld"));
+        if (key == null || "Pos".equals(key) || "Rotation".equals(key)) {
+            try {
+                final Location loc = player.getLocation();
+                if (key == null || "Pos".equals(key)) {
+                    final List<Nbt.Tag> pos = new ArrayList<>(3);
+                    pos.add(new Nbt.DoubleTag(loc.getX()));
+                    pos.add(new Nbt.DoubleTag(loc.getY()));
+                    pos.add(new Nbt.DoubleTag(loc.getZ()));
+                    root.put("Pos", new Nbt.ListTag(Nbt.TAG_DOUBLE, pos));
+                }
+                if (key == null || "Rotation".equals(key)) {
+                    final List<Nbt.Tag> rot = new ArrayList<>(2);
+                    rot.add(new Nbt.FloatTag(loc.getYaw()));
+                    rot.add(new Nbt.FloatTag(loc.getPitch()));
+                    root.put("Rotation", new Nbt.ListTag(Nbt.TAG_FLOAT, rot));
+                }
+            } catch (final RuntimeException ignored) {
+                // 同上：无位置数据源则不输出 Pos/Rotation。
+            }
+        }
+        if (key == null || "UUID".equals(key)) {
+            try {
+                final UUID u = player.getUniqueId();
+                if (u != null) {
+                    root.put("UUID", new Nbt.IntArrayTag(new int[] {
+                            (int) (u.getMostSignificantBits() >>> 32), (int) u.getMostSignificantBits(),
+                            (int) (u.getLeastSignificantBits() >>> 32),
+                            (int) u.getLeastSignificantBits()}));
+                }
+            } catch (final RuntimeException ignored) {
+                // 无 UUID 数据源则不输出。
+            }
+        }
+        if (key == null || "Dimension".equals(key)) {
+            try {
+                final int dim = com.mcchajian.rt.NativeBridge.playerDimension(player.getEntityId());
+                if (dim >= 0 && dim <= 2) {
+                    root.put("Dimension", new Nbt.StringTag(dim == 1 ? "minecraft:the_nether"
+                            : dim == 2 ? "minecraft:the_end" : "minecraft:overworld"));
+                }
+            } catch (final LinkageError | RuntimeException ignored) {
+                // 未绑定 native 时玩家维度不可查询。
+            }
+        }
+        if (key == null || "foodLevel".equals(key)) root.put("foodLevel", new Nbt.IntTag(player.getFoodLevel()));
+        if (key == null || "foodSaturationLevel".equals(key)) {
+            root.put("foodSaturationLevel", new Nbt.FloatTag(player.getSaturation()));
+        }
+        if (key == null || "foodExhaustionLevel".equals(key)) {
+            root.put("foodExhaustionLevel", new Nbt.FloatTag(player.getExhaustion()));
+        }
+        if (key == null || "XpLevel".equals(key)) root.put("XpLevel", new Nbt.IntTag(player.getLevel()));
+        if (key == null || "XpP".equals(key)) root.put("XpP", new Nbt.FloatTag(player.getExp()));
+        if (key == null || "XpTotal".equals(key)) root.put("XpTotal", new Nbt.IntTag(player.getTotalExperience()));
+        if (key == null || "Inventory".equals(key) || "SelectedItem".equals(key)
+                || "SelectedItemSlot".equals(key)) {
+            readInventory(player, root, key);
+        }
         return root;
+    }
+
+    private static Nbt.CompoundTag itemTag(final PlayerInventoryImpl.CommandItem item, final int index) {
+        final Nbt.CompoundTag entry = new Nbt.CompoundTag();
+        if (index >= 0) {
+            // Same disk numbering as native/src/world/playerdata.cpp (pd_inventory_nbt_slot).
+            final int slot = index == InventoryLayout.SLOT_OFFHAND ? -106
+                    : index >= InventoryLayout.SLOT_BOOTS ? index - InventoryLayout.SLOT_BOOTS + 100 : index;
+            entry.put("Slot", new Nbt.ByteTag((byte) slot));
+        }
+        entry.put("id", new Nbt.StringTag(item.id()));
+        entry.put("count", new Nbt.IntTag(item.count()));
+        return entry;
+    }
+
+    private static void readInventory(final McPlayer player, final Nbt.CompoundTag root, final String key) {
+        if (!(player.getInventory() instanceof PlayerInventoryImpl inventory)) return;
+        synchronized (inventory) {
+            final int held = inventory.getHeldItemSlot();
+            if (key == null || "SelectedItemSlot".equals(key)) {
+                root.put("SelectedItemSlot", new Nbt.IntTag(held));
+            }
+            if (key == null || "SelectedItem".equals(key)) {
+                final var selected = inventory.commandItem(held);
+                if (selected != null) root.put("SelectedItem", itemTag(selected, -1));
+            }
+            if (key == null || "Inventory".equals(key)) {
+                final List<Nbt.Tag> contents = new ArrayList<>();
+                for (int i = 0; i < InventoryLayout.SIZE; ++i) {
+                    final var item = inventory.commandItem(i);
+                    if (item != null) contents.add(itemTag(item, i));
+                }
+                root.put("Inventory", new Nbt.ListTag(Nbt.TAG_COMPOUND, contents));
+            }
+        }
     }
 
     static Nbt.CompoundTag storageRoot(final String id, final boolean forWrite) {
@@ -239,6 +295,42 @@ public final class DataCommand implements BuiltinCommand {
     // ==================================================================
     //  get
     // ==================================================================
+
+    /** Shared read projection for /data get and /function ... with. No live NBT escapes dispatch. */
+    private static Nbt.CompoundTag readRoot(final Target target, final List<Snbt.PathNode> path) {
+        if ("block".equals(target.kind)) {
+            final String[] error = new String[1];
+            final Nbt.CompoundTag root = blockNbt(target, error);
+            if (root == null) throw new IllegalArgumentException(error[0]);
+            return root;
+        }
+        if ("entity".equals(target.kind)) {
+            return playerNbt(target.player, path == null ? null : path.getFirst().key);
+        }
+        try {
+            return storageRoot(target.storageId, false);
+        } catch (final RuntimeException ex) {
+            throw new IllegalArgumentException("Failed to read command storage: " + ex.getMessage(), ex);
+        }
+    }
+
+    /** The first argument is the literal "with". Resolve exactly one compound before running. */
+    static Nbt.CompoundTag functionArguments(final CommandSender sender, final String[] args) {
+        if (args.length < 3) throw new IllegalArgumentException("Expected a data target after 'with'");
+        final String[] error = new String[1];
+        final Target target = parseTarget(sender, args, error);
+        if (target == null) throw new IllegalArgumentException(error[0]);
+        if (args.length > target.next + 1) throw new IllegalArgumentException("Expected a single NBT path");
+        final String raw = args.length == target.next ? null : args[target.next];
+        final List<Snbt.PathNode> path = raw == null ? null : Snbt.parsePath(raw);
+        final Nbt.CompoundTag root = readRoot(target, path);
+        if (path == null) return root;
+        final List<Nbt.Tag> values = Snbt.get(root, path);
+        if (values.isEmpty()) throw new IllegalArgumentException("Can't get " + raw + "; tag doesn't exist");
+        if (values.size() > 1) throw new IllegalArgumentException("This argument accepts a single NBT value");
+        if (values.getFirst() instanceof Nbt.CompoundTag compound) return compound;
+        throw new IllegalArgumentException("Expected a compound tag, got " + Snbt.typeName(values.getFirst()));
+    }
 
     private boolean get(final CommandSender sender, final String[] args) {
         final String[] perr = new String[1];
@@ -269,26 +361,16 @@ public final class DataCommand implements BuiltinCommand {
             scale = parsed;
         }
         final Nbt.CompoundTag root;
-        final String label;
-        if ("block".equals(t.kind)) {
-            final String[] berr = new String[1];
-            root = blockNbt(t, berr);
-            if (root == null) {
-                return CommandSupport.error(sender, berr[0]);
-            }
-            label = t.blockX + ", " + t.blockY + ", " + t.blockZ;
-        } else if ("entity".equals(t.kind)) {
-            root = playerNbt(t.player);
-            label = t.player.getName();
-        } else {
-            label = t.storageId;
-            try {
-                root = storageRoot(t.storageId, false);
-            } catch (final RuntimeException ex) {
-                return CommandSupport.error(sender, "Failed to read command storage: "
-                        + ex.getMessage());
-            }
+        try {
+            root = readRoot(t, path);
+        } catch (final IllegalArgumentException ex) {
+            return CommandSupport.error(sender, ex.getMessage());
         }
+        final String label = switch (t.kind) {
+            case "block" -> t.blockX + ", " + t.blockY + ", " + t.blockZ;
+            case "entity" -> t.player.getName();
+            default -> t.storageId;
+        };
         if (path == null) {
             return query(sender, t.kind, label, root);
         }
@@ -324,229 +406,51 @@ public final class DataCommand implements BuiltinCommand {
                         + fmt2(scale) + " is " + result;
             }
             CommandSupport.send(sender, msg);
+            CommandResults.report(result);
             return true;
         }
+        CommandResults.report(queryResult(tag));
         return query(sender, t.kind, label, tag);
     }
 
+    /** /data get <target> <path> 的数值结果。省略路径时根数据查询仍返回 1。 */
+    private static int queryResult(final Nbt.Tag tag) {
+        final Double number = Snbt.numericValue(tag);
+        if (number != null) return (int) Math.floor(number);
+        if (tag instanceof Nbt.StringTag s) return s.value().length();
+        if (tag instanceof Nbt.ListTag l) return l.values().size();
+        if (tag instanceof Nbt.CompoundTag c) return c.entries().size();
+        if (tag instanceof Nbt.IntArrayTag a) return a.value().length;
+        if (tag instanceof Nbt.LongArrayTag a) return a.value().length;
+        if (tag instanceof Nbt.ByteArrayTag a) return a.value().length;
+        throw new IllegalArgumentException("Unsupported NBT result type: " + Snbt.typeName(tag));
+    }
+
     /** 供 /execute if data block 复用：读取容器 BE 根 NBT（失败写 err[0]，不发送消息）。 */
-    static Nbt.CompoundTag readBlockNbt(final int x, final int y, final int z,
+    static Nbt.CompoundTag readBlockNbt(final int dimension, final int x, final int y, final int z,
                                         final String[] err) {
-        return blockNbtAt(x, y, z, err);
+        return blockNbtAt(dimension, x, y, z, err, null);
     }
 
     private static Nbt.CompoundTag blockNbt(final Target t, final String[] err) {
-        return blockNbtAt(t.blockX, t.blockY, t.blockZ, err);
+        return readBlockNbt(t.blockDimension, t.blockX, t.blockY, t.blockZ, err);
     }
 
     // ==================================================================
     //  block 写入（round 139）：仅容器 Items，读-改-写
     // ==================================================================
 
-    private static final class BlockSnapshot {
-        String err;
-        int slotCount;
-        final Map<String, String> nonItems = new LinkedHashMap<String, String>();
-        String[] ids;
-        int[] counts;
-    }
-
-    private static int containerSlotCount(final String kindId) {
-        if (kindId == null) {
-            return -1;
-        }
-        if ("minecraft:hopper".equals(kindId)) {
-            return 5;
-        }
-        if ("minecraft:dispenser".equals(kindId) || "minecraft:dropper".equals(kindId)) {
-            return 9;
-        }
-        if ("minecraft:furnace".equals(kindId) || "minecraft:blast_furnace".equals(kindId)
-                || "minecraft:smoker".equals(kindId)) {
-            return 3;
-        }
-        if ("minecraft:brewing_stand".equals(kindId)) {
-            return 4;
-        }
-        if ("minecraft:chest".equals(kindId) || "minecraft:trapped_chest".equals(kindId)
-                || "minecraft:barrel".equals(kindId) || "minecraft:shulker_box".equals(kindId)
-                || kindId.endsWith("_shulker_box")) {
-            return 27;
-        }
-        return -1;
-    }
-
-    private static Integer intTagValue(final Nbt.Tag tag) {
-        if (tag instanceof Nbt.ByteTag) {
-            return Integer.valueOf(((Nbt.ByteTag) tag).value());
-        }
-        if (tag instanceof Nbt.ShortTag) {
-            return Integer.valueOf(((Nbt.ShortTag) tag).value());
-        }
-        if (tag instanceof Nbt.IntTag) {
-            return Integer.valueOf(((Nbt.IntTag) tag).value());
-        }
-        if (tag instanceof Nbt.LongTag) {
-            final long v = ((Nbt.LongTag) tag).value();
-            return (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE)
-                    ? null : Integer.valueOf((int) v);
-        }
-        return null;
-    }
-
-    private static String normalizeItemId(final String raw) {
-        final String t = raw.toLowerCase(Locale.ROOT);
-        return t.indexOf(':') >= 0 ? t : "minecraft:" + t;
-    }
-
-    /** 校验并解析 Items 列表到按槽位索引的数组；空槽为 null/0。失败返回错误文本。 */
-    private static String parseItemsInto(final Nbt.Tag itemsTag, final int slotCount,
-                                         final String[] ids, final int[] counts) {
-        if (itemsTag == null) {
-            return null;
-        }
-        if (!(itemsTag instanceof Nbt.ListTag)) {
-            return "Block-entity Items must be a list of {Slot,id,count} compounds";
-        }
-        final Set<Integer> seen = new HashSet<Integer>();
-        for (final Nbt.Tag raw : ((Nbt.ListTag) itemsTag).values()) {
-            if (!(raw instanceof Nbt.CompoundTag)) {
-                return "Block-entity Items must be a list of {Slot,id,count} compounds";
-            }
-            final Nbt.CompoundTag entry = (Nbt.CompoundTag) raw;
-            if (entry.entries().size() != 3 || entry.get("Slot") == null
-                    || entry.get("id") == null || entry.get("count") == null) {
-                return "Block-entity Items entries must contain exactly Slot, id, and count"
-                        + " (item components/extra tags are not supported)";
-            }
-            final Integer slot = intTagValue(entry.get("Slot"));
-            if (slot == null || slot.intValue() < 0 || slot.intValue() >= slotCount) {
-                return "Invalid slot in block Items: " + Snbt.stringify(entry.get("Slot"))
-                        + " (container has " + slotCount + " slots)";
-            }
-            if (!seen.add(slot)) {
-                return "Duplicate slot in block Items: " + slot;
-            }
-            if (!(entry.get("id") instanceof Nbt.StringTag)) {
-                return "Block-entity Items entry id must be a string";
-            }
-            final String rawId = ((Nbt.StringTag) entry.get("id")).value();
-            final String id = normalizeItemId(rawId);
-            if (!ITEM_ID_PATTERN.matcher(id).matches()) {
-                return "Invalid item id in block Items: " + rawId;
-            }
-            final Integer count = intTagValue(entry.get("count"));
-            if (count == null || count.intValue() < 1 || count.intValue() > 64) {
-                return "Invalid count in block Items: " + Snbt.stringify(entry.get("count"))
-                        + " (expected 1..64; omit empty slots)";
-            }
-            ids[slot.intValue()] = id;
-            counts[slot.intValue()] = count.intValue();
-        }
-        return null;
-    }
-
-    /** 读快照：容器类型/槽数、非 Items 字段指纹、当前槽位内容。 */
-    private static BlockSnapshot snapshotBlock(final Nbt.CompoundTag root) {
-        final BlockSnapshot snap = new BlockSnapshot();
-        final String kindId = root.get("id") instanceof Nbt.StringTag
-                ? ((Nbt.StringTag) root.get("id")).value() : "";
-        snap.slotCount = containerSlotCount(kindId);
-        if (snap.slotCount < 0) {
-            snap.err = "Block entity " + kindId + " has no writable container Items in this"
-                    + " runtime";
-            return snap;
-        }
-        for (final Map.Entry<String, Nbt.Tag> e : root.entries().entrySet()) {
-            if (!"Items".equals(e.getKey())) {
-                snap.nonItems.put(e.getKey(), Snbt.stringify(e.getValue()));
-            }
-        }
-        snap.ids = new String[snap.slotCount];
-        snap.counts = new int[snap.slotCount];
-        final String perr = parseItemsInto(root.get("Items"), snap.slotCount, snap.ids,
-                snap.counts);
-        if (perr != null) {
-            snap.err = "Current block Items are not writable: " + perr;
-        }
-        return snap;
-    }
-
-    /** 把修改后的 Items 写回容器槽位；成功返回 null；校验失败时不写任何槽。 */
-    private static String applyBlockItems(final Target t, final Nbt.CompoundTag root,
-                                          final BlockSnapshot snap) {
-        final Map<String, String> after = new LinkedHashMap<String, String>();
-        for (final Map.Entry<String, Nbt.Tag> e : root.entries().entrySet()) {
-            if (!"Items".equals(e.getKey())) {
-                after.put(e.getKey(), Snbt.stringify(e.getValue()));
-            }
-        }
-        if (!after.equals(snap.nonItems)) {
-            String changedKey = null;
-            for (final String key : snap.nonItems.keySet()) {
-                if (!Objects.equals(snap.nonItems.get(key), after.get(key))) {
-                    changedKey = key;
-                    break;
-                }
-            }
-            if (changedKey == null) {
-                for (final String key : after.keySet()) {
-                    if (!snap.nonItems.containsKey(key)) {
-                        changedKey = key;
-                        break;
-                    }
-                }
-            }
-            return BLOCK_WRITE_FIELD_UNSUPPORTED + " (cannot change '" + changedKey
-                    + "'; nothing was modified)";
-        }
-        final String[] ids = new String[snap.slotCount];
-        final int[] counts = new int[snap.slotCount];
-        final String perr = parseItemsInto(root.get("Items"), snap.slotCount, ids, counts);
-        if (perr != null) {
-            return perr + "; nothing was modified";
-        }
-        int written = 0;
-        for (int slot = 0; slot < snap.slotCount; slot++) {
-            if (Objects.equals(snap.ids[slot], ids[slot])
-                    && snap.counts[slot] == counts[slot]) {
-                continue;
-            }
-            final int count = counts[slot];
-            int rc;
-            try {
-                rc = com.mcchajian.rt.NativeBridge.worldContainerSetSlot(
-                        t.blockX, t.blockY, t.blockZ, slot, count > 0 ? ids[slot] : "", count);
-            } catch (final LinkageError | RuntimeException unbound) {
-                rc = -1;
-            }
-            if (rc != 0) {
-                return "Failed to write container slot " + slot + " (native rc=" + rc + "); "
-                        + written + " slot(s) were already written";
-            }
-            written++;
-        }
-        return null;
-    }
-
     private boolean mergeBlock(final CommandSender sender, final Target t,
                                final Nbt.CompoundTag value) {
-        final String[] berr = new String[1];
-        final Nbt.CompoundTag root = readBlockNbt(t.blockX, t.blockY, t.blockZ, berr);
-        if (root == null) {
-            return CommandSupport.error(sender, berr[0]);
-        }
-        final BlockSnapshot snap = snapshotBlock(root);
-        if (snap.err != null) {
-            return CommandSupport.error(sender, snap.err);
-        }
-        if (!mergeCompound(root, value)) {
-            return CommandSupport.error(sender,
-                    "Nothing changed. The specified properties already have these values");
-        }
-        final String werr = applyBlockItems(t, root, snap);
-        if (werr != null) {
-            return CommandSupport.error(sender, werr);
+        try {
+            final ContainerItems block = ContainerItems.open(t.blockDimension, t.blockX, t.blockY, t.blockZ);
+            if (!mergeCompound(block.root, value)) {
+                return CommandSupport.error(sender,
+                        "Nothing changed. The specified properties already have these values");
+            }
+            block.commitNbt();
+        } catch (final IllegalArgumentException ex) {
+            return CommandSupport.error(sender, ex.getMessage());
         }
         CommandSupport.send(sender, "Modified block data of " + t.blockX + ", " + t.blockY
                 + ", " + t.blockZ);
@@ -555,28 +459,17 @@ public final class DataCommand implements BuiltinCommand {
 
     private boolean removeBlock(final CommandSender sender, final Target t,
                                 final String pathRaw, final List<Snbt.PathNode> path) {
-        final String[] berr = new String[1];
-        final Nbt.CompoundTag root = readBlockNbt(t.blockX, t.blockY, t.blockZ, berr);
-        if (root == null) {
-            return CommandSupport.error(sender, berr[0]);
-        }
-        final BlockSnapshot snap = snapshotBlock(root);
-        if (snap.err != null) {
-            return CommandSupport.error(sender, snap.err);
-        }
-        int removed;
         try {
-            removed = Snbt.remove(root, path);
+            final ContainerItems block = ContainerItems.open(t.blockDimension, t.blockX, t.blockY, t.blockZ);
+            final int removed = Snbt.remove(block.root, path);
+            if (removed == 0) {
+                return CommandSupport.error(sender, "Can't get " + pathRaw
+                        + "; tag doesn't exist");
+            }
+            block.commitNbt();
+            CommandResults.report(removed);
         } catch (final IllegalArgumentException ex) {
             return CommandSupport.error(sender, ex.getMessage());
-        }
-        if (removed == 0) {
-            return CommandSupport.error(sender, "Can't get " + pathRaw
-                    + "; tag doesn't exist");
-        }
-        final String werr = applyBlockItems(t, root, snap);
-        if (werr != null) {
-            return CommandSupport.error(sender, werr);
         }
         CommandSupport.send(sender, "Modified block data of " + t.blockX + ", " + t.blockY
                 + ", " + t.blockZ);
@@ -584,12 +477,18 @@ public final class DataCommand implements BuiltinCommand {
     }
 
     /** 读取容器方块实体的真实 NBT 视图（native 快照 SNBT → Nbt；失败写 err[0]）。 */
-    private static Nbt.CompoundTag blockNbtAt(final int x, final int y, final int z,
-                                              final String[] err) {
+    static Nbt.CompoundTag blockNbtAt(final int dimension, final int x, final int y, final int z,
+                                      final String[] err, final long[] version) {
+        if (dimension < 0 || dimension > 2 || x < -30_000_000 || x >= 30_000_000
+                || z < -30_000_000 || z >= 30_000_000 || y < (dimension == 0 ? -64 : 0)
+                || y >= (dimension == 0 ? 320 : 256)) {
+            err[0] = "That position is out of this world!";
+            return null;
+        }
         final String pos = x + ", " + y + ", " + z;
         final String raw;
         try {
-            raw = com.mcchajian.rt.NativeBridge.worldBlockData(x, y, z);
+            raw = com.mcchajian.rt.NativeBridge.worldContainerReadInDimension(dimension, x, y, z, version);
         } catch (final LinkageError | RuntimeException unbound) {
             err[0] = "Block-entity NBT data source unavailable (requires a running host;"
                     + " no block data was read)";
@@ -616,6 +515,10 @@ public final class DataCommand implements BuiltinCommand {
             err[0] = "Block entity " + raw.substring("UNSUPPORTED:".length()) + " at " + pos
                     + " has no NBT view in this runtime (only container block entities are"
                     + " exposed)";
+            return null;
+        }
+        if ("ERROR:chunk not loaded".equals(raw)) {
+            err[0] = "That position is not loaded";
             return null;
         }
         if (raw.startsWith("ERROR:")) {
@@ -694,6 +597,7 @@ public final class DataCommand implements BuiltinCommand {
             }
             CommandStorage.save(t.storageId);
         } catch (final RuntimeException ex) {
+            CommandStorage.reload(t.storageId);
             return CommandSupport.error(sender, "Failed to modify command storage: "
                     + ex.getMessage());
         }
@@ -735,9 +639,11 @@ public final class DataCommand implements BuiltinCommand {
                         + "; tag doesn't exist");
             }
             CommandStorage.save(t.storageId);
+            CommandResults.report(removed);
         } catch (final IllegalArgumentException ex) {
             return CommandSupport.error(sender, ex.getMessage());
         } catch (final RuntimeException ex) {
+            CommandStorage.reload(t.storageId);
             return CommandSupport.error(sender, "Failed to modify command storage: "
                     + ex.getMessage());
         }
@@ -778,7 +684,7 @@ public final class DataCommand implements BuiltinCommand {
                 return CommandSupport.usage(sender, this);
             }
             final Integer parsed = CommandSupport.parseInt(args[idx++]);
-            if (parsed == null || parsed.intValue() < 0) {
+            if (parsed == null) {
                 return CommandSupport.error(sender, "Invalid list index: "
                         + args[idx - 1]);
             }
@@ -801,11 +707,8 @@ public final class DataCommand implements BuiltinCommand {
                 return CommandSupport.error(sender, "Invalid NBT: " + ex.getMessage());
             }
             sourceTags.add(tag);
-        } else if ("string".equals(sourceKind)) {
-            return CommandSupport.error(sender, "The 'string' source of /data modify is not"
-                    + " implemented by this runtime (no substring string processor); nothing"
-                    + " was modified.");
-        } else if ("from".equals(sourceKind)) {
+        } else if ("from".equals(sourceKind) || "string".equals(sourceKind)) {
+            final boolean stringSource = "string".equals(sourceKind);
             if (idx + 1 >= args.length) {
                 return CommandSupport.usage(sender, this);
             }
@@ -816,15 +719,16 @@ public final class DataCommand implements BuiltinCommand {
                     return CommandSupport.error(sender,
                             "Invalid block coordinates: expected integer x y z.");
                 }
-                final Integer fx = CommandSupport.parseInt(args[idx++]);
-                final Integer fy = CommandSupport.parseInt(args[idx++]);
-                final Integer fz = CommandSupport.parseInt(args[idx++]);
-                if (fx == null || fy == null || fz == null) {
-                    return CommandSupport.error(sender,
-                            "Invalid block coordinates: expected integer x y z.");
+                final Location pos;
+                try {
+                    pos = ExecuteCommand.containerPosition(sender, args, idx);
+                } catch (final IllegalArgumentException ex) {
+                    return CommandSupport.error(sender, ex.getMessage());
                 }
+                idx += 3;
                 final String[] fberr = new String[1];
-                fromRoot = readBlockNbt(fx.intValue(), fy.intValue(), fz.intValue(), fberr);
+                fromRoot = readBlockNbt(ExecuteCommand.commandDimension(sender),
+                        pos.getBlockX(), pos.getBlockY(), pos.getBlockZ(), fberr);
                 if (fromRoot == null) {
                     return CommandSupport.error(sender, fberr[0]);
                 }
@@ -844,10 +748,13 @@ public final class DataCommand implements BuiltinCommand {
                             + " (matched " + found.size() + " players; /data source requires"
                             + " exactly one target)");
                 }
-                if (!(found.get(0) instanceof McPlayer)) {
-                    return CommandSupport.error(sender, "No entity was found: " + token);
+                final McPlayer source = entityPlayer(found.getFirst());
+                if (source == null) return CommandSupport.error(sender, "No entity was found: " + token);
+                try {
+                    fromRoot = playerNbt(source, idx < args.length ? Snbt.parsePath(args[idx]).getFirst().key : null);
+                } catch (final IllegalArgumentException ex) {
+                    return CommandSupport.error(sender, ex.getMessage());
                 }
-                fromRoot = playerNbt((McPlayer) found.get(0));
             } else if ("storage".equals(fromKind)) {
                 if (idx >= args.length) {
                     return CommandSupport.usage(sender, this);
@@ -869,11 +776,9 @@ public final class DataCommand implements BuiltinCommand {
                         + " (expected block, entity, or storage)");
             }
             final int rem = args.length - idx;
-            if (rem > 1) {
-                return CommandSupport.usage(sender, this);
-            }
-            if (rem == 1) {
-                final String fromPathRaw = args[idx];
+            if (rem > (stringSource ? 3 : 1)) return CommandSupport.usage(sender, this);
+            if (rem > 0) {
+                final String fromPathRaw = args[idx++];
                 final List<Snbt.PathNode> fromPath;
                 try {
                     fromPath = Snbt.parsePath(fromPathRaw);
@@ -885,9 +790,32 @@ public final class DataCommand implements BuiltinCommand {
                     return CommandSupport.error(sender, "Can't get " + fromPathRaw
                             + "; tag doesn't exist");
                 }
-                sourceTags.addAll(got);
+                if (stringSource) {
+                    final Integer start = rem >= 2 ? CommandSupport.parseInt(args[idx++]) : Integer.valueOf(0);
+                    final Integer end = rem >= 3 ? CommandSupport.parseInt(args[idx]) : null;
+                    if (start == null || (rem >= 3 && end == null)) {
+                        return CommandSupport.error(sender, "Invalid substring index");
+                    }
+                    for (final Nbt.Tag tag : got) {
+                        final String text;
+                        if (tag instanceof Nbt.StringTag str) text = str.value();
+                        else if (Snbt.numericValue(tag) != null) text = Snbt.stringify(tag);
+                        else return CommandSupport.error(sender, "Expected a string or numeric value");
+                        final int from = start < 0 ? text.length() + start : start;
+                        final int to = end == null ? text.length() : end < 0 ? text.length() + end : end;
+                        if (from < 0 || from > to || to > text.length()) {
+                            return CommandSupport.error(sender, "Invalid substring range: "
+                                    + from + ".." + to + " for length " + text.length());
+                        }
+                        sourceTags.add(new Nbt.StringTag(text.substring(from, to)));
+                    }
+                } else {
+                    for (final Nbt.Tag tag : got) sourceTags.add(copyValue(tag));
+                }
+            } else if (stringSource) {
+                return CommandSupport.error(sender, "Expected a string or numeric value");
             } else {
-                sourceTags.add(fromRoot);
+                sourceTags.add(copyValue(fromRoot));
             }
         } else {
             return CommandSupport.error(sender, "Unknown modify source: " + sourceKind
@@ -899,29 +827,16 @@ public final class DataCommand implements BuiltinCommand {
             return CommandSupport.error(sender, PLAYER_READONLY);
         }
         try {
-            final boolean blockTarget = "block".equals(t.kind);
-            final Nbt.CompoundTag root;
-            BlockSnapshot blockSnap = null;
-            if (blockTarget) {
-                final String[] berr = new String[1];
-                root = readBlockNbt(t.blockX, t.blockY, t.blockZ, berr);
-                if (root == null) {
-                    return CommandSupport.error(sender, berr[0]);
-                }
-                blockSnap = snapshotBlock(root);
-                if (blockSnap.err != null) {
-                    return CommandSupport.error(sender, blockSnap.err);
-                }
-            } else {
-                root = storageRoot(t.storageId, true);
-            }
+            final ContainerItems block = "block".equals(t.kind)
+                    ? ContainerItems.open(t.blockDimension, t.blockX, t.blockY, t.blockZ) : null;
+            final Nbt.CompoundTag root = block != null ? block.root : storageRoot(t.storageId, true);
             switch (op) {
                 case "set": {
                     if (sourceTags.size() != 1) {
                         return CommandSupport.error(sender,
                                 "This argument accepts a single NBT value");
                     }
-                    setAt(root, path, sourceTags.get(0), pathRaw);
+                    CommandResults.report(setAt(root, path, sourceTags.get(0), pathRaw));
                     break;
                 }
                 case "merge": {
@@ -981,6 +896,12 @@ public final class DataCommand implements BuiltinCommand {
                                     + " expected " + elemId + ", got " + s.id());
                         }
                     }
+                    if ("insert".equals(op) && insertIndex < 0) {
+                        insertIndex += target.values().size() + 1;
+                    }
+                    if ("insert".equals(op) && (insertIndex < 0 || insertIndex > target.values().size())) {
+                        return CommandSupport.error(sender, "Invalid list index: " + insertIndex);
+                    }
                     if (target.values().isEmpty()) {
                         final Nbt.ListTag fresh = new Nbt.ListTag(elemId,
                                 new ArrayList<Nbt.Tag>(sourceTags));
@@ -990,10 +911,6 @@ public final class DataCommand implements BuiltinCommand {
                     } else if ("prepend".equals(op)) {
                         target.values().addAll(0, sourceTags);
                     } else {
-                        if (insertIndex < 0 || insertIndex > target.values().size()) {
-                            return CommandSupport.error(sender, "Invalid list index: "
-                                    + insertIndex);
-                        }
                         target.values().addAll(insertIndex, sourceTags);
                     }
                     break;
@@ -1001,49 +918,60 @@ public final class DataCommand implements BuiltinCommand {
                 default:
                     return CommandSupport.error(sender, "Unknown modify operation: " + op);
             }
-            if (blockTarget) {
-                final String werr = applyBlockItems(t, root, blockSnap);
-                if (werr != null) {
-                    return CommandSupport.error(sender, werr);
-                }
+            if (block != null) {
+                block.commitNbt();
                 CommandSupport.send(sender, "Modified block data of " + t.blockX + ", "
                         + t.blockY + ", " + t.blockZ);
                 return true;
             }
             CommandStorage.save(t.storageId);
         } catch (final IllegalArgumentException ex) {
+            if (t.storageId != null) CommandStorage.reload(t.storageId);
             return CommandSupport.error(sender, ex.getMessage());
         } catch (final RuntimeException ex) {
-            return CommandSupport.error(sender, "Failed to modify command storage: "
-                    + ex.getMessage());
+            if (t.storageId != null) CommandStorage.reload(t.storageId);
+            return CommandSupport.error(sender, "Failed to modify data: " + ex.getMessage());
         }
         CommandSupport.send(sender, "Modified storage " + t.storageId);
         return true;
     }
 
-    /** 写入/替换路径上的值；缺失的中间 compound 自动创建，列表下标必须存在。 */
-    static void setAt(final Nbt.Tag root, final List<Snbt.PathNode> nodes,
-                      final Nbt.Tag value, final String pathRaw) {
-        Nbt.Tag current = root;
-        for (int i = 0; i < nodes.size(); i++) {
+    // /data modify ... from ... copies data even if the source and destination share a root.
+    // In particular, writing a parent under one of its own children must not create cycles.
+    private static Nbt.Tag copyValue(final Nbt.Tag value) {
+        return value instanceof Nbt.CompoundTag || value instanceof Nbt.ListTag
+                ? Nbt.fromBytes(Nbt.toBytes(value)) : value;
+    }
+
+    /** Writes are staged in a temporary container view or rolled back by the storage caller. */
+    static int setAt(final Nbt.Tag root, final List<Snbt.PathNode> nodes,
+                     final Nbt.Tag value, final String pathRaw) {
+        final int changed = setAt(root, nodes, 0, value, pathRaw);
+        if (changed == 0) {
+            throw new IllegalArgumentException("Can't get " + pathRaw + "; tag doesn't exist");
+        }
+        return changed;
+    }
+
+    private static int setAt(Nbt.Tag current, final List<Snbt.PathNode> nodes, final int start,
+                             final Nbt.Tag value, final String pathRaw) {
+        for (int i = start; i < nodes.size(); i++) {
             final Snbt.PathNode node = nodes.get(i);
             final boolean last = i == nodes.size() - 1;
-            if (node.all) {
-                throw new IllegalArgumentException("写入/替换路径不支持 []（需指定键或下标）: "
-                        + pathRaw);
-            }
             if (node.key != null) {
-                if (!(current instanceof Nbt.CompoundTag)) {
+                if (!(current instanceof Nbt.CompoundTag c)) {
                     throw new IllegalArgumentException("路径 " + pathRaw + " 的父节点不是 compound（"
                             + Snbt.typeName(current) + "）");
                 }
-                final Nbt.CompoundTag c = (Nbt.CompoundTag) current;
                 if (last) {
                     c.put(node.key, value);
-                    return;
+                    return 1;
                 }
                 Nbt.Tag child = c.get(node.key);
                 if (child == null) {
+                    if (nodes.get(i + 1).key == null) {
+                        throw new IllegalArgumentException("Can't get " + pathRaw + "; list doesn't exist");
+                    }
                     child = new Nbt.CompoundTag();
                     c.put(node.key, child);
                 }
@@ -1052,27 +980,43 @@ public final class DataCommand implements BuiltinCommand {
                             + "无法继续下钻（" + Snbt.typeName(child) + "）");
                 }
                 current = child;
-            } else {
-                if (!(current instanceof Nbt.ListTag)) {
-                    throw new IllegalArgumentException("路径 " + pathRaw + " 期望 list，实际 "
-                            + Snbt.typeName(current));
-                }
-                final Nbt.ListTag list = (Nbt.ListTag) current;
-                if (node.index.intValue() >= list.values().size()) {
-                    throw new IllegalArgumentException("列表下标越界: [" + node.index
-                            + "]（size=" + list.values().size() + "）");
-                }
-                if (last) {
-                    if (!list.values().isEmpty() && list.elementId() != value.id()) {
-                        throw new IllegalArgumentException("List element type mismatch: expected "
-                                + list.elementId() + ", got " + value.id());
-                    }
-                    list.values().set(node.index.intValue(), value);
-                    return;
-                }
-                current = list.values().get(node.index.intValue());
+                continue;
             }
+            if (!(current instanceof Nbt.ListTag list)) {
+                throw new IllegalArgumentException("路径 " + pathRaw + " 期望 list，实际 "
+                        + Snbt.typeName(current));
+            }
+            final List<Nbt.Tag> values = list.values();
+            if (last && !values.isEmpty() && list.elementId() != value.id()) {
+                throw new IllegalArgumentException("List element type mismatch: expected "
+                        + list.elementId() + ", got " + value.id());
+            }
+            if (node.all) {
+                int changed = 0;
+                for (int j = 0; j < values.size(); j++) {
+                    final Nbt.Tag item = values.get(j);
+                    if (!node.accepts(item)) continue;
+                    if (last) {
+                        values.set(j, copyValue(value));
+                        changed++;
+                    } else {
+                        changed += setAt(item, nodes, i + 1, copyValue(value), pathRaw);
+                    }
+                }
+                return changed;
+            }
+            final int index = node.resolveIndex(values.size());
+            if (index < 0 || index >= values.size()) {
+                throw new IllegalArgumentException("列表下标越界: [" + node.index
+                        + "]（size=" + values.size() + "）");
+            }
+            if (last) {
+                values.set(index, value);
+                return 1;
+            }
+            current = values.get(index);
         }
+        return 0;
     }
 
     // ==================================================================

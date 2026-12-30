@@ -93,10 +93,10 @@ public class SimplePluginManager implements PluginManager {
 
     public SimplePluginManager(Server server) {
         this.server = server;
-        defaultPerms.put(Boolean.TRUE, new HashSet<Permission>());
-        defaultPerms.put(Boolean.FALSE, new HashSet<Permission>());
-        defSubs.put(Boolean.TRUE, new HashMap<Permissible, Boolean>());
-        defSubs.put(Boolean.FALSE, new HashMap<Permissible, Boolean>());
+        defaultPerms.put(Boolean.TRUE, new java.util.concurrent.CopyOnWriteArraySet<Permission>());
+        defaultPerms.put(Boolean.FALSE, new java.util.concurrent.CopyOnWriteArraySet<Permission>());
+        defSubs.put(Boolean.TRUE, new WeakHashMap<Permissible, Boolean>());
+        defSubs.put(Boolean.FALSE, new WeakHashMap<Permissible, Boolean>());
         // 内置 vanilla 命令权限表（minecraft.command.* / bukkit.command.*）：
         // 让 Command.testPermission 对已知命令有真实默认值可查。
         com.mcchajian.rt.permission.BuiltinPermissions.registerTo(this);
@@ -114,8 +114,11 @@ public class SimplePluginManager implements PluginManager {
     //  - defSubs[op]        : 按默认桶订阅的 Permissible
     // 用 WeakHashMap 持有订阅者，避免插件/玩家卸载后泄漏。
     // ==================================================================
-    private final Map<String, Permission> permissions = new HashMap<>();
+    private final Map<String, Permission> permissions = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<Boolean, Set<Permission>> defaultPerms = new LinkedHashMap<>(2);
+    // Login and tick threads can subscribe concurrently. Never call back into
+    // Permissible while holding this lock (recalculation subscribes again).
+    private final Object subscriptionsLock = new Object();
     private final Map<String, Map<Permissible, Boolean>> permSubs = new HashMap<>();
     private final Map<Boolean, Map<Permissible, Boolean>> defSubs = new LinkedHashMap<>(2);
 
@@ -663,7 +666,10 @@ public class SimplePluginManager implements PluginManager {
         if (name == null) {
             throw new IllegalArgumentException("Permission name cannot be null");
         }
-        return permissions.get(name.toLowerCase(Locale.ROOT));
+        final Permission direct = permissions.get(name);
+        if (direct != null) return direct;
+        final String canonical = name.toLowerCase(Locale.ROOT);
+        return canonical == name ? null : permissions.get(canonical);
     }
 
     @Override
@@ -682,10 +688,9 @@ public class SimplePluginManager implements PluginManager {
             throw new IllegalArgumentException("Permission cannot be null");
         }
         final String name = perm.getName().toLowerCase(Locale.ROOT);
-        if (permissions.containsKey(name)) {
+        if (permissions.putIfAbsent(name, perm) != null) {
             throw new IllegalArgumentException("The permission " + name + " is already defined!");
         }
-        permissions.put(name, perm);
         // 默认桶按"该 OP 状态下默认值是否为 true"登记：
         //   bucket[true]  = getValue(true)==true 的权限
         //   bucket[false] = getValue(false)==true 的权限
@@ -719,7 +724,12 @@ public class SimplePluginManager implements PluginManager {
         if (name == null) {
             throw new IllegalArgumentException("Permission name cannot be null");
         }
-        permissions.remove(name.toLowerCase(Locale.ROOT));
+        Permission removed = permissions.remove(name.toLowerCase(Locale.ROOT));
+        if (removed != null) {
+            defaultPerms.get(Boolean.TRUE).remove(removed);
+            defaultPerms.get(Boolean.FALSE).remove(removed);
+            dirtyPermissibles();
+        }
     }
 
     @Override
@@ -728,7 +738,7 @@ public class SimplePluginManager implements PluginManager {
             return;
         }
         final String name = perm.getName().toLowerCase(Locale.ROOT);
-        if (!permissions.containsKey(name)) {
+        if (permissions.get(name) != perm) {
             return;
         }
         defaultPerms.get(Boolean.TRUE).remove(perm);
@@ -767,12 +777,14 @@ public class SimplePluginManager implements PluginManager {
             throw new IllegalArgumentException("Permissible cannot be null");
         }
         final String name = permission.toLowerCase(Locale.ROOT);
-        Map<Permissible, Boolean> map = permSubs.get(name);
-        if (map == null) {
-            map = new WeakHashMap<>();
-            permSubs.put(name, map);
+        synchronized (subscriptionsLock) {
+            Map<Permissible, Boolean> map = permSubs.get(name);
+            if (map == null) {
+                map = new WeakHashMap<>();
+                permSubs.put(name, map);
+            }
+            map.put(permissible, Boolean.TRUE);
         }
-        map.put(permissible, Boolean.TRUE);
     }
 
     @Override
@@ -781,13 +793,15 @@ public class SimplePluginManager implements PluginManager {
             throw new IllegalArgumentException("Permission name cannot be null");
         }
         final String name = permission.toLowerCase(Locale.ROOT);
-        final Map<Permissible, Boolean> map = permSubs.get(name);
-        if (map == null) {
-            return;
-        }
-        map.remove(permissible);
-        if (map.isEmpty()) {
-            permSubs.remove(name);
+        synchronized (subscriptionsLock) {
+            final Map<Permissible, Boolean> map = permSubs.get(name);
+            if (map == null) {
+                return;
+            }
+            map.remove(permissible);
+            if (map.isEmpty()) {
+                permSubs.remove(name);
+            }
         }
     }
 
@@ -796,11 +810,13 @@ public class SimplePluginManager implements PluginManager {
         if (permission == null) {
             throw new IllegalArgumentException("Permission name cannot be null");
         }
-        final Map<Permissible, Boolean> map = permSubs.get(permission.toLowerCase(Locale.ROOT));
-        // 返回快照（而非活 keySet）：订阅者重算时会 unsubscribe/subscribe 同一 WeakHashMap，
-        // 边迭代边改会 ConcurrentModificationException（Bukkit 原实现的隐患）。
-        return (map == null) ? Collections.<Permissible>emptySet()
-                : new HashSet<>(map.keySet());
+        synchronized (subscriptionsLock) {
+            final Map<Permissible, Boolean> map = permSubs.get(permission.toLowerCase(Locale.ROOT));
+            // 返回快照（而非活 keySet）：订阅者重算时会 unsubscribe/subscribe 同一 WeakHashMap，
+            // 边迭代边改会 ConcurrentModificationException（Bukkit 原实现的隐患）。
+            return (map == null) ? Collections.<Permissible>emptySet()
+                    : new HashSet<>(map.keySet());
+        }
     }
 
     @Override
@@ -808,28 +824,34 @@ public class SimplePluginManager implements PluginManager {
         if (permissible == null) {
             throw new IllegalArgumentException("Permissible cannot be null");
         }
-        Map<Permissible, Boolean> map = defSubs.get(Boolean.valueOf(op));
-        if (map == null) {
-            map = new WeakHashMap<>();
-            defSubs.put(Boolean.valueOf(op), map);
+        synchronized (subscriptionsLock) {
+            Map<Permissible, Boolean> map = defSubs.get(Boolean.valueOf(op));
+            if (map == null) {
+                map = new WeakHashMap<>();
+                defSubs.put(Boolean.valueOf(op), map);
+            }
+            map.put(permissible, Boolean.TRUE);
         }
-        map.put(permissible, Boolean.TRUE);
     }
 
     @Override
     public void unsubscribeFromDefaultPerms(final boolean op, final Permissible permissible) {
-        final Map<Permissible, Boolean> map = defSubs.get(Boolean.valueOf(op));
-        if (map == null) {
-            return;
+        synchronized (subscriptionsLock) {
+            final Map<Permissible, Boolean> map = defSubs.get(Boolean.valueOf(op));
+            if (map == null) {
+                return;
+            }
+            map.remove(permissible);
         }
-        map.remove(permissible);
     }
 
     @Override
     public Set<Permissible> getDefaultPermSubscriptions(final boolean op) {
-        final Map<Permissible, Boolean> map = defSubs.get(Boolean.valueOf(op));
-        return (map == null) ? Collections.<Permissible>emptySet()
-                : new HashSet<>(map.keySet());
+        synchronized (subscriptionsLock) {
+            final Map<Permissible, Boolean> map = defSubs.get(Boolean.valueOf(op));
+            return (map == null) ? Collections.<Permissible>emptySet()
+                    : new HashSet<>(map.keySet());
+        }
     }
 
     @Override
@@ -852,6 +874,7 @@ public class SimplePluginManager implements PluginManager {
         permissions.clear();
         defaultPerms.get(Boolean.TRUE).clear();
         defaultPerms.get(Boolean.FALSE).clear();
+        dirtyPermissibles();
     }
     public  boolean isTransitiveDependency(io.papermc.paper.plugin.configuration.PluginMeta p0, io.papermc.paper.plugin.configuration.PluginMeta p1) {
         if (p0 == null || p1 == null) {

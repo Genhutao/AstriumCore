@@ -2,6 +2,7 @@ package com.mcchajian.rt.command.builtin;
 
 import java.util.List;
 
+import com.mcchajian.rt.command.CommandFunctions;
 import org.bukkit.Server;
 import org.bukkit.command.CommandSender;
 
@@ -12,7 +13,7 @@ import org.bukkit.command.CommandSender;
  * disable 已加载插件 → 从磁盘重新 classload/onLoad/onEnable（覆盖更新的同名 jar 内容
  * 生效）→ 重读 {@code server.properties} 与资源包配置；<b>不重载</b>世界/区块/实体/
  * 连接/玩家数据（与 {@code McServer.reload()} 的既有诚实边界一致）。注意本运行时的
- * {@code /reload} 是 Bukkit 插件/配置重载；vanilla 的 datapack 热重载没有独立数据源。
+ * {@code /reload} 同时使数据包的 load/tick 函数标签与命令缓存失效，下一刻重新读取。
  *
  * <p>消息对齐 Bukkit：{@code Reloading!} → 成功 {@code Reload complete.}；异常时
  * {@code Reload failed; keeping old data (<原因>)}。
@@ -58,6 +59,7 @@ public final class ReloadCommand implements BuiltinCommand {
         CommandSupport.send(sender, "Reloading!");
         try {
             server.reload();
+            CommandFunctions.invalidateTagCache();
         } catch (RuntimeException ex) {
             return CommandSupport.error(sender, "Reload failed; keeping old data ("
                     + ex.getMessage() + ")");

@@ -252,6 +252,8 @@ public final class NativePlayerData {
 
     private static native String[] nativePlayerdataRead(String uuid);
 
+    private static native byte[] nativePlayerdataValues(String uuid);
+
     private static native boolean nativePlayerdataExists(String uuid);
 
     private static native String nativePlayerdataPath(int kind, String uuid);
@@ -454,6 +456,11 @@ public final class NativePlayerData {
     static String[] playerdataRead(final String uuid) {
         ensureInitialized();
         return nativePlayerdataRead(uuid);
+    }
+
+    static byte[] playerdataValues(final String uuid) {
+        ensureInitialized();
+        return nativePlayerdataValues(uuid);
     }
 
     static boolean playerdataExists(final String uuid) {

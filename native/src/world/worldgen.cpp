@@ -20,6 +20,12 @@
 //  非 vanilla 逐 seed 复刻：这是自研的可玩程序化地形，非 Mojang 算法。
 // ============================================================================
 #include "worldgen.h"
+#include "worldgen_sites.h"
+#include "structure_starts.h"
+#include "nearest_site.h"
+#include "../bridge/attrs.h"
+#include "../bridge/biome_overrides.h"
+#include "../bridge/store.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -31,8 +37,11 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
+#include "terrain_noise.h"
 #include "leveldat.h"
 #include "mcchajian/registry/api.h"
 #include "mcchajian/registry/state.h"
@@ -43,122 +52,128 @@ namespace mc::worldgen {
 namespace {
 
 // ---------------------------------------------------------------- 确定性哈希
-inline std::uint64_t mix64(std::uint64_t z) noexcept {
-    z += 0x9E3779B97F4A7C15ULL;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
+using noise::mix64;
+using noise::unit01;
+using noise::unit_signed;
+using noise::smoothstep;
+using noise::value_noise2;
+using noise::fbm2;
 
-inline std::uint64_t rotl64(std::uint64_t v, int n) noexcept {
+constexpr std::uint64_t rotl64(std::uint64_t v, int n) noexcept {
     return (v << n) | (v >> (64 - n));
 }
 
-// 2D 格点哈希（与 vn2 的 lattice 坐标一一对应）。
-inline std::uint64_t hash2(std::uint64_t seed, std::int64_t x, std::int64_t z,
-                           std::uint64_t salt) noexcept {
-    std::uint64_t h = seed ^ (salt * 0xD6E8FEB86659FD93ULL);
-    h ^= mix64(static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL);
-    h = mix64(h + static_cast<std::uint64_t>(z) * 0xC2B2AE3D27D4EB4FULL);
-    return h;
+// Split the coordinate mix so all ore samples in one column share x/z.
+constexpr std::uint64_t hash_column(std::uint64_t seed, std::int64_t x, std::int64_t z,
+                                    std::uint64_t salt) noexcept {
+    return seed ^ (salt * 0xD6E8FEB86659FD93ULL)
+        ^ mix64(static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL)
+        ^ mix64(static_cast<std::uint64_t>(z) * 0x165667B19E3779F9ULL);
 }
 
-// 3D 格点哈希（3D 噪声 / 每格随机：基岩、矿、树）。
+constexpr std::uint64_t hash_y(std::int64_t y) noexcept {
+    return rotl64(mix64(static_cast<std::uint64_t>(y) * 0xC2B2AE3D27D4EB4FULL), 21);
+}
+
+constexpr auto kHeightHashes = [] {
+    std::array<std::uint64_t, kMaxY - kMinY + 1> values{};
+    for (int y = kMinY; y <= kMaxY; ++y) values[y - kMinY] = hash_y(y);
+    return values;
+}();
+
 inline std::uint64_t hash3(std::uint64_t seed, std::int64_t x, std::int64_t y,
                            std::int64_t z, std::uint64_t salt) noexcept {
-    std::uint64_t h = seed ^ (salt * 0xD6E8FEB86659FD93ULL);
-    h ^= mix64(static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL);
-    h ^= rotl64(mix64(static_cast<std::uint64_t>(y) * 0xC2B2AE3D27D4EB4FULL), 21);
-    h ^= mix64(static_cast<std::uint64_t>(z) * 0x165667B19E3779F9ULL);
-    return mix64(h);
+    return mix64(hash_column(seed, x, z, salt) ^ hash_y(y));
 }
 
-inline double unit_signed(std::uint64_t h) noexcept {
-    // 高 53 位 → [-1, 1) 的 double（与 Python 原型一致）。
-    return static_cast<double>(h >> 11) * (2.0 / 9007199254740992.0) - 1.0;
-}
+// A 16x16 chunk spans at most two 28-block lattice intervals per axis.
+// Cache each lattice point once. Preserve the old x -> y -> z interpolation
+// order, including for negative coordinates and the offset second field.
+constexpr int kTerrainCeiling = 150;
+constexpr int kCaveOffsetY = 11;
+constexpr int kCavePlanes = (kTerrainCeiling - kMinY + kCaveOffsetY) / 16 + 2;
+constexpr auto kCaveWeights = [] {
+    std::array<double, 16> weights{};
+    for (int i = 0; i < 16; ++i) weights[i] = smoothstep(i / 16.0);
+    return weights;
+}();
 
-inline double unit01(std::uint64_t h) noexcept {
-    return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
-}
+struct CaveColumn {
+    double near_z[kCavePlanes], far_z[kCavePlanes], uz;
 
-inline double smoothstep(double t) noexcept { return t * t * (3.0 - 2.0 * t); }
-
-double value_noise2(std::uint64_t seed, double x, double z, std::uint64_t salt) noexcept {
-    const double fx0 = std::floor(x);
-    const double fz0 = std::floor(z);
-    const std::int64_t ix = static_cast<std::int64_t>(fx0);
-    const std::int64_t iz = static_cast<std::int64_t>(fz0);
-    const double fx = x - fx0;
-    const double fz = z - fz0;
-    const double ux = smoothstep(fx);
-    const double uz = smoothstep(fz);
-    const double v00 = unit_signed(hash2(seed, ix, iz, salt));
-    const double v10 = unit_signed(hash2(seed, ix + 1, iz, salt));
-    const double v01 = unit_signed(hash2(seed, ix, iz + 1, salt));
-    const double v11 = unit_signed(hash2(seed, ix + 1, iz + 1, salt));
-    const double a = v00 + (v10 - v00) * ux;
-    const double b = v01 + (v11 - v01) * ux;
-    return a + (b - a) * uz;
-}
-
-double fbm2(std::uint64_t seed, double x, double z, int octaves, std::uint64_t salt) noexcept {
-    double total = 0.0;
-    double amplitude = 1.0;
-    double norm = 0.0;
-    double freq = 1.0;
-    for (int i = 0; i < octaves; ++i) {
-        total += amplitude * value_noise2(seed, x * freq, z * freq,
-                                          salt + static_cast<std::uint64_t>(i * 131));
-        norm += amplitude;
-        amplitude *= 0.5;
-        freq *= 2.0;
+    double sample(int y) const noexcept {
+        const int i = (y - kMinY) >> 4;
+        const double uy = kCaveWeights[y & 15];
+        const double e = near_z[i] + (near_z[i + 1] - near_z[i]) * uy;
+        const double f = far_z[i] + (far_z[i + 1] - far_z[i]) * uy;
+        return e + (f - e) * uz;
     }
-    return total / norm;
-}
+};
 
-double value_noise3(std::uint64_t seed, double x, double y, double z,
-                    std::uint64_t salt) noexcept {
-    const double fx0 = std::floor(x);
-    const double fy0 = std::floor(y);
-    const double fz0 = std::floor(z);
-    const std::int64_t ix = static_cast<std::int64_t>(fx0);
-    const std::int64_t iy = static_cast<std::int64_t>(fy0);
-    const std::int64_t iz = static_cast<std::int64_t>(fz0);
-    const double ux = smoothstep(x - fx0);
-    const double uy = smoothstep(y - fy0);
-    const double uz = smoothstep(z - fz0);
-    auto corner = [&](int dx, int dy, int dz) {
-        return unit_signed(hash3(seed, ix + dx, iy + dy, iz + dz, salt));
+class CaveField {
+    struct Axis {
+        int start;
+        int cell[16];
+        double weights[16];
+
+        explicit Axis(int base) : start(static_cast<int>(std::floor(base / 28.0))) {
+            for (int i = 0; i < 16; ++i) {
+                const double scaled = (base + i) / 28.0;
+                const double index = std::floor(scaled);
+                cell[i] = static_cast<int>(index) - start;
+                weights[i] = smoothstep(scaled - index);
+            }
+        }
     };
-    const double c000 = corner(0, 0, 0), c100 = corner(1, 0, 0);
-    const double c010 = corner(0, 1, 0), c110 = corner(1, 1, 0);
-    const double c001 = corner(0, 0, 1), c101 = corner(1, 0, 1);
-    const double c011 = corner(0, 1, 1), c111 = corner(1, 1, 1);
-    const double a = c000 + (c100 - c000) * ux;
-    const double b = c010 + (c110 - c010) * ux;
-    const double c = c001 + (c101 - c001) * ux;
-    const double d = c011 + (c111 - c011) * ux;
-    const double e = a + (b - a) * uy;
-    const double f = c + (d - c) * uy;
-    return e + (f - e) * uz;
-}
+    Axis x_, z_;
+    double grid_[3][3][kCavePlanes];
+
+public:
+    CaveField(std::uint64_t seed, int base_x, int base_z, std::uint64_t salt)
+            : x_(base_x), z_(base_z) {
+        for (int z = 0; z < 3; ++z) {
+            for (int x = 0; x < 3; ++x) {
+                const auto key = hash_column(seed, x_.start + x, z_.start + z, salt);
+                for (int i = 0; i < kCavePlanes; ++i) {
+                    grid_[z][x][i] = unit_signed(mix64(key ^ hash_y(kMinY / 16 + i)));
+                }
+            }
+        }
+    }
+
+    CaveColumn column(int lx, int lz) const noexcept {
+        const int x = x_.cell[lx], z = z_.cell[lz];
+        const double u = x_.weights[lx];
+        CaveColumn out;
+        out.uz = z_.weights[lz];
+        for (int i = 0; i < kCavePlanes; ++i) {
+            const double a = grid_[z][x][i], b = grid_[z + 1][x][i];
+            out.near_z[i] = a + (grid_[z][x + 1][i] - a) * u;
+            out.far_z[i] = b + (grid_[z + 1][x + 1][i] - b) * u;
+        }
+        return out;
+    }
+};
 
 // ---------------------------------------------------------------- 地形/群系
 inline double as_double(int v) noexcept { return static_cast<double>(v); }
 
-int base_height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
-    const double x = as_double(wx);
-    const double z = as_double(wz);
-    const double cont = fbm2(seed, x / 280.0, z / 280.0, 3, 1);
-    const double hills = fbm2(seed, x / 72.0, z / 72.0, 3, 2);
-    const double detail = fbm2(seed, x / 20.0, z / 20.0, 2, 3);
+using Continental = noise::Field<3, 1, 280>;
+using Hills = noise::Field<3, 2, 72>;
+using Detail = noise::Field<2, 3, 20>;
+
+int base_height(double cont, double hills, double detail) noexcept {
     const double raw = 70.0 + cont * 46.0 + hills * 30.0 + detail * 5.0;
     // round half up（确定性；不用 std::round 的银行家舍入）
     long long h = static_cast<long long>(std::floor(raw + 0.5));
     if (h < -60) h = -60;
-    if (h > 150) h = 150;
+    if (h > kTerrainCeiling) h = kTerrainCeiling;
     return static_cast<int>(h);
+}
+
+int base_height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
+    return base_height(Continental::sample(seed, wx, wz), Hills::sample(seed, wx, wz),
+                       Detail::sample(seed, wx, wz));
 }
 
 // 第 123 轮：河流带（陆地 63..80 高度带内，沿 2D 噪声零带下切至 61 → 水面 y=62..63）。
@@ -171,11 +186,14 @@ bool river_band(std::uint64_t seed, int wx, int wz, int base_h) noexcept {
 bool lake_band(std::uint64_t seed, int wx, int wz, int base_h) noexcept;
 bool lake_at(std::uint64_t seed, int wx, int wz) noexcept;
 
-int height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
-    const int h = base_height_from_seed(seed, wx, wz);
+int carve_water(std::uint64_t seed, int wx, int wz, int h) noexcept {
     if (river_band(seed, wx, wz, h)) return 61; // 河床 y=61；水 y=62..63
     if (lake_band(seed, wx, wz, h)) return 61;  // 湖床 y=61；水 y=62..63
     return h;
+}
+
+int height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
+    return carve_water(seed, wx, wz, base_height_from_seed(seed, wx, wz));
 }
 
 bool river_at(std::uint64_t seed, int wx, int wz) noexcept {
@@ -186,22 +204,20 @@ bool river_at(std::uint64_t seed, int wx, int wz) noexcept {
 // 水面 y=62..63、湖床沙/砾/黏土、群系 Ocean、高度图 128）。团块边缘由次级噪声扰动。
 bool lake_band(std::uint64_t seed, int wx, int wz, int base_h) noexcept {
     if (base_h < kSeaLevel || base_h > 76) return false; // 仅低地（63..76）
-    if (river_band(seed, wx, wz, base_h)) return false; // 河流优先，互斥
     const double lv = fbm2(seed, as_double(wx) / 96.0, as_double(wz) / 78.0, 2, 9);
+    // abs(edge) <= 1. Only a narrow band can cross the threshold.
+    if (lv < 0.75) return false;
+    if (lv > 0.85) return true;
     const double edge = fbm2(seed, as_double(wx) / 22.0, as_double(wz) / 22.0, 2, 10);
     return lv + edge * 0.04 > 0.80;
 }
 
 bool lake_at(std::uint64_t seed, int wx, int wz) noexcept {
-    return lake_band(seed, wx, wz, base_height_from_seed(seed, wx, wz));
+    const int h = base_height_from_seed(seed, wx, wz);
+    return !river_band(seed, wx, wz, h) && lake_band(seed, wx, wz, h);
 }
 
-Biome biome_from_height(std::uint64_t seed, int wx, int wz, int h) noexcept {
-    if (h < kSeaLevel) {
-        return h < 48 ? Biome::DeepOcean : Biome::Ocean;
-    }
-    if (h <= 65) return Biome::Beach;
-    if (h >= 88) return Biome::Hills;
+Biome climate_biome(std::uint64_t seed, int wx, int wz) noexcept {
     const double moisture =
         fbm2(seed, as_double(wx) / 140.0, as_double(wz) / 140.0, 2, 6);
     // 第 114 轮：温度噪声（波长 230）划分 寒带(taiga/snowy_plains) / 温带 / 干旱(desert)；
@@ -221,15 +237,40 @@ Biome biome_from_height(std::uint64_t seed, int wx, int wz, int h) noexcept {
     return moisture > -0.05 ? Biome::Forest : Biome::Plains;
 }
 
+Biome biome_from_height(std::uint64_t seed, int wx, int wz, int h) noexcept {
+    if (h < kSeaLevel) return h < 48 ? Biome::DeepOcean : Biome::Ocean;
+    if (h <= 65) return Biome::Beach;
+    if (h >= 88) return Biome::Hills;
+    return climate_biome(seed, wx, wz);
+}
+
+// A /locate query tests one biome. Reject other climate zones before
+// evaluating the more expensive terrain, river and lake fields.
+bool matches_biome(std::uint64_t seed, int x, int z, Biome target) noexcept {
+    switch (target) {
+        case Biome::DeepOcean: return base_height_from_seed(seed, x, z) < 48;
+        case Biome::Hills: return base_height_from_seed(seed, x, z) >= 88;
+        case Biome::Ocean: {
+            const int h = height_from_seed(seed, x, z);
+            return h >= 48 && h < kSeaLevel;
+        }
+        case Biome::Beach: {
+            const int h = height_from_seed(seed, x, z);
+            return h >= kSeaLevel && h <= 65;
+        }
+        case Biome::Count: return false;
+        default:
+            if (climate_biome(seed, x, z) != target) return false;
+            const int h = height_from_seed(seed, x, z);
+            return h > 65 && h < 88;
+    }
+}
+
 // 简单洞穴：两条互相独立的 3D 噪声同时接近 0 形成隧道（约 5% 地下格）。
-bool is_cave(std::uint64_t seed, int wx, int y, int wz) noexcept {
-    const double x = as_double(wx);
-    const double yy = as_double(y);
-    const double z = as_double(wz);
-    const double n1 = value_noise3(seed, x / 28.0, yy / 16.0, z / 28.0, 101);
+bool is_cave(const CaveColumn& primary, const CaveColumn& secondary, int y) noexcept {
+    const double n1 = primary.sample(y);
     if (n1 <= -0.07 || n1 >= 0.07) return false;
-    const double n2 =
-        value_noise3(seed, (x + 37.0) / 28.0, (yy + 11.0) / 16.0, (z + 53.0) / 28.0, 202);
+    const double n2 = secondary.sample(y + kCaveOffsetY);
     return n2 > -0.07 && n2 < 0.07;
 }
 
@@ -246,6 +287,29 @@ bool sparse_bedrock(std::uint64_t seed, int wx, int y, int wz) noexcept {
     if (y == -61) return r < 0.15;
     return false;
 }
+
+// Only the dense initial terrain pass takes this shortcut. Structures and
+// decorations still use emit(), including the internal carve sentinel.
+class TerrainWriter {
+    const ChunkSink& sink_;
+    std::uint16_t* sections_[kSections]{};
+public:
+    explicit TerrainWriter(const ChunkSink& sink) noexcept : sink_(sink) {}
+
+    void write(int x, int y, int z, std::uint16_t state) {
+        if (!state) return;
+        const int index = (y - kMinY) >> 4;
+        auto& blocks = sections_[index];
+        if (!blocks) {
+            if (!sink_.acquire_section) {
+                sink_.emit(sink_.ctx, x, y, z, state);
+                return;
+            }
+            blocks = sink_.acquire_section(sink_.ctx, index);
+        }
+        blocks[((y & 15) * 16 + z) * 16 + x] = state;
+    }
+};
 
 // ---------------------------------------------------------------- 方块表
 struct BlockPalette {
@@ -705,10 +769,15 @@ const BlockPalette& palette() {
     return p;
 }
 
-std::uint16_t stone_or_ore(std::uint64_t seed, int wx, int y, int wz,
+std::uint16_t stone_or_ore(std::uint64_t column, int y,
                            const BlockPalette& p, Biome biome) noexcept {
-    const double r = unit01(hash3(seed, wx, y, wz, 80));
+    const auto hash = mix64(column ^ kHeightHashes[y - kMinY]);
     const bool deep = y < 0;
+    const auto base = deep && p.deepslate != 0 ? p.deepslate : p.stone;
+    // All cumulative ore thresholds are below 1/32. Most blocks need no
+    // float conversion, height predicates or ore registry lookups.
+    if (hash >> 59) return base;
+    const double r = unit01(hash);
     auto pick = [&](std::uint16_t deep_state, std::uint16_t normal) -> std::uint16_t {
         return (deep && deep_state != 0) ? deep_state : normal;
     };
@@ -737,12 +806,23 @@ std::uint16_t stone_or_ore(std::uint64_t seed, int wx, int y, int wz,
     if (p.emerald_ore != 0 && biome == Biome::Hills && y >= 32 && y < 120 && r < 0.0228) {
         return p.emerald_ore;
     }
-    // 第 112b 轮：y<0 基岩层为深板岩（无 deepslate 时回退 stone）。
-    if (deep && p.deepslate != 0) return p.deepslate;
-    return p.stone;
+    return base;
 }
 
 // ---------------------------------------------------------------- 群系 wire id
+// All name/ID conversions use the same registry, including IDs not produced by
+// the terrain generator. Registry names have static storage duration.
+const mc::net::GeneratedRegistry* biome_registry() noexcept {
+    static const auto* registry = []() -> const mc::net::GeneratedRegistry* {
+        const auto* regs = mc::net::tags_generated_core_registries();
+        for (std::size_t i = 0; i < mc::net::tags_generated_core_registry_count(); ++i) {
+            if (std::strcmp(regs[i].key, "minecraft:worldgen/biome") == 0) return &regs[i];
+        }
+        return nullptr;
+    }();
+    return registry;
+}
+
 struct BiomeWireIds {
     std::uint32_t ids[kBiomeCount] = {35, 13, 3, 40, 21, 62}; // vanilla 字典序回退
 };
@@ -750,28 +830,9 @@ struct BiomeWireIds {
 const BiomeWireIds& biome_wire_ids() {
     static const BiomeWireIds resolved = [] {
         BiomeWireIds out{};
-        const std::size_t count = mc::net::tags_generated_core_registry_count();
-        const mc::net::GeneratedRegistry* regs =
-            mc::net::tags_generated_core_registries();
-        const mc::net::GeneratedRegistry* biome_reg = nullptr;
-        for (std::size_t i = 0; i < count; ++i) {
-            if (std::strcmp(regs[i].key, "minecraft:worldgen/biome") == 0) {
-                biome_reg = &regs[i];
-                break;
-            }
-        }
         for (int b = 0; b < kBiomeCount; ++b) {
-            const char* key = biome_key(static_cast<Biome>(b));
-            std::uint32_t found = 0xFFFFFFFFu;
-            if (biome_reg != nullptr) {
-                for (std::size_t i = 0; i < biome_reg->entry_count; ++i) {
-                    if (std::strcmp(biome_reg->entries[i], key) == 0) {
-                        found = static_cast<std::uint32_t>(i);
-                        break;
-                    }
-                }
-            }
-            out.ids[b] = found == 0xFFFFFFFFu ? BiomeWireIds{}.ids[b] : found;
+            const auto id = mc_worldgen_biome_wire_id(biome_key(static_cast<Biome>(b)));
+            if (id >= 0) out.ids[b] = static_cast<std::uint32_t>(id);
         }
         return out;
     }();
@@ -832,19 +893,19 @@ const char* biome_key(Biome biome) noexcept {
 
 // /fillbiome：任意群系 key → 线缆 biome id（生成注册表 minecraft:worldgen/biome 序）。
 int biome_wire_id_any_key(const char* key) {
-    if (key == nullptr || key[0] == '\0') return -1;
-    const std::size_t count = mc::net::tags_generated_core_registry_count();
-    const mc::net::GeneratedRegistry* regs = mc::net::tags_generated_core_registries();
-    for (std::size_t i = 0; i < count; ++i) {
-        if (std::strcmp(regs[i].key, "minecraft:worldgen/biome") != 0) continue;
-        for (std::size_t e = 0; e < regs[i].entry_count; ++e) {
-            if (std::strcmp(regs[i].entries[e], key) == 0) {
-                return static_cast<int>(e);
+    if (!key || !*key) return -1;
+    static const auto ids = [] {
+        std::unordered_map<std::string_view, int> table;
+        if (const auto* reg = biome_registry()) {
+            table.reserve(reg->entry_count);
+            for (std::size_t i = 0; i < reg->entry_count; ++i) {
+                table.emplace(reg->entries[i], static_cast<int>(i));
             }
         }
-        return -1;
-    }
-    return -1;
+        return table;
+    }();
+    const auto it = ids.find(key);
+    return it == ids.end() ? -1 : it->second;
 }
 
 int biome_wire_id_for_key(const char* key) {
@@ -1002,6 +1063,155 @@ Config resolve_config(const char* region_dir, bool flat_world, int dimension) {
     return out;
 }
 
+namespace {
+using sites::Kind;
+
+// Record only the writes of this feature, including deliberately carved space.
+// Rejected placements contribute no pieces. Local terrain writes stay unchanged.
+class PieceWriter {
+    const ChunkSink& sink_;
+    const int kind_, cx_, cz_;
+    std::size_t index_ = SIZE_MAX;
+public:
+    PieceWriter(const ChunkSink& sink, Kind kind, int cx, int cz)
+        : sink_(sink), kind_(static_cast<int>(kind)), cx_(cx), cz_(cz) {}
+
+    void write(int lx, int y, int lz, std::uint16_t state) {
+        sink_.emit(sink_.ctx, lx, y, lz, state);
+        if (!sink_.pieces || !state) return;
+        const int x = cx_ * 16 + lx, z = cz_ * 16 + lz;
+        if (index_ == SIZE_MAX) {
+            index_ = sink_.pieces->size();
+            sink_.pieces->push_back({kind_, cx_, cz_, {x, y, z, x, y, z}});
+            return;
+        }
+        auto& b = (*sink_.pieces)[index_].bounds;
+        b[0] = std::min(b[0], x); b[3] = std::max(b[3], x);
+        b[1] = std::min(b[1], y); b[4] = std::max(b[4], y);
+        b[2] = std::min(b[2], z); b[5] = std::max(b[5], z);
+    }
+};
+
+bool pond_at(std::uint64_t seed, int x, int z, int h, Biome b) {
+    if (h < 66 || h >= 88) return false;
+    double chance;
+    switch (b) {
+        case Biome::Swamp: chance = 0.10; break;
+        case Biome::Jungle: chance = 0.05; break;
+        case Biome::Plains:
+        case Biome::Forest:
+        case Biome::Savanna: chance = 0.04; break;
+        default: return false;
+    }
+    return unit01(hash3(seed, x, 8, z, 61)) < chance;
+}
+
+// Both callers use the same palette gates, including when a block is unavailable.
+struct SiteContext {
+    std::uint64_t seed;
+    int cx, cz;
+    const BlockPalette& p;
+
+    std::uint64_t roll(int layer, int salt) const {
+        return hash3(seed, cx, layer, cz, salt);
+    }
+
+    bool supports(Kind kind) const {
+        switch (kind) {
+            case Kind::Portal:
+                return p.netherrack != 0 && p.obsidian != 0 && p.gold_block != 0;
+            case Kind::Village:
+                return p.oak_planks != 0 && p.cobblestone != 0 && p.glass != 0 && p.torch != 0
+                    && p.oak_log != 0;
+            case Kind::Pyramid:
+                return p.orange_terracotta != 0 && p.sandstone != 0 && p.gold_block != 0;
+            case Kind::Hut:
+                return p.spruce_planks != 0 && p.spruce_log != 0 && p.cobblestone != 0
+                    && p.cauldron != 0 && p.crafting_table != 0;
+            case Kind::Temple:
+                return p.mossy_cobblestone != 0 && p.cobblestone != 0 && p.stone_bricks != 0
+                    && p.chiseled_stone_bricks != 0;
+            case Kind::Outpost:
+                return p.dark_oak_log != 0 && p.dark_oak_planks != 0 && p.white_wool != 0
+                    && p.oak_fence != 0 && p.iron_bars != 0 && p.cobblestone != 0
+                    && p.crafting_table != 0;
+            case Kind::Ship:
+                return p.oak_planks != 0 && p.spruce_planks != 0 && p.spruce_log != 0
+                    && p.oak_fence != 0 && p.white_wool != 0 && p.sandstone != 0;
+            case Kind::Igloo:
+                return p.snow_block != 0 && p.packed_ice != 0 && p.ice != 0 && p.white_carpet != 0
+                    && p.furnace != 0 && p.crafting_table != 0;
+            case Kind::Mansion:
+                return p.dark_oak_log != 0 && p.dark_oak_planks != 0 && p.cobblestone != 0
+                    && p.glass != 0 && p.torch != 0 && p.crafting_table != 0
+                    && p.white_carpet != 0 && p.bookshelf != 0;
+            case Kind::Trail:
+                return p.mud_bricks != 0 && p.packed_mud != 0 && p.coarse_dirt != 0
+                    && p.gravel != 0 && p.terracotta != 0 && p.white_terracotta != 0
+                    && p.yellow_terracotta != 0 && p.brown_terracotta != 0
+                    && p.light_blue_terracotta != 0 && p.mossy_cobblestone != 0
+                    && p.cobblestone != 0 && p.oak_fence != 0;
+            case Kind::Mineshaft:
+                return p.rail != 0 && p.oak_fence != 0 && p.oak_planks != 0 && p.torch != 0;
+            case Kind::Stronghold:
+                return p.stone_bricks != 0 && p.end_portal_frame != 0;
+            case Kind::Trial:
+                return p.tuff_bricks != 0 && p.polished_tuff != 0 && p.chiseled_tuff != 0
+                    && p.trial_spawner != 0 && p.vault != 0;
+            case Kind::Ancient:
+                return p.sculk != 0 && p.reinforced_deepslate != 0 && p.deepslate_bricks != 0
+                    && p.deepslate_tiles != 0 && p.soul_sand != 0 && p.soul_fire != 0;
+            case Kind::Monument:
+                return p.prismarine != 0 && p.prismarine_bricks != 0
+                    && p.dark_prismarine != 0 && p.sea_lantern != 0;
+            case Kind::Ruin:
+                return p.mossy_stone_bricks != 0 && p.cracked_stone_bricks != 0
+                    && p.chiseled_sandstone != 0 && p.cut_sandstone != 0 && p.sandstone != 0
+                    && p.stone_bricks != 0 && p.chiseled_stone_bricks != 0 && p.sand != 0
+                    && p.gravel != 0;
+            case Kind::Treasure:
+                return p.chest != 0;
+            case Kind::Bastion:
+                return p.polished_blackstone != 0
+                    && p.polished_blackstone_bricks != 0
+                    && p.chiseled_polished_blackstone != 0 && p.gilded_blackstone != 0
+                    && p.gold_block != 0 && p.shroomlight != 0 && p.blackstone != 0;
+            case Kind::Fortress:
+                return p.nether_bricks != 0;
+            case Kind::Fossil:
+                return p.bone_block != 0;
+            case Kind::EndCity:
+                return p.end_stone != 0;
+            default: return false;
+        }
+    }
+};
+
+struct ChunkTerrain : SiteContext {
+    const int (&heights)[16][16];
+    const Biome (&biomes)[16][16];
+    const bool (&ponds)[16][16];
+
+    int height(int x, int z) const { return heights[z][x]; }
+    Biome biome(int x, int z, int) const { return biomes[z][x]; }
+    bool pond(int x, int z, int, Biome) const { return ponds[z][x]; }
+};
+
+// No full-chunk initialisation or cache clears on a hash miss. Passing the sampled
+// height to biome() also avoids resampling negative heights as a cache sentinel.
+struct SearchTerrain : SiteContext {
+    int height(int x, int z) const {
+        return height_from_seed(seed, cx * 16 + x, cz * 16 + z);
+    }
+    Biome biome(int x, int z, int h) const {
+        return biome_from_height(seed, cx * 16 + x, cz * 16 + z, h);
+    }
+    bool pond(int x, int z, int h, Biome b) const {
+        return pond_at(seed, cx * 16 + x, cz * 16 + z, h, b);
+    }
+};
+}  // namespace
+
 int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                    char* err, std::size_t err_n) {
     if (err != nullptr && err_n != 0) err[0] = '\0';
@@ -1022,437 +1232,26 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
 
     int heights[16][16];
     Biome biomes[16][16];
+    bool ponds[16][16];
+    const Continental::Tile continental(s, base_x, base_z);
+    const Hills::Tile hills(s, base_x, base_z);
+    const Detail::Tile detail(s, base_x, base_z);
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
             const int wx = base_x + lx;
             const int wz = base_z + lz;
-            const int h = height_from_seed(s, wx, wz);
+            const int base = base_height(continental(lx, lz), hills(lx, lz), detail(lx, lz));
+            const int h = carve_water(s, wx, wz, base);
             heights[lz][lx] = h;
             biomes[lz][lx] = biome_from_height(s, wx, wz, h);
+            ponds[lz][lx] = pond_at(s, wx, wz, h, biomes[lz][lx]);
         }
     }
-    // 第 116 轮：地表水塘（浅水 1 格，仅特定陆生群系；池底仍为泥土/沙）。
-    bool ponds[16][16];
-    for (int lz = 0; lz < 16; ++lz) {
-        for (int lx = 0; lx < 16; ++lx) {
-            const int wx = base_x + lx;
-            const int wz = base_z + lz;
-            const int h = heights[lz][lx];
-            const Biome b = biomes[lz][lx];
-            const bool ok = h >= 66 && h < 88
-                    && (b == Biome::Plains || b == Biome::Forest || b == Biome::Swamp
-                        || b == Biome::Savanna || b == Biome::Jungle);
-            double chance = 0.0;
-            if (b == Biome::Swamp) chance = 0.10;
-            else if (b == Biome::Jungle) chance = 0.05;
-            else if (b == Biome::Plains || b == Biome::Forest || b == Biome::Savanna) chance = 0.04;
-            ponds[lz][lx] = ok && chance > 0.0
-                    && unit01(hash3(s, wx, 8, wz, 61)) < chance;
-        }
-    }
-    // ---- 第 122 轮：废弃传送门选址（确定性；区块哈希 1/24；避开同区块水井/水塘/海） ----
-    //   5x5 基座取足迹内最高地表 base_y（台地/浮空兼容）；portal 仅本区块（本地 2..12）。
-    struct RuinedPortal {
-        bool exists = false;
-        int clx = 0, clz = 0, base_y = 0;
-    };
-    RuinedPortal portal{};
-    if (p.netherrack != 0 && p.obsidian != 0 && p.gold_block != 0) {
-        const std::uint64_t ph = hash3(s, cx, 910, cz, 431);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        if (!well_chunk && (ph % 24u) == 0) {
-            const int clx = 4 + static_cast<int>((ph >> 8) % 5u); // 4..8
-            const int clz = 4 + static_cast<int>((ph >> 12) % 5u);
-            const int cwx = base_x + clx, cwz = base_z + clz;
-            const int ch = height_from_seed(s, cwx, cwz);
-            const Biome cb = biome_from_height(s, cwx, cwz, ch);
-            bool bad_site = (cb == Biome::Ocean || cb == Biome::DeepOcean
-                             || cb == Biome::Beach);
-            int base_y = ch;
-            for (int dz = -2; dz <= 2 && !bad_site; ++dz) {
-                for (int dx = -2; dx <= 2; ++dx) {
-                    const int px = clx + dx, pz = clz + dz;
-                    if (px < 2 || px > 12 || pz < 2 || pz > 12) { bad_site = true; break; }
-                    if (ponds[pz][px]) { bad_site = true; break; }
-                    const int hh = heights[pz][px];
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (!bad_site && base_y >= 66 && base_y <= 92) {
-                portal.exists = true;
-                portal.clx = clx;
-                portal.clz = clz;
-                portal.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 126/131 轮：村庄选址（确定性；区块哈希 1/4；避开同区块水井/传送门） ----
-    //   9x9 足迹（clx/clz±4，本地 2..12）：5x5 木屋 + 南侧 3x2 砾石路 +
-    //   东侧 2x7 农田（水格+湿润耕地+成熟小麦）+ 路侧 2 盏灯；
-    //   base_y = 足迹内最高 h（低洼列以圆石填基到 base_y）；要求全足迹 h>=63、
-    //   非水塘、非海洋/海滩/河流，base_y∈[66,84]。
-    struct Village {
-        bool exists = false;
-        int clx = 0, clz = 0, base_y = 0;
-    };
-    Village village{};
-    if (p.oak_planks != 0 && p.cobblestone != 0 && p.glass != 0 && p.torch != 0
-            && p.oak_log != 0) {
-        const std::uint64_t vh = hash3(s, cx, 920, cz, 432);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
-        if (!well_chunk && !portal_chunk && (vh % 4u) == 0) {
-            const int clx = 6 + static_cast<int>((vh >> 8) % 3u);  // 6..8（足迹 3..11）
-            const int clz = 6 + static_cast<int>((vh >> 12) % 3u); // 6..8（路到 2..4）
-            bool ok = true;
-            int base_y = 0;
-            for (int dz = -4; dz <= 4 && ok; ++dz) {
-                for (int dx = -4; dx <= 4; ++dx) {
-                    const int lx = clx + dx;
-                    const int lz = clz + dz;
-                    if (lx < 2 || lx > 13 || lz < 2 || lz > 13) { ok = false; break; }
-                    const int hh = heights[lz][lx];
-                    if (hh < kSeaLevel || hh > 100) { ok = false; break; }
-                    const Biome bb = biomes[lz][lx];
-                    if (bb == Biome::Ocean || bb == Biome::DeepOcean
-                            || bb == Biome::Beach) { ok = false; break; }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                village.exists = true;
-                village.clx = clx;
-                village.clz = clz;
-                village.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 129 轮：沙漠金字塔选址（确定性；区块哈希 1/4；9x9 足迹本地 4..12） ----
-    //   要求全足迹沙漠群系、h 63..86、base_y∈[66,84]；避开同区块水井/传送门/村庄。
-    struct Pyramid {
-        bool exists = false;
-        int clx = 8, clz = 8, base_y = 0;
-    };
-    Pyramid pyramid{};
-    if (p.orange_terracotta != 0 && p.sandstone != 0 && p.gold_block != 0) {
-        const std::uint64_t ph = hash3(s, cx, 950, cz, 438);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
-        const bool village_attempt = !well_chunk && !portal_chunk
-                && (hash3(s, cx, 920, cz, 432) % 4u) == 0;
-        if (!well_chunk && !portal_chunk && !village_attempt && (ph % 4u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int dz = -4; dz <= 4 && ok; ++dz) {
-                for (int dx = -4; dx <= 4; ++dx) {
-                    const int lx = 8 + dx;
-                    const int lz = 8 + dz;
-                    const int hh = heights[lz][lx];
-                    if (hh < kSeaLevel || hh > 86) { ok = false; break; }
-                    if (biomes[lz][lx] != Biome::Desert) { ok = false; break; }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 84) {
-                pyramid.exists = true;
-                pyramid.clx = 8;
-                pyramid.clz = 8;
-                pyramid.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 143 轮（round 108）：沼泽女巫小屋选址（仅 swamp 群系；7×7 足迹本地
-    //   x∈[1,7], z∈[5,11]，中心 (4,8)；区块哈希 1/2（salt 449，y 序 980）；要求全足迹
-    //   沼泽、h∈[63,100]、base_y=max h∈[66,100]；避开同区块水井/传送门/村庄/金字塔。
-    //   本种子生成集唯一 swamp 区块 (0,-12)：well/portal/village/pyramid 均未命中；
-    //   该区块深部有要塞(y0=-32)与女巫小屋(y 87..94)按 y 段互不相交。
-    struct Hut {
-        bool exists = false;
-        int base_y = 0;
-    };
-    Hut hut{};
-    if (p.spruce_planks != 0 && p.spruce_log != 0 && p.cobblestone != 0
-            && p.cauldron != 0 && p.crafting_table != 0) {
-        const std::uint64_t hh_hash = hash3(s, cx, 980, cz, 449);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
-        if (!well_chunk && !portal_chunk && !village.exists && !pyramid.exists
-                && (hh_hash % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 5; lz <= 11 && ok; ++lz) {
-                for (int lx = 1; lx <= 7; ++lx) {
-                    const int hh = heights[lz][lx];
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (biomes[lz][lx] != Biome::Swamp) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                hut.exists = true;
-                hut.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 149 轮（round 110）：丛林神庙选址（仅 jungle 群系；9×9 足迹本地
-    //   x,z∈[4,12]，中心 (8,8)；区块哈希 1/2（salt 453，y 序 1000）；要求全足迹丛林、
-    //   h∈[63,100]、base_y=max h∈[66,100]；避开同区块水井/传送门/村庄/金字塔/女巫小屋。
-    //   本种子生成集唯一 jungle 区块 (-12,0)：footprint 全 jungle(28)，h 77..81 →
-    //   base_y=81；深部结构（要塞/试炼/远古）按 y 段互不相交。
-    struct Temple {
-        bool exists = false;
-        int base_y = 0;
-    };
-    Temple temple{};
-    if (p.mossy_cobblestone != 0 && p.cobblestone != 0 && p.stone_bricks != 0
-            && p.chiseled_stone_bricks != 0) {
-        const std::uint64_t th = hash3(s, cx, 1000, cz, 453);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
-        if (!well_chunk && !portal_chunk && !village.exists && !pyramid.exists
-                && !hut.exists && (th % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 4; lz <= 12 && ok; ++lz) {
-                for (int lx = 4; lx <= 12; ++lx) {
-                    const int hh = heights[lz][lx];
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (biomes[lz][lx] != Biome::Jungle) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                temple.exists = true;
-                temple.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 151 轮（round 111）：掠夺者前哨选址（仅 savanna 群系；足迹本地 x∈[1,10],
-    //   z∈[1,11]（10×11），塔 x4..10,z1..7 + 帐篷 x1..4,z8..11；区块哈希 1/2（salt 457，
-    //   y 序 1010）；要求全足迹热带草原、h∈[63,100]、base_y=max h∈[66,100]；避开同区块
-    //   水井/传送门/村庄/金字塔/女巫小屋/丛林神庙。本种子 savanna 区块中仅 (19,2) 全足迹
-    //   savanna 且无上述命中（(18,-3) 村庄+神庙、(19,3) 神庙、(15,-3)/(19,1)/(15,15) 混合
-    //   群系）；salt 457 下 (19,2) 命中 → 1 站点 (19,2)，h 70..80 → base_y=80。
-    //   （该区块深部另有试炼密室 y-24..-9 与远古城市 y-52..-41，按 y 段互不相交。）
-    struct Outpost {
-        bool exists = false;
-        int base_y = 0;
-    };
-    Outpost outpost{};
-    if (p.dark_oak_log != 0 && p.dark_oak_planks != 0 && p.white_wool != 0
-            && p.oak_fence != 0 && p.iron_bars != 0 && p.cobblestone != 0
-            && p.crafting_table != 0) {
-        const std::uint64_t oh = hash3(s, cx, 1010, cz, 457);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
-        if (!well_chunk && !portal_chunk && !village.exists && !pyramid.exists
-                && !hut.exists && !temple.exists && (oh % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 1; lz <= 11 && ok; ++lz) {
-                for (int lx = 1; lx <= 10; ++lx) {
-                    const int hh = heights[lz][lx];
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (biomes[lz][lx] != Biome::Savanna) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                outpost.exists = true;
-                outpost.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 153 轮（round 112）：船难选址（仅 beach 群系；足迹本地 x∈[7,15], z∈[7,15]
-    //   （9×9）；区块哈希 1/2（salt 458，y 序 1020）；要求全足迹沙滩、h∈[63,100]、
-    //   base_y=max h∈[63,100]；避开同区块水井/传送门/村庄/金字塔/女巫小屋/丛林神庙/
-    //   掠夺者前哨。本种子沙滩区块 (17,2)：x7..15,z7..15 全 beach（h 63..65），废弃
-    //   传送门哈希虽命中但中心为沙滩 → portal.exists=false；salt 458 命中 → 1 站点
-    //   (17,2)，base_y=65。（该区块深部另有试炼密室？无；仅地表船难。）
-    struct Ship {
-        bool exists = false;
-        int base_y = 0;
-    };
-    Ship ship{};
-    if (p.oak_planks != 0 && p.spruce_planks != 0 && p.spruce_log != 0
-            && p.oak_fence != 0 && p.white_wool != 0 && p.sandstone != 0) {
-        const std::uint64_t sh = hash3(s, cx, 1020, cz, 458);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        if (!well_chunk && !portal.exists && !village.exists && !pyramid.exists
-                && !hut.exists && !temple.exists && !outpost.exists && (sh % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 7; lz <= 15 && ok; ++lz) {
-                for (int lx = 7; lx <= 15; ++lx) {
-                    const int hh = heights[lz][lx];
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (biomes[lz][lx] != Biome::Beach) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 63 && base_y <= 100) {
-                ship.exists = true;
-                ship.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 155 轮（round 113）：雪屋选址（仅 snowy_plains 群系；足迹本地 x∈[4,10],
-    //   z∈[4,10]（7×7）；区块哈希 1/2（salt 461，y 序 1030）；要求全足迹积雪平原、
-    //   h∈[63,100]、base_y=max h∈[66,100]；避开同区块水井/传送门/村庄/金字塔/女巫小屋/
-    //   丛林神庙/掠夺者前哨/船难。本种子生成集：原雪原区块 (0,15) 的 x4..10,z4..10
-    //   足迹含 taiga（z=7 x=10）→ 不满足；新增生成区块 (31,-8)：x4..10,z4..10 全
-    //   snowy_plains（h 72..77）→ base_y=77；全结构哈希均不命中；salt 461 命中 → 1 站点。
-    struct Igloo {
-        bool exists = false;
-        int base_y = 0;
-    };
-    Igloo igloo{};
-    if (p.snow_block != 0 && p.packed_ice != 0 && p.ice != 0 && p.white_carpet != 0
-            && p.furnace != 0 && p.crafting_table != 0) {
-        const std::uint64_t ih = hash3(s, cx, 1030, cz, 461);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        if (!well_chunk && !portal.exists && !village.exists && !pyramid.exists
-                && !hut.exists && !temple.exists && !outpost.exists && !ship.exists
-                && (ih % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 4; lz <= 10 && ok; ++lz) {
-                for (int lx = 4; lx <= 10; ++lx) {
-                    const int hh = heights[lz][lx];
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (biomes[lz][lx] != Biome::SnowyPlains) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                igloo.exists = true;
-                igloo.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 159 轮（round 115）：林地府邸选址（仅 forest 群系；足迹本地 x∈[0,12],
-    //   z∈[0,12]（13×13，中心 (6,6)）；区块哈希 1/2（salt 462，y 序 1040）；要求全足迹
-    //   森林、h∈[63,100]、base_y=max h∈[66,74]；避开同区块水井/传送门/村庄/金字塔/
-    //   女巫小屋/丛林神庙/掠夺者前哨/船难/雪屋。本种子生成集：新增生成区块 (-4,-40)
-    //   的 x0..12,z0..12 全 forest（h 66..72）→ base_y=72；全结构哈希均不命中；salt 462
-    //   命中 → 1 站点。（(20,20) 虽全森林足迹但哈希奇数且 hut/trial 命中，不生成。）
-    //   base_y 上界 74：bot 视野内负坐标森林区块的全森林 13×13 候选 base_y 均 ≥76
-    //   （(2,-3,82)…(-3,3,87)），若在出生点视野内生成 13 层高府邸会使地表高度图超过
-    //   h+12 的合理性上界；收紧后这些区块不生成（mansion 仅低地站点）。
-    struct Mansion {
-        bool exists = false;
-        int base_y = 0;
-    };
-    Mansion mansion{};
-    if (p.dark_oak_log != 0 && p.dark_oak_planks != 0 && p.cobblestone != 0
-            && p.glass != 0 && p.torch != 0 && p.crafting_table != 0
-            && p.white_carpet != 0 && p.bookshelf != 0) {
-        const std::uint64_t mh = hash3(s, cx, 1040, cz, 462);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        if (!well_chunk && !portal.exists && !village.exists && !pyramid.exists
-                && !hut.exists && !temple.exists && !outpost.exists && !ship.exists
-                && !igloo.exists && (mh % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 0; lz <= 12 && ok; ++lz) {
-                for (int lx = 0; lx <= 12; ++lx) {
-                    const int hh = heights[lz][lx];
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (biomes[lz][lx] != Biome::Forest) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 74) {
-                mansion.exists = true;
-                mansion.base_y = base_y;
-            }
-        }
-    }
-
-    // ---- 第 164 轮（round 118）：古迹废墟（trail ruins）选址（仅 taiga；足迹本地
-    //   x∈[0,8], z∈[0,8]（9×9）；区块哈希 1/2（salt 464，y 序 1050）；全足迹 taiga、
-    //   h∈[63,100]、base_y=max h∈[68,80]；避开同区块水井/传送门/村庄/金字塔/女巫小屋/
-    //   丛林神庙/掠夺者前哨/船难/雪屋/林地府邸。本种子：新增生成区块 (22,8) 的
-    //   x0..8,z0..8 全 taiga（h 70..74）→ base_y=74；全结构哈希不命中；salt 464
-    //   命中 → 1 站点。遗址：三塔残墙（西北 3 高泥砖/赤陶、东南 4 高泥砖/淡蓝赤陶/黄赤陶、
-    //   东北 2 高夯土/棕赤陶）+ 十字砾石路 + 4 橡木栅栏 + 4 砾石/苔石碎块，静态。
-    struct TrailRuins {
-        bool exists = false;
-        int base_y = 0;
-    };
-    TrailRuins trail{};
-    if (p.mud_bricks != 0 && p.packed_mud != 0 && p.coarse_dirt != 0
-            && p.gravel != 0 && p.terracotta != 0 && p.white_terracotta != 0
-            && p.yellow_terracotta != 0 && p.brown_terracotta != 0
-            && p.light_blue_terracotta != 0 && p.mossy_cobblestone != 0
-            && p.cobblestone != 0 && p.oak_fence != 0) {
-        const std::uint64_t th = hash3(s, cx, 1050, cz, 464);
-        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-        if (!well_chunk && !portal.exists && !village.exists && !pyramid.exists
-                && !hut.exists && !temple.exists && !outpost.exists && !ship.exists
-                && !igloo.exists && !mansion.exists && (th % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 0; lz <= 8 && ok; ++lz) {
-                for (int lx = 0; lx <= 8; ++lx) {
-                    const int hh = heights[lz][lx];
-                    if (hh < 63 || hh > 100 || biomes[lz][lx] != Biome::Taiga) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) base_y = hh;
-                }
-            }
-            if (ok && base_y >= 68 && base_y <= 80) {
-                trail.exists = true;
-                trail.base_y = base_y;
-            }
-        }
-    }
+    const ChunkTerrain terrain{{s, cx, cz, p}, heights, biomes, ponds};
+    const auto surface = sites::surface(terrain);
+    TerrainWriter writer(sink);
+    const CaveField caves(s, base_x, base_z, 101);
+    const CaveField tunnels(s, base_x + 37, base_z + 53, 202);
 
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
@@ -1467,6 +1266,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             const bool desert = b == Biome::Desert;
             const bool badlands = b == Biome::Badlands;
             const bool pond = ponds[lz][lx];
+            const auto primary = caves.column(lx, lz);
+            const auto secondary = tunnels.column(lx, lz);
+            const auto ores = hash_column(s, wx, wz, 80);
             const bool gravel_top = ocean && ocean_gravel(s, wx, wz);
             const bool clay_top = ocean && !gravel_top
                     && unit01(hash3(s, wx, 9, wz, 62)) < 0.10;
@@ -1494,7 +1296,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                         else if (beach || desert) state = p.sand;
                         else state = p.dirt;
                     }
-                } else if (y >= -56 && y <= h - 8 && is_cave(s, wx, y, wz)) {
+                } else if (y >= -56 && y <= h - 8 && is_cave(primary, secondary, y)) {
                     // 第 112b 轮：深层洞穴（-56..-40）少量岩浆囊（真实 lava[level=0]）。
                     // 第 121 轮：中层洞穴（-30..-10）少量水囊（真实 water[level=0]）。
                     if (y <= -40 && p.lava != 0
@@ -1519,9 +1321,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     const int idx = ((y - (h - 15)) / 3 + off) % 7;
                     state = bands[idx] != 0 ? bands[idx] : p.red_sand;
                 } else {
-                    state = stone_or_ore(s, wx, y, wz, p, b);
+                    state = stone_or_ore(ores, y, p, b);
                 }
-                if (state != 0) sink.emit(sink.ctx, lx, y, lz, state);
+                writer.write(lx, y, lz, state);
             }
         }
     }
@@ -1563,54 +1365,42 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     // ---- 第 127 轮：地下废弃矿井（3x3x16 走廊；y0 33..42；区块哈希 1/8） ----
     //   走廊沿 x 或 z 轴贯穿本区块；carve 哨兵 0xFFFF 挖空 3x3 空间；y0-1 木板地面；
     //   中心铁轨；轴向 4/10 处两侧橡木栅栏支柱（y0+1..+2）；轴向 2/8/14 侧火把。
-    if (p.rail != 0 && p.oak_fence != 0 && p.oak_planks != 0 && p.torch != 0) {
-        const std::uint64_t mh = hash3(s, cx, 930, cz, 434);
-        if ((mh % 8u) == 0) {
-            const bool along_x = ((mh >> 3) & 1u) == 0;
-            const int y0 = 33 + static_cast<int>((mh >> 8) % 10u); // 33..42
-            const int off = 4 + static_cast<int>((mh >> 16) % 6u); // 4..9（3 宽）
-            // 仅陆地走廊（全部 3x16 列 h>=63）：避免在海洋/河流下方挖穿海床/河床。
-            bool land_ok = true;
-            for (int a = 0; a < 16 && land_ok; ++a) {
-                for (int s2 = 0; s2 < 3; ++s2) {
-                    const int lx = along_x ? a : off + s2;
-                    const int lz = along_x ? off + s2 : a;
-                    if (heights[lz][lx] < kSeaLevel) { land_ok = false; break; }
+    if (const auto site = sites::underground(terrain, Kind::Mineshaft);
+        site.kind == Kind::Mineshaft) {
+            PieceWriter piece(sink, Kind::Mineshaft, cx, cz);
+        const int y0 = site.base_y;
+        const bool along_x = site.along_x;
+        const int off = site.offset;
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 319) return;
+            piece.write(lx, y, lz, st);
+        };
+        for (int a = 0; a < 16; ++a) {
+            for (int lane = 0; lane < 3; ++lane) {
+                const int lx = along_x ? a : off + lane;
+                const int lz = along_x ? off + lane : a;
+                for (int dy = 0; dy <= 2; ++dy) {
+                    piece.write(lx, y0 + dy, lz, 0xFFFFu); // carve 空气
+                }
+                emit_at(lx, y0 - 1, lz, p.oak_planks); // 木板地面
+            }
+            const int clx = along_x ? a : off + 1;
+            const int clz = along_x ? off + 1 : a;
+            emit_at(clx, y0, clz, p.rail); // 中心铁轨
+        }
+        for (int a : {4, 10}) {
+            for (int lane : {0, 2}) {
+                const int lx = along_x ? a : off + lane;
+                const int lz = along_x ? off + lane : a;
+                for (int dy = 1; dy <= 2; ++dy) {
+                    emit_at(lx, y0 + dy, lz, p.oak_fence);
                 }
             }
-            if (land_ok) {
-            auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
-                if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 319) return;
-                sink.emit(sink.ctx, lx, y, lz, st);
-            };
-            for (int a = 0; a < 16; ++a) {
-                for (int s = 0; s < 3; ++s) {
-                    const int lx = along_x ? a : off + s;
-                    const int lz = along_x ? off + s : a;
-                    for (int dy = 0; dy <= 2; ++dy) {
-                        sink.emit(sink.ctx, lx, y0 + dy, lz, 0xFFFFu); // carve 空气
-                    }
-                    emit_at(lx, y0 - 1, lz, p.oak_planks); // 木板地面
-                }
-                const int clx = along_x ? a : off + 1;
-                const int clz = along_x ? off + 1 : a;
-                emit_at(clx, y0, clz, p.rail); // 中心铁轨
-            }
-            for (int a : {4, 10}) {
-                for (int s : {0, 2}) {
-                    const int lx = along_x ? a : off + s;
-                    const int lz = along_x ? off + s : a;
-                    for (int dy = 1; dy <= 2; ++dy) {
-                        emit_at(lx, y0 + dy, lz, p.oak_fence);
-                    }
-                }
-            }
-            for (int a : {2, 8, 14}) {
-                const int lx = along_x ? a : off;
-                const int lz = along_x ? off : a;
-                emit_at(lx, y0 + 1, lz, p.torch);
-            }
-            }
+        }
+        for (int a : {2, 8, 14}) {
+            const int lx = along_x ? a : off;
+            const int lz = along_x ? off : a;
+            emit_at(lx, y0 + 1, lz, p.torch);
         }
     }
 
@@ -1624,105 +1414,93 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   激活后写入 end_portal）**；西侧 3 宽走廊 x∈[0,3], z∈[6,10]：地板/侧墙/
     //   端墙/顶棚、z=6/10 各 1 铁栏杆窗、房间两角火把；墙/地/顶按坐标哈希混入
     //   mossy/cracked/chiseled 石砖）。无实体/战利品/刷怪笼/光照传播（既有边界）。
-    if (p.stone_bricks != 0 && p.end_portal_frame != 0) {
-        const std::uint64_t sh = hash3(s, cx, 950, cz, 438);
-        if ((sh % 8u) == 0) {
-            const int y0 = -40 + static_cast<int>((sh >> 8) % 9u); // -40..-32
-            bool under_ok = true;
-            for (int lz = 4; lz <= 12 && under_ok; ++lz) {
-                for (int lx = 0; lx <= 12; ++lx) {
-                    if (heights[lz][lx] < 0) {
-                        under_ok = false;
-                        break;
+    if (const auto site = sites::underground(terrain, Kind::Stronghold);
+        site.kind == Kind::Stronghold) {
+            PieceWriter piece(sink, Kind::Stronghold, cx, cz);
+        const int y0 = site.base_y;
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < kMinY || y > 319) return;
+            piece.write(lx, y, lz, st);
+        };
+        auto brick = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
+            const std::uint32_t m = static_cast<std::uint32_t>(
+                hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
+            if (p.mossy_stone_bricks != 0 && m < 16u) return p.mossy_stone_bricks;
+            if (p.cracked_stone_bricks != 0 && m < 27u) return p.cracked_stone_bricks;
+            if (p.chiseled_stone_bricks != 0 && m < 31u) return p.chiseled_stone_bricks;
+            return p.stone_bricks;
+        };
+        auto frame_state = [&](bool eye, const char* facing) -> std::uint16_t {
+            const char* keys[] = {"eye", "facing"};
+            const char* vals[] = {eye ? "true" : "false", facing};
+            return state_with("end_portal_frame", keys, vals, 2, p.end_portal_frame);
+        };
+        // 1) 挖空：房间内部 x5..11,z5..11；走廊内部 x1..3,z7..9；门洞 x=4,z7..9（高 3）。
+        for (int y = y0 + 1; y <= y0 + 3; ++y) {
+            for (int lz = 5; lz <= 11; ++lz) {
+                for (int lx = 5; lx <= 11; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+            for (int lx = 1; lx <= 3; ++lx) {
+                for (int lz = 7; lz <= 9; ++lz) emit_at(lx, y, lz, 0xFFFFu);
+            }
+            for (int lz = 7; lz <= 9; ++lz) emit_at(4, y, lz, 0xFFFFu);
+        }
+        // 2) 地板：房间 9x9 + 走廊 x0..3,z6..10（y0）。
+        for (int lz = 4; lz <= 12; ++lz) {
+            for (int lx = 4; lx <= 12; ++lx) emit_at(lx, y0, lz, brick(lx, lz, y0, 501));
+        }
+        for (int lz = 6; lz <= 10; ++lz) {
+            for (int lx = 0; lx <= 3; ++lx) emit_at(lx, y0, lz, brick(lx, lz, y0, 502));
+        }
+        // 3) 房间外墙环（y0+1..y0+3；西墙 x=4,z=7..9 留门洞）。
+        for (int y = y0 + 1; y <= y0 + 3; ++y) {
+            for (int lz = 4; lz <= 12; ++lz) {
+                for (int lx = 4; lx <= 12; ++lx) {
+                    if (!(lx == 4 || lx == 12 || lz == 4 || lz == 12)) continue;
+                    if (lx == 4 && lz >= 7 && lz <= 9) continue;
+                    emit_at(lx, y, lz, brick(lx, lz, y, 503));
+                }
+            }
+        }
+        // 4) 顶棚：房间 y0+4（x4..12,z4..12）+ 走廊 y0+4（x0..3,z6..10）。
+        for (int lz = 4; lz <= 12; ++lz) {
+            for (int lx = 4; lx <= 12; ++lx) emit_at(lx, y0 + 4, lz, brick(lx, lz, y0 + 4, 504));
+        }
+        for (int lz = 6; lz <= 10; ++lz) {
+            for (int lx = 0; lx <= 3; ++lx) emit_at(lx, y0 + 4, lz, brick(lx, lz, y0 + 4, 505));
+        }
+        // 5) 末地传送门框架环（5x5 去四角 = 12 框架；facing 朝外；eye=true 2 个：
+        //    北中 (dx=0,dz=-2) 与东中 (dx=2,dz=0)）。中央 3x3 保持空气（未激活）；
+        //    round 104 起由 acceptor 在 12 眼齐后写入 3x3 end_portal。
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                const int ax = dx < 0 ? -dx : dx;
+                const int az = dz < 0 ? -dz : dz;
+                if (ax != 2 && az != 2) continue;
+                if (ax == 2 && az == 2) continue;
+                const char* facing = (dz == -2) ? "north" : (dz == 2) ? "south"
+                        : (dx == -2) ? "west" : "east";
+                const bool eye = (dx == 0 && dz == -2) || (dx == 2 && dz == 0);
+                emit_at(8 + dx, y0 + 1, 8 + dz, frame_state(eye, facing));
+            }
+        }
+        // 6) 走廊侧墙 z=6/10（x0..3，y0+1..y0+3；x=2,y0+2 为铁栏杆窗）+ 端墙 x=0（z6..10）。
+        for (int y = y0 + 1; y <= y0 + 3; ++y) {
+            for (int lx = 0; lx <= 3; ++lx) {
+                for (int lz : {6, 10}) {
+                    if (p.iron_bars != 0 && lx == 2 && y == y0 + 2) {
+                        emit_at(lx, y, lz, p.iron_bars);
+                    } else {
+                        emit_at(lx, y, lz, brick(lx, lz, y, 506));
                     }
                 }
             }
-            if (under_ok) {
-                auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
-                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < kMinY || y > 319) return;
-                    sink.emit(sink.ctx, lx, y, lz, st);
-                };
-                auto brick = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
-                    const std::uint32_t m = static_cast<std::uint32_t>(
-                        hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
-                    if (p.mossy_stone_bricks != 0 && m < 16u) return p.mossy_stone_bricks;
-                    if (p.cracked_stone_bricks != 0 && m < 27u) return p.cracked_stone_bricks;
-                    if (p.chiseled_stone_bricks != 0 && m < 31u) return p.chiseled_stone_bricks;
-                    return p.stone_bricks;
-                };
-                auto frame_state = [&](bool eye, const char* facing) -> std::uint16_t {
-                    const char* keys[] = {"eye", "facing"};
-                    const char* vals[] = {eye ? "true" : "false", facing};
-                    return state_with("end_portal_frame", keys, vals, 2, p.end_portal_frame);
-                };
-                // 1) 挖空：房间内部 x5..11,z5..11；走廊内部 x1..3,z7..9；门洞 x=4,z7..9（高 3）。
-                for (int y = y0 + 1; y <= y0 + 3; ++y) {
-                    for (int lz = 5; lz <= 11; ++lz) {
-                        for (int lx = 5; lx <= 11; ++lx) emit_at(lx, y, lz, 0xFFFFu);
-                    }
-                    for (int lx = 1; lx <= 3; ++lx) {
-                        for (int lz = 7; lz <= 9; ++lz) emit_at(lx, y, lz, 0xFFFFu);
-                    }
-                    for (int lz = 7; lz <= 9; ++lz) emit_at(4, y, lz, 0xFFFFu);
-                }
-                // 2) 地板：房间 9x9 + 走廊 x0..3,z6..10（y0）。
-                for (int lz = 4; lz <= 12; ++lz) {
-                    for (int lx = 4; lx <= 12; ++lx) emit_at(lx, y0, lz, brick(lx, lz, y0, 501));
-                }
-                for (int lz = 6; lz <= 10; ++lz) {
-                    for (int lx = 0; lx <= 3; ++lx) emit_at(lx, y0, lz, brick(lx, lz, y0, 502));
-                }
-                // 3) 房间外墙环（y0+1..y0+3；西墙 x=4,z=7..9 留门洞）。
-                for (int y = y0 + 1; y <= y0 + 3; ++y) {
-                    for (int lz = 4; lz <= 12; ++lz) {
-                        for (int lx = 4; lx <= 12; ++lx) {
-                            if (!(lx == 4 || lx == 12 || lz == 4 || lz == 12)) continue;
-                            if (lx == 4 && lz >= 7 && lz <= 9) continue;
-                            emit_at(lx, y, lz, brick(lx, lz, y, 503));
-                        }
-                    }
-                }
-                // 4) 顶棚：房间 y0+4（x4..12,z4..12）+ 走廊 y0+4（x0..3,z6..10）。
-                for (int lz = 4; lz <= 12; ++lz) {
-                    for (int lx = 4; lx <= 12; ++lx) emit_at(lx, y0 + 4, lz, brick(lx, lz, y0 + 4, 504));
-                }
-                for (int lz = 6; lz <= 10; ++lz) {
-                    for (int lx = 0; lx <= 3; ++lx) emit_at(lx, y0 + 4, lz, brick(lx, lz, y0 + 4, 505));
-                }
-                // 5) 末地传送门框架环（5x5 去四角 = 12 框架；facing 朝外；eye=true 2 个：
-                //    北中 (dx=0,dz=-2) 与东中 (dx=2,dz=0)）。中央 3x3 保持空气（未激活）；
-                //    round 104 起由 acceptor 在 12 眼齐后写入 3x3 end_portal。
-                for (int dz = -2; dz <= 2; ++dz) {
-                    for (int dx = -2; dx <= 2; ++dx) {
-                        const int ax = dx < 0 ? -dx : dx;
-                        const int az = dz < 0 ? -dz : dz;
-                        if (ax != 2 && az != 2) continue;
-                        if (ax == 2 && az == 2) continue;
-                        const char* facing = (dz == -2) ? "north" : (dz == 2) ? "south"
-                                : (dx == -2) ? "west" : "east";
-                        const bool eye = (dx == 0 && dz == -2) || (dx == 2 && dz == 0);
-                        emit_at(8 + dx, y0 + 1, 8 + dz, frame_state(eye, facing));
-                    }
-                }
-                // 6) 走廊侧墙 z=6/10（x0..3，y0+1..y0+3；x=2,y0+2 为铁栏杆窗）+ 端墙 x=0（z6..10）。
-                for (int y = y0 + 1; y <= y0 + 3; ++y) {
-                    for (int lx = 0; lx <= 3; ++lx) {
-                        for (int lz : {6, 10}) {
-                            if (p.iron_bars != 0 && lx == 2 && y == y0 + 2) {
-                                emit_at(lx, y, lz, p.iron_bars);
-                            } else {
-                                emit_at(lx, y, lz, brick(lx, lz, y, 506));
-                            }
-                        }
-                    }
-                    for (int lz = 6; lz <= 10; ++lz) emit_at(0, y, lz, brick(0, lz, y, 507));
-                }
-                // 7) 房间两角火把（(5,5)/(11,11) 地面 y0+1）。
-                if (p.torch != 0) {
-                    emit_at(5, y0 + 1, 5, p.torch);
-                    emit_at(11, y0 + 1, 11, p.torch);
-                }
-            }
+            for (int lz = 6; lz <= 10; ++lz) emit_at(0, y, lz, brick(0, lz, y, 507));
+        }
+        // 7) 房间两角火把（(5,5)/(11,11) 地面 y0+1）。
+        if (p.torch != 0) {
+            emit_at(5, y0 + 1, 5, p.torch);
+            emit_at(11, y0 + 1, 11, p.torch);
         }
     }
 
@@ -1735,72 +1513,59 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   (13,7) 的 y0+2 为 2 个铜格栅窗；中央 (7,7,y0+1) trial_spawner；四角 (3,3)/(3,11)/
     //   (11,3)/(11,11) vault ×4；四向 (7,3)/(7,11)/(3,7)/(11,7) 地面亮铜灯（lit=true,
     //   powered=false）×4。无 BE/实体/战利品/刷怪 AI/试炼流程（既有边界）。
-    if (p.tuff_bricks != 0 && p.polished_tuff != 0 && p.chiseled_tuff != 0
-            && p.trial_spawner != 0 && p.vault != 0) {
-        const std::uint64_t th = hash3(s, cx, 960, cz, 439);
-        if ((th % 10u) == 0) {
-            const int y0 = -24 + static_cast<int>((th >> 8) % 11u); // -24..-14
-            bool under_ok = true;
-            for (int lz = 1; lz <= 13 && under_ok; ++lz) {
+    if (const auto site = sites::underground(terrain, Kind::Trial);
+        site.kind == Kind::Trial) {
+            PieceWriter piece(sink, Kind::Trial, cx, cz);
+        const int y0 = site.base_y;
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < kMinY || y > 319) return;
+            piece.write(lx, y, lz, st);
+        };
+        auto tuff = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
+            const std::uint32_t m = static_cast<std::uint32_t>(
+                hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
+            if (p.chiseled_tuff != 0 && m < 8u) return p.chiseled_tuff;
+            if (p.polished_tuff != 0 && m < 34u) return p.polished_tuff;
+            return p.tuff_bricks;
+        };
+        // 1) 挖空厅内部 x,z∈[2,12]（y0+1..y0+4）。
+        for (int y = y0 + 1; y <= y0 + 4; ++y) {
+            for (int lz = 2; lz <= 12; ++lz) {
+                for (int lx = 2; lx <= 12; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        // 2) 地板（y0）与顶棚（y0+5）：x,z∈[1,13]。
+        for (int lz = 1; lz <= 13; ++lz) {
+            for (int lx = 1; lx <= 13; ++lx) {
+                emit_at(lx, y0, lz, tuff(lx, lz, y0, 511));
+                emit_at(lx, y0 + 5, lz, tuff(lx, lz, y0 + 5, 512));
+            }
+        }
+        // 3) 外墙环（x/z=1/13；y0+1..y0+4；全封闭，无门洞）。
+        for (int y = y0 + 1; y <= y0 + 4; ++y) {
+            for (int lz = 1; lz <= 13; ++lz) {
                 for (int lx = 1; lx <= 13; ++lx) {
-                    if (heights[lz][lx] < 0) {
-                        under_ok = false;
-                        break;
-                    }
+                    if (!(lx == 1 || lx == 13 || lz == 1 || lz == 13)) continue;
+                    emit_at(lx, y, lz, tuff(lx, lz, y, 513));
                 }
             }
-            if (under_ok) {
-                auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
-                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < kMinY || y > 319) return;
-                    sink.emit(sink.ctx, lx, y, lz, st);
-                };
-                auto tuff = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
-                    const std::uint32_t m = static_cast<std::uint32_t>(
-                        hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
-                    if (p.chiseled_tuff != 0 && m < 8u) return p.chiseled_tuff;
-                    if (p.polished_tuff != 0 && m < 34u) return p.polished_tuff;
-                    return p.tuff_bricks;
-                };
-                // 1) 挖空厅内部 x,z∈[2,12]（y0+1..y0+4）。
-                for (int y = y0 + 1; y <= y0 + 4; ++y) {
-                    for (int lz = 2; lz <= 12; ++lz) {
-                        for (int lx = 2; lx <= 12; ++lx) emit_at(lx, y, lz, 0xFFFFu);
-                    }
-                }
-                // 2) 地板（y0）与顶棚（y0+5）：x,z∈[1,13]。
-                for (int lz = 1; lz <= 13; ++lz) {
-                    for (int lx = 1; lx <= 13; ++lx) {
-                        emit_at(lx, y0, lz, tuff(lx, lz, y0, 511));
-                        emit_at(lx, y0 + 5, lz, tuff(lx, lz, y0 + 5, 512));
-                    }
-                }
-                // 3) 外墙环（x/z=1/13；y0+1..y0+4；全封闭，无门洞）。
-                for (int y = y0 + 1; y <= y0 + 4; ++y) {
-                    for (int lz = 1; lz <= 13; ++lz) {
-                        for (int lx = 1; lx <= 13; ++lx) {
-                            if (!(lx == 1 || lx == 13 || lz == 1 || lz == 13)) continue;
-                            emit_at(lx, y, lz, tuff(lx, lz, y, 513));
-                        }
-                    }
-                }
-                // 4) 铜格栅窗：南墙 (7,13)、东墙 (13,7) 的 y0+2。
-                if (p.copper_grate != 0) {
-                    emit_at(7, y0 + 2, 13, p.copper_grate);
-                    emit_at(13, y0 + 2, 7, p.copper_grate);
-                }
-                // 5) 功能方块：中央刷新器；四角宝库；四向地面亮铜灯。
-                emit_at(7, y0 + 1, 7, p.trial_spawner);
-                emit_at(3, y0 + 1, 3, p.vault);
-                emit_at(3, y0 + 1, 11, p.vault);
-                emit_at(11, y0 + 1, 3, p.vault);
-                emit_at(11, y0 + 1, 11, p.vault);
-                if (p.copper_bulb_lit != 0) {
-                    emit_at(7, y0 + 1, 3, p.copper_bulb_lit);
-                    emit_at(7, y0 + 1, 11, p.copper_bulb_lit);
-                    emit_at(3, y0 + 1, 7, p.copper_bulb_lit);
-                    emit_at(11, y0 + 1, 7, p.copper_bulb_lit);
-                }
-            }
+        }
+        // 4) 铜格栅窗：南墙 (7,13)、东墙 (13,7) 的 y0+2。
+        if (p.copper_grate != 0) {
+            emit_at(7, y0 + 2, 13, p.copper_grate);
+            emit_at(13, y0 + 2, 7, p.copper_grate);
+        }
+        // 5) 功能方块：中央刷新器；四角宝库；四向地面亮铜灯。
+        emit_at(7, y0 + 1, 7, p.trial_spawner);
+        emit_at(3, y0 + 1, 3, p.vault);
+        emit_at(3, y0 + 1, 11, p.vault);
+        emit_at(11, y0 + 1, 3, p.vault);
+        emit_at(11, y0 + 1, 11, p.vault);
+        if (p.copper_bulb_lit != 0) {
+            emit_at(7, y0 + 1, 3, p.copper_bulb_lit);
+            emit_at(7, y0 + 1, 11, p.copper_bulb_lit);
+            emit_at(3, y0 + 1, 7, p.copper_bulb_lit);
+            emit_at(11, y0 + 1, 7, p.copper_bulb_lit);
         }
     }
 
@@ -1814,79 +1579,66 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   开口）；地板 (4,4)/(10,10) 灵魂沙 + (4,y0+1,4)/(10,y0+1,10) 灵魂火；地板
     //   (7,y0+1,3)/(7,y0+1,11) 点亮蜡烛（lit=true）；(2,12)/(12,2) 幽匿催化体；无 BE/
     //   实体/战利品/幽匿扩散/远古城市玩法（既有边界）。
-    if (p.sculk != 0 && p.reinforced_deepslate != 0 && p.deepslate_bricks != 0
-            && p.deepslate_tiles != 0 && p.soul_sand != 0 && p.soul_fire != 0) {
-        const std::uint64_t ah = hash3(s, cx, 970, cz, 447);
-        if ((ah % 10u) == 0) {
-            const int y0 = -52 + static_cast<int>((ah >> 8) % 6u); // -52..-47
-            bool under_ok = true;
-            for (int lz = 1; lz <= 13 && under_ok; ++lz) {
+    if (const auto site = sites::underground(terrain, Kind::Ancient);
+        site.kind == Kind::Ancient) {
+            PieceWriter piece(sink, Kind::Ancient, cx, cz);
+        const int y0 = site.base_y;
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < -64 || y > 319) return;
+            piece.write(lx, y, lz, st);
+        };
+        auto dark = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
+            const std::uint32_t m = static_cast<std::uint32_t>(
+                hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
+            if (p.sculk != 0 && m < 14u) return p.sculk;
+            if (p.cracked_deepslate_bricks != 0 && m < 22u) return p.cracked_deepslate_bricks;
+            if (p.cracked_deepslate_tiles != 0 && m < 29u) return p.cracked_deepslate_tiles;
+            if (p.polished_deepslate != 0 && m < 37u) return p.polished_deepslate;
+            if (p.deepslate_bricks != 0 && (m & 1u) == 0u) return p.deepslate_bricks;
+            return p.deepslate_tiles;
+        };
+        // 1) 挖空厅内部 x,z∈[2,12]（y0+1..y0+5）。
+        for (int y = y0 + 1; y <= y0 + 5; ++y) {
+            for (int lz = 2; lz <= 12; ++lz) {
+                for (int lx = 2; lx <= 12; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        // 2) 地板（y0）与顶棚（y0+6）：x,z∈[1,13]；地板 (4,4)/(10,10) 为灵魂沙。
+        for (int lz = 1; lz <= 13; ++lz) {
+            for (int lx = 1; lx <= 13; ++lx) {
+                std::uint16_t fl = dark(lx, lz, y0, 521);
+                if ((lx == 4 && lz == 4) || (lx == 10 && lz == 10)) fl = p.soul_sand;
+                emit_at(lx, y0, lz, fl);
+                emit_at(lx, y0 + 6, lz, dark(lx, lz, y0 + 6, 522));
+            }
+        }
+        // 3) 外墙环（x/z=1/13；y0+1..y0+5）。
+        for (int y = y0 + 1; y <= y0 + 5; ++y) {
+            for (int lz = 1; lz <= 13; ++lz) {
                 for (int lx = 1; lx <= 13; ++lx) {
-                    if (heights[lz][lx] < 0) {
-                        under_ok = false;
-                        break;
-                    }
+                    if (!(lx == 1 || lx == 13 || lz == 1 || lz == 13)) continue;
+                    emit_at(lx, y, lz, dark(lx, lz, y, 523));
                 }
             }
-            if (under_ok) {
-                auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
-                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < -64 || y > 319) return;
-                    sink.emit(sink.ctx, lx, y, lz, st);
-                };
-                auto dark = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
-                    const std::uint32_t m = static_cast<std::uint32_t>(
-                        hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
-                    if (p.sculk != 0 && m < 14u) return p.sculk;
-                    if (p.cracked_deepslate_bricks != 0 && m < 22u) return p.cracked_deepslate_bricks;
-                    if (p.cracked_deepslate_tiles != 0 && m < 29u) return p.cracked_deepslate_tiles;
-                    if (p.polished_deepslate != 0 && m < 37u) return p.polished_deepslate;
-                    if (p.deepslate_bricks != 0 && (m & 1u) == 0u) return p.deepslate_bricks;
-                    return p.deepslate_tiles;
-                };
-                // 1) 挖空厅内部 x,z∈[2,12]（y0+1..y0+5）。
-                for (int y = y0 + 1; y <= y0 + 5; ++y) {
-                    for (int lz = 2; lz <= 12; ++lz) {
-                        for (int lx = 2; lx <= 12; ++lx) emit_at(lx, y, lz, 0xFFFFu);
-                    }
-                }
-                // 2) 地板（y0）与顶棚（y0+6）：x,z∈[1,13]；地板 (4,4)/(10,10) 为灵魂沙。
-                for (int lz = 1; lz <= 13; ++lz) {
-                    for (int lx = 1; lx <= 13; ++lx) {
-                        std::uint16_t fl = dark(lx, lz, y0, 521);
-                        if ((lx == 4 && lz == 4) || (lx == 10 && lz == 10)) fl = p.soul_sand;
-                        emit_at(lx, y0, lz, fl);
-                        emit_at(lx, y0 + 6, lz, dark(lx, lz, y0 + 6, 522));
-                    }
-                }
-                // 3) 外墙环（x/z=1/13；y0+1..y0+5）。
-                for (int y = y0 + 1; y <= y0 + 5; ++y) {
-                    for (int lz = 1; lz <= 13; ++lz) {
-                        for (int lx = 1; lx <= 13; ++lx) {
-                            if (!(lx == 1 || lx == 13 || lz == 1 || lz == 13)) continue;
-                            emit_at(lx, y, lz, dark(lx, lz, y, 523));
-                        }
-                    }
-                }
-                // 4) 强化深板岩传送门框：z=7 平面 5×5 环（x 5..9，y y0+1..y0+5；3×3 开口）。
-                for (int y = y0 + 1; y <= y0 + 5; ++y) {
-                    for (int lx = 5; lx <= 9; ++lx) {
-                        const bool ring = (lx == 5 || lx == 9 || y == y0 + 1 || y == y0 + 5);
-                        if (!ring) continue;
-                        emit_at(lx, y, 7, p.reinforced_deepslate);
-                    }
-                }
-                // 5) 地物：灵魂火 ×2（灵魂沙上）、点亮蜡烛 ×2、幽匿催化体 ×2。
-                emit_at(4, y0 + 1, 4, p.soul_fire);
-                emit_at(10, y0 + 1, 10, p.soul_fire);
-                if (p.candle_lit != 0) {
-                    emit_at(7, y0 + 1, 3, p.candle_lit);
-                    emit_at(7, y0 + 1, 11, p.candle_lit);
-                }
-                if (p.sculk_catalyst != 0) {
-                    emit_at(2, y0 + 1, 12, p.sculk_catalyst);
-                    emit_at(12, y0 + 1, 2, p.sculk_catalyst);
-                }
+        }
+        // 4) 强化深板岩传送门框：z=7 平面 5×5 环（x 5..9，y y0+1..y0+5；3×3 开口）。
+        for (int y = y0 + 1; y <= y0 + 5; ++y) {
+            for (int lx = 5; lx <= 9; ++lx) {
+                const bool ring = (lx == 5 || lx == 9 || y == y0 + 1 || y == y0 + 5);
+                if (!ring) continue;
+                emit_at(lx, y, 7, p.reinforced_deepslate);
             }
+        }
+        // 5) 地物：灵魂火 ×2（灵魂沙上）、点亮蜡烛 ×2、幽匿催化体 ×2。
+        emit_at(4, y0 + 1, 4, p.soul_fire);
+        emit_at(10, y0 + 1, 10, p.soul_fire);
+        if (p.candle_lit != 0) {
+            emit_at(7, y0 + 1, 3, p.candle_lit);
+            emit_at(7, y0 + 1, 11, p.candle_lit);
+        }
+        if (p.sculk_catalyst != 0) {
+            emit_at(2, y0 + 1, 12, p.sculk_catalyst);
+            emit_at(12, y0 + 1, 2, p.sculk_catalyst);
         }
     }
 
@@ -1904,23 +1656,23 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (b == Biome::Ocean || b == Biome::DeepOcean || b == Biome::Beach) continue;
                 if (h < kSeaLevel + 3) continue;
                 if (ponds[lz][lx]) continue;
-                if (portal.exists
-                        && std::abs(lx - portal.clx) <= 2
-                        && std::abs(lz - portal.clz) <= 2) continue; // 传送门足迹不长植被
-                if (village.exists
-                        && std::abs(lx - village.clx) <= 4
-                        && std::abs(lz - village.clz) <= 4) continue; // 村庄足迹不长植被
-                if (pyramid.exists
-                        && std::abs(lx - pyramid.clx) <= 4
-                        && std::abs(lz - pyramid.clz) <= 4) continue; // 金字塔足迹不长植被
-                if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长植被
-                if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长植被
-                if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长植被
-                if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长植被
-                if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长植被
-                if (mansion.exists && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长植被
-                if (trail.exists && lx >= 0 && lx <= 8 && lz >= 0 && lz <= 8) continue; // 古迹废墟足迹不长植被
-                if (cx == 17 && cz == 3 && lx >= 9 && lx <= 15 && lz >= 0 && lz <= 6) continue; // 海底废墟足迹不长植被
+                if (surface.kind == Kind::Portal
+                        && std::abs(lx - surface.clx) <= 2
+                        && std::abs(lz - surface.clz) <= 2) continue; // 传送门足迹不长植被
+                if (surface.kind == Kind::Village
+                        && std::abs(lx - surface.clx) <= 4
+                        && std::abs(lz - surface.clz) <= 4) continue; // 村庄足迹不长植被
+                if (surface.kind == Kind::Pyramid
+                        && std::abs(lx - surface.clx) <= 4
+                        && std::abs(lz - surface.clz) <= 4) continue; // 金字塔足迹不长植被
+                if (surface.kind == Kind::Hut && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长植被
+                if (surface.kind == Kind::Temple && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长植被
+                if (surface.kind == Kind::Outpost && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长植被
+                if (surface.kind == Kind::Ship && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长植被
+                if (surface.kind == Kind::Igloo && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长植被
+                if (surface.kind == Kind::Mansion && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长植被
+                if (surface.kind == Kind::Trail && lx >= 0 && lx <= 8 && lz >= 0 && lz <= 8) continue; // 古迹废墟足迹不长植被
+                if (sites::ruin.at(cx, cz) && lx >= 9 && lx <= 15 && lz >= 0 && lz <= 6) continue; // 海底废墟足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -2021,20 +1773,20 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 const int h = heights[lz][lx];
                 if (h < kSeaLevel + 3) continue; // 不在水/滩上长树
                 if (ponds[lz][lx]) continue;     // 水塘不长树
-                if (portal.exists
-                        && std::abs(lx - portal.clx) <= 2
-                        && std::abs(lz - portal.clz) <= 2) continue; // 传送门足迹不长树
-                if (village.exists
-                        && std::abs(lx - village.clx) <= 3
-                        && std::abs(lz - village.clz) <= 3) continue; // 村庄足迹不长树
-                if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长树
-                if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长树
-                if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长树
-                if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长树
-                if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长树
-                if (mansion.exists && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长树
-                if (trail.exists && lx >= 0 && lx <= 8 && lz >= 0 && lz <= 8) continue; // 古迹废墟足迹不长树
-                if (cx == 17 && cz == 3 && lx >= 9 && lx <= 15 && lz >= 0 && lz <= 6) continue; // 海底废墟足迹不长树
+                if (surface.kind == Kind::Portal
+                        && std::abs(lx - surface.clx) <= 2
+                        && std::abs(lz - surface.clz) <= 2) continue; // 传送门足迹不长树
+                if (surface.kind == Kind::Village
+                        && std::abs(lx - surface.clx) <= 3
+                        && std::abs(lz - surface.clz) <= 3) continue; // 村庄足迹不长树
+                if (surface.kind == Kind::Hut && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长树
+                if (surface.kind == Kind::Temple && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长树
+                if (surface.kind == Kind::Outpost && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长树
+                if (surface.kind == Kind::Ship && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长树
+                if (surface.kind == Kind::Igloo && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长树
+                if (surface.kind == Kind::Mansion && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长树
+                if (surface.kind == Kind::Trail && lx >= 0 && lx <= 8 && lz >= 0 && lz <= 8) continue; // 古迹废墟足迹不长树
+                if (sites::ruin.at(cx, cz) && lx >= 9 && lx <= 15 && lz >= 0 && lz <= 6) continue; // 海底废墟足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -2223,17 +1975,18 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
     // ---- 第 122 轮：废弃传送门（5x5 下界岩基座 + 黑曜石 5x5 中空框 + 哭黑曜石角 + 金块） ----
-    if (portal.exists) {
+    if (surface.kind == Kind::Portal) {
+        PieceWriter piece(sink, Kind::Portal, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int clx = portal.clx;
-        const int clz = portal.clz;
-        const int by = portal.base_y;
+        const int clx = surface.clx;
+        const int clz = surface.clz;
+        const int by = surface.base_y;
         for (int dz = -2; dz <= 2; ++dz) {
             for (int dx = -2; dx <= 2; ++dx) {
                 std::uint16_t st = p.netherrack;
@@ -2259,17 +2012,18 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         emit_at(clx + 2, by + 1, clz + 2, p.netherrack);
     }
     // ---- 第 126/131 轮：村庄（9x9 地基 + 木屋 + 屋顶 + 火把 + 砾石路 + 农田 + 路灯） ----
-    if (village.exists) {
+    if (surface.kind == Kind::Village) {
+        PieceWriter piece(sink, Kind::Village, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int clx = village.clx;
-        const int clz = village.clz;
-        const int by = village.base_y;
+        const int clx = surface.clx;
+        const int clz = surface.clz;
+        const int by = surface.base_y;
         // 1) 9x9 低洼列填圆石到 base_y（h<base_y 的列 h+1..base_y）。
         for (int dz = -4; dz <= 4; ++dz) {
             for (int dx = -4; dx <= 4; ++dx) {
@@ -2353,17 +2107,18 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         emit_at(clx + 2, by + 1, clz - 3, p.torch);
     }
     // ---- 第 129 轮：沙漠金字塔（9x9/7x7/5x5/3x3 阶梯 + 橙色陶瓦角饰 + 地下密室） ----
-    if (pyramid.exists) {
+    if (surface.kind == Kind::Pyramid) {
+        PieceWriter piece(sink, Kind::Pyramid, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int clx = pyramid.clx;
-        const int clz = pyramid.clz;
-        const int by = pyramid.base_y;
+        const int clx = surface.clx;
+        const int clz = surface.clz;
+        const int by = surface.base_y;
         // 1) 9x9 地基：低洼列从 h+1 填砂岩到 base_y-1（base_y 层由金字塔底层覆盖）。
         for (int dz = -4; dz <= 4; ++dz) {
             for (int dx = -4; dx <= 4; ++dx) {
@@ -2409,7 +2164,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     if (dy == 0 && std::abs(dx) == 2 && std::abs(dz) == 2) {
                         emit_at(clx + dx, y, clz + dz, p.gold_block);
                     } else {
-                        sink.emit(sink.ctx, clx + dx, y, clz + dz, 0xFFFFu); // carve 空气
+                        piece.write(clx + dx, y, clz + dz, 0xFFFFu); // carve 空气
                     }
                 }
             }
@@ -2422,15 +2177,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     }
     // ---- 第 143 轮（round 108）：沼泽女巫小屋（7×7 高脚屋：圆石基/云杉墙/原木角柱/
     //   阶梯屋顶；北墙 z=5 的 x=3..4 为 2×2 门洞；室内炼药锅 (2,6) + 工作台 (6,10)） ----
-    if (hut.exists) {
+    if (surface.kind == Kind::Hut) {
+        PieceWriter piece(sink, Kind::Hut, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int by = hut.base_y;
+        const int by = surface.base_y;
         // 1) 地基：低洼列从 h+1 填圆石到 by-1。
         for (int lz = 5; lz <= 11; ++lz) {
             for (int lx = 1; lx <= 7; ++lx) {
@@ -2492,15 +2248,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   空气 + (8,by+1,8) 雕纹祭台；露台 by+4 7×7（角雕纹/边苔石/内石砖）；上殿墙
     //   x/z∈[6,10]、by+5..by+6（角雕纹；苔石/圆石）+ 室内 (8,by+5,8) 雕纹祭台；顶 by+7
     //   5×5（边苔石/内石砖）+ 顶饰 (8,by+8,8) 雕纹。静态，无陷阱/藤蔓/箱子/战利品/解密。
-    if (temple.exists) {
+    if (surface.kind == Kind::Temple) {
+        PieceWriter piece(sink, Kind::Temple, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int by = temple.base_y;
+        const int by = surface.base_y;
         // 1) 地基：低洼列 h+1..by-1 圆石。
         for (int lz = 4; lz <= 12; ++lz) {
             for (int lx = 4; lx <= 12; ++lx) {
@@ -2597,15 +2354,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   z2..6：by+3 深色橡木木板楼板、其余空气；by+7 7×7 木板顶；by+8 四角原木）；帐篷
     //   x1..4,z8..11（by 深色橡木木板地板；四角橡木栅栏柱 by+1..by+2；(2,by+1,9) 工作台；
     //   by+3 4×4 白羊毛顶；其余空气）。静态，无掠夺者/灾厄村民/旗帜/箱子/袭击玩法。
-    if (outpost.exists) {
+    if (surface.kind == Kind::Outpost) {
+        PieceWriter piece(sink, Kind::Outpost, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int by = outpost.base_y;
+        const int by = surface.base_y;
         // 1) 地基：足迹低洼列 h+1..by-1 圆石。
         for (int lz = 1; lz <= 11; ++lz) {
             for (int lx = 1; lx <= 10; ++lx) {
@@ -2682,15 +2440,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   墙云杉木板）；by+3 船体边缘橡木栅栏护栏 + 船舱墙；by+4 船舱顶 3×3 橡木木板 + 帆
     //   z=11 x=9,10,12,13 白羊毛 + 桅杆；by+5 帆 + 桅杆；by+6..by+7 桅杆；桅杆全程
     //   (11,by+1..by+7,11) 云杉原木（高 7）。静态，无箱子/战利品/沉船宝藏/水。
-    if (ship.exists) {
+    if (surface.kind == Kind::Ship) {
+        PieceWriter piece(sink, Kind::Ship, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int by = ship.base_y;
+        const int by = surface.base_y;
         // 1) 地基：足迹低洼列 h+1..by-1 砂岩。
         for (int lz = 7; lz <= 15; ++lz) {
             for (int lx = 7; lx <= 15; ++lx) {
@@ -2776,15 +2535,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   x5..9,z5..9：by+1 白地毯 2×2 (6..7,6..7)、工作台 (5,5)、熔炉 (9,5)、其余空气；
     //   by+2 全空气；屋顶 by+4 7×7 雪块、by+5 5×5（x5..9,z5..9）雪块、by+6 3×3
     //   （x6..8,z6..8）雪块。静态，无床/陷阱/雪屋地下室/村民/僵尸。
-    if (igloo.exists) {
+    if (surface.kind == Kind::Igloo) {
+        PieceWriter piece(sink, Kind::Igloo, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int by = igloo.base_y;
+        const int by = surface.base_y;
         // 1) 地基：足迹低洼列 h+1..by-1 雪块。
         for (int lz = 4; lz <= 10; ++lz) {
             for (int lx = 4; lx <= 10; ++lx) {
@@ -2849,7 +2609,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   深度：guard min_h >= by-5（本站点 min h=72=by-5）。此时 ceiling=by-12=min_h-7，
     //   石室内部最高 64 < h-7（低列受保护顶层 [h-7,h] 全实心：65 ceiling 实心），且
     //   ceiling=65 < h-4=68 → 不改地表/次表层断言。
-    if (igloo.exists && p.brewing_stand != 0 && p.ladder != 0 && p.cauldron != 0
+    if (surface.kind == Kind::Igloo && p.brewing_stand != 0 && p.ladder != 0 && p.cauldron != 0
             && p.chest != 0 && p.cobblestone != 0 && p.mossy_cobblestone != 0) {
         int min_h = 1000;
         for (int lz = 4; lz <= 10; ++lz) {
@@ -2857,14 +2617,15 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (heights[lz][lx] < min_h) min_h = heights[lz][lx];
             }
         }
-        const int by = igloo.base_y;
+        const int by = surface.base_y;
         if (min_h >= by - 5 && by - 15 >= 1) {
+            PieceWriter piece(sink, Kind::Igloo, cx, cz);
             auto emit_b = [&](int lx, int y, int lz, std::uint16_t st) {
                 if (st == 0 || lx < 4 || lx > 10 || lz < 4 || lz > 10
                         || y < 0 || y > 319) {
                     return;
                 }
-                sink.emit(sink.ctx, lx, y, lz, st);
+                piece.write(lx, y, lz, st);
             };
             const int fy = by - 17;  // floor: 60 when by=77
             // 1) floor fy（60）：7×7 圆石。
@@ -2909,15 +2670,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   (10,2)(10,10)；屋顶 by+8 13×13、by+9 11×11 (x1..11)、by+10 7×7 (x3..9)、by+11 3×3
     //   (x5..7) 木板；顶饰 (6,by+12,6) 深色橡木原木。静态，无床/箱子/战利品/卫道士/
     //   唤魔者/恼鬼/灾厄村民/楼梯或梯子（二层需破坏楼板进入）。
-    if (mansion.exists) {
+    if (surface.kind == Kind::Mansion) {
+        PieceWriter piece(sink, Kind::Mansion, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int by = mansion.base_y;
+        const int by = surface.base_y;
         auto ring = [](int lx, int lz) {
             return lx == 0 || lx == 12 || lz == 0 || lz == 12;
         };
@@ -3043,15 +2805,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   (6,1) 棕赤陶；by+3 (6,0) 夯土、(7,0) 棕赤陶。
     //   栅栏：by+1 (2,3)(2,5)(6,3)(6,5) 橡木栅栏（路两侧）。
     //   静态；无刷子/可疑沙砾/可疑沙子/考古战利品/陶罐/蜡烛/营火；自定义布局。
-    if (trail.exists) {
+    if (surface.kind == Kind::Trail) {
+        PieceWriter piece(sink, Kind::Trail, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 0 || lx > 8 || lz < 0 || lz > 8
                     || y < 0 || y > 319) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        const int by = trail.base_y;
+        const int by = surface.base_y;
         // 1) 地基：低洼列夯土。
         for (int lz = 0; lz <= 8; ++lz) {
             for (int lx = 0; lx <= 8; ++lx) {
@@ -3125,26 +2888,15 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   by+5 11×11 (x3..13) 海晶石砖；by+6 7×7 (x5..11) 海晶石；by+7 3×3 (x7..9) 海晶石砖；
     //   四角塔 (1,1)(1,15)(15,1)(15,15)：by+5..+6 暗海晶石、by+7 海晶灯；by+8 顶灯
     //   (8,by+8,8) 海晶灯。静态；无守卫者/远古守卫者/海绵/金块/潮涌核心/宝藏室/水呼吸。
-    if (cx == -17 && cz == -27 && p.prismarine != 0 && p.prismarine_bricks != 0
-            && p.dark_prismarine != 0 && p.sea_lantern != 0) {
-        bool mon_ok = true;
-        for (int lz = 1; lz <= 15 && mon_ok; ++lz) {
-            for (int lx = 1; lx <= 15; ++lx) {
-                const int hh = heights[lz][lx];
-                const Biome bb = biomes[lz][lx];
-                if ((bb != Biome::Ocean && bb != Biome::DeepOcean) || hh < 28 || hh > 50) {
-                    mon_ok = false;
-                    break;
-                }
-            }
-        }
-        if (mon_ok) {
+    if (sites::monument.at(cx, cz) && terrain.supports(Kind::Monument)) {
+        if (sites::monument_ok(terrain)) {
+            PieceWriter piece(sink, Kind::Monument, cx, cz);
             auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
                 if (st == 0 || lx < 1 || lx > 15 || lz < 1 || lz > 15
                         || y < 0 || y > 319) {
                     return;
                 }
-                sink.emit(sink.ctx, lx, y, lz, st);
+                piece.write(lx, y, lz, st);
             };
             const int by = 54;
             auto ring = [](int lx, int lz) {
@@ -3242,33 +2994,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   切制砂岩 (0,1)(0,5)(6,1)(6,5)；其余 (0,2)(0,4)(6,2)(6,4) 沙。
     //   by+1：四角苔石砖（4）+ 四边中点石砖（4）；by+2：(0,0)(6,6) 裂纹石砖（2）。
     //   静态；无箱子/战利品/海带/珊瑚/溺尸；自定义 7×7 布局；单站点固定。
-    if (cx == 17 && cz == 3 && p.mossy_stone_bricks != 0 && p.cracked_stone_bricks != 0
-            && p.chiseled_sandstone != 0 && p.cut_sandstone != 0 && p.sandstone != 0
-            && p.stone_bricks != 0 && p.chiseled_stone_bricks != 0 && p.sand != 0
-            && p.gravel != 0) {
-        bool or_ok = true;
-        int max_h = 0;
-        for (int lz = 0; lz <= 6 && or_ok; ++lz) {
-            for (int lx = 9; lx <= 15; ++lx) {
-                if (biomes[lz][lx] != Biome::Beach) {
-                    or_ok = false;
-                    break;
-                }
-                const int hh = heights[lz][lx];
-                if (hh < 62 || hh > 72) {
-                    or_ok = false;
-                    break;
-                }
-                if (hh > max_h) max_h = hh;
-            }
-        }
-        if (or_ok) {
+    if (sites::ruin.at(cx, cz) && terrain.supports(Kind::Ruin)) {
+        const int max_h = sites::ruin_height(terrain);
+        if (max_h >= 0) {
+            PieceWriter piece(sink, Kind::Ruin, cx, cz);
             auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
                 if (st == 0 || lx < 9 || lx > 15 || lz < 0 || lz > 6
                         || y < 0 || y > 319) {
                     return;
                 }
-                sink.emit(sink.ctx, lx, y, lz, st);
+                piece.write(lx, y, lz, st);
             };
             const int by = max_h;
             for (int lz = 0; lz <= 6; ++lz) {
@@ -3313,11 +3048,10 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   区块 (18,-1) 本地 (8,8)（世界 (296,-8)），h=64（b=beach）：在 y=h-4=60 放箱子（默认
     //   chest[facing=north,type=single]），上方 h-3..h 保留自然沙层、地表/次表层断言不变。
     //   无 BlockEntity/战利品表/藏宝图/Heart of the Sea；静态标记性宝箱；单站点固定。
-    if (cx == 18 && cz == -1 && p.chest != 0) {
-        const int th = heights[8][8];
-        if (biomes[8][8] == Biome::Beach && th >= 62 && th <= 70 && th - 4 >= 1) {
-            sink.emit(sink.ctx, 8, th - 4, 8, p.chest);
-        }
+    if (sites::treasure.at(cx, cz) && terrain.supports(Kind::Treasure)
+            && sites::treasure_ok(terrain)) {
+                PieceWriter piece(sink, Kind::Treasure, cx, cz);
+        piece.write(8, heights[8][8] - 4, 8, p.chest);
     }
     // ---- 第 177 轮（round 125）：沙漠化石（desert fossil：地下 9×9 骨块/煤矿，固定 (16,2)） ----
     //   区块 (16,2) 本地足迹 x0..8,z4..12（9×9；全 Desert，h 66..72 → min_h=66）。
@@ -3380,10 +3114,10 @@ enum class NetherBiome : std::uint8_t {
 NetherBiome nether_biome_at(std::uint64_t s, int wx, int wz) noexcept {
     const double n = fbm2(s, static_cast<double>(wx) / 96.0,
                           static_cast<double>(wz) / 96.0, 2, 320);
-    const double d = fbm2(s, static_cast<double>(wx) / 34.0,
-                          static_cast<double>(wz) / 34.0, 2, 321);
     if (n > 0.28) return NetherBiome::SoulSandValley;
     if (n < -0.28) return NetherBiome::BasaltDeltas;
+    const double d = fbm2(s, static_cast<double>(wx) / 34.0,
+                          static_cast<double>(wz) / 34.0, 2, 321);
     if (d > 0.18) return NetherBiome::CrimsonForest;
     if (d < -0.18) return NetherBiome::WarpedForest;
     return NetherBiome::Wastes;
@@ -3398,7 +3132,7 @@ int dim_biome_wire(int dimension) {
         return id >= 0 ? id : 0;
     }
     if (dimension == static_cast<int>(Dim::End)) {
-        const int id = biome_wire_id_any_key("minecraft:the_end");
+        static const int id = biome_wire_id_any_key("minecraft:the_end");
         return id >= 0 ? id : 0;
     }
     return biome_wire_id(Biome::Plains);
@@ -3411,19 +3145,25 @@ void fill_dim_biome_cells(int dimension, std::uint8_t* out_24x64) {
 }
 
 // 下界 5 群系：按 4×4 cell 中心列取 nether_biome_at，填入 24 段（每段同值）。
+const std::array<int, 5>& nether_wire_ids() {
+    static const auto ids = [] {
+        constexpr const char* keys[] = {
+            "minecraft:nether_wastes", "minecraft:soul_sand_valley",
+            "minecraft:crimson_forest", "minecraft:warped_forest", "minecraft:basalt_deltas"
+        };
+        std::array<int, 5> result{};
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const int id = biome_wire_id_any_key(keys[i]);
+            result[i] = id >= 0 ? id : dim_biome_wire(static_cast<int>(Dim::Nether));
+        }
+        return result;
+    }();
+    return ids;
+}
+
 void fill_nether_biome_cells(std::uint64_t s, int base_x, int base_z,
                              std::uint8_t* out_24x64) {
-    static const char* kKeys[5] = {
-        "minecraft:nether_wastes", "minecraft:soul_sand_valley",
-        "minecraft:crimson_forest", "minecraft:warped_forest",
-        "minecraft:basalt_deltas",
-    };
-    int ids[5];
-    const int fallback = dim_biome_wire(static_cast<int>(Dim::Nether));
-    for (int i = 0; i < 5; ++i) {
-        const int id = biome_wire_id_any_key(kKeys[i]);
-        ids[i] = id >= 0 ? id : fallback;
-    }
+    const auto& ids = nether_wire_ids();
     std::uint8_t column[4][4];
     for (int lz = 0; lz < 4; ++lz) {
         for (int lx = 0; lx < 4; ++lx) {
@@ -3433,16 +3173,39 @@ void fill_nether_biome_cells(std::uint64_t s, int base_x, int base_z,
                 ids[static_cast<int>(nether_biome_at(s, wx, wz))]);
         }
     }
-    for (int si = 0; si < kSections; ++si) {
-        std::uint8_t* sec = out_24x64 + si * 64;
-        for (int ly = 0; ly < 4; ++ly) {
-            for (int lz = 0; lz < 4; ++lz) {
-                for (int lx = 0; lx < 4; ++lx) {
-                    sec[(ly * 4 + lz) * 4 + lx] = column[lz][lx];
-                }
-            }
+    for (int i = 0; i < kSections * 4; ++i) {
+        std::memcpy(out_24x64 + i * 16, column, sizeof(column));
+    }
+}
+
+using NetherBroad = noise::Field<3, 301, 46>;
+using NetherFine = noise::Field<2, 302, 13>;
+using NetherCeiling = noise::Field<2, 303, 38>;
+using NetherPatch = noise::Field<2, 304, 21>;
+
+int nether_height(double broad, double fine) noexcept {
+    return std::clamp(static_cast<int>(std::floor(31.0 + broad * 26.0 + fine * 6.0 + 0.5)),
+                      22, 70);
+}
+
+int nether_ground(std::uint64_t seed, int wx, int wz) {
+    return nether_height(NetherBroad::sample(seed, wx, wz), NetherFine::sample(seed, wx, wz));
+}
+
+template<class Height, class CellBiome>
+bool fossil_site(Height height, CellBiome cell_biome) {
+    for (int z = 0; z < 3; ++z) {
+        for (int x = 0; x < 3; ++x) {
+            if (cell_biome(x, z) != NetherBiome::SoulSandValley) return false;
         }
     }
+    for (int z = 2; z <= 8; ++z) {
+        for (int x = 2; x <= 8; ++x) {
+            const int h = height(x, z);
+            if (h < 32 || h > 90) return false;
+        }
+    }
+    return true;
 }
 
 int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
@@ -3456,31 +3219,37 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
     }
     const int base_x = cx * 16;
     const int base_z = cz * 16;
+    const SiteContext context{s, cx, cz, p};
+    TerrainWriter writer(sink);
+    int floors[16][16];
+    NetherBiome nether_cells[4][4];
+    const NetherBroad::Tile broad(s, base_x, base_z);
+    const NetherFine::Tile fine(s, base_x, base_z);
+    const NetherCeiling::Tile ceiling(s, base_x, base_z);
+    const NetherPatch::Tile patch(s, base_x, base_z);
+    for (int z = 0; z < 4; ++z) {
+        for (int x = 0; x < 4; ++x) {
+            nether_cells[z][x] = nether_biome_at(s, base_x + x * 4 + 2, base_z + z * 4 + 2);
+        }
+    }
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
             const int wx = base_x + lx;
             const int wz = base_z + lz;
-            const double x = static_cast<double>(wx);
-            const double z = static_cast<double>(wz);
-            // 地面高度 24..66（下界岩地形）；顶部天花板 100..114；中间为洞穴空间。
-            const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
-            const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
-            // 第 117 轮：降低地面基线与加强起伏，使部分列 h<31 形成 y<=31 的熔岩海
-            // （旧 44±17 的 h 几乎总 >=32，lava 海实际不出现；探测 lava=0）。
-            int h = static_cast<int>(std::floor(31.0 + floor_n * 26.0 + floor_d * 6.0 + 0.5));
-            if (h < 22) h = 22;
-            if (h > 70) h = 70;
-            const double ceil_n = fbm2(s, x / 38.0, z / 38.0, 2, 303);
+            const int h = nether_height(broad(lx, lz), fine(lx, lz));
+            floors[lz][lx] = h;
+            const double ceil_n = ceiling(lx, lz);
             int ceiling_y = static_cast<int>(std::floor(106.0 + ceil_n * 7.0 + 0.5));
             if (ceiling_y < 96) ceiling_y = 96;
             if (ceiling_y > 120) ceiling_y = 120;
-            const double patch_n = fbm2(s, x / 21.0, z / 21.0, 2, 304);
+            const auto ores = hash_column(s, wx, wz, 311);
+            const double patch_n = patch(lx, lz);
             // 第 118 轮：群系地表。
             //   wastes：灵魂沙/沙砾/黑石/下界岩斑块；
             //   soul_sand_valley：顶层灵魂沙 + 灵魂土（全列）；
             //   crimson/warped forest：菌岩顶层 + 下界岩；basalt_deltas：玄武岩/黑石。
             // 按 4×4 cell 中心列取群系（与 0x2C biome cells 量化一致，边界列不撕裂）。
-            const NetherBiome nb = nether_biome_at(s, (wx & ~3) + 2, (wz & ~3) + 2);
+            const NetherBiome nb = nether_cells[lz / 4][lx / 4];
             std::uint16_t top_state = p.netherrack;
             std::uint16_t sub_state = p.netherrack;
             if (nb == NetherBiome::SoulSandValley) {
@@ -3515,7 +3284,8 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                     } else {
                         // 第 117 轮：石英 (1.0%)、岩浆块 (0.6%, y<=34)、下界金矿 (1.1%, y<=64)、
                         // 古残骸 (0.35%, y<=28, 每块 1 格).
-                        const double r = unit01(hash3(s, wx, y, wz, 311));
+                        const auto hash = mix64(ores ^ kHeightHashes[y - kMinY]);
+                        const double r = unit01(hash);
                         if (r < 0.010) state = p.quartz_ore;
                         else if (r < 0.016 && y <= 34) state = p.magma_block;
                         else if (r < 0.026 && y <= 64 && p.nether_gold_ore != 0) {
@@ -3529,7 +3299,7 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                 } else if (y >= ceiling_y) {
                     state = p.netherrack;
                 }
-                if (state != 0) sink.emit(sink.ctx, lx, y, lz, state);
+                writer.write(lx, y, lz, state);
             }
             // 第 118 轮：绯红/诡异森林地表植被（菌/根；h+1 洞穴空间）。
             if (h + 1 < ceiling_y && h + 1 <= 126) {
@@ -3569,16 +3339,6 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
             if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 1 || y > 126) return;
             sink.emit(sink.ctx, lx, y, lz, st);
         };
-        auto ground_h = [&](int wx, int wz) -> int {
-            const double x = static_cast<double>(wx);
-            const double z = static_cast<double>(wz);
-            const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
-            const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
-            int h = static_cast<int>(std::floor(31.0 + floor_n * 26.0 + floor_d * 6.0 + 0.5));
-            if (h < 22) h = 22;
-            if (h > 70) h = 70;
-            return h;
-        };
         for (int kind = 0; kind < 2; ++kind) {
             const NetherBiome want = kind == 0 ? NetherBiome::CrimsonForest
                                                : NetherBiome::WarpedForest;
@@ -3588,9 +3348,7 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
             std::uint64_t best_h = 0;
             for (int gz = 0; gz < 4; ++gz) {
                 for (int gx = 0; gx < 4; ++gx) {
-                    const int cwx = base_x + gx * 4 + 2;
-                    const int cwz = base_z + gz * 4 + 2;
-                    if (nether_biome_at(s, cwx, cwz) != want) continue;
+                    if (nether_cells[gz][gx] != want) continue;
                     for (int dz = 0; dz < 4; ++dz) {
                         for (int dx = 0; dx < 4; ++dx) {
                             const int lx = gx * 4 + dx;
@@ -3608,9 +3366,7 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                 }
             }
             if (best_lx < 0) continue;
-            const int wx0 = base_x + best_lx;
-            const int wz0 = base_z + best_lz;
-            const int h = ground_h(wx0, wz0);
+            const int h = floors[best_lz][best_lx];
             const int th = 4 + static_cast<int>(best_h % 3u); // 4..6
             const int base_y = h + th;
             for (int dy = 1; dy <= th; ++dy) {
@@ -3650,39 +3406,14 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
     //   地面 h 47..50 → 无熔岩海）。骨块替换各列地表顶（y=h）：脊柱 (x,5) x2..8（7）；
     //   肋 (3,4)(3,6)(5,4)(5,6)（4）；两端 (2,4)(2,6)(8,4)(8,6)（4）→ 共 15 骨块。
     //   静态标本地表化石（无 loot/BE/头颅细节）；固定单站点。
-    if (cx == 14 && cz == 8 && p.bone_block != 0) {
+    if (sites::fossil.at(cx, cz) && context.supports(Kind::Fossil)) {
+        PieceWriter piece(sink, Kind::Fossil, cx, cz);
         auto emit_f = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 2 || lx > 8 || lz < 2 || lz > 8 || y < 1 || y > 126) return;
-            sink.emit(sink.ctx, lx, y, lz, st);
+            piece.write(lx, y, lz, st);
         };
-        auto ground_h2 = [&](int wx, int wz) -> int {
-            const double x = static_cast<double>(wx);
-            const double z = static_cast<double>(wz);
-            const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
-            const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
-            int h = static_cast<int>(std::floor(31.0 + floor_n * 26.0 + floor_d * 6.0 + 0.5));
-            if (h < 22) h = 22;
-            if (h > 70) h = 70;
-            return h;
-        };
-        bool ok = true;
-        for (int lz = 2; lz <= 8 && ok; ++lz) {
-            for (int lx = 2; lx <= 8; ++lx) {
-                const int wx = base_x + lx;
-                const int wz = base_z + lz;
-                if (nether_biome_at(s, (wx & ~3) + 2, (wz & ~3) + 2)
-                        != NetherBiome::SoulSandValley) {
-                    ok = false;
-                    break;
-                }
-                const int hh = ground_h2(wx, wz);
-                if (hh < 32 || hh > 90) {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if (ok) {
+        if (fossil_site([&](int x, int z) { return floors[z][x]; },
+                        [&](int x, int z) { return nether_cells[z][x]; })) {
             static const int NFOSSIL[][2] = {
                 {2, 5}, {3, 5}, {4, 5}, {5, 5}, {6, 5}, {7, 5}, {8, 5},
                 {3, 4}, {3, 6}, {5, 4}, {5, 6},
@@ -3691,7 +3422,7 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
             for (const auto& c : NFOSSIL) {
                 const int lx = c[0];
                 const int lz = c[1];
-                emit_f(lx, ground_h2(base_x + lx, base_z + lz), lz, p.bone_block);
+                emit_f(lx, floors[lz][lx], lz, p.bone_block);
             }
         }
     }
@@ -3699,7 +3430,13 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
     //   y=64 桥面（5 宽下界砖）；y=65 两侧下界砖栅栏；每 24 格桥墩（x=-96..96，
     //   3x5 下界砖柱下探 y=40）。跨区块按世界坐标确定性拼接（每区块只发本块内部分），
     //   任意加载顺序/邻区都连续；与地形重叠处后发覆盖（桥下地形保留）。
-    if (p.nether_bricks != 0) {
+    if (cz == 0 && cx >= -6 && cx <= 6 && context.supports(Kind::Fortress)) {
+        // All thirteen chunks refer to the same bridge. Its supports are
+        // separate boxes, so the space between them is not inside a piece.
+        const int fortress = static_cast<int>(Kind::Fortress);
+        if (sink.pieces) {
+            sink.pieces->push_back({fortress, 0, 0, {-96, 64, 6, 96, p.nether_brick_fence ? 65 : 64, 10}});
+        }
         auto emit_w = [&](int wx, int y, int wz, std::uint16_t st) {
             if (st == 0) return;
             const int lx = wx - base_x;
@@ -3707,7 +3444,7 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
             if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 127) return;
             sink.emit(sink.ctx, lx, y, lz, st);
         };
-        for (int wx = -96; wx <= 96; ++wx) {
+        for (int wx = std::max(-96, base_x); wx <= std::min(96, base_x + 15); ++wx) {
             for (int wz = 6; wz <= 10; ++wz) emit_w(wx, 64, wz, p.nether_bricks);
             if (p.nether_brick_fence != 0) {
                 emit_w(wx, 65, 6, p.nether_brick_fence);
@@ -3715,6 +3452,10 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
             }
         }
         for (int wx = -96; wx <= 96; wx += 24) {
+            if (sink.pieces && cx == 0) {
+                sink.pieces->push_back({fortress, 0, 0,
+                    {std::max(-96, wx - 1), 40, 6, std::min(96, wx + 1), 63, 10}});
+            }
             for (int dx = -1; dx <= 1; ++dx) {
                 const int px = wx + dx;
                 if (px < -96 || px > 96) continue; // 桥体严格限定 x∈[-96,96]
@@ -3738,31 +3479,19 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
     //   中央 3×3 塔 x6..8,z6..8：by+5..by+7 砖环 + 中心空气、by+8 全 3×3 雕纹黑石、
     //   by+9 顶饰 (7,7) 金块；by+5..by+9 足迹先清空气（防巨型菌残留），再放垛口/塔/顶饰。
     //   静态，无猪灵/疣猪兽/金块战利品箱/岩浆/塔桥；不跨区块。
-    if (cx == 5 && cz == 5 && p.polished_blackstone != 0
-            && p.polished_blackstone_bricks != 0
-            && p.chiseled_polished_blackstone != 0 && p.gilded_blackstone != 0
-            && p.gold_block != 0 && p.shroomlight != 0 && p.blackstone != 0) {
+    if (sites::bastion.at(cx, cz) && context.supports(Kind::Bastion)) {
+        PieceWriter piece(sink, Kind::Bastion, cx, cz);
         auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (st == 0 || lx < 1 || lx > 13 || lz < 1 || lz > 13
                     || y < 1 || y > 126) {
                 return;
             }
-            sink.emit(sink.ctx, lx, y, lz, st);
-        };
-        auto ground_h = [&](int lx, int lz) -> int {
-            const double x = static_cast<double>(base_x + lx);
-            const double z = static_cast<double>(base_z + lz);
-            const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
-            const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
-            int h = static_cast<int>(std::floor(31.0 + floor_n * 26.0 + floor_d * 6.0 + 0.5));
-            if (h < 22) h = 22;
-            if (h > 70) h = 70;
-            return h;
+            piece.write(lx, y, lz, st);
         };
         int max_h = 0;
         for (int lz = 1; lz <= 13; ++lz) {
             for (int lx = 1; lx <= 13; ++lx) {
-                const int hh = ground_h(lx, lz);
+                const int hh = floors[lz][lx];
                 if (hh > max_h) max_h = hh;
             }
         }
@@ -3790,7 +3519,7 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
         // 1) 地基：低洼列黑石。
         for (int lz = 1; lz <= 13; ++lz) {
             for (int lx = 1; lx <= 13; ++lx) {
-                for (int y = ground_h(lx, lz) + 1; y <= by - 1; ++y) {
+                for (int y = floors[lz][lx] + 1; y <= by - 1; ++y) {
                     emit_at(lx, y, lz, p.blackstone);
                 }
             }
@@ -3896,7 +3625,7 @@ EndOuterIsland end_outer_island(std::uint64_t s, int cx, int cz) noexcept {
     const double ccx = static_cast<double>(cx * 16 + 8);
     const double ccz = static_cast<double>(cz * 16 + 8);
     if (ccx * ccx + ccz * ccz < 96.0 * 96.0) return out;
-    const bool city = (cx == 6 && cz == 6);
+    const bool city = sites::end_city.at(cx, cz);
     const std::uint64_t h = hash3(s, cx, 700, cz, 420);
     const bool exists = city || unit01(h) < 0.45;
     if (!exists) return out;
@@ -3909,9 +3638,8 @@ EndOuterIsland end_outer_island(std::uint64_t s, int cx, int cz) noexcept {
     return out;
 }
 
-// 第 119 轮：纯空气末地区块（无主岛/无柱/无外岛）——发 1 个基岩不可见锚块以保留
-// “空区块已生成”的合法 store chunk（否则 bridge 报 worldgen produced empty chunk；
-// bot 7x7 视野含此类区块会缺包）。y=258 位于末地 256 高世界之外，仅下行/调试可见。
+// An empty End chunk is valid. The store records successful generation
+// independently of whether the sink ever received a block.
 int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
                        const BlockPalette& p, char* err, std::size_t err_n) {
     if (p.end_stone == 0 || p.obsidian == 0 || p.bedrock == 0) {
@@ -3922,34 +3650,38 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
     }
     const int base_x = cx * 16;
     const int base_z = cz * 16;
-    for (int lz = 0; lz < 16; ++lz) {
-        for (int lx = 0; lx < 16; ++lx) {
-            const int wx = base_x + lx;
-            const int wz = base_z + lz;
-            const double x = static_cast<double>(wx);
-            const double z = static_cast<double>(wz);
-            const double r = std::sqrt(x * x + z * z);
-            if (r >= 78.0) continue;
-            const double n = fbm2(s, x / 34.0, z / 34.0, 3, 401);
-            const double edge = r > 54.0 ? (r - 54.0) * 0.65 : 0.0;
-            int top = static_cast<int>(std::floor(63.0 + n * 6.0 - edge + 0.5));
-            if (top < 40) top = 40;
-            if (top > 76) top = 76;
-            const double thick = 13.0 + fbm2(s, x / 27.0, z / 27.0, 2, 402) * 5.0;
-            int bottom = static_cast<int>(std::floor(top - thick - edge * 1.4));
-            if (bottom < 28) bottom = 28;
-            for (int y = bottom; y <= top; ++y) {
-                sink.emit(sink.ctx, lx, y, lz, p.end_stone);
+    // The central island is entirely inside this box. Reuse its actual
+    // surface for chorus and never square large world coordinates in int32.
+    const bool central = cx >= -5 && cx < 5 && cz >= -5 && cz < 5;
+    std::uint8_t chorus_top[16][16]{};
+    if (central) {
+        for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                const int wx = base_x + lx;
+                const int wz = base_z + lz;
+                const double x = static_cast<double>(wx);
+                const double z = static_cast<double>(wz);
+                const double r = std::sqrt(x * x + z * z);
+                if (r >= 78.0) continue;
+                const double n = fbm2(s, x / 34.0, z / 34.0, 3, 401);
+                const double edge = r > 54.0 ? (r - 54.0) * 0.65 : 0.0;
+                int top = static_cast<int>(std::floor(63.0 + n * 6.0 - edge + 0.5));
+                if (top < 40) top = 40;
+                if (top > 76) top = 76;
+                const double thick = 13.0 + fbm2(s, x / 27.0, z / 27.0, 2, 402) * 5.0;
+                int bottom = static_cast<int>(std::floor(top - thick - edge * 1.4));
+                if (bottom < 28) bottom = 28;
+                for (int y = bottom; y <= top; ++y) {
+                    sink.emit(sink.ctx, lx, y, lz, p.end_stone);
+                }
+                if (r < 40.0) chorus_top[lz][lx] = static_cast<std::uint8_t>(top);
             }
-            // 主岛中心平台下补一层基岩（y=0 附近不需要；不生成空洞）。
         }
     }
     // ---- 第 119 轮：末地外岛 + 末地城 ----
     {
         const EndOuterIsland isl = end_outer_island(s, cx, cz);
         if (isl.exists) {
-            const int wx0 = base_x + isl.ilx;
-            const int wz0 = base_z + isl.ilz;
             for (int lz = 0; lz < 16; ++lz) {
                 for (int lx = 0; lx < 16; ++lx) {
                     const int dx = lx - isl.ilx;
@@ -3979,6 +3711,7 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
                 }
             }
             if (isl.city) {
+                PieceWriter piece(sink, Kind::EndCity, cx, cz);
                 // 末地城：5x5 紫珀塔（基面 y=62；地板 63；墙 64..82；内层地板 + 屋顶）。
                 const std::uint16_t wall = p.purpur_block != 0 ? p.purpur_block : p.end_stone;
                 const std::uint16_t rod = p.end_rod != 0 ? p.end_rod : wall;
@@ -3987,7 +3720,7 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
                 const int clz = isl.ilz;
                 auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
                     if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 127) return;
-                    sink.emit(sink.ctx, lx, y, lz, st);
+                    piece.write(lx, y, lz, st);
                 };
                 for (int dy = 0; dy <= 23; ++dy) {
                     for (int dx = -2; dx <= 2; ++dx) {
@@ -4030,8 +3763,15 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
     //   桅杆 + 船首 (8,1)/船尾 (8,15) 末地烛；by+5..by+8 桅杆（紫珀，by+1..by+8 共 8 高）；
     //   by+6..by+7 白羊毛帆 z=8 x=5,6,7,9,10,11（6+6=12 格）；by+9 桅杆顶末地烛 (8,8)；
     //   by+10..by+12 空气。静态，无龙头/潜影贝/箱子/战利品/酿造台/末地烛灯阵/功能方块。
-    if (cx == 7 && cz == 6 && p.purpur_block != 0 && p.end_rod != 0
-            && p.end_stone != 0 && p.end_stone_bricks != 0 && p.white_wool != 0) {
+    const bool ship_blocks = p.purpur_block != 0 && p.end_rod != 0 && p.end_stone != 0 &&
+                             p.end_stone_bricks != 0 && p.white_wool != 0;
+    constexpr int ship_y = 63;
+    const bool ship_chunk = cx == 7 && cz == 6;
+    if (sink.pieces && ship_blocks && (ship_chunk || sites::end_city.at(cx, cz))) {
+        sink.pieces->push_back({static_cast<int>(Kind::EndCity), 6, 6,
+            {7 * 16 + 4, ship_y - 5, 6 * 16 + 1, 7 * 16 + 12, ship_y + 9, 6 * 16 + 15}});
+    }
+    if (ship_chunk && ship_blocks) {
         auto ship_at = [&](int lx, int y, int lz, std::uint16_t st) {
             if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 127) return;
             sink.emit(sink.ctx, lx, y, lz, st);
@@ -4049,7 +3789,7 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
             return !in_hull(lx - 1, lz) || !in_hull(lx + 1, lz)
                 || !in_hull(lx, lz - 1) || !in_hull(lx, lz + 1);
         };
-        const int by = 63;
+        const int by = ship_y;
         // 1) 端石平台 + 清空 by..by+9（覆盖可能的外岛紫颂）。
         for (int lz = 1; lz <= 15; ++lz) {
             for (int lx = 4; lx <= 12; ++lx) {
@@ -4137,21 +3877,14 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
         }
     }
     // 第 117 轮：末地紫颂植株（主岛陆地，稀疏；每株 2~4 节 + 顶部花）。
-    if (p.chorus_plant != 0 && p.chorus_flower != 0) {
+    if (central && p.chorus_plant != 0 && p.chorus_flower != 0) {
         for (int lz = 0; lz < 16; ++lz) {
             for (int lx = 0; lx < 16; ++lx) {
+                const int top = chorus_top[lz][lx];
+                if (!top) continue;
                 const int wx = base_x + lx;
                 const int wz = base_z + lz;
-                const double r = std::sqrt(static_cast<double>(wx * wx + wz * wz));
-                if (r >= 40.0) continue; // 远离主岛边缘
-                const double roll = unit01(hash3(s, wx, 7, wz, 411));
-                if (roll >= 0.010) continue;
-                // 重建该列地表 top（与上面主岛高度公式一致）。
-                const double n = fbm2(s, wx / 34.0, wz / 34.0, 3, 401);
-                const double edge = r > 54.0 ? (r - 54.0) * 0.65 : 0.0;
-                int top = static_cast<int>(std::floor(63.0 + n * 6.0 - edge + 0.5));
-                if (top < 40) top = 40;
-                if (top > 76) top = 76;
+                if (unit01(hash3(s, wx, 7, wz, 411)) >= 0.010) continue;
                 const int hgt = 2 + static_cast<int>(hash3(s, wx, 8, wz, 412) % 3);
                 int y = top + 1;
                 for (int i = 0; i < hgt && y <= 126; ++i, ++y) {
@@ -4161,8 +3894,6 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
             }
         }
     }
-    // 生成标记（见函数头注释）：确保远末地空区块仍是合法已生成 chunk。
-    sink.emit(sink.ctx, 0, 258, 0, p.bedrock);
     return 0;
 }
 
@@ -4226,712 +3957,233 @@ void chunk_biome_cells(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x6
             column[lz][lx] = static_cast<std::uint8_t>(biome_wire_id(b));
         }
     }
-    for (int si = 0; si < kSections; ++si) {
-        std::uint8_t* sec = out_24x64 + si * 64;
-        for (int ly = 0; ly < 4; ++ly) {
-            for (int lz = 0; lz < 4; ++lz) {
-                for (int lx = 0; lx < 4; ++lx) {
-                    sec[(ly * 4 + lz) * 4 + lx] = column[lz][lx];
-                }
-            }
-        }
+    for (int i = 0; i < kSections * 4; ++i) {
+        std::memcpy(out_24x64 + i * 16, column, sizeof(column));
     }
 }
 
-// /locate biome：纯世界生成最近群系 cell（群系为列群系；取 0 段 cell = 列值）。
-// 代表点 = origin 在该 4×4 cell 内的最近点；以 (d2, x, z) 确定性取最小。
-bool locate_biome_impl(std::int64_t seed, int dimension, int wire_id, int origin_x,
-                       int origin_z, int radius, int* out_x, int* out_z) {
-    const int cx0 = origin_x >> 4;
-    const int cz0 = origin_z >> 4;
-    const int max_ring = (radius + 15) / 16 + 2;
-    const double radius_sq = static_cast<double>(radius) * static_cast<double>(radius);
-    bool found = false;
-    double best_d2 = 0.0;
-    int best_x = 0;
-    int best_z = 0;
-    std::uint8_t cells[24 * 64];
-    for (int r = 0; r <= max_ring; ++r) {
-        if (found) {
-            // 第 r 环内任意区块距 origin 的最近可能距离下界：r*16 - 15。
-            const double ring_min = (r == 0) ? 0.0 : static_cast<double>(r * 16 - 15);
-            if (ring_min * ring_min > best_d2) break;
-        }
-        auto visit_chunk = [&](int cx, int cz) {
-            const int x_lo = cx * 16;
-            const int z_lo = cz * 16;
-            const int dx = origin_x < x_lo ? x_lo - origin_x
-                                           : (origin_x > x_lo + 15 ? origin_x - (x_lo + 15) : 0);
-            const int dz = origin_z < z_lo ? z_lo - origin_z
-                                           : (origin_z > z_lo + 15 ? origin_z - (z_lo + 15) : 0);
-            const double min_d2 = static_cast<double>(dx) * dx + static_cast<double>(dz) * dz;
-            if (min_d2 > radius_sq) return;
-            if (found && min_d2 > best_d2) return;
-            chunk_biome_cells_dim(seed, dimension, cx, cz, cells);
-            for (int lz = 0; lz < 4; ++lz) {
-                const int z0 = z_lo + lz * 4;
-                const int rz = origin_z < z0 ? z0 : (origin_z > z0 + 3 ? z0 + 3 : origin_z);
-                const double ddz = static_cast<double>(rz - origin_z);
-                for (int lx = 0; lx < 4; ++lx) {
-                    const int x0 = x_lo + lx * 4;
-                    const int rx = origin_x < x0 ? x0 : (origin_x > x0 + 3 ? x0 + 3 : origin_x);
-                    const double ddx = static_cast<double>(rx - origin_x);
-                    const double d2 = ddx * ddx + ddz * ddz;
-                    if (d2 > radius_sq) continue;
-                    if (found && d2 > best_d2) continue;
-                    if (static_cast<int>(cells[lz * 4 + lx]) != wire_id) continue;
-                    if (!found || d2 < best_d2 ||
-                        (d2 == best_d2 &&
-                         (rx < best_x || (rx == best_x && rz < best_z)))) {
-                        found = true;
-                        best_d2 = d2;
-                        best_x = rx;
-                        best_z = rz;
-                    }
-                }
-            }
-        };
-        if (r == 0) {
-            visit_chunk(cx0, cz0);
-        } else {
-            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 - r);
-            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 + r);
-            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 - r, cz0 + k);
-            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 + r, cz0 + k);
-        }
-    }
-    if (!found) return false;
-    if (out_x != nullptr) *out_x = best_x;
-    if (out_z != nullptr) *out_z = best_z;
-    return true;
-}
-
-// ===========================================================================
-//  /locate structure（round 147）：worldgen 结构选址（overworld 地表 10 类 +
-//  固定站点 3 类）。选址条件逐项镜像 generate_chunk() 内各结构规划块（salt/模数、
-//  群系/高度、足迹、互斥顺序、ponds）；**修改生成选址条件时必须同步此处**。
-//
-//  kind 表（与 Java LocateCommand / NativeBridge 常量一致）：
-//    0 village_plains      锚点 = 村庄中心 (clx, clz)
-//    1 desert_pyramid      锚点 = (8, 8)
-//    2 swamp_hut           锚点 = (4, 8)
-//    3 jungle_temple       锚点 = (8, 8)
-//    4 pillager_outpost    锚点 = 足迹中心 (5, 6)
-//    5 shipwreck_beached   锚点 = (11, 11)
-//    6 igloo               锚点 = (7, 7)
-//    7 woodland_mansion    锚点 = (6, 6)
-//    8 trail_ruins         锚点 = (4, 4)
-//    9 ruined_portal       锚点 = (clx, clz)
-//   10 ocean_monument      固定区块 (-17,-27)，锚点 = (8, 8)
-//   11 ocean_ruin_cold     固定区块 (17, 3)，锚点 = (12, 3)（足迹 x9..15,z0..6 中心）
-//   12 buried_treasure     固定区块 (18,-1)，锚点 = (8, 8)（箱位）
-//  其余结构（地下/下界/末地/变体）不索引 -> 未找到；命令层给出真实原因。
-//  只读、无副作用；比较键 (d2, x, z)，radius 按锚点到 origin 的水平距离（块）。
-// ===========================================================================
 namespace {
 
-struct StructTerrain {
-    std::uint64_t s;
-    int base_x;
-    int base_z;
-    short h[16][16];
-    signed char b[16][16];
-    bool ponds_ready;
-    bool ponds[16][16];
-
-    StructTerrain(std::uint64_t seed, int cx, int cz)
-        : s(seed), base_x(cx * 16), base_z(cz * 16), ponds_ready(false) {
-        for (int z = 0; z < 16; ++z) {
-            for (int x = 0; x < 16; ++x) {
-                h[z][x] = -1;
-                b[z][x] = -1;
-                ponds[z][x] = false;
-            }
-        }
+Biome surface_biome_for(int wire_id) {
+    for (int b = 0; b < kBiomeCount; ++b) {
+        const auto biome = static_cast<Biome>(b);
+        if (biome_wire_id(biome) == wire_id) return biome;
     }
-
-    int height(int lx, int lz) {
-        short& v = h[lz][lx];
-        if (v < 0) {
-            v = static_cast<short>(height_from_seed(s, base_x + lx, base_z + lz));
-        }
-        return static_cast<int>(v);
-    }
-
-    Biome biome(int lx, int lz) {
-        signed char& v = b[lz][lx];
-        if (v < 0) {
-            v = static_cast<signed char>(
-                    static_cast<int>(biome_from_height(s, base_x + lx, base_z + lz,
-                                                       height(lx, lz))));
-        }
-        return static_cast<Biome>(static_cast<int>(v));
-    }
-
-    bool pond(int lx, int lz) {
-        if (!ponds_ready) {
-            ponds_ready = true;
-            for (int z = 0; z < 16; ++z) {
-                for (int x = 0; x < 16; ++x) {
-                    const int wx = base_x + x;
-                    const int wz = base_z + z;
-                    const int hh = height(x, z);
-                    const Biome bb = biome(x, z);
-                    const bool ok = hh >= 66 && hh < 88
-                            && (bb == Biome::Plains || bb == Biome::Forest
-                                || bb == Biome::Swamp || bb == Biome::Savanna
-                                || bb == Biome::Jungle);
-                    double chance = 0.0;
-                    if (bb == Biome::Swamp) {
-                        chance = 0.10;
-                    } else if (bb == Biome::Jungle) {
-                        chance = 0.05;
-                    } else if (bb == Biome::Plains || bb == Biome::Forest
-                               || bb == Biome::Savanna) {
-                        chance = 0.04;
-                    }
-                    ponds[z][x] = ok && chance > 0.0
-                            && unit01(hash3(s, wx, 8, wz, 61)) < chance;
-                }
-            }
-        }
-        return ponds[lz][lx];
-    }
-};
-
-struct SurfaceLocPlan {
-    bool portal = false;
-    int portal_clx = 0;
-    int portal_clz = 0;
-    bool village = false;
-    int village_clx = 0;
-    int village_clz = 0;
-    bool pyramid = false;
-    bool hut = false;
-    bool temple = false;
-    bool outpost = false;
-    bool ship = false;
-    bool igloo = false;
-    bool mansion = false;
-    bool trail = false;
-};
-
-// 与 generate_chunk() 内地表结构规划顺序/条件逐项一致（见各区块注释）。
-void plan_surface_structures(StructTerrain& t, int cx, int cz, SurfaceLocPlan& o) {
-    const std::uint64_t s = t.s;
-    const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
-
-    // 废弃传送门（第 122 轮；5x5 基座，本地 2..12，含水塘/海洋/沙滩/高度约束）
-    {
-        const std::uint64_t ph = hash3(s, cx, 910, cz, 431);
-        if (!well_chunk && (ph % 24u) == 0) {
-            const int clx = 4 + static_cast<int>((ph >> 8) % 5u);
-            const int clz = 4 + static_cast<int>((ph >> 12) % 5u);
-            const int ch = t.height(clx, clz);
-            const Biome cb = t.biome(clx, clz);
-            bool bad = (cb == Biome::Ocean || cb == Biome::DeepOcean || cb == Biome::Beach);
-            int base_y = ch;
-            for (int dz = -2; dz <= 2 && !bad; ++dz) {
-                for (int dx = -2; dx <= 2; ++dx) {
-                    const int px = clx + dx;
-                    const int pz = clz + dz;
-                    if (px < 2 || px > 12 || pz < 2 || pz > 12) {
-                        bad = true;
-                        break;
-                    }
-                    if (t.pond(px, pz)) {
-                        bad = true;
-                        break;
-                    }
-                    const int hh = t.height(px, pz);
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (!bad && base_y >= 66 && base_y <= 92) {
-                o.portal = true;
-                o.portal_clx = clx;
-                o.portal_clz = clz;
-            }
-        }
-    }
-
-    // 村庄（第 126/131 轮；9x9 足迹，clx/clz 6..8，避开 well/portal_chunk）
-    const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
-    {
-        const std::uint64_t vh = hash3(s, cx, 920, cz, 432);
-        if (!well_chunk && !portal_chunk && (vh % 4u) == 0) {
-            const int clx = 6 + static_cast<int>((vh >> 8) % 3u);
-            const int clz = 6 + static_cast<int>((vh >> 12) % 3u);
-            bool ok = true;
-            int base_y = 0;
-            for (int dz = -4; dz <= 4 && ok; ++dz) {
-                for (int dx = -4; dx <= 4; ++dx) {
-                    const int lx = clx + dx;
-                    const int lz = clz + dz;
-                    if (lx < 2 || lx > 13 || lz < 2 || lz > 13) {
-                        ok = false;
-                        break;
-                    }
-                    const int hh = t.height(lx, lz);
-                    if (hh < kSeaLevel || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    const Biome bb = t.biome(lx, lz);
-                    if (bb == Biome::Ocean || bb == Biome::DeepOcean || bb == Biome::Beach) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                o.village = true;
-                o.village_clx = clx;
-                o.village_clz = clz;
-            }
-        }
-    }
-
-    // 沙漠金字塔（第 129 轮；9x9 足迹 4..12，避开 village_attempt）
-    {
-        const std::uint64_t ph = hash3(s, cx, 950, cz, 438);
-        const bool village_attempt = !well_chunk && !portal_chunk
-                && (hash3(s, cx, 920, cz, 432) % 4u) == 0;
-        if (!well_chunk && !portal_chunk && !village_attempt && (ph % 4u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int dz = -4; dz <= 4 && ok; ++dz) {
-                for (int dx = -4; dx <= 4; ++dx) {
-                    const int lx = 8 + dx;
-                    const int lz = 8 + dz;
-                    const int hh = t.height(lx, lz);
-                    if (hh < kSeaLevel || hh > 86) {
-                        ok = false;
-                        break;
-                    }
-                    if (t.biome(lx, lz) != Biome::Desert) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 84) {
-                o.pyramid = true;
-            }
-        }
-    }
-
-    // 女巫小屋（第 143 轮；x1..7,z5..11，避开 village/pyramid）
-    {
-        const std::uint64_t hh_hash = hash3(s, cx, 980, cz, 449);
-        if (!well_chunk && !portal_chunk && !o.village && !o.pyramid
-                && (hh_hash % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 5; lz <= 11 && ok; ++lz) {
-                for (int lx = 1; lx <= 7; ++lx) {
-                    const int hh = t.height(lx, lz);
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (t.biome(lx, lz) != Biome::Swamp) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                o.hut = true;
-            }
-        }
-    }
-
-    // 丛林神庙（第 149 轮；x4..12,z4..12，避开 village/pyramid/hut）
-    {
-        const std::uint64_t th = hash3(s, cx, 1000, cz, 453);
-        if (!well_chunk && !portal_chunk && !o.village && !o.pyramid && !o.hut
-                && (th % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 4; lz <= 12 && ok; ++lz) {
-                for (int lx = 4; lx <= 12; ++lx) {
-                    const int hh = t.height(lx, lz);
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (t.biome(lx, lz) != Biome::Jungle) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                o.temple = true;
-            }
-        }
-    }
-
-    // 掠夺者前哨（第 151 轮；x1..10,z1..11，避开 village/pyramid/hut/temple）
-    {
-        const std::uint64_t oh = hash3(s, cx, 1010, cz, 457);
-        if (!well_chunk && !portal_chunk && !o.village && !o.pyramid && !o.hut
-                && !o.temple && (oh % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 1; lz <= 11 && ok; ++lz) {
-                for (int lx = 1; lx <= 10; ++lx) {
-                    const int hh = t.height(lx, lz);
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (t.biome(lx, lz) != Biome::Savanna) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                o.outpost = true;
-            }
-        }
-    }
-
-    // 船难（第 153 轮；x7..15,z7..15，避开 portal/village/pyramid/hut/temple/outpost）
-    {
-        const std::uint64_t sh = hash3(s, cx, 1020, cz, 458);
-        if (!well_chunk && !o.portal && !o.village && !o.pyramid && !o.hut
-                && !o.temple && !o.outpost && (sh % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 7; lz <= 15 && ok; ++lz) {
-                for (int lx = 7; lx <= 15; ++lx) {
-                    const int hh = t.height(lx, lz);
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (t.biome(lx, lz) != Biome::Beach) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 63 && base_y <= 100) {
-                o.ship = true;
-            }
-        }
-    }
-
-    // 雪屋（第 155 轮；x4..10,z4..10，避开 portal/village/pyramid/hut/temple/outpost/ship）
-    {
-        const std::uint64_t ih = hash3(s, cx, 1030, cz, 461);
-        if (!well_chunk && !o.portal && !o.village && !o.pyramid && !o.hut
-                && !o.temple && !o.outpost && !o.ship && (ih % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 4; lz <= 10 && ok; ++lz) {
-                for (int lx = 4; lx <= 10; ++lx) {
-                    const int hh = t.height(lx, lz);
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (t.biome(lx, lz) != Biome::SnowyPlains) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 100) {
-                o.igloo = true;
-            }
-        }
-    }
-
-    // 林地府邸（第 159 轮；x0..12,z0..12；base_y∈[66,74]）
-    {
-        const std::uint64_t mh = hash3(s, cx, 1040, cz, 462);
-        if (!well_chunk && !o.portal && !o.village && !o.pyramid && !o.hut
-                && !o.temple && !o.outpost && !o.ship && !o.igloo && (mh % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 0; lz <= 12 && ok; ++lz) {
-                for (int lx = 0; lx <= 12; ++lx) {
-                    const int hh = t.height(lx, lz);
-                    if (hh < 63 || hh > 100) {
-                        ok = false;
-                        break;
-                    }
-                    if (t.biome(lx, lz) != Biome::Forest) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 66 && base_y <= 74) {
-                o.mansion = true;
-            }
-        }
-    }
-
-    // 古迹废墟（第 164 轮；x0..8,z0..8；base_y∈[68,80]）
-    {
-        const std::uint64_t th = hash3(s, cx, 1050, cz, 464);
-        if (!well_chunk && !o.portal && !o.village && !o.pyramid && !o.hut
-                && !o.temple && !o.outpost && !o.ship && !o.igloo && !o.mansion
-                && (th % 2u) == 0) {
-            bool ok = true;
-            int base_y = 0;
-            for (int lz = 0; lz <= 8 && ok; ++lz) {
-                for (int lx = 0; lx <= 8; ++lx) {
-                    const int hh = t.height(lx, lz);
-                    if (hh < 63 || hh > 100 || t.biome(lx, lz) != Biome::Taiga) {
-                        ok = false;
-                        break;
-                    }
-                    if (hh > base_y) {
-                        base_y = hh;
-                    }
-                }
-            }
-            if (ok && base_y >= 68 && base_y <= 80) {
-                o.trail = true;
-            }
-        }
-    }
+    return Biome::Count;
 }
 
-// 把 SurfaceLocPlan 映射到 kind 的锚点（块坐标）；不存在返回 false。
-bool surface_anchor(int kind, int cx, int cz, const SurfaceLocPlan& o, int* ax, int* az) {
-    int lx = 0;
-    int lz = 0;
-    switch (kind) {
-        case 0:
-            if (!o.village) return false;
-            lx = o.village_clx;
-            lz = o.village_clz;
-            break;
-        case 1:
-            if (!o.pyramid) return false;
-            lx = 8;
-            lz = 8;
-            break;
-        case 2:
-            if (!o.hut) return false;
-            lx = 4;
-            lz = 8;
-            break;
-        case 3:
-            if (!o.temple) return false;
-            lx = 8;
-            lz = 8;
-            break;
-        case 4:
-            if (!o.outpost) return false;
-            lx = 5;
-            lz = 6;
-            break;
-        case 5:
-            if (!o.ship) return false;
-            lx = 11;
-            lz = 11;
-            break;
-        case 6:
-            if (!o.igloo) return false;
-            lx = 7;
-            lz = 7;
-            break;
-        case 7:
-            if (!o.mansion) return false;
-            lx = 6;
-            lz = 6;
-            break;
-        case 8:
-            if (!o.trail) return false;
-            lx = 4;
-            lz = 4;
-            break;
-        case 9:
-            if (!o.portal) return false;
-            lx = o.portal_clx;
-            lz = o.portal_clz;
-            break;
-        default:
-            return false;
+int generated_wire(std::uint64_t seed, int dim, int x, int z) {
+    if (dim == static_cast<int>(Dim::Nether)) {
+        return nether_wire_ids()[static_cast<int>(nether_biome_at(seed, x, z))];
     }
-    *ax = cx * 16 + lx;
-    *az = cz * 16 + lz;
-    return true;
-}
-
-bool ocean_monument_ok(StructTerrain& t) {
-    for (int lz = 1; lz <= 15; ++lz) {
-        for (int lx = 1; lx <= 15; ++lx) {
-            const int hh = t.height(lx, lz);
-            const Biome bb = t.biome(lx, lz);
-            if ((bb != Biome::Ocean && bb != Biome::DeepOcean) || hh < 28 || hh > 50) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-bool ocean_ruin_ok(StructTerrain& t) {
-    for (int lz = 0; lz <= 6; ++lz) {
-        for (int lx = 9; lx <= 15; ++lx) {
-            if (t.biome(lx, lz) != Biome::Beach) {
-                return false;
-            }
-            const int hh = t.height(lx, lz);
-            if (hh < 62 || hh > 72) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-bool buried_treasure_ok(StructTerrain& t) {
-    if (t.biome(8, 8) != Biome::Beach) {
-        return false;
-    }
-    const int th = t.height(8, 8);
-    return th >= 62 && th <= 70 && th - 4 >= 1;
+    if (dim == static_cast<int>(Dim::End)) return dim_biome_wire(dim);
+    return biome_wire_id(biome_from_height(seed, x, z, height_from_seed(seed, x, z)));
 }
 
 }  // namespace
 
-bool locate_structure_impl(std::int64_t seed, int dimension, int kind, int origin_x,
-                           int origin_z, int radius, int* out_x, int* out_z) {
-    if (out_x == nullptr || out_z == nullptr) return false;
-    if (dimension != 0) return false;  // 仅 overworld 结构被索引
-    if (kind < 0 || kind > 12) return false;
-    if (radius < 1) return false;
-    const std::uint64_t s = static_cast<std::uint64_t>(seed);
-    const double radius_sq = static_cast<double>(radius) * static_cast<double>(radius);
+// One ring scan for both pure worldgen and live searches. Store-backed searches
+// honour saved cells and the current /fillbiome layer before sampling terrain.
+// The legacy attrs table belongs only to the overworld, never to DIM-1 or DIM1.
+int biome_source_ids(const mc_chunk_store* store, std::span<int> ids) {
+    if (!store || ids.empty()) return 0;
+    const int dim = mc_store_dimension(store);
+    if (dim == 0 && store_detail::flat_preset(store).data_version) {
+        ids[0] = biome_wire_id(Biome::Plains);
+        return 1;
+    }
+    if (!mc_store_worldgen_enabled(store)) return 0;
+    if (dim == static_cast<int>(Dim::End)) {
+        ids[0] = dim_biome_wire(dim);
+        return 1;
+    }
+    if (dim == static_cast<int>(Dim::Nether)) {
+        const auto& nether = nether_wire_ids();
+        if (ids.size() < nether.size()) return 0;
+        std::copy(nether.begin(), nether.end(), ids.begin());
+        return static_cast<int>(nether.size());
+    }
+    if (dim != 0 || ids.size() < kBiomeCount) return 0;
+    for (int i = 0; i < kBiomeCount; ++i) ids[i] = biome_wire_id(static_cast<Biome>(i));
+    return kBiomeCount;
+}
 
-    // 固定站点（3 类）
-    if (kind >= 10) {
-        int cx = 0;
-        int cz = 0;
-        int ax = 0;
-        int az = 0;
-        if (kind == 10) {
-            cx = -17;
-            cz = -27;
-            ax = -264;
-            az = -424;
-            StructTerrain t(s, cx, cz);
-            if (!ocean_monument_ok(t)) return false;
-        } else if (kind == 11) {
-            cx = 17;
-            cz = 3;
-            ax = 284;
-            az = 51;
-            StructTerrain t(s, cx, cz);
-            if (!ocean_ruin_ok(t)) return false;
-        } else if (kind == 12) {
-            cx = 18;
-            cz = -1;
-            ax = 296;
-            az = -8;
-            StructTerrain t(s, cx, cz);
-            if (!buried_treasure_ok(t)) return false;
+int sample_biome_source(std::int64_t seed, int dimension, int x, int z) {
+    if (dimension < 0 || dimension > 2 || x < -30000000 || x > 30000000 ||
+        z < -30000000 || z > 30000000) return -1;
+    return generated_wire(static_cast<std::uint64_t>(seed), dimension, (x & ~3) + 2, (z & ~3) + 2);
+}
+
+// Paper searches the generator in an east/south spiral. All current generators
+// use a single biome for a vertical quart column, so the first sampled Y wins.
+// /locate has a separate nearest-distance search over the edited world below.
+bool search_biome_source(std::int64_t seed, int dimension, int ox, int oz, int radius,
+                         int spacing, std::span<const int> ids, int (&result)[3]) {
+    if (ids.empty() || dimension < 0 || dimension > 2 || radius < 0 || spacing <= 0 ||
+        ox < -30000000 || ox > 30000000 || oz < -30000000 || oz > 30000000) return false;
+    std::array<bool, biomeoverrides::kBiomeCount> accepted{};
+    for (int wire : ids) {
+        if (static_cast<unsigned>(wire) >= accepted.size()) return false;
+        accepted[wire] = true;
+    }
+    const bool single = dimension == 0 && ids.size() == 1;
+    const auto target = single ? surface_biome_for(ids[0]) : Biome::Count;
+    const auto s = static_cast<std::uint64_t>(seed);
+    int last_x = INT32_MAX, last_z = INT32_MAX;
+    const auto visit = [&](int dx, int dz) {
+        const int x = ox + dx * spacing;
+        const int z = oz + dz * spacing;
+        if (x < -30000000 || x > 30000000 || z < -30000000 || z > 30000000) return false;
+        const int wx = (x & ~3) + 2, wz = (z & ~3) + 2;
+        if (wx == last_x && wz == last_z) return false;
+        last_x = wx;
+        last_z = wz;
+        int wire;
+        if (single) {
+            if (!matches_biome(s, wx, wz, target)) return false;
+            wire = ids[0];
         } else {
-            return false;
+            wire = generated_wire(s, dimension, wx, wz);
+            if (static_cast<unsigned>(wire) >= accepted.size() || !accepted[wire]) return false;
         }
-        const double dx = static_cast<double>(ax - origin_x);
-        const double dz = static_cast<double>(az - origin_z);
-        if (dx * dx + dz * dz > radius_sq) return false;
-        *out_x = ax;
-        *out_z = az;
+        result[0] = x;
+        result[1] = z;
+        result[2] = wire;
         return true;
+    };
+    if (visit(0, 0)) return true;
+    const int rings = std::min(radius, 60000000) / spacing;
+    for (int r = 1; r <= rings; ++r) {
+        for (int i = 1 - r; i <= r; ++i) if (visit(r, i)) return true;
+        for (int i = r - 1; i >= -r; --i) if (visit(i, r)) return true;
+        for (int i = r - 1; i >= -r; --i) if (visit(-r, i)) return true;
+        for (int i = 1 - r; i <= r; ++i) if (visit(i, -r)) return true;
+    }
+    return false;
+}
+
+bool locate_biome_impl(std::int64_t seed, int dim, int wire_id, int ox, int oz, int radius,
+                       int* out_x, int* out_z, const mc_chunk_store* store = nullptr,
+                       int y = 0, int* flags = nullptr, int* origin_wire = nullptr) {
+    const bool worldgen = !store || mc_store_worldgen_enabled(store) != 0;
+    const bool primary = store && dim == static_cast<int>(Dim::Overworld);
+    const bool overrides = store && biomeoverrides::chunk_count(store) != 0;
+    const Biome target = dim == 0 ? surface_biome_for(wire_id) : Biome::Count;
+    const bool possible = worldgen && (dim == 0 ? target != Biome::Count :
+        dim == static_cast<int>(Dim::End) ? dim_biome_wire(dim) == wire_id :
+        std::find(nether_wire_ids().begin(), nether_wire_ids().end(), wire_id) != nether_wire_ids().end());
+    if (flags) *flags = worldgen ? 1 : 0;
+    if (origin_wire) *origin_wire = -1;
+    if (!possible && !store && !origin_wire) return false;
+    NearestSite best(ox, oz, radius);
+    const auto s = static_cast<std::uint64_t>(seed);
+    // Map local attrs ids to wire ids at most once per id during this query.
+    std::array<int, 256> ids{};
+    auto attrs_wire = [&](int x, int z) {
+        const auto local = mc_attrs_biome(store, x, y, z);
+        if (local < ids.size() && ids[local]) return ids[local] - 2;
+        const int wire = biome_wire_id_any_key(mc_attrs_biome_name(local));
+        if (local < ids.size()) ids[local] = wire + 2;
+        return wire;
+    };
+    best.chunks([&](int cx, int cz) {
+        const int source = store ? mc_store_chunk_source(store, cx, cz) : 0;
+        const bool attrs = primary && source == 1 && mc_attrs_has_biomes(store, cx, cz);
+        const bool generated = worldgen && source != 1;
+        std::uint8_t layer[16];
+        const auto mask = overrides ? biomeoverrides::read_layer(store, cx, cz, y, layer) : 0;
+        if (mask && flags) *flags |= 4;
+        std::uint8_t base[biomeoverrides::kCellsPerChunk];
+        const int row = (y - biomeoverrides::kMinY) >> 2;
+        const bool region = !attrs && source == 1 &&
+            (biomeoverrides::read_base(store, cx, cz, base) & (1u << (row >> 2)));
+        if ((attrs || region) && flags) *flags |= 2;
+        const auto sample = [&](int x, int z) {
+            const int index = (z & 12) + ((x & 15) >> 2);
+            if (mask & (1 << index)) return static_cast<int>(layer[index]);
+            if (attrs) return attrs_wire(x, z);
+            if (region) {
+                const int id = base[row * 16 + index];
+                return id < biomeoverrides::kBiomeCount ? id : -1;
+            }
+            return generated ? generated_wire(s, dim, x, z) : -1;
+        };
+        if (origin_wire && cx == (ox >> 4) && cz == (oz >> 4)) {
+            *origin_wire = sample((ox & ~3) + 2, (oz & ~3) + 2);
+        }
+        if (!attrs && !region && !mask && !(generated && possible)) return;
+        if (!mask && generated && dim == 0) {
+            best.biome_cells(cx, cz, [&](int x, int z) { return matches_biome(s, x, z, target); });
+        } else {
+            best.biome_cells(cx, cz, [&](int x, int z) { return sample(x, z) == wire_id; });
+        }
+    });
+    return best.result(out_x, out_z);
+}
+
+bool locate_structure_impl(std::int64_t seed, int dimension, int kind, int origin_x,
+                           int origin_z, int radius, int* out_x, int* out_z,
+                           const StructureScope* scope) {
+    const auto k = static_cast<Kind>(kind);
+    if (dimension != sites::dimension(k)) return false;
+    const auto s = static_cast<std::uint64_t>(seed);
+    const auto& p = palette();
+    if (!p.ok) return false;
+    NearestSite best(origin_x, origin_z, radius);
+    const auto in_scope = [&](int cx, int cz) {
+        return !scope || (std::abs(cx - (origin_x >> 4)) <= scope->chunks &&
+                          std::abs(cz - (origin_z >> 4)) <= scope->chunks &&
+                          cx >= -1875000 && cx < 1875000 && cz >= -1875000 && cz < 1875000);
+    };
+    if (k <= Kind::Portal || (k >= Kind::Mineshaft && k <= Kind::Ancient)) {
+        best.chunks([&](int cx, int cz) {
+            if (!in_scope(cx, cz)) return;
+            const SearchTerrain t{{s, cx, cz, p}};
+            const auto site = k <= Kind::Portal ? sites::surface(t, k) : sites::underground(t, k);
+            if (site.kind != k) return;
+            if (!scope) best.consider(cx * 16 + site.clx, cz * 16 + site.clz);
+            else if (scope->vacant(cx, cz)) best.consider(cx * 16, cz * 16);
+        });
+        return best.result(out_x, out_z);
     }
 
-    // 地表 hash/足迹结构：环形区块扫描（最近环优先；锚点距离 = 水平块距）
-    const int cx0 = origin_x >> 4;
-    const int cz0 = origin_z >> 4;
-    const int max_ring = (radius + 15) / 16 + 2;
-    bool found = false;
-    double best_d2 = 0.0;
-    int best_x = 0;
-    int best_z = 0;
-    for (int r = 0; r <= max_ring; ++r) {
-        if (found) {
-            const double ring_min = (r == 0) ? 0.0 : static_cast<double>(r * 16 - 15);
-            if (ring_min * ring_min > best_d2) break;
-        }
-        auto visit_chunk = [&](int cx, int cz) {
-            const int x_lo = cx * 16;
-            const int z_lo = cz * 16;
-            const int dx = origin_x < x_lo ? x_lo - origin_x
-                                           : (origin_x > x_lo + 15 ? origin_x - (x_lo + 15) : 0);
-            const int dz = origin_z < z_lo ? z_lo - origin_z
-                                           : (origin_z > z_lo + 15 ? origin_z - (z_lo + 15) : 0);
-            const double min_d2 = static_cast<double>(dx) * dx + static_cast<double>(dz) * dz;
-            if (min_d2 > radius_sq) return;
-            if (found && min_d2 > best_d2) return;
-            StructTerrain t(s, cx, cz);
-            SurfaceLocPlan o;
-            plan_surface_structures(t, cx, cz, o);
-            int ax = 0;
-            int az = 0;
-            if (!surface_anchor(kind, cx, cz, o, &ax, &az)) return;
-            const double ddx = static_cast<double>(ax - origin_x);
-            const double ddz = static_cast<double>(az - origin_z);
-            const double d2 = ddx * ddx + ddz * ddz;
-            if (d2 > radius_sq) return;
-            if (!found || d2 < best_d2 ||
-                (d2 == best_d2 && (ax < best_x || (ax == best_x && az < best_z)))) {
-                found = true;
-                best_d2 = d2;
-                best_x = ax;
-                best_z = az;
-            }
-        };
-        if (r == 0) {
-            visit_chunk(cx0, cz0);
-        } else {
-            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 - r);
-            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 + r);
-            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 - r, cz0 + k);
-            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 + r, cz0 + k);
-        }
+    const auto fixed = [&](sites::Fixed site, auto eligible) {
+        if (!in_scope(site.cx, site.cz)) return false;
+        const int offset = k == Kind::Treasure ? 9 : 0;
+        const int x = site.cx * 16 + (scope ? offset : site.lx);
+        const int z = site.cz * 16 + (scope ? offset : site.lz);
+        if (!best.in_range(x, z) || (scope && !scope->vacant(site.cx, site.cz))) return false;
+        const SearchTerrain t{{s, site.cx, site.cz, p}};
+        if (!t.supports(k) || !eligible(t)) return false;
+        *out_x = x;
+        *out_z = z;
+        return true;
+    };
+    switch (k) {
+        case Kind::Monument:
+            return fixed(sites::monument, [](const auto& t) { return sites::monument_ok(t); });
+        case Kind::Ruin:
+            return fixed(sites::ruin, [](const auto& t) { return sites::ruin_height(t) >= 0; });
+        case Kind::Treasure:
+            return fixed(sites::treasure, [](const auto& t) { return sites::treasure_ok(t); });
+        case Kind::Fortress:
+            return fixed(sites::fortress, [](const auto&) { return true; });
+        case Kind::Bastion:
+            return fixed(sites::bastion, [](const auto&) { return true; });
+        case Kind::Fossil:
+            return fixed(sites::fossil, [&](const auto& t) {
+                const int bx = t.cx * 16, bz = t.cz * 16;
+                return fossil_site([&](int x, int z) { return nether_ground(s, bx + x, bz + z); },
+                                   [&](int x, int z) {
+                                       return nether_biome_at(s, bx + x * 4 + 2, bz + z * 4 + 2);
+                                   });
+            });
+        case Kind::EndCity:
+            return fixed(sites::end_city, [&](const auto& t) {
+                return end_outer_island(s, t.cx, t.cz).city;
+            });
+        default: return false;
     }
-    if (!found) return false;
-    *out_x = best_x;
-    *out_z = best_z;
-    return true;
 }
 
 } // namespace mc::worldgen
@@ -5003,12 +4255,61 @@ int mc_worldgen_locate_biome(std::int64_t seed, int dimension, int wire_id,
                : 1;
 }
 
+int mc_worldgen_biome_at_store(const mc_chunk_store* store, int x, int y, int z) {
+    if (!store) return -1;
+    const int dim = mc_store_dimension(store);
+    if (y < (dim ? 0 : -64) || y > (dim ? 255 : 319)) return -1;
+    const int cx = x >> 4, cz = z >> 4;
+    const int source = mc_store_chunk_source(store, cx, cz);
+    if (!source) return -1;
+    const int index = (z & 12) + ((x & 15) >> 2);
+    std::uint8_t layer[16];
+    if (mc::biomeoverrides::read_layer(store, cx, cz, y, layer) & (1u << index)) {
+        return layer[index];
+    }
+    if (source == 2) {
+        return mc::worldgen::generated_wire(static_cast<std::uint64_t>(mc_store_worldgen_seed(store)),
+                                             dim, (x & ~3) + 2, (z & ~3) + 2);
+    }
+    if (!dim && mc_attrs_has_biomes(store, cx, cz)) {
+        const auto id = mc_attrs_biome(store, x, y, z);
+        return id ? mc_worldgen_biome_wire_id(mc_attrs_biome_name(id)) : -1;
+    }
+    std::uint8_t base[mc::biomeoverrides::kCellsPerChunk];
+    const int row = (y - mc::biomeoverrides::kMinY) >> 2;
+    const auto mask = mc::biomeoverrides::read_base(store, cx, cz, base);
+    if (!(mask & (1u << (row >> 2)))) return -1;
+    const int id = base[row * 16 + index];
+    return id < mc::biomeoverrides::kBiomeCount ? id : -1;
+}
+
+int mc_worldgen_locate_biome_store(const mc_chunk_store* store, int wire_id,
+                                   int x, int y, int z, int radius, int* out) {
+    if (!store || !out || wire_id < 0 || wire_id > 64 || y < -64 || y > 319
+            || x < -30000000 || x > 30000000 || z < -30000000 || z > 30000000
+            || radius < 1 || radius > 8192) return -1;
+    out[0] = out[1] = 0;
+    return mc::worldgen::locate_biome_impl(mc_store_worldgen_seed(store),
+        mc_store_dimension(store), wire_id, x, z, radius, out, out + 1, store, y,
+        out + 2, out + 3) ? 0 : 1;
+}
+
+const char* mc_worldgen_biome_key(int wire_id) {
+    const auto* reg = mc::worldgen::biome_registry();
+    return reg && wire_id >= 0 && static_cast<std::size_t>(wire_id) < reg->entry_count
+        ? reg->entries[wire_id] : nullptr;
+}
+
+int mc_worldgen_locate_structure_dim(int kind) {
+    return mc::worldgen::sites::dimension(static_cast<mc::worldgen::sites::Kind>(kind));
+}
+
 int mc_worldgen_locate_structure(std::int64_t seed, int dimension, int kind,
                                  int origin_x, int origin_z, int radius,
                                  int* out_x, int* out_z) {
     if (out_x == nullptr || out_z == nullptr) return -1;
     if (dimension < 0 || dimension > 2) return -1;
-    if (kind < 0 || kind > 12) return -1;
+    if (mc_worldgen_locate_structure_dim(kind) < 0) return -1;
     if (radius < 1 || radius > 8192) return -1;
     if (origin_x < -30000000 || origin_x > 30000000 || origin_z < -30000000 ||
         origin_z > 30000000) {

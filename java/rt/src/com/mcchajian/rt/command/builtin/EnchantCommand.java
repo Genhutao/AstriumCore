@@ -99,31 +99,33 @@ public final class EnchantCommand implements BuiltinCommand {
         int applied = 0;
         String firstError = null;
         for (final Player target : targets) {
-            final ItemStack item = target.getInventory().getItemInMainHand();
-            if (item == null || item.isEmpty() || item.getType() == Material.AIR
-                    || item.getAmount() <= 0) {
-                if (firstError == null) {
-                    firstError = target.getName() + " is not holding any item";
+            // Read, validate and publish the selected slot under one inventory lock.
+            // A rejected enchantment must not expose the original stack to Bukkit callers.
+            synchronized (target.getInventory()) {
+                final ItemStack item;
+                try {
+                    item = ItemCommand.copySlot(target, -1);
+                } catch (final IllegalArgumentException ex) {
+                    if (firstError == null) firstError = ex.getMessage();
+                    continue;
                 }
-                continue;
-            }
-            final String itemId = itemId(item.getType());
-            if (!EnchantmentCompatData.supports(enchantment.getName(), itemId)
-                    || conflictsWithExisting(item, enchantment)) {
-                if (firstError == null) {
-                    firstError = itemId + " cannot support that enchantment";
+                if (item == null || item.isEmpty() || item.getType() == Material.AIR
+                        || item.getAmount() <= 0) {
+                    if (firstError == null) {
+                        firstError = target.getName() + " is not holding any item";
+                    }
+                    continue;
                 }
-                continue;
-            }
-            item.addUnsafeEnchantment(enchantment, level);
-            // getItemInMainHand 的实现可能返回槽位副本或真实引用；写回保证落进 41 槽真实背包。
-            // B1b：命令写入独占克隆并标记容器事务可信（否则该槽 unverified，后续铁砧/附魔台
-            // 等容器事务会拒绝带此物品的点击）。
-            final org.bukkit.inventory.PlayerInventory inv = target.getInventory();
-            if (inv instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl impl) {
-                impl.setVerifiedItem(inv.getHeldItemSlot(), item.clone());
-            } else {
-                inv.setItemInMainHand(item);
+                final String itemId = itemId(item.getType());
+                if (!EnchantmentCompatData.supports(enchantment.getName(), itemId)
+                        || conflictsWithExisting(item, enchantment)) {
+                    if (firstError == null) {
+                        firstError = itemId + " cannot support that enchantment";
+                    }
+                    continue;
+                }
+                item.addUnsafeEnchantment(enchantment, level);
+                ItemCommand.setSlot(target, -1, item);
             }
             applied++;
         }
@@ -167,7 +169,7 @@ public final class EnchantCommand implements BuiltinCommand {
         return false;
     }
 
-    private static Enchantment resolveEnchantment(final String raw) {
+    static Enchantment resolveEnchantment(final String raw) {
         if (raw == null || raw.isEmpty()) {
             return null;
         }

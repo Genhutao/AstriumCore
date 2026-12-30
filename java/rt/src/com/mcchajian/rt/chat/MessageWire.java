@@ -219,6 +219,23 @@ public final class MessageWire {
         return writer.toByteArray();
     }
 
+    /** Front of a client-only sign, using the same anonymous NBT components as chat. */
+    public static byte[] signTextNbt(List<Component> lines, String color, boolean glowing) {
+        if (lines == null || lines.size() != 4) throw new IllegalArgumentException("Expected four sign lines");
+        NbtWriter writer = new NbtWriter(160);
+        writer.u8(TAG_COMPOUND);
+        writer.u8(TAG_COMPOUND);
+        writeNbtName(writer, "front_text");
+        writeComponentList(writer, "messages", lines);
+        writer.namedString(TAG_STRING, "color", color);
+        writer.u8(TAG_BYTE);
+        writeNbtName(writer, "has_glowing_text");
+        writer.u8(glowing ? 1 : 0);
+        writer.u8(TAG_END);
+        writer.u8(TAG_END);
+        return writer.toByteArray();
+    }
+
     /**
      * Tab List(0x78) payload：header + footer 两个 Component NBT 顺序拼接。
      */
@@ -664,6 +681,8 @@ public final class MessageWire {
             final String safeValue = (value != null) ? value : "";
             final int nameLength = modifiedUtf8Length(safeName);
             final int valueLength = modifiedUtf8Length(safeValue);
+            if (nameLength > MAX_NBT_STRING_BYTES) throw tooLong("name", nameLength);
+            if (valueLength > MAX_NBT_STRING_BYTES) throw tooLong(safeName, valueLength);
             ensure(1 + 2 + nameLength + 2 + valueLength);
             u8(tag);
             u16(nameLength);

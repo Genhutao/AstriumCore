@@ -84,6 +84,10 @@ public final class PlayerRegistry {
 
     /** 创建锁：串行化 {@link McPlayer} 构造 + pending drain（连接线程并发 join）。 */
     private static final Object CREATE_LOCK = new Object();
+    private static final java.util.Map<Integer, java.util.concurrent.CountDownLatch> QUITTING = new java.util.HashMap<>();
+    // Created for native inventory/stat restoration, not yet visible to plugins.
+    private static final java.util.Set<Integer> JOINING = new java.util.HashSet<>();
+    private static boolean stopping;
 
     /** Bootstrap 就绪前的待处理 join（连接可能早于 {@code Bootstrap.start} 进 PLAY）。 */
     private static final List<PendingJoin> PENDING = new ArrayList<>();
@@ -132,6 +136,7 @@ public final class PlayerRegistry {
      */
     public static void onServerReady() {
         synchronized (CREATE_LOCK) {
+            stopping = false;
             ready = true;
             if (PENDING.isEmpty()) {
                 return;
@@ -175,12 +180,49 @@ public final class PlayerRegistry {
     public static void onJoin(final int entityId, final String name, final byte[] uuid,
                               final double x, final double y, final double z, final int gameMode,
                               final float yaw, final float pitch) {
+        onJoin(entityId, name, uuid, x, y, z, gameMode, yaw, pitch, null);
+    }
+
+    public static int[] savedPoints(final int entityId) {
+        final McPlayer player = get(entityId);
+        return player == null ? null : player.savedPoints();
+    }
+
+    public static void onJoin(final int entityId, final String name, final byte[] uuid,
+                              final double x, final double y, final double z, final int gameMode,
+                              final float yaw, final float pitch, final int[] points) {
+        // Legacy callers do not send a separate ready notification.
+        beginJoin(entityId, name, uuid, x, y, z, gameMode, yaw, pitch, points, new byte[0], new byte[0], false);
+    }
+
+    public static byte[] savedAbilities(final int entityId) {
+        final McPlayer player = get(entityId);
+        return player == null ? null : player.savedAbilities();
+    }
+
+    public static byte[] savedPersistentData(final int entityId) {
+        final McPlayer player = get(entityId);
+        return player == null ? null : player.savedPersistentData();
+    }
+
+    public static void onJoin(final int entityId, final String name, final byte[] uuid,
+                              final double x, final double y, final double z, final int gameMode,
+                              final float yaw, final float pitch, final int[] points, final byte[] values, final byte[] abilities) {
+        beginJoin(entityId, name, uuid, x, y, z, gameMode, yaw, pitch, points, values, abilities, true);
+    }
+
+    private static void beginJoin(int entityId, String name, byte[] uuid,
+                                  double x, double y, double z, int gameMode,
+                                  float yaw, float pitch, int[] points, byte[] values,
+                                  byte[] abilities, boolean waitForPlay) {
         if (entityId <= 0 || name == null || name.isEmpty()) {
             return;
         }
         final PendingJoin pending =
-                new PendingJoin(entityId, name, uuidFrom(uuid), x, y, z, gameMode, yaw, pitch);
+                new PendingJoin(entityId, name, uuidFrom(uuid), x, y, z, gameMode, yaw, pitch, points, values, abilities);
         synchronized (CREATE_LOCK) {
+            if (stopping) return;
+            if (waitForPlay) JOINING.add(entityId);
             if (!ready) {
                 PENDING.add(pending);   // 启动竞态窗口：就绪后统一创建
                 return;
@@ -197,12 +239,56 @@ public final class PlayerRegistry {
         }
     }
 
-    /** Called after the native PLAY slot is ready to accept targeted packets. */
-    public static void onPlayReady(final int entityId) {
-        PlayerProgression.ready(entityId);
+    /** Connection-thread replay before the first player profiles. No plugin calls. */
+    public static void onViewReady(final int entityId) {
+        final McPlayer player = get(entityId);
+        if (player != null) player.publishHiddenPlayers();
     }
 
-    /** Final disconnect snapshot. Null leaves the existing native tag in place. */
+    /** Called after the native PLAY slot is ready to accept targeted packets. */
+    public static void onPlayReady(final int entityId) {
+        synchronized (CREATE_LOCK) {
+            if (stopping) return;
+            PlayerProgression.ready(entityId);
+            if (!JOINING.remove(entityId)) return;
+            final McPlayer player = get(entityId);
+            if (player != null) publishLocked(player);
+        }
+    }
+
+    /** A live checkpoint never seals the progression session. */
+    public static byte[] checkpointBook(int entityId) {
+        return PlayerProgression.checkpointBook(entityId);
+    }
+
+    /** All input is from a bounded, verified native playerdata session.
+     * Stage the full inventory and recipe book before changing live state. */
+    public static boolean applyCheckpoint(int id, int dimension, double x, double y, double z,
+                                          float yaw, float pitch, int mode, int held,
+                                          String entries, String stats, int[] points,
+                                          byte[] values, byte[] abilities, byte[] recipes) {
+        final McPlayer player = get(id);
+        final var inventory = InventoryBridge.inventoryOf(id);
+        if (player == null || inventory == null || held < 0 || held > 8) return false;
+        final var staged = new PlayerInventoryImpl(player);
+        staged.setHeldItemSlot(held);
+        if (!entries.isEmpty()) {
+            for (String row : entries.split(INVENTORY_ENTRY_SEP)) {
+                if (!applySavedInventoryRow(staged, row)) return false;
+            }
+        }
+        final var book = new com.mcchajian.rt.recipe.RecipeBook();
+        book.loadPayload(recipes);
+        if (!player.restoreCheckpoint(dimension, x, y, z, yaw, pitch, mode, points, values, abilities)) {
+            return false;
+        }
+        inventory.installLoadedInventory(staged);
+        if (applySavedStats(id, stats) != 1) throw new IllegalStateException("Player left during load");
+        PlayerProgression.reloadBook(id, book);
+        player.syncLoadedState();
+        return true;
+    }
+
     public static byte[] savedRecipeBook(final int entityId) {
         return PlayerProgression.savedRecipeBook(entityId);
     }
@@ -256,9 +342,12 @@ public final class PlayerRegistry {
 
     public static void tickProgression() {
         PlayerProgression.tick();
+        com.mcchajian.rt.bukkit.PlayerSleep.tick();
     }
 
     public static void shutdownProgression() {
+        com.mcchajian.rt.bukkit.PlayerSleep.shutdown();
+        com.mcchajian.rt.bukkit.PlayerTeleports.shutdown();
         PlayerProgression.shutdown();
     }
 
@@ -309,6 +398,28 @@ public final class PlayerRegistry {
         return cancelled;
     }
 
+    /** Connection callback after Respawn has installed the actual dimension.
+     * There is no second cancellable move and no plugin call on this thread. */
+    public static void onWorldArrival(int entityId, double x, double y, double z, float yaw, float pitch) {
+        McPlayer player = get(entityId);
+        if (player == null) return;
+        onWorldSwitch(entityId);
+        player.applyNetworkPosition(x, y, z, yaw, pitch);
+    }
+
+    public static void onWorldReady(int entityId, int from, int to) {
+        com.mcchajian.rt.bukkit.PlayerTeleports.arrived(get(entityId), from, to);
+    }
+
+    /** A client discards the mounted entity tree on respawn into a different dimension. */
+    public static void onWorldSwitch(final int entityId) {
+        final McPlayer player = get(entityId);
+        if (player != null) {
+            player.invalidateActiveHand();
+            player.detachPassengers();
+        }
+    }
+
     /**
      * 真实玩家断线（C++ 连接线程在注销 PlaySlot 前 upcall）。
      *
@@ -317,8 +428,43 @@ public final class PlayerRegistry {
      *
      * @param entityId 网络实体 id
      */
+    private static java.util.concurrent.CountDownLatch queueQuit(final McPlayer player) {
+        return QUITTING.computeIfAbsent(player.getNetworkEntityId(), ignored -> {
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            com.mcchajian.rt.event.PlayerEventDispatcher.enqueueQuit(player, ready);
+            return ready;
+        });
+    }
+
+    /** Connection thread. No registry or network lock is held while waiting for the tick thread. */
+    public static void beforeDisconnect(final int entityId) {
+        final java.util.concurrent.CountDownLatch events;
+        synchronized (CREATE_LOCK) {
+            final McPlayer player = get(entityId);
+            if (player == null || JOINING.contains(entityId)) return;
+            events = queueQuit(player);
+        }
+        try {
+            if (!events.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                System.err.println("[players] tick stalled before quit save for entityId=" + entityId);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Last tick. Dispatch outstanding plugin changes before native workers flush their snapshots. */
+    public static void beforeNetworkShutdown() {
+        synchronized (CREATE_LOCK) {
+            stopping = true;
+            for (McPlayer player : ONLINE) queueQuit(player);
+        }
+        com.mcchajian.rt.event.PlayerEventDispatcher.finishPending();
+    }
+
     public static void onLeave(final int entityId) {
         synchronized (CREATE_LOCK) {
+            final boolean wasJoining = JOINING.remove(entityId);
             PlayerProgression.leave(entityId);
             for (int i = PENDING.size() - 1; i >= 0; i--) {
                 if (PENDING.get(i).entityId == entityId) {
@@ -326,6 +472,7 @@ public final class PlayerRegistry {
                 }
             }
             final McPlayer player = BY_ENTITY_ID.remove(Integer.valueOf(entityId));
+            com.mcchajian.rt.Bootstrap.forgetPlayerSync(entityId);
             // 审计 P0：背包注销必须无条件执行（幂等），不能因为 McPlayer 句柄已缺失就
             // 跳过 —— 否则 InventoryBridge 的 BY_ENTITY_ID / registered 会留下离线玩家
             // 背包（后续拾取可能仍写进去）。先注销，再处理玩家句柄。
@@ -346,7 +493,9 @@ public final class PlayerRegistry {
             }
             // 事件派发接线（handlerlist 任务）：入队真实 PlayerQuitEvent（tick 线程派发；
             // 本任务只加事件派发，不改动原有接线/清理顺序）。
-            com.mcchajian.rt.event.PlayerEventDispatcher.onQuit(player);
+            if (QUITTING.remove(entityId) == null && !wasJoining) {
+                com.mcchajian.rt.event.PlayerEventDispatcher.onQuit(player);
+            }
             BY_NAME.remove(player.getName(), player);
             BY_UUID.remove(player.getUniqueId(), player);
             ONLINE.remove(player);
@@ -540,12 +689,12 @@ public final class PlayerRegistry {
             return 0;
         }
         final String[] fields = stats.split("\\|", -1);
-        if (fields.length != 6) {
-            return 0;
-        }
+        if (fields.length != 6 && fields.length != 8) return 0;
         final double health;
         final int food;
         final float saturation;
+        final float exhaustion;
+        final int timer;
         final float progress;
         final int level;
         final int total;
@@ -556,6 +705,8 @@ public final class PlayerRegistry {
             progress = Float.parseFloat(fields[3]);
             level = Integer.parseInt(fields[4]);
             total = Integer.parseInt(fields[5]);
+            exhaustion = fields.length == 8 ? Float.parseFloat(fields[6]) : 0f;
+            timer = fields.length == 8 ? Integer.parseInt(fields[7]) : 0;
         } catch (final NumberFormatException badNumber) {
             return 0;
         }
@@ -569,14 +720,11 @@ public final class PlayerRegistry {
         if (Float.isFinite(saturation)) {
             player.setSaturation(saturation);
         }
-        if (Float.isFinite(progress)) {
-            player.setExp(progress);
-        }
-        if (level >= 0) {
-            player.setLevel(level);
-        }
-        if (total >= 0) {
-            player.setTotalExperience(total);
+        player.setExhaustion(exhaustion);
+        player.loadFoodTimer(timer);
+        if (level >= 0 && total >= 0 && Float.isFinite(progress)) {
+            // Restore the independent bar and XpTotal without emitting a level-change event on login.
+            player.loadExperience(level, progress, total);
         }
         return 1;
     }
@@ -659,10 +807,16 @@ public final class PlayerRegistry {
         final int gameMode;
         final float yaw;
         final float pitch;
+        final int[] points;
+        final byte[] values;
+        final byte[] abilities;
 
         PendingJoin(final int entityId, final String name, final UUID uuid,
                     final double x, final double y, final double z, final int gameMode,
-                    final float yaw, final float pitch) {
+                    final float yaw, final float pitch, final int[] points, final byte[] values, final byte[] abilities) {
+            this.values = values == null ? null : values.clone();
+            this.abilities = abilities == null ? null : abilities.clone();
+            this.points = points == null ? null : points.clone();
             this.entityId = entityId;
             this.name = name;
             this.uuid = uuid;
@@ -708,10 +862,17 @@ public final class PlayerRegistry {
             }
             return;
         }
+        player.restorePersistentData(pending.values);
+        player.restorePoints(pending.points);
         player.initializeNetworkGameMode(pending.gameMode);
+        player.restoreSavedAbilities(pending.abilities);
         player.setRotation(pending.yaw, pending.pitch);
         BY_ENTITY_ID.put(Integer.valueOf(pending.entityId), player);
-        BY_NAME.put(pending.name, player);
+        if (!JOINING.contains(pending.entityId)) publishLocked(player);
+    }
+
+    private static void publishLocked(McPlayer player) {
+        BY_NAME.put(player.getName(), player);
         if (player.getUniqueId() != null) {
             BY_UUID.put(player.getUniqueId(), player);
         }
@@ -810,7 +971,7 @@ public final class PlayerRegistry {
     /** 自检用：清空注册表（不动合成回退玩家；仅纯 JVM 自测调用）。 */
     static void clearForTest() {
         synchronized (CREATE_LOCK) {
-            for (final McPlayer player : new ArrayList<>(ONLINE)) {
+            for (final McPlayer player : new ArrayList<>(BY_ENTITY_ID.values())) {
                 BY_ENTITY_ID.remove(Integer.valueOf(player.getNetworkEntityId()));
                 BY_NAME.remove(player.getName(), player);
                 BY_UUID.remove(player.getUniqueId(), player);
@@ -822,6 +983,9 @@ public final class PlayerRegistry {
                 }
             }
             ONLINE.clear();
+            QUITTING.clear();
+            JOINING.clear();
+            stopping = false;
             PENDING.clear();
         }
     }

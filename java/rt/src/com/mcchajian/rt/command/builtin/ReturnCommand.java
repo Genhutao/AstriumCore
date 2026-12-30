@@ -7,14 +7,14 @@ import java.util.Locale;
 import org.bukkit.command.CommandSender;
 
 import com.mcchajian.rt.command.CommandFunctions;
-import com.mcchajian.rt.command.CommandRegistry;
+import com.mcchajian.rt.command.CommandResults;
 
 /**
  * {@code /return <value>|fail|run <command>} —— 在函数内提前返回并设置返回值。
  *
  * <p>语义（真实）：只在函数调用栈内可用（否则明确报错）；{@code return <int>} 终止当前最内层
  * 函数并返回该值；{@code return fail} 以失败终止；{@code return run <command>} 先执行命令
- * （{@code function <name>} 透传子函数返回值，其它命令按成功=1/失败=0），再以该结果返回并终止
+ * （经分发器统一检查权限并透传命令成功状态和有符号结果），再以该结果返回并终止
  * 当前函数。{@code /return} 自身不发送聊天消息；由 {@code /function} 的顶层回复报告结果。
  *
  * <p>权限：{@code minecraft.command.return}（默认 OP）。
@@ -61,6 +61,7 @@ public final class ReturnCommand implements BuiltinCommand {
                 return CommandSupport.usage(sender, this);
             }
             CommandFunctions.returnFromFunction(true, null);
+            CommandResults.fail();
             return true;
         }
         if ("run".equals(action)) {
@@ -71,28 +72,21 @@ public final class ReturnCommand implements BuiltinCommand {
             if (command.startsWith("/")) {
                 command = command.substring(1);
             }
-            if (command.regionMatches(true, 0, "function ", 0, 9)) {
-                final String childId = command.substring(9).trim();
-                try {
-                    final CommandFunctions.Result child =
-                            CommandFunctions.callFromCommand(sender, childId);
-                    final Integer value = child.failed() ? null
-                            : (child.value() != null ? child.value() : Integer.valueOf(1));
-                    CommandFunctions.returnFromFunction(child.failed(), value);
-                    return true;
-                } catch (IllegalArgumentException | IllegalStateException ex) {
-                    return CommandSupport.error(sender, "Failed to run /return run "
-                            + command + ": " + (ex.getMessage() == null ? ex : ex.getMessage()));
-                }
-            }
             final boolean ok;
             try {
-                ok = CommandRegistry.dispatch(sender, command);
+                ok = ExecuteCommand.dispatchNested(sender, command) && CommandResults.lastSuccess();
             } catch (RuntimeException ex) {
                 return CommandSupport.error(sender, "Failed to run /return run " + command
                         + ": " + ex);
             }
-            CommandFunctions.returnFromFunction(false, Integer.valueOf(ok ? 1 : 0));
+            if (ok) {
+                final int result = CommandResults.lastOrDefault(true);
+                CommandFunctions.returnFromFunction(false, result);
+                CommandResults.report(result);
+            } else {
+                CommandFunctions.returnFromFunction(true, null);
+                CommandResults.fail();
+            }
             return true;
         }
         final Integer value = CommandSupport.parseInt(args[0]);
@@ -104,6 +98,7 @@ public final class ReturnCommand implements BuiltinCommand {
             return CommandSupport.usage(sender, this);
         }
         CommandFunctions.returnFromFunction(false, value);
+        CommandResults.report(value);
         return true;
     }
 

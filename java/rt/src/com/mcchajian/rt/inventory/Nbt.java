@@ -427,16 +427,58 @@ public final class Nbt {
         }
     }
 
+    /** Copy mutable branches without a binary round trip. Scalar tags are immutable. */
+    public static CompoundTag copyCompound(final CompoundTag source) {
+        return (CompoundTag) copy(source);
+    }
+
+    public static Tag copy(final Tag source) {
+        return copy(source, 1);
+    }
+
+    private static Tag copy(final Tag source, final int depth) {
+        if (depth > 128) throw new IllegalArgumentException("NBT depth exceeded or cyclic data");
+        if (source instanceof CompoundTag compound) {
+            final CompoundTag result = new CompoundTag();
+            for (final var entry : compound.entries().entrySet()) {
+                result.put(entry.getKey(), copy(entry.getValue(), depth + 1));
+            }
+            return result;
+        }
+        if (source instanceof ListTag list) {
+            final List<Tag> result = new ArrayList<>(list.values().size());
+            for (final Tag child : list.values()) result.add(copy(child, depth + 1));
+            return new ListTag(list.elementId(), result);
+        }
+        if (source instanceof ByteArrayTag bytes) return new ByteArrayTag(bytes.value().clone());
+        if (source instanceof IntArrayTag ints) return new IntArrayTag(ints.value().clone());
+        if (source instanceof LongArrayTag longs) return new LongArrayTag(longs.value().clone());
+        if (source instanceof StringTag || source instanceof ByteTag || source instanceof ShortTag
+                || source instanceof IntTag || source instanceof LongTag
+                || source instanceof FloatTag || source instanceof DoubleTag) return source;
+        throw new IllegalArgumentException("Unknown NBT tag implementation");
+    }
+
     // ==================================================================
     //  二进制输出
     // ==================================================================
 
     /** 未命名根 tag 的完整线缆字节（{@code u8 tagId + payload}）。 */
     public static byte[] toBytes(final Tag tag) {
+        return encode(tag, null);
+    }
+
+    /** Standard uncompressed NBT document, including the root name. */
+    public static byte[] toNamedBytes(final Tag tag, final String name) {
+        return encode(tag, java.util.Objects.requireNonNull(name, "name"));
+    }
+
+    private static byte[] encode(final Tag tag, final String name) {
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream(64);
         final DataOutputStream out = new DataOutputStream(bytes);
         try {
             out.writeByte(tag.id());
+            if (name != null) out.writeUTF(name);
             tag.writePayload(out);
             out.flush();
         } catch (final IOException e) {
@@ -504,7 +546,91 @@ public final class Nbt {
         return readPayload(in, id);
     }
 
+    /**
+     * 从已解压的完整资源读取一个根标签。声明的数组/列表长度在分配内存之前
+     * 与剩余字节、标签额度核对。根标签的深度为 1，并计入标签总数。
+     * 仅此有界入口使用 available()，因为输入固定是 ByteArrayInputStream。
+     */
+    public static Tag fromBoundedBytes(final byte[] bytes, final boolean named, final int maxBytes,
+                                       final int maxDepth, final int maxTags) {
+        return new BoundedReader(maxBytes, maxDepth, maxTags, maxTags).read(bytes, named);
+    }
+
+    /** Single-owner read session for related resources that share an aggregate tag budget. */
+    public static final class BoundedReader {
+        private final int maxBytes;
+        private final int maxDepth;
+        private final int perDocument;
+        private int remaining;
+
+        public BoundedReader(final int maxBytes, final int maxDepth, final int perDocument,
+                             final int totalTags) {
+            if (maxBytes < 1 || maxDepth < 1 || maxDepth > 128 || perDocument < 1 || totalTags < 1) {
+                throw new IllegalArgumentException("Invalid NBT resource budget");
+            }
+            this.maxBytes = maxBytes;
+            this.maxDepth = maxDepth;
+            this.perDocument = perDocument;
+            remaining = totalTags;
+        }
+
+        public Tag read(final byte[] bytes, final boolean named) {
+            if (bytes == null || bytes.length == 0 || bytes.length > maxBytes || remaining == 0) {
+                throw new IllegalArgumentException("Invalid NBT resource size or exhausted budget");
+            }
+            final int limit = Math.min(perDocument, remaining);
+            final ReadBudget budget = new ReadBudget(maxDepth, limit);
+            try {
+                final DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+                final byte id = in.readByte();
+                if (named) in.readUTF();
+                final Tag root = readPayload(in, id, budget, 1);
+                if (in.available() != 0) throw new IOException("Trailing data after root tag");
+                // Only a successfully decoded document can be retained in the caller's cache.
+                // This also lets a named/unnamed root-format fallback share one budget.
+                remaining -= limit - budget.remaining;
+                return root;
+            } catch (final IOException e) {
+                throw new IllegalArgumentException("Invalid NBT resource", e);
+            }
+        }
+    }
+
+    private static final class ReadBudget {
+        private final int maxDepth;
+        private int remaining;
+
+        ReadBudget(final int maxDepth, final int maxTags) {
+            this.maxDepth = maxDepth;
+            remaining = maxTags;
+        }
+
+        void consume(final int depth) throws IOException {
+            if (depth > maxDepth || --remaining < 0) throw new IOException("NBT budget exceeded");
+        }
+
+        void checkList(final byte elementId, final int n, final int depth) throws IOException {
+            if (n > remaining || (n > 0 && depth >= maxDepth) || elementId < TAG_END || elementId > TAG_LONG_ARRAY
+                    || (elementId == TAG_END && n != 0)) throw new IOException("Invalid NBT list");
+        }
+    }
+
+    private static int count(final DataInputStream in, final ReadBudget budget, final int width)
+            throws IOException {
+        final int n = in.readInt();
+        if (budget != null && (n < 0 || n > in.available() / width)) {
+            throw new IOException("Invalid NBT count");
+        }
+        return n;
+    }
+
     private static Tag readPayload(final DataInputStream in, final byte id) throws IOException {
+        return readPayload(in, id, null, 1);
+    }
+
+    private static Tag readPayload(final DataInputStream in, final byte id,
+                                   final ReadBudget budget, final int depth) throws IOException {
+        if (budget != null) budget.consume(depth);
         switch (id) {
             case TAG_BYTE:
                 return new ByteTag(in.readByte());
@@ -519,7 +645,7 @@ public final class Nbt {
             case TAG_DOUBLE:
                 return new DoubleTag(in.readDouble());
             case TAG_BYTE_ARRAY: {
-                final int n = in.readInt();
+                final int n = count(in, budget, 1);
                 final byte[] value = new byte[n];
                 in.readFully(value);
                 return new ByteArrayTag(value);
@@ -528,10 +654,18 @@ public final class Nbt {
                 return new StringTag(in.readUTF());
             case TAG_LIST: {
                 final byte elementId = in.readByte();
-                final int n = in.readInt();
+                final int width = switch (elementId) {
+                    case TAG_SHORT, TAG_STRING -> 2;
+                    case TAG_INT, TAG_FLOAT, TAG_BYTE_ARRAY, TAG_INT_ARRAY, TAG_LONG_ARRAY -> 4;
+                    case TAG_LONG, TAG_DOUBLE -> 8;
+                    case TAG_LIST -> 5;
+                    default -> 1;
+                };
+                final int n = count(in, budget, width);
+                if (budget != null) budget.checkList(elementId, n, depth);
                 final List<Tag> values = new ArrayList<>(n);
                 for (int i = 0; i < n; ++i) {
-                    values.add(readPayload(in, elementId));
+                    values.add(readPayload(in, elementId, budget, depth + 1));
                 }
                 return new ListTag(elementId, values);
             }
@@ -543,11 +677,14 @@ public final class Nbt {
                         return compound;
                     }
                     final String name = in.readUTF();
-                    compound.put(name, readPayload(in, childId));
+                    if (budget != null && compound.get(name) != null) {
+                        throw new IOException("Duplicate NBT key");
+                    }
+                    compound.put(name, readPayload(in, childId, budget, depth + 1));
                 }
             }
             case TAG_INT_ARRAY: {
-                final int n = in.readInt();
+                final int n = count(in, budget, 4);
                 final int[] value = new int[n];
                 for (int i = 0; i < n; ++i) {
                     value[i] = in.readInt();
@@ -555,7 +692,7 @@ public final class Nbt {
                 return new IntArrayTag(value);
             }
             case TAG_LONG_ARRAY: {
-                final int n = in.readInt();
+                final int n = count(in, budget, 8);
                 final long[] value = new long[n];
                 for (int i = 0; i < n; ++i) {
                     value[i] = in.readLong();

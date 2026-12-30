@@ -22,10 +22,8 @@ import org.bukkit.entity.Player;
  *   <li>成功回复：{@code "Now spectating <target>"}（原版 {@code commands.spectate.success.started}）。</li>
  * </ul>
  *
- * <p><b>本运行时边界（如实）</b>：{@code target} 由本运行时的选择器层解析 —— 仅支持在线玩家
- * （{@code @s}/{@code @p}/{@code @a}/{@code @r}/名字/UUID）；{@code @e} 等实体选择器与生物目标不支持
- * （选择器层未实现实体过滤），会明确报错而不是伪装选中。旁观者自身/目标离开由正常退服路径清理；
- * 没有"停止旁观"的独立子命令（与原版一致：通过再次 {@code /spectate} 切目标或离开旁观模式/重生）。
+ * <p>当前只支持在线玩家、UUID 和玩家选择器。无参数时将玩家自己的镜头切回本人。
+ * 目标必须与旁观者在同一维度，镜头保存真实实体，不持有命令执行位置或回执代理。
  *
  * <p>权限：{@code minecraft.command.spectate}（默认 OP）。
  */
@@ -48,7 +46,7 @@ public final class SpectateCommand implements BuiltinCommand {
 
     @Override
     public String usage() {
-        return "/spectate <target> [player]";
+        return "/spectate [<target> [player]]";
     }
 
     @Override
@@ -76,12 +74,25 @@ public final class SpectateCommand implements BuiltinCommand {
                     + found.size() + "); entity selectors and multiple players are not supported"
                     + " by this runtime's selector layer.";
         }
-        out[0] = found.get(0);
+        out[0] = CommandSupport.targetPlayer(found.getFirst());
         return null;
     }
 
     @Override
     public boolean execute(final CommandSender sender, final String label, final String[] args) {
+        final Player self = CommandSupport.senderPlayer(sender);
+        if (args != null && args.length == 0 && self != null) {
+            if (self.getGameMode() != GameMode.SPECTATOR) {
+                return CommandSupport.error(sender, self.getName() + " is not in spectator mode");
+            }
+            try {
+                self.setSpectatorTarget(null);
+            } catch (IllegalArgumentException | IllegalStateException ex) {
+                return CommandSupport.error(sender, "Could not stop spectating: " + ex.getMessage());
+            }
+            CommandSupport.send(sender, "No longer spectating");
+            return true;
+        }
         if (args == null || args.length < 1 || args.length > 2) {
             return CommandSupport.usage(sender, this);
         }
@@ -101,19 +112,21 @@ public final class SpectateCommand implements BuiltinCommand {
             }
             spectator = playerBox[0];
         } else {
-            final Player self = CommandSupport.senderPlayer(sender);
             if (self == null) {
                 return CommandSupport.error(sender,
                         "You must specify a player when running /" + name() + " from the console.");
             }
-            spectator = self;
+            spectator = CommandSupport.targetPlayer(self);
         }
-        if (target == spectator) {
+        if (CommandSupport.samePlayer(target, spectator)) {
             return CommandSupport.error(sender, "Cannot spectate yourself");
         }
         if (spectator.getGameMode() != GameMode.SPECTATOR) {
             return CommandSupport.error(sender, spectator.getName()
                     + " is not in spectator mode");
+        }
+        if (ExecuteCommand.sourceDimension(spectator) != ExecuteCommand.sourceDimension(target)) {
+            return CommandSupport.error(sender, "Cannot spectate a player in another dimension");
         }
         try {
             spectator.setSpectatorTarget(target);
@@ -122,7 +135,7 @@ public final class SpectateCommand implements BuiltinCommand {
                     + ex.getMessage());
         }
         final String reply = "Now spectating " + target.getName()
-                + ((spectator == sender) ? "" : " (as " + spectator.getName() + ")");
+                + (CommandSupport.samePlayer(spectator, self) ? "" : " (as " + spectator.getName() + ")");
         CommandSupport.send(sender, reply);
         return true;
     }

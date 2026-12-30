@@ -1,0 +1,134 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "play_chunk_scope.h"
+#include "play_state.h"
+#include "../world/mobs.h"
+
+namespace mc::net::mob_views {
+
+using IdList = std::vector<std::int32_t>;
+using Membership = std::shared_ptr<const IdList>;
+
+struct Track {
+    double x = 0, y = 0, z = 0;
+    float yaw = 0;
+    std::uint32_t flags = 0;
+    bool seen = false;
+    int cx = 0, cz = 0;
+    std::size_t row = 0;
+    std::size_t offset = 0, length = 0;
+};
+
+struct Registry {
+    std::unordered_map<std::uint32_t, Track> entries;
+    std::uint64_t generation = 1;
+    bool deferred = false;
+};
+
+inline bool contains(const Membership& ids, std::int32_t id) {
+    return ids && std::binary_search(ids->begin(), ids->end(), id);
+}
+
+inline void mob_entity_uuid(std::uint32_t wire_id, std::uint8_t uuid[16]) {
+    uuid[0] = 0x4D; uuid[1] = 0x43; uuid[2] = 0x4D; uuid[3] = 0x4F;  // "MCMO"
+    uuid[4] = 0x42; uuid[5] = 0x53;                                   // "BS"
+    uuid[6] = static_cast<std::uint8_t>(((wire_id >> 24) & 0x0FU) | 0x40U);
+    uuid[7] = static_cast<std::uint8_t>((wire_id >> 16) & 0xFFU);
+    uuid[8] = static_cast<std::uint8_t>(((wire_id >> 8) & 0x3FU) | 0x80U);
+    uuid[9] = static_cast<std::uint8_t>(wire_id & 0xFFU);
+    uuid[10] = 0x6D; uuid[11] = 0x6F; uuid[12] = 0x62; uuid[13] = 0x73;
+    // Preserve small IDs' UUIDs, including all former MCMOBS prefixes. The
+    // high and variant-covered ID bits also belong in the unused byte.
+    uuid[14] = static_cast<std::uint8_t>(((wire_id >> 24) & 0xF0U) | ((wire_id >> 14) & 3U));
+    uuid[15] = 0x01;
+}
+
+inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_view& v) {
+    if (v.wire_id == 0U || v.wire_id > 0x7FFFFFFFU || v.net_type <= 0) {
+        return false;
+    }
+    std::uint8_t uuid[16] = {};
+    mob_entity_uuid(v.wire_id, uuid);
+    mc::net::PlayAddEntityTemplate tpl;
+    if (!mc::net::play_add_entity_template_init(
+            tpl, static_cast<std::int32_t>(v.wire_id), uuid, v.net_type)) {
+        return false;
+    }
+    mc::net::append_play_add_entity(frame, tpl, v.x, v.y, v.z, v.yaw, v.pitch);
+    return true;
+}
+
+// The host writes each movement/status packet once. Observers with equal
+// published chunk scopes share the filtered output and immutable membership.
+// On most ticks neither the observer nor a mob has changed chunk. In that
+// case the previous membership remains valid, including an empty one.
+class Publication {
+    struct Group {
+        Membership current, previous;
+        WriteBuffer frame;
+        bool built = false;
+    };
+    const Registry& registry_;
+    const std::span<const mc_mob_view> views_;
+    const WriteBuffer& changes_;
+    std::map<PlayChunkScope, Group> groups_;
+
+    Membership collect(PlayChunkScope scope) const {
+        auto ids = std::make_shared<IdList>();
+        for (const auto& [id, track] : registry_.entries) {
+            if (scope.contains(track.cx, track.cz)) ids->push_back(static_cast<std::int32_t>(id));
+        }
+        std::sort(ids->begin(), ids->end());
+        return ids;
+    }
+
+public:
+    Publication(const Registry& registry, std::span<const mc_mob_view> views, const WriteBuffer& changes)
+        : registry_(registry), views_(views), changes_(changes) {}
+
+    const WriteBuffer& frame(PlayChunkScope scope, const Membership& previous, bool rescan,
+                             Membership& next) {
+        if (!rescan && previous && previous->size() == views_.size()) {
+            next = previous;
+            return changes_;
+        }
+        auto& group = groups_[scope];
+        if (!group.current) group.current = !rescan && previous ? previous : collect(scope);
+        next = group.current;
+        const bool same = previous == next || (previous && *previous == *next);
+        if (same && (changes_.size() == 0 || next->size() == views_.size())) return changes_;
+        if (group.built && (group.previous == previous ||
+                (same && group.previous == next))) return group.frame;
+
+        auto& output = group.frame;
+        output.clear();
+        if (!same && previous && !previous->empty()) {
+            IdList removed;
+            std::set_difference(previous->begin(), previous->end(), next->begin(), next->end(),
+                                std::back_inserter(removed));
+            if (!removed.empty()) append_play_remove_entities(output, removed.data(), removed.size());
+        }
+        for (const auto id : *next) {
+            const auto& track = registry_.entries.at(static_cast<std::uint32_t>(id));
+            if (!same && !contains(previous, id)) {
+                append_mob_spawn_frame(output, views_[track.row]);
+            } else if (track.length != 0) {
+                output.append(changes_.data() + track.offset, track.length);
+            }
+        }
+        group.built = true;
+        group.previous = same ? next : previous;
+        return output;
+    }
+};
+
+} // namespace mc::net::mob_views

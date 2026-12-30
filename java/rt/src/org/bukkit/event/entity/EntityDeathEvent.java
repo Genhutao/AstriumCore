@@ -52,6 +52,18 @@ public class EntityDeathEvent extends EntityEvent implements org.bukkit.event.Ca
         this((Entity) entity, drops);
     }
 
+    public EntityDeathEvent(LivingEntity entity, org.bukkit.damage.DamageSource source,
+                            List<ItemStack> drops) {
+        this(entity, source, drops, 0);
+    }
+
+    public EntityDeathEvent(LivingEntity entity, org.bukkit.damage.DamageSource source,
+                            List<ItemStack> drops, int droppedExp) {
+        this(entity, drops);
+        this.damageSource = source;
+        this.droppedExp = droppedExp;
+    }
+
     /**
      * 死亡的实体（真实 Paper 的协变返回类型是 {@link LivingEntity}）。
      *
@@ -103,8 +115,10 @@ public class EntityDeathEvent extends EntityEvent implements org.bukkit.event.Ca
         return reviveHealth;
     }
     public  void setReviveHealth(double p0) throws java.lang.IllegalArgumentException {
-        if (p0 < 0.0d) {
-            throw new IllegalArgumentException("reviveHealth must be >= 0");
+        if (!Double.isFinite(p0) || p0 < 0.0d
+                || (entity instanceof LivingEntity living
+                    && (p0 == 0.0d || p0 > living.getMaxHealth()))) {
+            throw new IllegalArgumentException("reviveHealth must be finite and within max health");
         }
         this.reviveHealth = p0;
     }
@@ -115,22 +129,12 @@ public class EntityDeathEvent extends EntityEvent implements org.bukkit.event.Ca
         this.playDeathSound = p0;
     }
     public  org.bukkit.Sound getDeathSound() {
-        if (deathSound == null) {
-            throw new UnsupportedOperationException(
-                    "not implemented: EntityDeathEvent.getDeathSound"
-                            + "（缺实体死亡音效数据：事件由宿主合成时未携带实体的默认死亡音效）");
-        }
         return deathSound;
     }
     public  void setDeathSound(org.bukkit.Sound p0) {
         this.deathSound = p0;
     }
     public  org.bukkit.SoundCategory getDeathSoundCategory() {
-        if (deathSoundCategory == null) {
-            throw new UnsupportedOperationException(
-                    "not implemented: EntityDeathEvent.getDeathSoundCategory"
-                            + "（缺实体死亡音效数据：事件由宿主合成时未携带音效类别）");
-        }
         return deathSoundCategory;
     }
     public  void setDeathSoundCategory(org.bukkit.SoundCategory p0) {

@@ -46,15 +46,11 @@ public class PermissibleBase implements Permissible {
     private final Permissible parent;
     private final List<PermissionAttachment> attachments = new LinkedList<>();
     private final Map<String, PermissionAttachmentInfo> permissions = new HashMap<>();
-    /**
-     * 与 {@link #permissions} 并行的纯布尔值表（P2-06 性能优化）。
-     *
-     * <p>{@link #hasPermission} 是每命令/每事件都会走的热路径：原来要
-     * {@code permissions.get()} 拿到 {@link PermissionAttachmentInfo} 再取 value（两次解引用）。
-     * 这里在重算期同步维护一份 {@code name → Boolean}，热路径只做<b>一次</b> hash 查表 + 拆箱，
-     * 逼近"hash 查表 ≈ 10–20 ns"的理论下限；{@link #getEffectivePermissions()} 仍返回完整 info。
-     */
-    private final Map<String, Boolean> permissionValues = new HashMap<>();
+    // Recalculate in private. A reader always sees one complete set including
+    // negative attachments, even if a network thread races plugin changes.
+    private volatile Map<String, Boolean> permissionValues = Map.of();
+    private boolean purging;
+    private volatile boolean hasExpiring;
     /**
      * 最近一次重算拿到的 {@link PluginManager}（热路径缓存）。
      *
@@ -102,13 +98,7 @@ public class PermissibleBase implements Permissible {
             throw new IllegalArgumentException("Permission name cannot be null");
         }
         purgeExpiredAttachments();
-        // 快路径：权限名几乎总是已是小写 → 直接用原串查表（零扫描零分配）。
-        if (permissionValues.containsKey(name)) {
-            return true;
-        }
-        // 大小写容错：表键是小写，输入含大写时规范化后再查一次。
-        final String lname = name.toLowerCase(Locale.ROOT);
-        return !lname.equals(name) && permissionValues.containsKey(lname);
+        return explicit(permissionValues, name) != null;
     }
 
     @Override
@@ -124,20 +114,22 @@ public class PermissibleBase implements Permissible {
         if (name == null) {
             throw new IllegalArgumentException("Permission name cannot be null");
         }
-        // 定时附件惰性过期（identity map 为空时是一次字段判空，代价可忽略）。
         purgeExpiredAttachments();
-        // 快路径：显式表（默认权限 / 权限组 / 附件展开项）一次 hash 查表 + 拆箱。
-        final Boolean explicit = permissionValues.get(lower(name));
-        if (explicit != null) {
-            return explicit.booleanValue();
-        }
-        // 慢路径（未显式设置）：查注册权限的默认值，未注册则用 Permission 的兜底默认值。
+        final Boolean value = explicit(permissionValues, name);
+        if (value != null) return value;
         final PluginManager pm = pluginManagerCached();
-        final Permission perm = (pm == null) ? null : pm.getPermission(lower(name));
-        if (perm != null) {
-            return perm.getDefault().getValue(isOp());
-        }
-        return Permission.DEFAULT_PERMISSION.getValue(isOp());
+        final Permission perm = pm == null ? null : pm.getPermission(name);
+        final PermissionDefault fallback = perm == null ? Permission.DEFAULT_PERMISSION : perm.getDefault();
+        if (fallback == PermissionDefault.TRUE) return true;
+        if (fallback == PermissionDefault.FALSE) return false;
+        return fallback.getValue(isOp());
+    }
+
+    private static Boolean explicit(final Map<String, Boolean> values, final String name) {
+        final Boolean value = values.get(name);
+        if (value != null) return value;
+        final String canonical = name.toLowerCase(Locale.ROOT);
+        return canonical == name ? null : values.get(canonical);
     }
 
     @Override
@@ -210,6 +202,7 @@ public class PermissibleBase implements Permissible {
         final long now = currentTickOrThrow();
         final PermissionAttachment result = addAttachment(plugin);
         expiring.put(result, Long.valueOf(now + ticks));
+        hasExpiring = true;
         return result;
     }
 
@@ -223,11 +216,13 @@ public class PermissibleBase implements Permissible {
                     + parent);
         }
         expiring.remove(attachment);
+        hasExpiring = !expiring.isEmpty();
         final PermissionRemovedExecutor executor = attachment.getRemovalCallback();
-        if (executor != null) {
-            executor.attachmentRemoved(attachment);
+        try {
+            if (executor != null) executor.attachmentRemoved(attachment);
+        } finally {
+            recalculatePermissions();
         }
-        recalculatePermissions();
     }
 
     // ------------------------------------------------------------------
@@ -237,7 +232,20 @@ public class PermissibleBase implements Permissible {
     @Override
     public synchronized void recalculatePermissions() {
         purgeExpiredAttachments();
-        clearPermissions();
+        unsubscribe();
+        try {
+            rebuild();
+        } catch (RuntimeException | Error ex) {
+            // An invalid attachment tree must never leave old grants active.
+            permissionValues = Map.of();
+            throw ex;
+        }
+        Map<String, Boolean> ready = HashMap.newHashMap(permissions.size());
+        permissions.forEach((name, info) -> ready.put(name, info.getValue()));
+        permissionValues = ready;
+    }
+
+    private void rebuild() {
         final PluginManager pm = pluginManager();
         cachedPluginManager = pm;
         final boolean op = isOp();
@@ -271,6 +279,11 @@ public class PermissibleBase implements Permissible {
 
     /** 清空有效权限并退订（默认权限 + 附件展开项）。 */
     public synchronized void clearPermissions() {
+        unsubscribe();
+        permissionValues = Map.of();
+    }
+
+    private void unsubscribe() {
         final PluginManager pm = pluginManager();
         if (pm != null) {
             for (final String name : permissions.keySet()) {
@@ -280,7 +293,6 @@ public class PermissibleBase implements Permissible {
             pm.unsubscribeFromDefaultPerms(true, parent);
         }
         permissions.clear();
-        permissionValues.clear();
     }
 
     @Override
@@ -331,9 +343,11 @@ public class PermissibleBase implements Permissible {
     // ------------------------------------------------------------------
 
     private void purgeExpiredAttachments() {
-        if (expiring.isEmpty()) {
-            return;
-        }
+        if (hasExpiring) purgeLocked();
+    }
+
+    private synchronized void purgeLocked() {
+        if (purging || expiring.isEmpty()) return;
         final long now;
         try {
             now = com.mcchajian.rt.NativeBridge.unsafeTicks();
@@ -351,12 +365,18 @@ public class PermissibleBase implements Permissible {
             }
         }
         if (expired != null) {
-            for (final PermissionAttachment attachment : expired) {
-                if (attachments.contains(attachment)) {
-                    removeAttachment(attachment);
-                } else {
-                    expiring.remove(attachment);
+            purging = true;
+            try {
+                for (final PermissionAttachment attachment : expired) {
+                    if (attachments.contains(attachment)) {
+                        removeAttachment(attachment);
+                    } else {
+                        expiring.remove(attachment);
+                    }
                 }
+            } finally {
+                purging = false;
+                hasExpiring = !expiring.isEmpty();
             }
         }
     }
@@ -378,7 +398,6 @@ public class PermissibleBase implements Permissible {
     /** 同步写入 info 表与布尔快表（所有权限写入都走这里，保证两表永远一致）。 */
     private void putPermission(final String lname, final PermissionAttachmentInfo info) {
         permissions.put(lname, info);
-        permissionValues.put(lname, info.getValue());
     }
 
     /**
@@ -387,17 +406,6 @@ public class PermissibleBase implements Permissible {
      * <p>{@code toLowerCase()} 每次都会新建 String（约 10–20 ns + 一次分配），而权限名
      * 99% 以上本来就是小写；热路径上避免它是有意义的优化。
      */
-    private static String lower(final String name) {
-        for (int i = 0; i < name.length(); i++) {
-            final char ch = name.charAt(i);
-            if ((ch >= 'A' && ch <= 'Z') || ch > 0x7F) {
-                return name.toLowerCase(Locale.ROOT);
-            }
-        }
-        return name;
-    }
-
-    /** 热路径用 PluginManager：优先用重算期缓存，未命中才走 Bukkit 静态调用链。 */
     private PluginManager pluginManagerCached() {
         PluginManager local = cachedPluginManager;
         if (local == null) {

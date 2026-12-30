@@ -47,7 +47,6 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
-import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
@@ -254,7 +253,7 @@ public final class PlacementProbe {
         stateField.set(level, state);
     }
 
-    private static FakeLevel createFakeLevel() throws Exception {
+    static FakeLevel createFakeLevel() throws Exception {
         try {
             return new FakeLevel();
         } catch (final Throwable t) {
@@ -264,7 +263,7 @@ public final class PlacementProbe {
         }
     }
 
-    private static ProbePlayer createPlayer(final Level level) throws Exception {
+    static ProbePlayer createPlayer(final Level level) throws Exception {
         try {
             return new ProbePlayer(level);
         } catch (final Throwable t) {
@@ -292,6 +291,21 @@ public final class PlacementProbe {
     public static final class FakeLevel extends Level {
         private BlockPos solidPos;
         private BlockState solidState;
+        private BlockPos secondPos;
+        private BlockState secondState;
+        java.util.Map<BlockPos, BlockState> neighbors;
+        boolean powered;
+
+        @Override public boolean hasNeighborSignal(BlockPos pos) {
+            return powered;
+        }
+
+        void sample(BlockPos clicked, BlockState hit, BlockPos target, BlockState existing) {
+            solidPos = clicked;
+            solidState = hit;
+            secondPos = target;
+            secondState = existing;
+        }
 
         FakeLevel() {
             super(null, null, null, null, false, false, 0L, 0, null, null, null, null, null);
@@ -299,13 +313,18 @@ public final class PlacementProbe {
 
         @Override
         public BlockState getBlockState(final BlockPos pos) {
+            if (neighbors != null) {
+                var neighbor = neighbors.get(pos);
+                if (neighbor != null) return neighbor;
+            }
+            if (secondPos != null && secondPos.equals(pos)) return secondState;
             return (solidPos != null && solidPos.equals(pos))
                     ? solidState : Blocks.AIR.defaultBlockState();
         }
 
         @Override
         public FluidState getFluidState(final BlockPos pos) {
-            return Fluids.EMPTY.defaultFluidState();
+            return getBlockState(pos).getFluidState();
         }
 
         @Override
@@ -603,6 +622,12 @@ public final class PlacementProbe {
     }
 
     public static final class ProbePlayer extends Player {
+        boolean secondaryUse;
+
+        @Override public boolean isSecondaryUseActive() {
+            return secondaryUse;
+        }
+
         ProbePlayer(final Level level) {
             super(level, new GameProfile(UUID.randomUUID(), "PlacementProbe"));
         }

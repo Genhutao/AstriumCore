@@ -5,6 +5,10 @@ import com.mcchajian.rt.advancement.AdvancementService;
 import com.mcchajian.rt.bukkit.McPlayer;
 import com.mcchajian.rt.inventory.PlayerInventoryImpl;
 import com.mcchajian.rt.recipe.RecipeBook;
+import com.mcchajian.rt.recipe.RecipeBookDisplays;
+import com.mcchajian.rt.bukkit.BukkitBridge;
+import org.bukkit.NamespacedKey;
+import org.bukkit.event.player.PlayerRecipeDiscoverEvent;
 import org.bukkit.Material;
 import org.bukkit.advancement.Advancement;
 import org.bukkit.advancement.AdvancementProgress;
@@ -150,6 +154,43 @@ public final class PlayerProgression {
         return session == null ? -2 : session.recipeTake(ids);
     }
 
+    public static boolean knowsRecipe(McPlayer player, NamespacedKey key) {
+        if (key == null) throw new IllegalArgumentException("recipe cannot be null");
+        final var session = SESSIONS.get(player.getNetworkEntityId());
+        return session != null && session.player == player && session.book.contains(key.toString());
+    }
+
+    public static java.util.Set<NamespacedKey> knownRecipes(McPlayer player) {
+        final var session = SESSIONS.get(player.getNetworkEntityId());
+        if (session == null || session.player != player) return java.util.Set.of();
+        final var result = new java.util.LinkedHashSet<NamespacedKey>();
+        for (String id : session.book.knownIds()) result.add(NamespacedKey.fromString(id));
+        return java.util.Collections.unmodifiableSet(result);
+    }
+
+    public static int changeRecipes(McPlayer player, Collection<?> keys, boolean grant) {
+        if (keys == null) throw new IllegalArgumentException("recipes cannot be null");
+        final var ids = new ArrayList<String>();
+        for (Object value : keys) {
+            if (!(value instanceof NamespacedKey key)) throw new IllegalArgumentException("Expected a recipe key");
+            final String id = key.toString();
+            if (RecipeBookDisplays.isKnownRecipe(id)) ids.add(id);
+        }
+        final var session = SESSIONS.get(player.getNetworkEntityId());
+        if (ids.isEmpty() || session == null || session.player != player) return 0;
+        return Math.max(0, grant ? session.recipeGive(ids) : session.recipeTake(ids));
+    }
+
+    static byte[] checkpointBook(int entityId) {
+        final var session = SESSIONS.get(entityId);
+        return session == null ? null : session.book.savePayload();
+    }
+
+    static void reloadBook(int entityId, RecipeBook restored) {
+        final var session = SESSIONS.get(entityId);
+        if (session != null) session.reloadBook(restored);
+    }
+
     static byte[] savedRecipeBook(int entityId) {
         Session session = SESSIONS.get(entityId);
         return session == null ? null : session.sealAndSnapshot();
@@ -194,8 +235,7 @@ public final class PlayerProgression {
 
     private static boolean awardRecipes(UUID uuid, List<String> ids) {
         Session session = OWNERS.get(uuid);
-        return session != null && session.bookSent
-                && session.book.discover(ids, bytes -> session.send(RecipeBook.ADD_PACKET_ID, bytes));
+        return session != null && session.grant(ids, true) >= 0;
     }
 
     private record BukkitProgress(Session session, Advancement advancement, String id) implements AdvancementProgress {
@@ -239,14 +279,15 @@ public final class PlayerProgression {
     private static final class Session {
         final McPlayer player;
         final UUID uuid;
-        final RecipeBook book = new RecipeBook();
+        volatile RecipeBook book = new RecipeBook();
         final PlayerInventoryImpl inventory;
         final WorldProgression world;
         // Keep inventory publication independent of socket sends and disk reads.
         final Object events = new Object();
         final EnumSet<Material> changedItems = EnumSet.noneOf(Material.class);
         AdvancementService.Player advancements;
-        boolean ready;
+        volatile boolean ready;
+        final java.util.HashSet<String> discovering = new java.util.HashSet<>();
         boolean queued;
         volatile boolean sealed;
         String requestedTab;
@@ -333,10 +374,8 @@ public final class PlayerProgression {
                     .toList();
         }
 
-        synchronized boolean tick() {
-            if (sealed) {
-                return true;
-            }
+        private boolean ensureBook() {
+            if (sealed || !ready) return false;
             if (!settingsSent) {
                 settingsSent = send(RecipeBook.SETTINGS_PACKET_ID, book.settingsPacket());
                 if (!settingsSent) {
@@ -349,6 +388,12 @@ public final class PlayerProgression {
                     return false;
                 }
             }
+            return true;
+        }
+
+        synchronized boolean tick() {
+            if (sealed) return true;
+            if (!ensureBook()) return false;
             if (openAdvancements()) {
                 try {
                     if (!initialCriteriaProcessed) {
@@ -443,17 +488,34 @@ public final class PlayerProgression {
             }
         }
 
-        synchronized int recipeGive(List<String> ids) {
-            if (sealed || !bookSent) {
-                return -2;
+        private int discoverFlags(String id, int flags) {
+            if (!discovering.add(id)) return -1;
+            try {
+                final var event = new PlayerRecipeDiscoverEvent(player, NamespacedKey.fromString(id),
+                        (flags & RecipeBookDisplays.FLAG_NOTIFICATION) != 0);
+                BukkitBridge.pluginManager().call(event);
+                if (event.isCancelled()) return -1;
+                return event.shouldShowNotification() ? flags | RecipeBookDisplays.FLAG_NOTIFICATION
+                        : flags & ~RecipeBookDisplays.FLAG_NOTIFICATION;
+            } finally {
+                discovering.remove(id);
             }
-            return book.learn(ids, bytes -> send(RecipeBook.ADD_PACKET_ID, bytes));
         }
 
+        synchronized int grant(List<String> ids, boolean advancement) {
+            if (!ensureBook()) return -2;
+            final var expected = book;
+            final boolean listeners = BukkitBridge.pluginManager() != null &&
+                    PlayerRecipeDiscoverEvent.getHandlerList().getRegisteredListeners().length > 0;
+            return expected.grant(ids,
+                    bytes -> !sealed && expected == book && send(RecipeBook.ADD_PACKET_ID, bytes),
+                    listeners ? this::discoverFlags : null, advancement);
+        }
+
+        int recipeGive(List<String> ids) { return grant(ids, false); }
+
         synchronized int recipeTake(List<String> ids) {
-            if (sealed || !bookSent) {
-                return -2;
-            }
+            if (!ensureBook()) return -2;
             return book.forget(ids, bytes -> send(RecipeBook.REMOVE_PACKET_ID, bytes));
         }
 
@@ -461,6 +523,18 @@ public final class PlayerProgression {
             if (!sealed) {
                 inventory.setCommittedStackListener(null);
                 sealed = true;
+            }
+        }
+
+        synchronized void reloadBook(RecipeBook restored) {
+            if (sealed) return;
+            book = restored;
+            settingsSent = false;
+            bookSent = false;
+            // The initial ADD packet carries replace=true. It also clears a
+            // previously non-empty client book when the saved book is empty.
+            synchronized (events) {
+                enqueue();
             }
         }
 

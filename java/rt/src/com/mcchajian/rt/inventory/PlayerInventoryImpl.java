@@ -37,8 +37,8 @@ import org.bukkit.inventory.PlayerInventory;
  * （C++ 经 JNI 调用 {@link InventoryBridge}）同时访问，因此所有公开方法都
  * {@code synchronized}。操作都很短（数组读写/小循环），不会引入可观察的停顿。
  *
- * <p>Bukkit 单槽和批量 API 保留可变物品的对象身份。容器事务会跳过暴露给 Bukkit 的槽，
- * 因为外部可在背包锁之外修改这些物品。
+ * <p>Bukkit 物品可在背包锁之外被修改。容器点击只读独立快照，发布前复核受影响的
+ * 物品。未变化的槽保留 Bukkit 引用，未解码存档和自定义物品子类不参与事务。
  */
 public final class PlayerInventoryImpl implements PlayerInventory {
 
@@ -66,6 +66,12 @@ public final class PlayerInventoryImpl implements PlayerInventory {
 
     /** 当前 hotbar 索引（0..8）。 */
     private int heldSlot;
+    private EquipmentFrame equipmentFrame;
+
+    synchronized byte[] equipmentSnapshot(long acknowledged) {
+        if (equipmentFrame == null) equipmentFrame = new EquipmentFrame();
+        return equipmentFrame.poll(this, heldSlot, acknowledged);
+    }
 
     private Consumer<Material> committedStackListener;
 
@@ -160,6 +166,16 @@ public final class PlayerInventoryImpl implements PlayerInventory {
     }
 
     /** Installs an exclusively owned stack decoded from disk, including its components. */
+    /** Publish a private, completely decoded load in one inventory lock.
+     * Opaque item projections and their originals must always move together. */
+    public synchronized void installLoadedInventory(PlayerInventoryImpl decoded) {
+        if (decoded == this || decoded.holder != holder) throw new IllegalArgumentException("Inventory owner");
+        System.arraycopy(decoded.slots, 0, slots, 0, slots.length);
+        System.arraycopy(decoded.unverified, 0, unverified, 0, slots.length);
+        System.arraycopy(decoded.opaqueOrigins, 0, opaqueOrigins, 0, slots.length);
+        heldSlot = decoded.heldSlot;
+    }
+
     public synchronized boolean setLoadedItem(final int index, final ItemStack item) {
         if (index < 0 || index >= slots.length || isEmpty(item)
                 || (!item.isModItem() && !canProject(item.getType()))) {
@@ -194,6 +210,87 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         return true;
     }
 
+    /** Id/count projection for commands. No mutable ItemStack or opaque payload escapes. */
+    public record CommandItem(String id, int count) {}
+
+    public synchronized CommandItem commandItem(final int index) {
+        final int slot = index == -1 ? heldSlot : InventoryLayout.checkSlot(index);
+        final ItemStack item = slots[slot];
+        final OpaqueOrigin origin = opaqueOrigins[slot];
+        if (origin != null) {
+            if (!origin.matches(item)) {
+                throw new IllegalArgumentException("Cannot read changed opaque stack: " + origin.id());
+            }
+            return new CommandItem(origin.id(), origin.count());
+        }
+        if (isEmpty(item)) return null;
+        return new CommandItem(item.isModItem() ? item.getModItemId()
+                : item.getType().getKey().toString(), item.getAmount());
+    }
+
+    /** Copy a command source without turning the backing slot into a Bukkit alias. */
+    public synchronized ItemStack copyForCommand(final int index) {
+        final int slot = index == -1 ? heldSlot : InventoryLayout.checkSlot(index);
+        if (opaqueOrigins[slot] != null) {
+            throw new IllegalArgumentException("Cannot copy opaque item components in slot " + slot);
+        }
+        return isEmpty(slots[slot]) ? null : slots[slot].clone();
+    }
+
+    /** The preview used by pickup events mirrors giveToStorage without exposing slots. */
+    public synchronized int storageCapacityFor(ItemStack input) {
+        if (isEmpty(input)) return 0;
+        int limit = Math.min(maxStackSize, input.getMaxStackSize());
+        int remaining = input.getAmount();
+        for (int i = 0; i < InventoryLayout.STORAGE_SIZE && remaining > 0; ++i) {
+            if (opaqueOrigins[i] != null) continue;
+            var stack = slots[i];
+            if (stack == null) remaining -= limit;
+            else if (sameKind(stack, input)) remaining -= Math.max(0, limit - stack.getAmount());
+        }
+        return input.getAmount() - Math.max(0, remaining);
+    }
+
+    /** Command insertion never equips a spare armour or offhand slot, or merges into opaque data.
+     * @return number that still needs to be delivered to the recipient
+     */
+    public synchronized int giveToStorage(final ItemStack input) {
+        if (isEmpty(input)) throw new IllegalArgumentException("Cannot give an empty item stack");
+        return addInternal(input, true);
+    }
+
+    /** Stage all independent copies before publishing any of a player's replacement slots. */
+    public synchronized void replaceCommandSlots(final int first, final int count,
+                                                  final List<ItemStack> values) {
+        final int start = first == -1 ? heldSlot : InventoryLayout.checkSlot(first);
+        if (count < 0 || count > (first == -1 ? 1 : slots.length - start)) {
+            throw new IllegalArgumentException("Invalid slot range: " + first + " + " + count);
+        }
+        final ItemStack[] prepared = new ItemStack[count];
+        for (int i = 0; i < Math.min(count, values.size()); ++i) {
+            final ItemStack item = values.get(i);
+            if (isEmpty(item) || item.getAmount() > item.getMaxStackSize()) {
+                throw new IllegalArgumentException("Invalid replacement stack at slot " + (start + i));
+            }
+            prepared[i] = item.clone();
+        }
+        for (int i = 0; i < count; ++i) replaceInternalItem(start + i, prepared[i]);
+        for (final ItemStack item : prepared) stackCommitted(item);
+    }
+
+    /** Read without exporting stack aliases or marking a saved slot unverified.
+     * Dye and other components do not change the leather armor material. */
+    public synchronized boolean hasFreezeProtection() {
+        for (int i = InventoryLayout.SLOT_BOOTS; i <= InventoryLayout.SLOT_HELMET; ++i) {
+            final ItemStack item = slots[i];
+            if (item == null || item.getAmount() <= 0) continue;
+            final Material type = item.getType();
+            if (type == Material.LEATHER_BOOTS || type == Material.LEATHER_LEGGINGS
+                    || type == Material.LEATHER_CHESTPLATE || type == Material.LEATHER_HELMET) return true;
+        }
+        return false;
+    }
+
     /** Encodes the slot without exposing its mutable stack or weakening container reliability. */
     public synchronized SavedItem getSavedItem(final int index) {
         final int slot = InventoryLayout.checkSlot(index);
@@ -222,6 +319,265 @@ public final class PlayerInventoryImpl implements PlayerInventory {
             throw new IllegalArgumentException("Item has no disk encoding: " + material);
         }
         return new SavedItem(material.getKey().toString(), item.getAmount(), payload);
+    }
+
+    /**
+     * Independent copies for PlayerDeathEvent. Reading a normal inventory through
+     * getContents would expose mutable references and disable later container writes.
+     * Unprojected disk stacks are left in their original slots on death.
+     */
+    public synchronized ItemStack[] deathSnapshot() {
+        final ItemStack[] copy = new ItemStack[slots.length];
+        for (int slot = 0; slot < slots.length; ++slot) {
+            if (opaqueOrigins[slot] == null && !isEmpty(slots[slot])) {
+                copy[slot] = slots[slot].clone();
+            }
+        }
+        return copy;
+    }
+
+    private static final EquipmentSlot[] MENDABLE = {EquipmentSlot.HAND, EquipmentSlot.OFF_HAND,
+            EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+
+    /** Equipment snapshot for a single attack. A listener may replace any slot before wear commits. */
+    public record CombatItem(int index, ItemStack before) {
+        public CombatEquipmentData data() {
+            return CombatEquipmentData.at(before.getType(), index < InventoryLayout.HOTBAR_SIZE ? -1 : index);
+        }
+    }
+
+    /** An owned value snapshot, never a plugin alias to the backing stack. */
+    public record HandSlot(int index, int selected, ItemStack before) {
+        public ItemStack proposal() { return before == null ? ItemStack.empty() : before.clone(); }
+    }
+
+    /** Null denotes an unrepresentable slot, a HandSlot with null before is empty. */
+    public synchronized HandSlot handSlot(int index) {
+        final int slot = index == -1 ? heldSlot : InventoryLayout.checkSlot(index);
+        if (opaqueOrigins[slot] != null) return null;
+        return new HandSlot(slot, heldSlot, isEmpty(slots[slot]) ? null : slots[slot].clone());
+    }
+
+    public synchronized HandSlot handSlot(EquipmentSlot equipment) {
+        return handSlot(indexOf(equipment));
+    }
+
+    public synchronized boolean currentHandSlot(HandSlot slot) {
+        if (slot == null || slot.selected != heldSlot || opaqueOrigins[slot.index] != null) return false;
+        return slot.before == null ? isEmpty(slots[slot.index]) : slot.before.equals(slots[slot.index]);
+    }
+
+    public synchronized boolean selectIfCurrent(int previous, int selected) {
+        if (heldSlot != previous) return false;
+        heldSlot = InventoryLayout.checkHeldSlot(selected);
+        return true;
+    }
+
+    /** Validate both proposals and both input slots before writing either hand. */
+    public synchronized boolean swapIfCurrent(HandSlot main, HandSlot off, ItemStack nextMain, ItemStack nextOff) {
+        if (!currentHandSlot(main) || !currentHandSlot(off) || main.index != heldSlot
+                || off.index != InventoryLayout.SLOT_OFFHAND) return false;
+        final var left = isEmpty(nextMain) ? null : nextMain.clone();
+        final var right = isEmpty(nextOff) ? null : nextOff.clone();
+        if ((left != null && !left.isModItem() && !canProject(left.getType()))
+                || (right != null && !right.isModItem() && !canProject(right.getType()))) return false;
+        replaceInternalItem(main.index, left);
+        replaceInternalItem(off.index, right);
+        stackCommitted(left);
+        stackCommitted(right);
+        return true;
+    }
+
+    /** The corresponding item entity is still reserved. No plugin callbacks after this debit. */
+    public synchronized boolean dropIfCurrent(HandSlot slot, int amount) {
+        if (!currentHandSlot(slot) || slot.before == null || amount <= 0 || amount > slot.before.getAmount()) {
+            return false;
+        }
+        int remaining = slot.before.getAmount() - amount;
+        var next = remaining == 0 ? null : slot.before.clone();
+        if (next != null) next.setAmount(remaining);
+        replaceInternalItem(slot.index, next);
+        return true;
+    }
+
+    /**
+     * Only a glider in its own equippable slot can supply flight. Pick one
+     * uniformly for the periodic durability cost when several are equipped.
+     * No mutable stack alias is exported or unrecognized component discarded.
+     */
+    public synchronized int gliderSlot(boolean selectForWear) {
+        int found = -1, count = 0;
+        for (int i = InventoryLayout.SLOT_BOOTS; i <= InventoryLayout.SLOT_OFFHAND; ++i) {
+            final ItemStack item = slots[i];
+            if (opaqueOrigins[i] != null || isEmpty(item) || item.isModItem() ||
+                    !item.hasData(io.papermc.paper.datacomponent.DataComponentTypes.GLIDER)) continue;
+            int expected = i == InventoryLayout.SLOT_OFFHAND ? 5 : InventoryLayout.SLOT_HELMET - i + 1;
+            if (ContainerStackCodec.prototypeEquipment(ItemRegistryIds.idOf(item.getType())) != expected) continue;
+            int limit = ItemComponentDefaults.maxDamage(item.getType());
+            if (limit > 0 && item.getDurability() >= limit - 1) continue;
+            if (!selectForWear) return i;
+            if (++count == 1 || java.util.concurrent.ThreadLocalRandom.current().nextInt(count) == 0) found = i;
+        }
+        return found;
+    }
+
+    public synchronized CombatItem combatItem(int index) {
+        final int slot = index == -1 ? heldSlot : InventoryLayout.checkSlot(index);
+        final ItemStack stack = slots[slot];
+        if (opaqueOrigins[slot] != null || isEmpty(stack) || stack.isModItem()) return null;
+        return new CombatItem(slot, stack.clone());
+    }
+
+    public synchronized CombatEquipmentData heldCombatData() {
+        final ItemStack stack = slots[heldSlot];
+        if (opaqueOrigins[heldSlot] != null || isEmpty(stack) || stack.isModItem()) {
+            return CombatEquipmentData.at(null, -1);
+        }
+        return CombatEquipmentData.at(stack.getType(), -1);
+    }
+
+    public synchronized boolean matchesEquipment(CombatItem item) {
+        final int slot = item.index();
+        return slot >= 0 && slot < slots.length && (slot >= InventoryLayout.HOTBAR_SIZE || heldSlot == slot)
+                && opaqueOrigins[slot] == null && item.before().equals(slots[slot]);
+    }
+
+    /**
+     * Apply one completed use against the exact selected hand after the plugin callback.
+     * A single extra bottle or bowl is all-or-nothing. On overflow, the caller can
+     * reserve a protected ground drop outside the monitor and retry without it.
+     * @return 1 committed, 0 stale hand, -1 extra would not fit
+     */
+    public synchronized int finishConsumption(CombatItem item, ItemStack result, ItemStack extra) {
+        final int slot = item.index();
+        if ((slot != InventoryLayout.SLOT_OFFHAND && slot != heldSlot) || !matchesEquipment(item)) return 0;
+        final ItemStack next = isEmpty(result) ? null : result.clone();
+        if (extra != null) {
+            if (extra.getAmount() != 1) throw new IllegalArgumentException("Expected one use remainder");
+            if (giveToStorage(extra) != 0) return -1;
+        }
+        setInternalItem(slot, next);
+        return 1;
+    }
+
+    public synchronized boolean publishCombatWear(CombatItem item, ItemStack replacement) {
+        final int slot = item.index();
+        if (!matchesEquipment(item)) return false;
+        setInternalItem(slot, replacement == null ? null : replacement.clone());
+        return true;
+    }
+
+    public record RepairTarget(int index, EquipmentSlot equipment, ItemStack before) {}
+
+    /** Randomly choose a damaged equipped item without exposing the live inventory to plugins. */
+    public synchronized RepairTarget randomMendingTarget() {
+        int matches = 0;
+        EquipmentSlot chosen = null;
+        for (final EquipmentSlot equipment : MENDABLE) {
+            final int index = indexOf(equipment);
+            final var stack = slots[index];
+            if (opaqueOrigins[index] != null || isEmpty(stack) || stack.getDurability() <= 0 ||
+                    !stack.containsEnchantment(org.bukkit.enchantments.Enchantment.MENDING)) continue;
+            if (++matches == 1 || java.util.concurrent.ThreadLocalRandom.current().nextInt(matches) == 0) {
+                chosen = equipment;
+            }
+        }
+        if (chosen == null) return null;
+        final int index = indexOf(chosen);
+        return new RepairTarget(index, chosen, slots[index].clone());
+    }
+
+    /** A listener may have swapped or consumed the item. Never overwrite the replacement. */
+    public synchronized boolean publishMend(RepairTarget target, ItemStack repaired) {
+        if (target.index != indexOf(target.equipment) || opaqueOrigins[target.index] != null ||
+                !target.before.equals(slots[target.index])) return false;
+        setInternalItem(target.index, repaired.clone());
+        return true;
+    }
+
+    /** Keep one matching slot for each entry (including armour and offhand). */
+    public synchronized void clearForDeath(final List<ItemStack> keep) {
+        final List<ItemStack> remaining = new ArrayList<>(keep);
+        final ItemStack[] staged = slots.clone();
+        for (int slot = 0; slot < slots.length; ++slot) {
+            if (opaqueOrigins[slot] != null || isEmpty(slots[slot])) continue;
+            if (!remaining.remove(slots[slot])) staged[slot] = null;
+        }
+        // Listeners may insert extra kept items. Validate and allocate all of
+        // them before making *any* inventory change. A null disk projection is
+        // still an occupied slot when the original stack could not be decoded.
+        for (final ItemStack stack : remaining) {
+            if (isEmpty(stack)) continue;
+            int left = stack.getAmount();
+            final int limit = Math.min(maxStackSize, stack.getMaxStackSize());
+            for (int pass = 0; pass < 2 && left > 0; pass++) {
+                for (int slot = 0; slot < InventoryLayout.STORAGE_SIZE && left > 0; ++slot) {
+                    if (opaqueOrigins[slot] != null) continue;
+                    final var current = staged[slot];
+                    final boolean empty = isEmpty(current);
+                    if (pass == 0 ? empty || !sameKind(stack, current) : !empty) continue;
+                    final int present = empty ? 0 : current.getAmount();
+                    final int added = Math.min(left, limit - present);
+                    if (added <= 0) continue;
+                    staged[slot] = stack.clone();
+                    staged[slot].setAmount(present + added);
+                    left -= added;
+                }
+            }
+            if (left > 0) throw new IllegalStateException("No storage for plugin keep entry: " + stack);
+        }
+        for (int slot = 0; slot < slots.length; ++slot) {
+            if (staged[slot] != slots[slot]) setInternalItem(slot, staged[slot]);
+        }
+    }
+
+    // Synchronous native callbacks re-enter this monitor for source payloads.
+    // Give them the very same private values as the descriptor planner, while
+    // keeping Bukkit's original references alive for unchanged slots.
+    ItemStack[] snapshotContainerAliases() {
+        ItemStack[] copies = null;
+        for (int i = 0; i < slots.length; i++) {
+            final ItemStack stack = slots[i];
+            if (!unverified[i] || opaqueOrigins[i] != null || stack == null
+                    || stack.getClass() != ItemStack.class || stack.isEmpty()) continue;
+            if (copies == null) copies = new ItemStack[slots.length];
+            try {
+                final ItemStack copy = new ItemStack(stack);
+                if (copy.equals(stack)) copies[i] = copy;
+            } catch (RuntimeException unstable) {
+                // A concurrently changing value cannot supply an authoritative descriptor.
+            }
+        }
+        if (copies != null) {
+            for (int i = 0; i < slots.length; i++) {
+                if (copies[i] == null) continue;
+                final ItemStack old = slots[i];
+                slots[i] = copies[i];
+                unverified[i] = false;
+                copies[i] = old;
+            }
+        }
+        return copies;
+    }
+
+    boolean unchangedContainerAliases(final ItemStack[] borrowed, final long changed) {
+        if (borrowed == null) return true;
+        for (int i = 0; i < slots.length; ++i) {
+            if (borrowed[i] != null && (changed & (1L << i)) != 0 && !borrowed[i].equals(slots[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void restoreContainerAliases(final ItemStack[] borrowed, final long committed) {
+        if (borrowed == null) return;
+        for (int i = 0; i < slots.length; ++i) {
+            if (borrowed[i] != null && (committed & (1L << i)) == 0) {
+                slots[i] = borrowed[i];
+                unverified[i] = true;
+            }
+        }
     }
 
     /** 读取槽的所有权/存档来源是否已确认，且不暴露物品对象。 */
@@ -421,15 +777,20 @@ public final class PlayerInventoryImpl implements PlayerInventory {
      * 单槽 {@code Set Player Inventory(0x6A)} 而不是整包 46 槽（破块热路径优化）。
      */
     private int addInternal(final ItemStack input) {
+        return addInternal(input, false);
+    }
+
+    private int addInternal(final ItemStack input, final boolean command) {
         int remaining = input.getAmount();
         if (remaining <= 0) {
             return 0;  // 0/负数数量：无物可加（保持 Bukkit 宽容语义）
         }
-        final int max = input.getMaxStackSize();
+        final int max = command ? Math.min(maxStackSize, input.getMaxStackSize()) : input.getMaxStackSize();
+        final int end = command ? InventoryLayout.STORAGE_SIZE : InventoryLayout.SIZE;
         // 1) 先并入已有的同种未满堆叠（存储 + 护甲 + 副手，与 CraftInventory 遍历 41 槽一致）。
-        for (int s = 0; s < InventoryLayout.SIZE && remaining > 0; s++) {
+        for (int s = 0; s < end && remaining > 0; s++) {
             final ItemStack existing = slots[s];
-            if (!sameKind(existing, input)) {
+            if ((command && opaqueOrigins[s] != null) || !sameKind(existing, input)) {
                 continue;
             }
             final int space = max - existing.getAmount();
@@ -442,19 +803,16 @@ public final class PlayerInventoryImpl implements PlayerInventory {
             remaining -= moved;
         }
         // 2) 再放进空槽。
-        for (int s = 0; s < InventoryLayout.SIZE && remaining > 0; s++) {
+        for (int s = 0; s < end && remaining > 0; s++) {
             if (slots[s] != null || opaqueOrigins[s] != null) {
                 continue;
             }
             final int moved = Math.min(max, remaining);
             final ItemStack placed = input.clone();
             placed.setAmount(moved);
-            // A foreign clone can alias the input. The runtime clone also shares nested PDC
-            // payloads and its network-byte cache with the input supplied by the caller.
+            // A foreign clone may still alias the input.
             setInternalItem(s, placed);
-            unverified[s] = input.getClass() != ItemStack.class
-                    || (input.hasItemMeta()
-                    && ((ItemMetaImpl) input.getItemMeta()).customData != null);
+            unverified[s] = input.getClass() != ItemStack.class;
             remaining -= moved;
         }
         return remaining;
@@ -778,18 +1136,45 @@ public final class PlayerInventoryImpl implements PlayerInventory {
      * @return 扣减后剩余数量；0 = 已用完且槽已清空；-1 = 主手本来就没有物品（不改动）
      */
     public synchronized int consumeMainHand(final int amount) {
-        final ItemStack stack = slots[heldSlot];
+        return consumeHandSlot(heldSlot, amount);
+    }
+
+    synchronized int consumeHandSlot(final int index, final int amount) {
+        if (index != heldSlot && index != InventoryLayout.SLOT_OFFHAND) return -1;
+        final ItemStack stack = slots[index];
         if (stack == null || stack.isEmpty()) {
             return -1;
         }
         final int consume = Math.max(1, amount);
         final int left = stack.getAmount() - consume;
         if (left <= 0) {
-            setInternalItem(heldSlot, null);
+            setInternalItem(index, null);
             return 0;
         }
         stack.setAmount(left);
         return left;
+    }
+
+    /** Validate the exact hand and commit the block CAS before consuming its glowstone. */
+    public synchronized int tryChargeRespawnAnchor(int hand, boolean creative, boolean sneaking,
+                                                   int dimension, int x, int y, int z, int state) {
+        final int slot = hand == 0 ? heldSlot : InventoryLayout.SLOT_OFFHAND;
+        final ItemStack item = slots[slot];
+        if (sneaking && !isEmpty(item)) return 0;
+        if (isEmpty(item) || item.getType() != Material.GLOWSTONE || item.isModItem()) {
+            // A main-hand pass must not set the spawn before the offhand can charge it.
+            final ItemStack other = slots[InventoryLayout.SLOT_OFFHAND];
+            if (hand == 0 && !isEmpty(other) && other.getType() == Material.GLOWSTONE) return 1;
+            return -1;
+        }
+        if (!creative && opaqueOrigins[slot] != null) return 1;
+        final int updated = com.mcchajian.rt.NativeBridge.worldAdjustRespawnAnchor(
+                dimension, x, y, z, state, 1);
+        if (updated < 0) return 1;
+        if (creative) return 1;
+        if (item.getAmount() == 1) setInternalItem(slot, null);
+        else item.setAmount(item.getAmount() - 1);
+        return 2;
     }
 
     @Override

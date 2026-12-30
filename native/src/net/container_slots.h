@@ -11,7 +11,7 @@ inline constexpr int kMaxTopSlots = 54;
 inline constexpr int kOutsideSlot = -999;
 
 // task-193: hopper（5 槽菜单）与 dispenser/dropper（3×3=9 槽菜单）复用通用容器槽序。
-enum class MenuKind { inventory, chest, crafting, furnace, hopper, dispenser, brewing, stonecutter, smithing, enchanting, anvil };
+enum class MenuKind { inventory, chest, crafting, furnace, hopper, dispenser, brewing, stonecutter, smithing, enchanting, anvil, grindstone };
 enum class ClickType { pickup = 0, quick_move = 1, swap = 2 };
 enum class Owner { none, player, top, cursor, drop };
 enum class Equipment { none, head, chest, legs, feet, offhand };
@@ -47,6 +47,7 @@ struct Stack {
     bool empty_bucket = false;
     // E.g. a bundle. Such items need their own transaction for PICKUP on a real slot.
     bool custom_pickup = false;
+    bool grindable = false;  // damageable (not unbreakable), or enchanted
 
     [[nodiscard]] bool empty() const noexcept { return count == 0; }
     bool operator==(const Stack&) const = default;
@@ -60,6 +61,7 @@ struct Snapshot {
     std::array<Stack, kPlayerSlots> player{};
     std::array<Stack, kMaxTopSlots> top{};
     Stack cursor{};
+    int repair_consume_right = 1;  // Cost of the validated preview (not client-supplied).
 };
 
 struct Rules {

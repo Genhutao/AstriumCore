@@ -1,15 +1,13 @@
 package com.mcchajian.rt.command.builtin;
 
-import java.io.ByteArrayOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
-import com.mcchajian.rt.NativeBridge;
-import com.mcchajian.rt.bukkit.McPlayer;
+import com.mcchajian.rt.bukkit.WorldEffects;
+import com.mcchajian.rt.command.CommandResults;
 
 /**
  * {@code /stopsound <targets> [<source>] [<sound>]} / {@code /stopsound <targets> * <sound>} ——
@@ -46,7 +44,7 @@ import com.mcchajian.rt.bukkit.McPlayer;
  *       （与 vanilla 一致：包内携带 Identifier，由客户端决定是否匹配）。</li>
  * </ul>
  *
- * <p>发送走 {@link NativeBridge#sendPlayPacket(int, int, byte[])} 定向到每个目标连接
+ * <p>发送走 {@link WorldEffects} 定向到每个目标连接
  * （{@code target_entity_id>0} → native {@code play_send_encoded_packet} 按 entity id
  * 查 PLAY 槽直发并加 774 帧），不在本地伪造"已停止"状态。
  *
@@ -55,10 +53,6 @@ import com.mcchajian.rt.bukkit.McPlayer;
 public final class StopsoundCommand implements BuiltinCommand {
 
     /** 774 clientbound stop_sound 包 ID（ids_result.txt:120 + GameProtocols 注册表）。 */
-    private static final int PACKET_STOP_SOUND = 0x75;
-    private static final int HAS_SOURCE = 1;
-    private static final int HAS_SOUND = 2;
-
     @Override
     public String name() {
         return "stopsound";
@@ -131,34 +125,15 @@ public final class StopsoundCommand implements BuiltinCommand {
             }
             return CommandSupport.error(sender, "Player not found: " + targetToken);
         }
-        final byte[] payload = encode(sourceId, soundKey);
-        int delivered = 0;
-        String lastError = null;
-        for (final Player target : targets) {
-            if (target == null) {
-                continue;
-            }
-            final int entityId = (target instanceof McPlayer)
-                    ? ((McPlayer) target).getNetworkEntityId() : 0;
-            if (entityId <= 0) {
-                continue; // 无真实连接：不伪造送达
-            }
-            try {
-                final int rc = NativeBridge.sendPlayPacket(entityId, PACKET_STOP_SOUND, payload);
-                if (rc > 0) {
-                    delivered++;
-                } else if (rc < 0) {
-                    lastError = "NativeBridge.sendPlayPacket rejected stop-sound payload (rc="
-                            + rc + ")";
-                }
-            } catch (LinkageError | RuntimeException ex) {
-                lastError = "Stop-sound packet channel unavailable: " + ex;
-            }
+        final int delivered;
+        try {
+            delivered = WorldEffects.stop(ExecuteCommand.commandDimension(sender), targets, sourceId, soundKey);
+        } catch (IllegalArgumentException | IllegalStateException | LinkageError unavailable) {
+            return CommandSupport.error(sender, "Stop-sound delivery failed: " + unavailable.getMessage());
         }
+        CommandResults.report(delivered);
         if (delivered == 0) {
-            return CommandSupport.error(sender, "No stop-sound packet was delivered"
-                    + (lastError == null ? " (targets have no active PLAY connection)"
-                            : " (" + lastError + ")"));
+            return CommandSupport.error(sender, "No stop-sound packet was delivered in this dimension");
         }
         // 回执措辞对齐 vanilla en_us（commands.stopsound.success.*），追加真实送达数。
         final String suffix = " for " + delivered + " player(s)";
@@ -182,79 +157,7 @@ public final class StopsoundCommand implements BuiltinCommand {
      * 返回规范形式 {@code namespace:path}；非法返回 null。不查注册表（vanilla 同语义）。
      */
     static String parseIdentifier(final String raw) {
-        if (raw == null || raw.isEmpty() || raw.length() > 32767) {
-            return null;
-        }
-        String namespace;
-        String path;
-        final int colon = raw.indexOf(':');
-        if (colon < 0) {
-            namespace = "minecraft";
-            path = raw;
-        } else if (colon == 0) {
-            namespace = "minecraft";
-            path = raw.substring(1);
-        } else {
-            namespace = raw.substring(0, colon);
-            path = raw.substring(colon + 1);
-        }
-        if (namespace.isEmpty() || path.isEmpty() || !isValidNamespace(namespace)
-                || !isValidPath(path)) {
-            return null;
-        }
-        return namespace + ":" + path;
-    }
-
-    private static boolean isValidNamespace(final String value) {
-        for (int i = 0; i < value.length(); i++) {
-            final char ch = value.charAt(i);
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-                    || ch == '_' || ch == '-' || ch == '.')) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean isValidPath(final String value) {
-        for (int i = 0; i < value.length(); i++) {
-            final char ch = value.charAt(i);
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-                    || ch == '_' || ch == '-' || ch == '.' || ch == '/')) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /** ClientboundStopSoundPacket#write：u8 flags + 可选 VarInt(source) + 可选 Identifier。 */
-    private static byte[] encode(final Integer sourceId, final String soundKey) {
-        final ByteArrayOutputStream out = new ByteArrayOutputStream(32);
-        int flags = 0;
-        if (sourceId != null) {
-            flags |= HAS_SOURCE;
-        }
-        if (soundKey != null) {
-            flags |= HAS_SOUND;
-        }
-        out.write(flags);
-        if (sourceId != null) {
-            writeVarInt(out, sourceId.intValue());
-        }
-        if (soundKey != null) {
-            final byte[] bytes = soundKey.getBytes(StandardCharsets.UTF_8);
-            writeVarInt(out, bytes.length);
-            out.write(bytes, 0, bytes.length);
-        }
-        return out.toByteArray();
-    }
-
-    private static void writeVarInt(final ByteArrayOutputStream out, int value) {
-        while ((value & ~0x7f) != 0) {
-            out.write((value & 0x7f) | 0x80);
-            value >>>= 7;
-        }
-        out.write(value);
+        return WorldEffects.identifier(raw);
     }
 
     @Override
@@ -272,7 +175,7 @@ public final class StopsoundCommand implements BuiltinCommand {
             return candidates;
         }
         if (args.length == 3) {
-            return SoundRegistryIds.namesStartingWith(args[2], 100);
+            return SoundRegistryIds.namesStartingWith(args[2], 1000);
         }
         return List.of();
     }

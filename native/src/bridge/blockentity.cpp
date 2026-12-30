@@ -4,17 +4,16 @@
 //
 //  实现说明
 //  ---------------------------------------------------------------------------
-//  * 本文件自带一套轻量 region 解析（位置表 + miniz 解压 + NBT 遍历），
-//    不依赖 anvil.cpp / attrs.cpp 的内部实现。
-//  * 只处理 store 中**已装载**的区块（mc_store_has_chunk），逐区块读取其
-//    区块 NBT 的 `block_entities`（1.18+）或旧字段 `TileEntities` 列表。
+//  * chunk_metadata.cpp 负责已加载区块的选取、读取和解码，支持与 attrs 单次扫描。
+//  * 读取区块 NBT 的 block_entities（1.18+）或旧字段 TileEntities 列表。
 //  * 每条实体读取 id(string)、x/y/z(int)；容器类数 `Items` 列表长度；
 //    告示牌数 `front_text.messages` 列表长度（旧版退化为 Text1..4）。
-//  * 结果缓存在模块内单实例 side 表 g_be 中；mc_be_load 每次调用清空重建。
-//    （与 attrs 一致的“单 store”限制。）
+//  * 每个 store 单独发布结果，和运行时容器状态分离。
 //  * id 截断到 63 字符 + NUL，避免溢出 mc_be_info::id[64]。
 // ============================================================================
 #include "blockentity.h"
+#include "command_blocks.h"
+#include "chunk_metadata.h"
 #include "store.h"
 
 #include <algorithm>
@@ -24,7 +23,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -34,13 +32,13 @@
 #include <utility>
 #include <vector>
 
-#include "miniz.h"
 #include "mcchajian/registry/api.h"
 #include "mcchajian/registry/state.h"
 #include "nbt.h"
 #include "worldsave.h"
 #include "itemdrop.h"
 #include "../world/furnace_data.h"
+#include "../world/item_stack_limits.h"
 #include "../world/furnace_rules.h"
 #include "../world/brewing_rules.h"
 #include "../world/compost.h"
@@ -50,47 +48,6 @@ extern "C" int mc_reg_gen_state_replaceable(std::uint32_t state);
 
 namespace {
 
-// ------------------------------------------------------------------ 常量
-constexpr std::size_t kSectorSize = 4096;
-constexpr std::size_t kLocationBytes = 4096;
-constexpr std::size_t kTimestampBytes = 4096;
-constexpr std::size_t kHeaderBytes = kLocationBytes + kTimestampBytes;
-
-std::uint32_t read_be32(const std::uint8_t* p) {
-    return (static_cast<std::uint32_t>(p[0]) << 24) |
-           (static_cast<std::uint32_t>(p[1]) << 16) |
-           (static_cast<std::uint32_t>(p[2]) << 8) |
-           static_cast<std::uint32_t>(p[3]);
-}
-
-bool read_whole_file(const std::string& path, std::vector<std::uint8_t>& out) {
-    std::FILE* fp = std::fopen(path.c_str(), "rb");
-    if (fp == nullptr) { return false; }
-    if (std::fseek(fp, 0, SEEK_END) != 0) { std::fclose(fp); return false; }
-    const long sz = std::ftell(fp);
-    if (sz < 0) { std::fclose(fp); return false; }
-    std::rewind(fp);
-    out.resize(static_cast<std::size_t>(sz));
-    bool ok = true;
-    if (sz > 0) {
-        const std::size_t got = std::fread(out.data(), 1, out.size(), fp);
-        ok = (got == out.size());
-    }
-    std::fclose(fp);
-    return ok;
-}
-
-// ------------------------------------------------------------------ 实体提取
-// 单实例 side 表：最近一次 mc_be_load 的结果。
-std::vector<mc_be_info> g_be;
-
-void set_error(mc_be_stats* out, const char* msg) {
-    if (out != nullptr) {
-        std::snprintf(out->error, sizeof(out->error), "%s", msg);
-    }
-}
-
-// 整数型标签（byte/short/int/long）统一取值；其它类型返回 false。
 bool int_like_value(mc_nbt_tag* t, std::int64_t& v) {
     if (t == nullptr) {
         return false;
@@ -148,9 +105,10 @@ std::uint32_t sign_line_count(mc_nbt_tag* entity) {
     return lines;
 }
 
-void extract_entities(mc_nbt_tag* root, int cx, int cz,
-                      const struct mc_chunk_store* s,
-                      mc_be_stats* stats) {
+} // namespace
+
+void mc::metadata::append_entities(std::vector<mc_be_info>& entities, mc_nbt_tag* root,
+                                   const mc_chunk_store* s, mc_be_stats& stats) {
     mc_nbt_tag* list = find_block_entity_list(root);
     if (list == nullptr) { return; }
 
@@ -186,133 +144,27 @@ void extract_entities(mc_nbt_tag* root, int cx, int cz,
         }
         info.line_count = sign_line_count(entity);
 
-        if (info.item_count > 0) { ++stats->with_items; }
-        if (info.line_count > 0) { ++stats->with_text; }
-        ++stats->total;
+        if (info.item_count > 0) { ++stats.with_items; }
+        if (info.line_count > 0) { ++stats.with_text; }
+        ++stats.total;
 
-        g_be.push_back(info);
+        entities.push_back(info);
     }
-    (void)cx;
-    (void)cz;
 }
 
-mc_nbt_tag* parse_chunk_from_region(const std::vector<std::uint8_t>& file, int local_index) {
-    if (file.size() < kHeaderBytes) { return nullptr; }
-    const std::uint32_t entry = read_be32(file.data() +
-                                          static_cast<std::size_t>(local_index) * 4);
-    const std::uint32_t sector_offset = entry >> 8;
-    if (sector_offset == 0) { return nullptr; }
-    const std::size_t chunk_off = static_cast<std::size_t>(sector_offset) * kSectorSize;
-    if (chunk_off + 5 > file.size()) { return nullptr; }
-    const std::uint32_t payload_len = read_be32(file.data() + chunk_off);
-    const std::uint8_t comp = file[chunk_off + 4];
-    if (payload_len < 1) { return nullptr; }
-    const std::size_t data_len = static_cast<std::size_t>(payload_len - 1);
-    const std::size_t data_off = chunk_off + 5;
-    if (data_off + data_len > file.size()) { return nullptr; }
-    std::vector<std::uint8_t> nbt;
-    struct OnceError {
-        std::string msg;
-    } err;
-    if (!mc_nbt::decompress_payload(file.data() + data_off, data_len, comp, nbt, err.msg)) {
-        return nullptr;
-    }
-    return mc_nbt_parse(nbt.data(), nbt.size());
+extern "C" uint64_t mc_be_count(const mc_chunk_store* s) {
+    if (!s) return 0;
+    const auto& state = mc::metadata::state(s);
+    std::shared_lock guard(state.mutex);
+    return state.entities.size();
 }
 
-} // namespace
-
-// ------------------------------------------------------------------ 对外接口
-extern "C" int mc_be_load(struct mc_chunk_store* s, const char* region_dir,
-                          mc_be_stats* out) {
-    if (out != nullptr) { *out = mc_be_stats{}; }
-    if (s == nullptr) { set_error(out, "store is null"); return 1; }
-    if (region_dir == nullptr) { set_error(out, "region_dir is null"); return 1; }
-
-    g_be.clear();
-
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::directory_iterator it;
-    try {
-        it = fs::directory_iterator(fs::path(region_dir), ec);
-    } catch (...) {
-        set_error(out, "cannot open region_dir");
-        return 1;
-    }
-    if (ec) { set_error(out, "cannot open region_dir"); return 1; }
-
-    // 汇总 region 文件并按名排序，保证多次运行统计顺序一致。
-    struct RegionFile {
-        std::string path;
-        int rx = 0;
-        int rz = 0;
-    };
-    std::vector<RegionFile> regions;
-    for (const fs::directory_entry& entry : it) {
-        std::error_code fec;
-        if (!entry.is_regular_file(fec) || fec) { continue; }
-        const std::string name = entry.path().filename().string();
-        int region_x = 0;
-        int region_z = 0;
-        if (std::sscanf(name.c_str(), "r.%d.%d.mca", &region_x, &region_z) != 2) {
-            continue;
-        }
-        regions.push_back(RegionFile{entry.path().string(), region_x, region_z});
-    }
-    std::sort(regions.begin(), regions.end(), [](const RegionFile& a, const RegionFile& b) {
-        if (a.rx != b.rx) { return a.rx < b.rx; }
-        return a.rz < b.rz;
-    });
-
-    mc_be_stats stats{};
-    for (const RegionFile& rf : regions) {
-        std::vector<std::uint8_t> file;
-        if (!read_whole_file(rf.path, file)) {
-            g_be.clear();
-            set_error(out, "cannot read region file");
-            return 1;
-        }
-
-        for (int lz = 0; lz < 32; ++lz) {
-            for (int lx = 0; lx < 32; ++lx) {
-                const int cx = rf.rx * 32 + lx;
-                const int cz = rf.rz * 32 + lz;
-                if (!mc_store_has_chunk(s, cx, cz)) { continue; }
-
-                const int local_index = lx + lz * 32;
-                mc_nbt_tag* root = parse_chunk_from_region(file, local_index);
-                if (root == nullptr) {
-                    // 已装载但无法解析：跳过该区块，不影响其它区块统计。
-                    continue;
-                }
-                struct RootGuard {
-                    mc_nbt_tag* t;
-                    ~RootGuard() { mc_nbt_free(t); }
-                } root_guard{root};
-                extract_entities(root, cx, cz, s, &stats);
-            }
-        }
-    }
-
-    if (out != nullptr) {
-        out->total = stats.total;
-        out->with_items = stats.with_items;
-        out->with_text = stats.with_text;
-    }
-    return 0;
-}
-
-extern "C" uint64_t mc_be_count(const struct mc_chunk_store* s) {
-    (void)s; // 单 store 限制：side 表对应最近一次 mc_be_load。
-    return static_cast<uint64_t>(g_be.size());
-}
-
-extern "C" int mc_be_at(const struct mc_chunk_store* s, uint64_t i, mc_be_info* out) {
-    (void)s;
-    if (out == nullptr) { return -1; }
-    if (i >= static_cast<uint64_t>(g_be.size())) { return -1; }
-    *out = g_be[static_cast<std::size_t>(i)];
+extern "C" int mc_be_at(const mc_chunk_store* s, uint64_t i, mc_be_info* out) {
+    if (!s || !out) return -1;
+    const auto& state = mc::metadata::state(s);
+    std::shared_lock guard(state.mutex);
+    if (i >= state.entities.size()) return -1;
+    *out = state.entities[static_cast<std::size_t>(i)];
     return 0;
 }
 
@@ -619,36 +471,6 @@ bool neighbor_signal(const mc_chunk_store* store, int x, int y, int z) {
     return false;
 }
 
-// 物品最大堆叠数（无生成表：按 vanilla 家族名近似；注释与审计文档声明近似性）。
-int item_max_stack_by_name(const char* id) {
-    if (id == nullptr) return 64;
-    if (std::strncmp(id, "minecraft:", 10) == 0) id += 10;
-    auto eq = [id](const char* s) { return std::strcmp(id, s) == 0; };
-    auto has = [id](const char* s) { return std::strstr(id, s) != nullptr; };
-    auto ends = [id](const char* s) {
-        const std::size_t n = std::strlen(id), m = std::strlen(s);
-        return n >= m && std::strcmp(id + n - m, s) == 0;
-    };
-    // 不可堆叠（工具/武器/盔甲/载具/床/药水/书与地图/带内容桶等）
-    if (has("_sword") || has("_pickaxe") || has("_axe") || has("_shovel") || has("_hoe") ||
-        has("_helmet") || has("_chestplate") || has("_leggings") || has("_boots") ||
-        eq("bow") || eq("crossbow") || eq("trident") || eq("shield") || eq("fishing_rod") ||
-        eq("shears") || eq("flint_and_steel") || eq("elytra") || eq("totem_of_undying") ||
-        eq("water_bucket") || eq("lava_bucket") || eq("milk_bucket") || eq("potion") ||
-        eq("splash_potion") || eq("lingering_potion") || eq("written_book") ||
-        eq("writable_book") || eq("filled_map") || eq("carrot_on_a_stick") ||
-        eq("warped_fungus_on_a_stick") || eq("minecart") || ends("_minecart") ||
-        ends("_boat") || ends("_raft") || ends("_bed")) {
-        return 1;
-    }
-    // 16 堆叠：蛋/雪球/末影珍珠/蜂蜜瓶/旗帜/告示牌/盔甲架/空桶
-    if (eq("egg") || eq("snowball") || eq("ender_pearl") || eq("honey_bottle") ||
-        eq("bucket") || eq("armor_stand") || has("_banner") || has("_sign")) {
-        return 16;
-    }
-    return 64;
-}
-
 bool canonical_item_id(const char* in, std::string& out) {
     if (in == nullptr || in[0] == '\0') return false;
     out = std::strchr(in, ':') != nullptr ? std::string(in) : (std::string("minecraft:") + in);
@@ -658,7 +480,7 @@ bool canonical_item_id(const char* in, std::string& out) {
 // 向槽位集合插入 1 个物品；成功返回槽位号，-1 表示满/不匹配。
 int insert_one_stack(Snapshot& snap, const int* allowed, int allowed_count, const std::string& id,
                      const std::vector<std::uint8_t>& payload) {
-    const int max_stack = item_max_stack_by_name(id.c_str());
+    const int max_stack = mc::item_limits::by_name(id);
     const auto accepts = [&](int slot) {
         return !brewing_kind(snap.kind) || (brewing::may_place(slot, id.c_str()) &&
             (slot >= BREWING_BOTTLES || snap.slots[slot].count == 0));
@@ -690,7 +512,7 @@ bool snapshot_full(const Snapshot& snap) {
     for (int s = 0; s < snap.slot_count; ++s) {
         const Stack& st = snap.slots[static_cast<std::size_t>(s)];
         if (st.count <= 0) return false;
-        if (st.count < item_max_stack_by_name(st.id.c_str())) return false;
+        if (st.count < mc::item_limits::by_name(st.id)) return false;
     }
     return true;
 }
@@ -887,6 +709,14 @@ Tag new_entity(Position pos, Kind kind) {
     return entity;
 }
 
+bool valid_brewing_slot(int slot, const Stack& stack) {
+    if (stack.count == 0) return true;
+    if (slot == BREWING_SLOT_INGREDIENT && stack.id == "minecraft:glass_bottle" && stack.count == 1) {
+        return true;
+    }
+    return brewing::may_place(slot, stack.id.c_str()) && (slot >= BREWING_BOTTLES || stack.count == 1);
+}
+
 Status update_entity(const Edit& edit, Entry& next) {
     std::array<const Stack*, kMaxSlots> slot_updates{};
     bool changed_slots = false;
@@ -896,11 +726,8 @@ Status update_entity(const Edit& edit, Entry& next) {
             (update.after.count <= 0 && update.after != Stack{})) {
             return Status::invalid;
         }
-        if (brewing_kind(next.snapshot.kind) && update.after.count > 0) {
-            const bool remainder = update.slot == BREWING_SLOT_INGREDIENT &&
-                                   update.after.id == "minecraft:glass_bottle" && update.after.count == 1;
-            if (!remainder && (!brewing::may_place(update.slot, update.after.id.c_str()) ||
-                (update.slot < BREWING_BOTTLES && update.after.count != 1))) return Status::invalid;
+        if (brewing_kind(next.snapshot.kind) && !valid_brewing_slot(update.slot, update.after)) {
+            return Status::invalid;
         }
         slot_updates[update.slot] = &update.after;
         changed_slots |= next.snapshot.slots[update.slot] != update.after;
@@ -1097,7 +924,8 @@ Status read_locked(const mc_chunk_store* store, Position pos, Kind kind, Snapsho
     return it->second.status;
 }
 
-Status commit_many_locked(const mc_chunk_store* store, std::span<const Edit> edits) {
+Status commit_many_locked(const mc_chunk_store* store, std::span<const Edit> edits,
+                          Kind create_missing = Kind::none) {
     std::set<Position> seen;
     struct Candidate {
         Position position;
@@ -1113,13 +941,26 @@ Status commit_many_locked(const mc_chunk_store* store, std::span<const Edit> edi
         }
         Entry* current = find_entry(store, edit.position);
         if (!current || current->snapshot.revision != edit.expected) return Status::stale;
-        if (current->status != Status::ok) return current->status;
+        const bool create = current->status == Status::absent && create_missing != Kind::none;
+        if (!create && current->status != Status::ok) return current->status;
         const auto [x, y, z] = edit.position;
-        if (kind_of_state(mc_store_get(store, x, y, z)) != current->snapshot.kind) {
-            return Status::stale;
-        }
+        const Kind kind = create ? create_missing : current->snapshot.kind;
+        if (kind_of_state(mc_store_get(store, x, y, z)) != kind) return Status::stale;
         if (edit.slots.empty() && !edit.timers) continue;
         Entry next = *current;
+        if (create) {
+            // 仅命令允许在已有容器方块上补建缺失的 BE。先备好候选，失败绝不发布空实体。
+            next = {};
+            next.snapshot.kind = kind;
+            next.snapshot.slot_count = container_slots(kind);
+            next.snapshot.incarnation = next_revision++;
+            next.snapshot.revision = edit.expected;
+            auto entity = new_entity(edit.position, kind);
+            if (!entity || !mc_nbt::serialize_to(entity.get(), next.entity)) {
+                return Status::unreadable;
+            }
+            next.status = Status::ok;
+        }
         const Status status = update_entity(edit, next);
         if (status != Status::ok) return status;
         if (next.snapshot.revision != edit.expected) {
@@ -1132,12 +973,315 @@ Status commit_many_locked(const mc_chunk_store* store, std::span<const Edit> edi
     std::vector<ChunkCoordinate> dirty_chunks;
     dirty_chunks.reserve(candidates.size());
     for (const auto& candidate : candidates) dirty_chunks.push_back(chunk_of(candidate.position));
-    mc::worldsave::mark_dirty_chunks(dirty_chunks);
+    const int dimension = mc_store_dimension(store);
+    if (dimension < 0) return Status::invalid;
+    mc::worldsave::mark_dirty_chunks(dimension, dirty_chunks);
     for (auto& candidate : candidates) *candidate.current = std::move(candidate.next);
     return Status::ok;
 }
 
+// An absent record is a virtual empty container. Keep its version as a CAS
+// token so replacing the block (even with one of the same type) invalidates reads.
+Status command_snapshot(const mc_chunk_store* store, Position pos, Kind kind, Snapshot& out) {
+    if (!loaded(store, pos) || kind == Kind::none) return Status::invalid;
+    std::lock_guard guard(repository_mutex);
+    const Status status = read_locked(store, pos, kind, out);
+    if (status == Status::absent) {
+        const auto* entry = find_entry(store, pos);
+        if (!entry || entry->snapshot.revision == 0) return Status::stale;
+        out = {};
+        out.kind = kind;
+        out.slot_count = container_slots(kind);
+        out.revision = entry->snapshot.revision;
+    }
+    return status;
+}
+
+// A snapshot token is usable only while its entry and the underlying block still match.
+// All callers hold repository_mutex, including both ends of a block-to-block copy.
+Status command_entry_locked(const mc_chunk_store* store, Position pos, Revision revision,
+                            const Entry*& entry, Kind& kind) {
+    if (revision == 0 || !loaded(store, pos)) return Status::invalid;
+    entry = find_entry(store, pos);
+    if (!entry || revision != entry->snapshot.revision) return Status::stale;
+    kind = kind_of_state(mc_store_get(store, pos.x, pos.y, pos.z));
+    if (kind == Kind::none || (entry->status == Status::ok && entry->snapshot.kind != kind)) {
+        return Status::stale;
+    }
+    if (entry->status != Status::ok && entry->status != Status::absent) return entry->status;
+    return Status::ok;
+}
+
+Status command_read_slot_locked(const mc_chunk_store* store, Position pos, Revision revision,
+                                int slot, const Stack*& result) {
+    const Entry* entry = nullptr;
+    Kind kind{};
+    const Status status = command_entry_locked(store, pos, revision, entry, kind);
+    if (status != Status::ok) return status;
+    if (slot < 0 || slot >= container_slots(kind)) return Status::invalid;
+    result = &entry->snapshot.slots[slot];
+    return Status::ok;
+}
+
+Status command_write_slot_locked(const mc_chunk_store* store, Position pos, Revision revision,
+                                 int slot, const Stack& stack) {
+    const Entry* entry = nullptr;
+    Kind kind{};
+    const Status status = command_entry_locked(store, pos, revision, entry, kind);
+    if (status != Status::ok) return status;
+    if (slot < 0 || slot >= container_slots(kind) || stack.count < 0 || stack.count > 64) {
+        return Status::invalid;
+    }
+    if (stack == entry->snapshot.slots[slot]) return Status::ok;
+    const SlotEdit update{slot, stack};
+    const Edit edit{pos, revision, std::span(&update, 1)};
+    return commit_many_locked(store, std::span(&edit, 1), kind);
+}
+
+Status command_commit(const mc_chunk_store* store, Position pos, Revision revision,
+                      std::span<const mc_container_command_slot> slots) {
+    std::lock_guard guard(repository_mutex);
+    const Entry* entry = nullptr;
+    Kind kind{};
+    const Status status = command_entry_locked(store, pos, revision, entry, kind);
+    if (status != Status::ok) return status;
+    const int size = container_slots(kind);
+    if (size != static_cast<int>(slots.size())) return Status::invalid;
+
+    // All sources refer to the *same* old snapshot. Treating them as unique
+    // prevents a move from accidentally cloning an opaque component payload.
+    std::array<bool, kMaxSlots> used{};
+    std::vector<SlotEdit> edits;
+    edits.reserve(slots.size());
+    for (int i = 0; i < size; ++i) {
+        const auto& in = slots[i];
+        Stack stack;
+        if (in.count == 0) {
+            if (in.source != -1 || (in.item && *in.item)) return Status::invalid;
+        } else {
+            if (in.count < 1 || in.count > 64 || !canonical_item_id(in.item, stack.id)) {
+                return Status::invalid;
+            }
+            stack.count = in.count;
+            if (in.source != -1) {
+                if (in.source < 0 || in.source >= size || used[in.source]) return Status::invalid;
+                const auto& source = entry->snapshot.slots[in.source];
+                std::string source_id;
+                if (source.count <= 0 || !canonical_item_id(source.id.c_str(), source_id)
+                        || source_id != stack.id) return Status::invalid;
+                used[in.source] = true;
+                stack.id = source.id;
+                stack.payload = source.payload;
+            }
+        }
+        if (stack != entry->snapshot.slots[i]) edits.push_back({i, std::move(stack)});
+    }
+    const Edit edit{pos, revision, edits};
+    return commit_many_locked(store, std::span(&edit, 1), kind);
+}
+
 }  // namespace
+
+// No commands, events or mutations while comparing. A cold read may populate the regular
+// immutable snapshot cache, but must never generate loot or materialize a missing container.
+int compare_command_data(const mc_chunk_store* store, Kind kind, Position a, Position b,
+                         CommandCompareBudget& budget) {
+    std::lock_guard guard(repository_mutex);
+    const auto resolve = [&](Position pos) -> const Entry* {
+        auto* entry = find_entry(store, pos);
+        if (!entry) {
+            if (budget.cold_reads <= 0) return nullptr;
+            --budget.cold_reads;
+            auto& entries = repository[store][chunk_of(pos)];
+            entry = &entries.emplace(pos, load(store, pos, kind)).first->second;
+        }
+        if (entry->snapshot.kind != kind || entry->status != Status::ok ||
+            entry->entity.size() > budget.bytes) return nullptr;
+        budget.bytes -= entry->entity.size();
+        return entry;
+    };
+    const auto* left = resolve(a);
+    const auto* right = resolve(b);
+    if (!left || !right) return -1;
+    const auto& x = left->snapshot;
+    const auto& y = right->snapshot;
+    if (x.slot_count != y.slot_count || x.slots != y.slots || x.timers != y.timers ||
+        x.transfer_cooldown != y.transfer_cooldown || x.triggered != y.triggered ||
+        x.brew_time != y.brew_time || x.brew_fuel != y.brew_fuel) return 0;
+    // Slot order in a disk list is irrelevant. Keep all remaining fields, including custom
+    // names, locks and mod-owned metadata. Compare opaque fields conservatively byte-for-byte.
+    const auto extras = [](const Entry& entry, std::vector<std::uint8_t>& out) {
+        auto data = parse(entry.entity);
+        if (!data) return false;
+        for (const char* field : {"x", "y", "z", "Items"}) (void)mc_nbt_remove(data.get(), field);
+        return mc_nbt::serialize_to(data.get(), out);
+    };
+    std::vector<std::uint8_t> l, r;
+    if (!extras(*left, l) || !extras(*right, r)) return -1;
+    return l == r ? 1 : 0;
+}
+
+// Keep opaque components and entity-level fields intact. The three coordinates
+// always belong to the destination, including when the template has been rotated.
+static bool decode_command_template(const mc::command::Edit& row, Entry& next) {
+    const auto bytes = row.template_payload;
+    Tag entity = tag(mc_nbt_parse(bytes.data(), bytes.size()));
+    if (!entity || bytes[1] != 0 || bytes[2] != 0 || mc_nbt_find(entity.get(), "LootTable")) return false;
+    const char* id = mc_nbt_get_string(mc_nbt_find(entity.get(), "id"));
+    const char* expected = entity_id(row.new_kind);
+    if (!id || !expected || std::strcmp(id, expected) != 0) return false;
+
+    // The generic parser accepts trailing bytes for streaming callers. A template
+    // sidecar is exactly one compound, with unambiguous keys at each edited level.
+    const auto unique_keys = [](mc_nbt_tag* tag) {
+        std::set<std::string> keys;
+        if (mc_nbt_type(tag) != MC_NBT_COMPOUND || mc_nbt_count(tag) > 512) return false;
+        for (std::size_t i = 0; i < mc_nbt_count(tag); ++i) {
+            const char* name = mc_nbt_name(mc_nbt_at(tag, i));
+            if (!name || !keys.emplace(name).second) return false;
+        }
+        return true;
+    };
+    if (!unique_keys(entity.get()) || !mc_nbt::serialize_to(entity.get(), next.entity) ||
+        next.entity.size() != bytes.size() ||
+        !std::equal(bytes.begin(), bytes.end(), next.entity.begin())) return false;
+    if (auto* items = mc_nbt_find(entity.get(), "Items")) {
+        if (mc_nbt_type(items) != MC_NBT_LIST ||
+            mc_nbt_count(items) > static_cast<std::size_t>(container_slots(row.new_kind))) return false;
+        for (std::size_t i = 0; i < mc_nbt_count(items); ++i) {
+            auto* item = mc_nbt_at(items, i);
+            if (!unique_keys(item) || mc_nbt_find(item, "Count")) return false;
+            const auto* components = mc_nbt_find(item, "components");
+            if (components && mc_nbt_type(components) != MC_NBT_COMPOUND) return false;
+        }
+    }
+    const auto [x, y, z] = row.position;
+    if (!set(entity.get(), tag(mc_nbt_new_int("x", x))) ||
+        !set(entity.get(), tag(mc_nbt_new_int("y", y))) ||
+        !set(entity.get(), tag(mc_nbt_new_int("z", z))) ||
+        decode_entity(entity.get(), next) != Status::ok) return false;
+    for (int slot = 0; slot < next.snapshot.slot_count; ++slot) {
+        const auto& stack = next.snapshot.slots[slot];
+        if (stack.count == 0) continue;
+        if (stack.count > 64 || stack.id.size() > 255 || stack.id.find(':') == std::string::npos) return false;
+        if (brewing_kind(row.new_kind) && !valid_brewing_slot(slot, stack)) return false;
+    }
+    next.status = Status::ok;
+    return true;
+}
+
+int commit_command_blocks(mc_chunk_store* store, std::span<const mc::command::Edit> edits,
+                          bool destroy) {
+    namespace cmd = mc::command;
+    // Keep the same lock order as live block writes and dirty snapshots. Java has
+    // already fired all events. The sequence below never calls back into a plugin.
+    std::lock_guard guard(repository_mutex);
+    const auto generation = [&](Position pos, Kind kind, Revision expected) {
+        if (kind == Kind::none) return expected == 0;
+        const auto* current = find_entry(store, pos);
+        return (current ? current->snapshot.revision : 0) == expected;
+    };
+    // A lazily loaded clone source can be another row's destination. Check all
+    // versions before resolving any cold entity and before taking any copies.
+    for (const auto& row : edits) {
+        if (!generation(row.position, row.old_kind, row.generation) ||
+            (row.copy && !generation(row.source, row.new_kind, row.source_generation))) {
+            return cmd::stale;
+        }
+    }
+
+    int cold = 32;
+    std::size_t budget = 32U * 1024U * 1024U;
+    const auto resolve = [&](Position pos, Kind kind) -> const Entry* {
+        auto* entry = find_entry(store, pos);
+        if (!entry) {
+            if (cold <= 0) return nullptr;
+            --cold;
+            auto& entries = repository[store][chunk_of(pos)];
+            entry = &entries.emplace(pos, load(store, pos, kind)).first->second;
+        }
+        if (entry->snapshot.kind != kind ||
+            (entry->status != Status::ok && entry->status != Status::absent) ||
+            entry->entity.size() > budget) return nullptr;
+        budget -= entry->entity.size();
+        return entry;
+    };
+
+    // Allocate map nodes before the first CAS. On success the prepared nodes
+    // are spliced into their final chunks without allocation.
+    Chunk staged;
+    std::vector<std::pair<int, int>> dirty;
+    for (const auto& row : edits) {
+        const auto pos = row.position;
+        // Replacing an unmanaged entity must also clear its old on-disk record.
+        const bool replace = !row.template_payload.empty() || row.old_kind != row.new_kind ||
+                (row.unmanaged_before && row.before != row.after) ||
+                (row.old_kind != Kind::none && (destroy || (row.copy && row.source != pos)));
+        if (!replace && row.before == row.after) continue;
+        const auto chunk = chunk_of(pos);
+        if (dirty.empty() || dirty.back() != chunk) dirty.push_back(chunk);
+        if (!replace) continue;
+
+        if (row.old_kind != Kind::none) {
+            const auto* old = resolve(pos, row.old_kind);
+            if (!old) return cmd::unavailable;
+            // /destroy currently spawns the broken block, not its inventory.
+            // Never acknowledge a destructive command that would lose items.
+            if (destroy && std::any_of(old->snapshot.slots.begin(), old->snapshot.slots.end(),
+                    [](const Stack& stack) { return stack.count != 0; })) return cmd::occupied;
+        } else if (const auto* previous = find_entry(store, pos); previous &&
+                   (previous->changed || previous->status == Status::ok ||
+                    previous->status == Status::loot_pending) && previous->snapshot.kind != Kind::none) {
+            return cmd::stale;
+        }
+        auto& next = staged.try_emplace(pos).first->second;
+        next.snapshot.kind = row.new_kind;
+        if (!row.template_payload.empty()) {
+            if (!decode_command_template(row, next)) return cmd::invalid_entity;
+        } else if (row.new_kind != Kind::none) {
+            Tag entity = tag();
+            const auto* source = row.copy ? resolve(row.source, row.new_kind) : nullptr;
+            if (row.copy && !source) return cmd::unavailable;
+            if (source && source->status == Status::ok) {
+                entity = parse(source->entity);
+                if (!entity || !set(entity.get(), tag(mc_nbt_new_int("x", pos.x))) ||
+                        !set(entity.get(), tag(mc_nbt_new_int("y", pos.y))) ||
+                        !set(entity.get(), tag(mc_nbt_new_int("z", pos.z)))) return cmd::unavailable;
+                next.snapshot = source->snapshot;
+                next.snapshot.slot_revision = 0;
+                next.brew_ingredient = source->brew_ingredient;
+            } else {
+                entity = new_entity(pos, row.new_kind);
+                next.snapshot.slot_count = container_slots(row.new_kind);
+            }
+            if (!entity || !mc_nbt::serialize_to(entity.get(), next.entity)) return cmd::unavailable;
+            next.status = Status::ok;
+        }
+        next.snapshot.revision = next_revision++;
+        next.snapshot.incarnation = next.snapshot.revision;
+        next.changed = true;
+        (void)repository[store].try_emplace(chunk);
+    }
+    mc::worldsave::mark_dirty_chunks(mc_store_dimension(store), dirty);
+    const auto change = [&](const mc::command::Edit& row, bool undo) {
+        const auto [x, y, z] = row.position;
+        return row.before == row.after || mc::store_detail::compare_exchange(
+                store, x, y, z, undo ? row.after : row.before, undo ? row.before : row.after) != 0;
+    };
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        if (change(edits[i], false)) continue;
+        while (i > 0) (void)change(edits[--i], true);
+        return cmd::stale;
+    }
+    static_assert(std::is_nothrow_move_assignable_v<Entry>);
+    while (!staged.empty()) {
+        auto node = staged.extract(staged.begin());
+        auto& chunk = repository.find(store)->second.find(chunk_of(node.key()))->second;
+        auto result = chunk.insert(std::move(node));
+        if (!result.inserted) result.position->second = std::move(result.node.mapped());
+    }
+    return static_cast<int>(edits.size());
+}
 
 Status read(const mc_chunk_store* store, Position pos, Kind kind, Snapshot& out) {
     out = {};
@@ -1976,6 +2120,8 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                 mc_itemdrop_view view{};
                                 // mc_itemdrop_view_at: 1 = 有效，0 = 空槽/无效。
                                 if (mc_itemdrop_view_at(index, &view) <= 0) continue;
+                                if (mcchajian::bridge::hot::itemdrop_dimension(index, view.entity_id)
+                                        != mc_store_dimension(store)) continue;
                                 // A wire DataComponentPatch is not a disk stack payload. Leave
                                 // patched drops intact for normal pickup instead of stripping NBT.
                                 if (view.item_id <= 0 || view.count <= 0 || view.nbt_len != 0) continue;
@@ -2253,47 +2399,6 @@ const char* be_container_kind_id(mc::containers::Kind kind) noexcept {
     }
 }
 
-int be_container_slot_count(mc::containers::Kind kind) noexcept {
-    switch (kind) {
-        case mc::containers::Kind::hopper: return 5;
-        case mc::containers::Kind::dispenser:
-        case mc::containers::Kind::dropper: return 9;
-        case mc::containers::Kind::furnace:
-        case mc::containers::Kind::blast_furnace:
-        case mc::containers::Kind::smoker: return 3;
-        case mc::containers::Kind::brewing_stand: return 4;
-        default: return 27;
-    }
-}
-
-// 非容器方块实体识别（启发式）：g_be 持久列表未命中时的后备，用于把“确实是 BE 但
-// 本运行时不暴露 NBT”与“根本不是 BE 的普通方块”区分开（如 /setblock oak_sign）。
-bool be_looks_like_other_block_entity(const char* name) noexcept {
-    if (name == nullptr || *name == '\0') return false;
-    const std::string n(name);
-    static constexpr const char* kSuffixes[] = {
-        "_sign", "_hanging_sign", "_banner", "_wall_banner", "_head", "_wall_head",
-        "_skull", "_wall_skull",
-    };
-    for (const char* s : kSuffixes) {
-        const std::string suf(s);
-        if (n.size() > suf.size() && n.compare(n.size() - suf.size(), suf.size(), suf) == 0) {
-            return true;
-        }
-    }
-    static constexpr const char* kExact[] = {
-        "jukebox", "lectern", "beehive", "bee_nest", "chiseled_bookshelf", "decorated_pot",
-        "campfire", "soul_campfire", "command_block", "chain_command_block",
-        "repeating_command_block", "structure_block", "jigsaw", "enchanting_table",
-        "end_portal", "end_gateway", "mob_spawner", "trial_spawner", "vault", "bell",
-        "conduit", "creaking_heart", "test_block", "test_instance_block", "light", "crafter",
-        "sign", "hanging_sign", "banner", "head", "skull",
-    };
-    for (const char* e : kExact) {
-        if (n == e) return true;
-    }
-    return false;
-}
 
 std::string be_snbt_string(const std::string& v) {
     std::string out = "\"";
@@ -2503,6 +2608,73 @@ int mc_brewing_potion(struct mc_chunk_store* store, int x, int y, int z, int slo
 int mc_be_data_snbt(const struct mc_chunk_store* store, int x, int y, int z,
                     char* out, int cap, char* id_out, int id_cap,
                     char* err_out, int err_cap) {
+    return mc_be_data_snbt_versioned(store, x, y, z, out, cap, id_out, id_cap, err_out, err_cap,
+                                     nullptr, nullptr);
+}
+
+static int command_slot_result(mc::containers::Status status) {
+    if (status == mc::containers::Status::stale) return -2;
+    return status == mc::containers::Status::ok ? 0 : -1;
+}
+
+int mc_container_command_payload(const mc_chunk_store* store, int x, int y, int z,
+                                 std::uint64_t revision, int slot, unsigned char* out, int capacity) {
+    if (capacity < 0 || (capacity != 0 && !out)) return -1;
+    std::lock_guard guard(mc::containers::repository_mutex);
+    const mc::containers::Stack* stack = nullptr;
+    const auto status = mc::containers::command_read_slot_locked(store, {x, y, z}, revision, slot, stack);
+    if (status != mc::containers::Status::ok) return command_slot_result(status);
+    if (stack->payload.size() > MC_CONTAINER_COMMAND_MAX_PAYLOAD) return -1;
+    const auto size = static_cast<int>(stack->payload.size());
+    if (size > 0 && size <= capacity) std::memcpy(out, stack->payload.data(), stack->payload.size());
+    return size;
+}
+
+int mc_container_command_replace(const mc_chunk_store* store, int x, int y, int z,
+                                 std::uint64_t revision, int slot, const char* item, int count,
+                                 const unsigned char* payload, int payload_len) {
+    if (count < 0 || count > 64 || payload_len < 0 || payload_len > MC_CONTAINER_COMMAND_MAX_PAYLOAD
+            || (payload_len > 0 && !payload)) return -1;
+    mc::containers::Stack stack;
+    if (count == 0) {
+        if ((item && *item) || payload_len != 0) return -1;
+    } else {
+        if (!mc::containers::canonical_item_id(item, stack.id)) return -1;
+        stack.count = count;
+        if (payload_len > 0) stack.payload.assign(payload, payload + payload_len);
+    }
+    std::lock_guard guard(mc::containers::repository_mutex);
+    return command_slot_result(mc::containers::command_write_slot_locked(
+            store, {x, y, z}, revision, slot, stack));
+}
+
+int mc_container_command_copy(const mc_chunk_store* store, int x, int y, int z,
+                              std::uint64_t revision, int slot, int sx, int sy, int sz,
+                              std::uint64_t source_revision, int source_slot) {
+    std::lock_guard guard(mc::containers::repository_mutex);
+    const mc::containers::Stack* source = nullptr;
+    const auto status = mc::containers::command_read_slot_locked(
+            store, {sx, sy, sz}, source_revision, source_slot, source);
+    if (status != mc::containers::Status::ok) return command_slot_result(status);
+    return command_slot_result(mc::containers::command_write_slot_locked(
+            store, {x, y, z}, revision, slot, *source));
+}
+
+int mc_container_commit_items(const mc_chunk_store* store, int x, int y, int z,
+                              std::uint64_t revision, const mc_container_command_slot* slots,
+                              int slot_count) {
+    if (!slots || slot_count <= 0 || slot_count > mc::containers::kMaxSlots) return -1;
+    const auto status = mc::containers::command_commit(store, {x, y, z}, revision,
+            std::span(slots, static_cast<std::size_t>(slot_count)));
+    return command_slot_result(status);
+}
+
+int mc_be_data_snbt_versioned(const mc_chunk_store* store, int x, int y, int z,
+                              char* out, int cap, char* id_out, int id_cap,
+                              char* err_out, int err_cap, std::uint64_t* revision,
+                              int* slot_count) {
+    if (revision) *revision = 0;
+    if (slot_count) *slot_count = 0;
     auto set_text = [](char* buf, int buf_cap, const std::string& text) {
         if (buf == nullptr || buf_cap <= 0) return;
         const std::size_t room = static_cast<std::size_t>(buf_cap - 1);
@@ -2527,13 +2699,17 @@ int mc_be_data_snbt(const struct mc_chunk_store* store, int x, int y, int z,
     const char* block_name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
     if (kind == mc::containers::Kind::none) {
         std::string be_id;
-        for (const auto& info : g_be) {
-            if (info.x == x && info.y == y && info.z == z) {
-                be_id = info.id;
-                break;
+        {
+            const auto& saved = mc::metadata::state(store);
+            std::shared_lock guard(saved.mutex);
+            for (const auto& info : saved.entities) {
+                if (info.x == x && info.y == y && info.z == z) {
+                    be_id = info.id;
+                    break;
+                }
             }
         }
-        if (be_id.empty() && be_looks_like_other_block_entity(block_name)) {
+        if (be_id.empty() && mc::command::unmanaged_entity(block_name)) {
             be_id = std::string("minecraft:") + block_name;
         }
         if (!be_id.empty()) {
@@ -2549,11 +2725,9 @@ int mc_be_data_snbt(const struct mc_chunk_store* store, int x, int y, int z,
                                                                 : "minecraft:chest");
     mc::containers::Snapshot snap;
     const auto status =
-        mc::containers::read(store, mc::containers::Position{x, y, z}, kind, snap);
-    int slots = 0;
-    if (status == mc::containers::Status::ok) {
-        slots = snap.slot_count > 0 ? snap.slot_count : be_container_slot_count(kind);
-    } else if (status != mc::containers::Status::absent) {
+        mc::containers::command_snapshot(store, mc::containers::Position{x, y, z}, kind, snap);
+    const int slots = snap.slot_count;
+    if (status != mc::containers::Status::ok && status != mc::containers::Status::absent) {
         set_text(err_out, err_cap, "block entity data unreadable or stale");
         return -1;
     }
@@ -2595,6 +2769,8 @@ int mc_be_data_snbt(const struct mc_chunk_store* store, int x, int y, int z,
     }
     std::memcpy(out, s.data(), s.size());
     out[s.size()] = '\0';
+    if (revision) *revision = snap.revision;
+    if (slot_count) *slot_count = slots;
     return 0;
 }
 

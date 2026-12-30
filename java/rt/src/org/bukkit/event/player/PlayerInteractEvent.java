@@ -59,7 +59,8 @@ public class PlayerInteractEvent extends PlayerEvent implements Cancellable {
         this.item = item;
         this.blockClicked = clickedBlock;
         this.blockFace = clickedFace;
-        this.hand = (hand != null) ? hand : EquipmentSlot.HAND;
+        this.hand = hand;
+        this.useClickedBlock = clickedBlock == null ? Result.DENY : Result.ALLOW;
         this.clickedPosition = clickedPosition;
     }
 
@@ -70,7 +71,9 @@ public class PlayerInteractEvent extends PlayerEvent implements Cancellable {
 
     @Override
     public boolean isCancelled() {
-        return useItemInHand == Event.Result.DENY && useClickedBlock == Event.Result.DENY;
+        // Bukkit's deprecated cancel flag tracks block use alone. Air clicks start
+        // denied for blocks while the item remains independently usable.
+        return useInteractedBlock() == Result.DENY;
     }
 
     /**
@@ -82,8 +85,8 @@ public class PlayerInteractEvent extends PlayerEvent implements Cancellable {
             setUseItemInHand(Event.Result.DENY);
             setUseInteractedBlock(Event.Result.DENY);
         } else {
-            setUseItemInHand(Event.Result.DEFAULT);
-            setUseInteractedBlock(Event.Result.DEFAULT);
+            if (useItemInHand() == Result.DENY) setUseItemInHand(Result.DEFAULT);
+            if (useInteractedBlock() == Result.DENY) setUseInteractedBlock(Result.DEFAULT);
         }
     }
 

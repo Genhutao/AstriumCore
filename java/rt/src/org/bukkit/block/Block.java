@@ -120,13 +120,11 @@ public interface Block {
     com.destroystokyo.paper.block.BlockSoundGroup getSoundGroup();
     org.bukkit.SoundGroup getBlockSoundGroup();
     java.lang.String getTranslationKey();
-    default float getDestroySpeed(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: Block.getDestroySpeed（缺 ItemStack 实现）");
+    default float getDestroySpeed(org.bukkit.inventory.ItemStack tool) {
+        return getBlockData().getDestroySpeed(tool);
     }
-    default float getDestroySpeed(org.bukkit.inventory.ItemStack p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: Block.getDestroySpeed（缺 ItemStack 实现）");
+    default float getDestroySpeed(org.bukkit.inventory.ItemStack tool, boolean enchantments) {
+        return getBlockData().getDestroySpeed(tool, enchantments);
     }
     boolean isSuffocating();
 

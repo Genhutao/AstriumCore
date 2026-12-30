@@ -195,11 +195,13 @@ public final class McServer implements Server {
     }
     public  int getViewDistance() {
         // P1-02：server.properties view-distance（宿主经 MCCHAJIAN_VIEW_DISTANCE 发布）。
-        // 未配置 -> 明确 UOE；绝不回落到 vanilla 默认 10 冒充"已配置"。
         final com.mcchajian.rt.config.ServerProperties.Snapshot props =
                 com.mcchajian.rt.config.ServerProperties.get();
         if (props.hasViewDistance()) {
             return props.viewDistance();
+        }
+        if (com.mcchajian.rt.store.StoreView.isAttached()) {
+            return com.mcchajian.rt.NativeBridge.serverViewDistance(false);
         }
         throw new UnsupportedOperationException(
                 "not implemented: McServer.getViewDistance（server.properties 未配置"
@@ -212,6 +214,9 @@ public final class McServer implements Server {
                 com.mcchajian.rt.config.ServerProperties.get();
         if (props.hasSimulationDistance()) {
             return props.simulationDistance();
+        }
+        if (com.mcchajian.rt.store.StoreView.isAttached()) {
+            return com.mcchajian.rt.NativeBridge.serverViewDistance(true);
         }
         throw new UnsupportedOperationException(
                 "not implemented: McServer.getSimulationDistance（server.properties 未配置"
@@ -522,10 +527,8 @@ public final class McServer implements Server {
         throw new UnsupportedOperationException(
                 "not implemented: McServer.getServicesManager（缺服务管理器实现）");
     }
-    public  java.util.List<org.bukkit.World> getWorlds() {
-        final com.mcchajian.rt.bukkit.McWorld w = com.mcchajian.rt.bukkit.BukkitBridge.world();
-        return (w == null) ? java.util.Collections.<org.bukkit.World>emptyList()
-                : java.util.Collections.<org.bukkit.World>singletonList(w);
+    public java.util.List<org.bukkit.World> getWorlds() {
+        return BukkitBridge.worlds();
     }
     public  boolean isTickingWorlds() {
         throw new UnsupportedOperationException(
@@ -551,19 +554,26 @@ public final class McServer implements Server {
         throw new UnsupportedOperationException(
                 "not implemented: McServer.setRespawnWorld（缺该 API 的运行期数据源/实现）");
     }
-    public  org.bukkit.World getWorld(java.lang.String p0) {
-        if (p0 == null) { return null; }
-        final com.mcchajian.rt.bukkit.McWorld w = com.mcchajian.rt.bukkit.BukkitBridge.world();
-        return (w != null && p0.equals(w.getName())) ? w : null;
+    public org.bukkit.World getWorld(String name) {
+        if (name != null) for (var world : getWorlds()) {
+            if (name.equalsIgnoreCase(world.getName())) return world;
+        }
+        return null;
     }
-    public  org.bukkit.World getWorld(java.util.UUID p0) {
-        if (p0 == null) { return null; }
-        final com.mcchajian.rt.bukkit.McWorld w = com.mcchajian.rt.bukkit.BukkitBridge.world();
-        return (w != null && p0.equals(w.getUID())) ? w : null;
+    public org.bukkit.World getWorld(java.util.UUID id) {
+        if (id != null) for (var world : getWorlds()) {
+            if (id.equals(world.getUID())) return world;
+        }
+        return null;
     }
-    public  org.bukkit.World getWorld(net.kyori.adventure.key.Key p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.getWorld（缺该 API 的运行期数据源/实现）");
+    public org.bukkit.World getWorld(org.bukkit.NamespacedKey key) {
+        return getWorld((net.kyori.adventure.key.Key) key);
+    }
+    public org.bukkit.World getWorld(net.kyori.adventure.key.Key key) {
+        if (key != null) for (var world : getWorlds()) {
+            if (world instanceof McWorld handle && handle.matchesKey(key)) return world;
+        }
+        return null;
     }
     public  org.bukkit.WorldBorder createWorldBorder() {
         throw new UnsupportedOperationException(
@@ -636,8 +646,17 @@ public final class McServer implements Server {
         return com.mcchajian.rt.command.CommandRegistry.getPluginCommand(p0);
     }
     public  void savePlayers() {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.savePlayers（缺玩家存档系统实现）");
+        if (!isPrimaryThread()) throw new IllegalStateException("Player saves require the primary thread");
+        IllegalStateException errors = null;
+        for (var player : com.mcchajian.rt.player.PlayerRegistry.online()) {
+            try {
+                player.saveData();
+            } catch (RuntimeException failure) {
+                if (errors == null) errors = new IllegalStateException("Failed to save " + player.getName(), failure);
+                else errors.addSuppressed(failure);
+            }
+        }
+        if (errors != null) throw errors;
     }
     public  boolean dispatchCommand(org.bukkit.command.CommandSender p0, java.lang.String p1) throws org.bukkit.command.CommandException {
         // task-124：真实分发入口——解析 "/label args" 并交给进程命令表（未知命令 → 明确消息 + false）。
@@ -1167,9 +1186,14 @@ public final class McServer implements Server {
         // 删到 = true；删除时向当前玩家发 REMOVE（见 McBossBar#release）。
         return com.mcchajian.rt.boss.BossRegistry.instance().removeBossBar(p0);
     }
-    public  org.bukkit.entity.Entity getEntity(java.util.UUID p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.getEntity（缺实体注册表实现）");
+    public org.bukkit.entity.Entity getEntity(java.util.UUID id) {
+        if (id == null) return null;
+        McWorld.requireEntityThread();
+        for (org.bukkit.World world : getWorlds()) {
+            var entity = world.getEntity(id);
+            if (entity != null) return entity;
+        }
+        return null;
     }
     public  double[] getTPS() {
         throw new UnsupportedOperationException(
@@ -1194,20 +1218,18 @@ public final class McServer implements Server {
         return com.mcchajian.rt.advancement.AdvancementService.advancementIterator();
     }
     public  org.bukkit.block.data.BlockData createBlockData(org.bukkit.Material p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createBlockData（缺该 API 的运行期数据源/实现）");
+        return RegistryBlockData.create(p0, null);
     }
     public  org.bukkit.block.data.BlockData createBlockData(org.bukkit.Material p0, java.util.function.Consumer<? super org.bukkit.block.data.BlockData> p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createBlockData（缺该 API 的运行期数据源/实现）");
+        org.bukkit.block.data.BlockData data = createBlockData(p0);
+        if (p1 != null) p1.accept(data);
+        return data;
     }
     public  org.bukkit.block.data.BlockData createBlockData(java.lang.String p0) throws java.lang.IllegalArgumentException {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createBlockData（缺该 API 的运行期数据源/实现）");
+        return RegistryBlockData.create(null, p0);
     }
     public  org.bukkit.block.data.BlockData createBlockData(org.bukkit.Material p0, java.lang.String p1) throws java.lang.IllegalArgumentException {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createBlockData（缺该 API 的运行期数据源/实现）");
+        return RegistryBlockData.create(p0, p1);
     }
     public  <T extends org.bukkit.Keyed> org.bukkit.Tag<T> getTag(java.lang.String p0, org.bukkit.NamespacedKey p1, java.lang.Class<T> p2) {
         throw new UnsupportedOperationException(
@@ -1230,8 +1252,7 @@ public final class McServer implements Server {
                 "not implemented: McServer.getStructureManager（缺结构系统实现）");
     }
     public  <T extends org.bukkit.Keyed> org.bukkit.Registry<T> getRegistry(java.lang.Class<T> p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.getRegistry（缺注册表系统实现）");
+        return McRegistries.INSTANCE.getRegistry(p0);
     }
     public  org.bukkit.UnsafeValues getUnsafe() {
         throw new UnsupportedOperationException(

@@ -48,6 +48,8 @@ extern "C" {
 #define MC_PD_ERR_JSON      (-7)  // 统计 JSON 非法
 #define MC_PD_ERR_CAPACITY  (-8)  // 容量不足/文件过大
 
+#define MC_PD_ERR_CONFLICT  (-9)  // A newer player file won the write race.
+
 #define MC_PD_UUID_CAP      37
 #define MC_PD_NAME_CAP      64
 #define MC_PD_WORLD_CAP     128
@@ -156,11 +158,38 @@ int mc_playerdata_write(const char* uuid, const mc_player_profile* in);
 // begin：读档（无文件 = 新玩家，out->valid=0）；成功 0，损坏负错误码。
 int mc_playerdata_session_begin(const char* uuid, mc_player_profile* out);
 int mc_playerdata_session_active(void);
+// Publish immutable file bytes, never a pointer to the connection's TLS. A
+// checkpoint uses its own temporary session, closed by end / accept / abort.
+// The owner must prepare_close *before* capturing the final live values.
+int mc_playerdata_session_publish(int entity_id, const char* name);
+int mc_playerdata_checkpoint_begin(int entity_id, int reload);
+int mc_playerdata_checkpoint_accept(void);
+int mc_playerdata_session_prepare_close(void);
 // 会话期间更新将要写回的字段（战斗/移动/经验接线预留）。
 int mc_playerdata_session_set_health(double health);
 int mc_playerdata_session_set_pos(double x, double y, double z);
 int mc_playerdata_session_set_rotation(float yaw, float pitch);
 int mc_playerdata_session_set_food(int food_level);
+// Extended food state is kept in the active connection session. The public
+// mc_player_profile layout and existing getter/setter signatures stay intact.
+int mc_playerdata_session_read_metabolism(float* exhaustion, int* timer);
+int mc_playerdata_session_set_metabolism(float saturation, float exhaustion, int timer);
+
+// Optional session sidecar. No change to the published mc_player_profile layout.
+// -1 denotes a cleared point, 0/1/2 the three attached vanilla dimensions.
+typedef struct mc_pd_point {
+    int32_t dimension;
+    int32_t pos[3];
+    float yaw, pitch;
+    int32_t forced;
+} mc_pd_point;
+typedef struct mc_pd_points {
+    mc_pd_point respawn;
+    mc_pd_point last_death;
+    int32_t changed;  // bit 0 respawn, bit 1 LastDeathLocation
+} mc_pd_points;
+int mc_playerdata_session_read_points(mc_pd_points* out);
+int mc_playerdata_session_set_points(const mc_pd_points* points);
 int mc_playerdata_session_set_xp(int level, int total, double progress);
 // 设置写回时的玩家名（bukkit.lastKnownName；新玩家建档用）。
 int mc_playerdata_session_set_name(const char* name);
@@ -188,8 +217,14 @@ int mc_playerdata_session_set_dimension(int dimension_id);
 int mc_playerdata_session_read_recipe_book(const uint8_t** data, size_t* size);
 // Validate and copy a Java snapshot. NULL/0 preserves the current snapshot.
 int mc_playerdata_session_set_recipe_book(const uint8_t* data, size_t size);
-// fix-reconnect-state：进服路径的**只读会话快照**（连接线程用；非会话返回 0）。
-// 返回 1 = 会话活跃且 *out 已填充（out 可为 NULL 仅判活跃）。
+
+// Named documents include tag type and name. Returning zero signals a missing
+// field. Setting zero bytes removes a field, while not setting it preserves it.
+#define MC_PD_VALUES_CAP (2U * 1024U * 1024U)
+enum { MC_PD_BUKKIT_VALUES, MC_PD_ABILITIES, MC_PD_DOCUMENTS };
+int mc_playerdata_session_read_document(int field, const uint8_t** data, size_t* size);
+int mc_playerdata_session_set_document(int field, const uint8_t* data, size_t size);
+
 int mc_playerdata_session_snapshot(mc_player_profile* out);
 // Bit i denotes a single canonical Slot/id/count entry with no extra NBT in local slot i.
 uint64_t mc_playerdata_session_prototype_slots(void);

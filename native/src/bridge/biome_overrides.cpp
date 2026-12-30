@@ -1,5 +1,7 @@
 #include "biome_overrides.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -8,7 +10,6 @@
 #include <map>
 #include <mutex>
 #include <system_error>
-#include <unordered_map>
 #include <vector>
 
 #include "store.h"
@@ -21,23 +22,26 @@ constexpr char kMagic[8] = {'M', 'C', 'B', 'I', 'O', 'M', 'E', '1'};
 constexpr std::size_t kMaxChunksOnDisk = 1u << 20; // 1M chunks 上限（防损坏文件 OOM）
 constexpr std::size_t kMaxFileBytes = 128u * 1024u * 1024u;
 
-using CellMap = std::map<std::uint16_t, std::uint8_t>;
-using ChunkMap = std::map<std::uint64_t, CellMap>;
+struct Cell {
+    std::uint16_t index;
+    std::uint8_t value;
+};
+using Cells = std::vector<Cell>;
+using ChunkMap = std::map<std::uint64_t, std::shared_ptr<const Cells>>;
 
+}  // namespace
+
+// Immutable reader snapshots avoid holding a lock through sidecar I/O, packet
+// encoding or noise sampling. Only entries of touched chunks are rebuilt.
 struct State {
-    std::mutex mu;
-    ChunkMap overrides;
-    std::string region_dir;
-    bool loaded = false;
+    std::mutex writer;
+    std::atomic<std::shared_ptr<const ChunkMap>> chunks;
+    std::atomic<std::size_t> count{0};
+    std::string path;
+    bool writable = true;
 };
 
-State& state() {
-    static State s;
-    return s;
-}
-
-std::atomic<std::uint64_t> g_generation{0};
-
+namespace {
 std::uint64_t chunk_key(int cx, int cz) noexcept {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
            static_cast<std::uint64_t>(static_cast<std::uint32_t>(cz));
@@ -84,7 +88,9 @@ bool load_file(const std::string& path, ChunkMap& out, std::string& err) {
     err.clear();
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) {
-        return true;
+        if (!ec) return true;
+        err = "cannot inspect " + path + ": " + ec.message();
+        return false;
     }
     const auto size = std::filesystem::file_size(path, ec);
     if (ec || size > kMaxFileBytes) {
@@ -120,7 +126,8 @@ bool load_file(const std::string& path, ChunkMap& out, std::string& err) {
             err = "truncated/invalid biomes sidecar at chunk " + std::to_string(i);
             return false;
         }
-        CellMap cells;
+        auto cells = std::make_shared<Cells>();
+        cells->reserve(n);
         for (std::uint32_t k = 0; k < n; ++k) {
             std::uint16_t cell = 0;
             if (!get_u16(bytes, off, cell) || off >= bytes.size()) {
@@ -132,10 +139,17 @@ bool load_file(const std::string& path, ChunkMap& out, std::string& err) {
                 err = "invalid biomes sidecar cell/wire id at chunk " + std::to_string(i);
                 return false;
             }
-            cells[cell] = wire;
+            if (!cells->empty() && cells->back().index >= cell) {
+                err = "duplicate or unordered biome cells in " + path;
+                return false;
+            }
+            cells->push_back({cell, wire});
         }
-        out[chunk_key(static_cast<int>(static_cast<std::int32_t>(cx_u)),
-                      static_cast<int>(static_cast<std::int32_t>(cz_u)))] = std::move(cells);
+        const auto key = chunk_key(static_cast<std::int32_t>(cx_u), static_cast<std::int32_t>(cz_u));
+        if (!out.emplace(key, std::move(cells)).second) {
+            err = "duplicate biome chunk in " + path;
+            return false;
+        }
     }
     if (off != bytes.size()) {
         err = "trailing bytes in biomes sidecar: " + std::to_string(bytes.size() - off);
@@ -144,27 +158,34 @@ bool load_file(const std::string& path, ChunkMap& out, std::string& err) {
     return true;
 }
 
-// 调用方须持锁。world_dir 为空 → 不落盘（返回 true）。
-bool save_locked(std::string* err) {
-    State& st = state();
-    if (st.region_dir.empty()) {
-        return true;
+bool persist(const std::string& path, const ChunkMap& chunks, std::string* err) {
+    if (path.empty()) return true;
+    std::size_t size = sizeof(kMagic) + 4 + 12 * chunks.size();
+    for (const auto& entry : chunks) size += 3 * entry.second->size();
+    if (size > kMaxFileBytes || chunks.size() > kMaxChunksOnDisk) {
+        if (err) *err = "biomes sidecar would exceed readable limits";
+        return false;
     }
-    const std::string path = sidecar_path(st.region_dir);
     std::vector<std::uint8_t> out;
-    out.reserve(sizeof(kMagic) + 4 +
-                st.overrides.size() * 16u + 1024u);
+    out.reserve(size);
     out.insert(out.end(), kMagic, kMagic + sizeof(kMagic));
-    put_u32(out, static_cast<std::uint32_t>(st.overrides.size()));
-    for (const auto& chunk : st.overrides) {
+    put_u32(out, static_cast<std::uint32_t>(chunks.size()));
+    for (const auto& chunk : chunks) {
         put_u32(out, static_cast<std::uint32_t>(chunk.first >> 32));
         put_u32(out, static_cast<std::uint32_t>(chunk.first & 0xFFFFFFFFu));
-        put_u32(out, static_cast<std::uint32_t>(chunk.second.size()));
-        for (const auto& cell : chunk.second) {
-            out.push_back(static_cast<std::uint8_t>(cell.first & 0xFFu));
-            out.push_back(static_cast<std::uint8_t>((cell.first >> 8) & 0xFFu));
-            out.push_back(cell.second);
+        put_u32(out, static_cast<std::uint32_t>(chunk.second->size()));
+        for (const auto& cell : *chunk.second) {
+            out.push_back(static_cast<std::uint8_t>(cell.index & 0xFFu));
+            out.push_back(static_cast<std::uint8_t>((cell.index >> 8) & 0xFFu));
+            out.push_back(cell.value);
         }
+    }
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    if (ec) {
+        if (err) *err = "cannot create biome directory: " + ec.message();
+        return false;
     }
     const std::string tmp = path + ".tmp";
     {
@@ -175,15 +196,13 @@ bool save_locked(std::string* err) {
         }
         file.write(reinterpret_cast<const char*>(out.data()),
                    static_cast<std::streamsize>(out.size()));
-        file.flush();
+        file.close();
         if (!file) {
             if (err != nullptr) *err = "write failed: " + tmp;
             return false;
         }
     }
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-    ec.clear();
+    // Never unlink the previous image. A failed rename must leave it intact.
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
         if (err != nullptr) *err = "rename failed: " + path + ": " + ec.message();
@@ -194,31 +213,24 @@ bool save_locked(std::string* err) {
 
 } // namespace
 
-void set_region_dir(const std::string& region_dir) {
-    State& st = state();
-    std::lock_guard<std::mutex> lock(st.mu);
-    if (st.loaded && st.region_dir == region_dir) {
-        return;
+std::shared_ptr<State> load(const std::string& region_dir) {
+    auto st = std::make_shared<State>();
+    auto image = std::make_shared<ChunkMap>();
+    if (!region_dir.empty()) {
+        st->path = sidecar_path(region_dir);
+        std::string err;
+        if (!load_file(st->path, *image, err)) {
+            image->clear();
+            st->writable = false;
+            std::fprintf(stderr, "[biomes] 侧车读取失败，已禁止覆盖: %s\n", err.c_str());
+        } else if (!image->empty()) {
+            std::fprintf(stderr, "[biomes] 侧车已加载: %zu 个区块的群系覆盖 (%s)\n",
+                         image->size(), st->path.c_str());
+        }
     }
-    st.overrides.clear();
-    st.region_dir = region_dir;
-    st.loaded = true;
-    g_generation.fetch_add(1, std::memory_order_acq_rel);
-    if (region_dir.empty()) {
-        return;
-    }
-    const std::string path = sidecar_path(region_dir);
-    std::string err;
-    ChunkMap loaded;
-    if (!load_file(path, loaded, err)) {
-        std::fprintf(stderr, "[biomes] 侧车读取失败（群系覆盖不会还原）: %s\n", err.c_str());
-        return;
-    }
-    if (!loaded.empty()) {
-        std::fprintf(stderr, "[biomes] 侧车已加载: %zu 个区块的群系覆盖 (%s)\n",
-                     loaded.size(), path.c_str());
-    }
-    st.overrides = std::move(loaded);
+    st->count.store(image->size(), std::memory_order_relaxed);
+    st->chunks.store(std::move(image), std::memory_order_release);
+    return st;
 }
 
 namespace {
@@ -237,149 +249,162 @@ int pick_tag_biome(const int* wire_ids, int id_count, int bx, int by, int bz) no
     return wire_ids[static_cast<int>(h % static_cast<std::uint64_t>(id_count))];
 }
 
-FillStatus fill_region_impl(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z,
-                            const int* wire_ids, int id_count, int* out_cells,
-                            int* out_chunks, std::string* err) {
-    if (out_cells != nullptr) *out_cells = 0;
-    if (out_chunks != nullptr) *out_chunks = 0;
-    if (wire_ids == nullptr || id_count < 1 || id_count > 64) {
-        if (err != nullptr) *err = "wire biome id set invalid";
-        return kInvalid;
-    }
-    for (int i = 0; i < id_count; ++i) {
-        if (wire_ids[i] < 0 || wire_ids[i] > 64) {
-            if (err != nullptr) *err = "wire biome id out of range";
-            return kInvalid;
-        }
-    }
-    if ((min_x & 3) != 0 || (min_y & 3) != 0 || (min_z & 3) != 0 ||
-        (max_x & 3) != 0 || (max_y & 3) != 0 || (max_z & 3) != 0) {
-        if (err != nullptr) *err = "fill region is not 4-block quantized";
-        return kInvalid;
-    }
-    if (min_x > max_x || min_y > max_y || min_z > max_z) {
-        if (err != nullptr) *err = "inverted fill region";
-        return kInvalid;
-    }
-    if (min_y < kMinY || max_y > kMaxY) {
-        if (err != nullptr) *err = "fill region outside world height [-64, 319]";
-        return kInvalid;
-    }
-    // 世界域（与 store 的区块域一致）：|x|,|z| < 2^20（区块坐标 < 2^16）。
-    if (min_x < -(1 << 20) || max_x >= (1 << 20) || min_z < -(1 << 20) || max_z >= (1 << 20)) {
-        if (err != nullptr) *err = "fill region outside world bounds";
-        return kInvalid;
-    }
-    const int c0x = min_x >> 4;
-    const int c1x = max_x >> 4;
-    const int c0z = min_z >> 4;
-    const int c1z = max_z >> 4;
-    mc_chunk_store* store = mc_store_current();
-    if (store == nullptr) {
-        if (err != nullptr) *err = "no chunk store attached";
-        return kNotLoaded;
-    }
-    for (int cz = c0z; cz <= c1z; ++cz) {
-        for (int cx = c0x; cx <= c1x; ++cx) {
-            if (mc_store_chunk_is_loaded(store, cx, cz) == 0) {
-                if (err != nullptr) {
-                    *err = "chunk (" + std::to_string(cx) + "," + std::to_string(cz) +
-                           ") is not loaded";
-                }
-                return kNotLoaded;
-            }
-        }
-    }
-    const int nx = (max_x - min_x) / 4 + 1;
-    const int ny = (max_y - min_y) / 4 + 1;
-    const int nz = (max_z - min_z) / 4 + 1;
-    const int cells = nx * ny * nz;
-    const int chunks = (c1x - c0x + 1) * (c1z - c0z + 1);
-    {
-        State& st = state();
-        std::lock_guard<std::mutex> lock(st.mu);
-        for (int by = min_y; by <= max_y; by += 4) {
-            const int si = (by - kMinY) >> 4;
-            const int ly = ((by - kMinY) & 15) >> 2;
-            for (int bx = min_x; bx <= max_x; bx += 4) {
-                const int cx = bx >> 4;
-                const int lx = (bx & 15) >> 2;
-                for (int bz = min_z; bz <= max_z; bz += 4) {
-                    const int cz = bz >> 4;
-                    const int lz = (bz & 15) >> 2;
-                    const std::uint16_t idx = static_cast<std::uint16_t>(
-                        si * kCellsPerSection + (ly * 4 + lz) * 4 + lx);
-                    st.overrides[chunk_key(cx, cz)][idx] = static_cast<std::uint8_t>(
-                        pick_tag_biome(wire_ids, id_count, bx, by, bz));
-                }
-            }
-        }
-        g_generation.fetch_add(1, std::memory_order_acq_rel);
-    }
-    // 通知所有在线连接重发已发送区块（连接线程在 ≤200ms 循环里处理）。
-    mc::net::play_request_chunk_resync_all();
-    std::string save_err;
-    if (!save(&save_err)) {
-        if (err != nullptr) *err = save_err;
-        return kPersistFailed;
-    }
-    if (out_cells != nullptr) *out_cells = cells;
-    if (out_chunks != nullptr) *out_chunks = chunks;
-    return kOk;
+std::shared_ptr<const Cells> lookup(const mc_chunk_store* store, int cx, int cz) {
+    const auto* st = state(store);
+    if (!st || st->count.load(std::memory_order_acquire) == 0) return {};
+    const auto image = st->chunks.load(std::memory_order_acquire);
+    const auto it = image->find(chunk_key(cx, cz));
+    return it != image->end() ? it->second : nullptr;
 }
 
-} // namespace
+}  // namespace
 
-FillStatus fill_region(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z,
-                       int wire_id, int* out_cells, int* out_chunks, std::string* err) {
-    return fill_region_impl(min_x, min_y, min_z, max_x, max_y, max_z, &wire_id, 1,
-                            out_cells, out_chunks, err);
+std::size_t chunk_count(const mc_chunk_store* store) {
+    const auto* st = state(store);
+    return st ? st->count.load(std::memory_order_acquire) : 0;
 }
 
-FillStatus fill_region_multi(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z,
-                             const int* wire_ids, int id_count, int* out_cells,
-                             int* out_chunks, std::string* err) {
-    return fill_region_impl(min_x, min_y, min_z, max_x, max_y, max_z, wire_ids, id_count,
-                            out_cells, out_chunks, err);
-}
-
-std::uint32_t apply_chunk(int cx, int cz, std::uint8_t* cells_1536) {
-    if (cells_1536 == nullptr) return 0;
-    State& st = state();
-    std::lock_guard<std::mutex> lock(st.mu);
-    const auto it = st.overrides.find(chunk_key(cx, cz));
-    if (it == st.overrides.end()) return 0;
+std::uint32_t apply_chunk(const mc_chunk_store* store, int cx, int cz, std::uint8_t* out,
+                          const std::uint8_t* base, std::uint32_t sections, std::uint8_t fallback) {
+    const auto cells = lookup(store, cx, cz);
+    if (!cells || !out) return 0;
     std::uint32_t mask = 0;
-    for (const auto& cell : it->second) {
-        cells_1536[cell.first] = cell.second;
-        mask |= std::uint32_t{1} << (cell.first / kCellsPerSection);
+    for (const auto& c : *cells) {
+        const auto section = c.index / kCellsPerSection;
+        const auto bit = 1u << section;
+        if (!(mask & bit)) {
+            const auto offset = section * kCellsPerSection;
+            if (base && (sections & bit)) {
+                std::memcpy(out + offset, base + offset, kCellsPerSection);
+            } else {
+                std::memset(out + offset, fallback, kCellsPerSection);
+            }
+            mask |= bit;
+        }
+        out[c.index] = c.value;
     }
     return mask;
 }
 
-std::uint64_t generation() {
-    return g_generation.load(std::memory_order_acquire);
+std::uint16_t read_layer(const mc_chunk_store* store, int cx, int cz, int y, std::uint8_t* out) {
+    if (!out || y < kMinY || y > kMaxY) return 0;
+    const auto cells = lookup(store, cx, cz);
+    if (!cells) return 0;
+    const int first = ((y - kMinY) >> 2) * 16;
+    auto it = std::lower_bound(cells->begin(), cells->end(), first,
+                               [](const Cell& c, int index) { return c.index < index; });
+    std::uint16_t mask = 0;
+    for (; it != cells->end() && it->index < first + 16; ++it) {
+        const int index = it->index - first;
+        out[index] = it->value;
+        mask |= static_cast<std::uint16_t>(1u << index);
+    }
+    return mask;
 }
 
-std::size_t chunk_count() {
-    State& st = state();
-    std::lock_guard<std::mutex> lock(st.mu);
-    return st.overrides.size();
+FillStatus fill(mc_chunk_store* store, int x0, int y0, int z0, int x1, int y1, int z1,
+                const int* targets, int count, const int* filter, int filters,
+                int* out_cells, int* out_chunks, std::string* err) {
+    if (out_cells) *out_cells = 0;
+    if (out_chunks) *out_chunks = 0;
+    auto* st = state(store);
+    if (!st) return kNotLoaded;
+    if (!st->writable) {
+        if (err) *err = "refusing to overwrite unreadable biomes.dat";
+        return kPersistFailed;
+    }
+    const int dim = mc_store_dimension(store);
+    const auto valid = [](int id) { return id >= 0 && id < kBiomeCount; };
+    if (!targets || count < 1 || count > kBiomeCount || filters < 0 || filters > kBiomeCount
+            || !std::all_of(targets, targets + count, valid)
+            || (filters && (!filter || !std::all_of(filter, filter + filters, valid)))
+            || ((x0 | x1 | y0 | y1 | z0 | z1) & 3) != 0
+            || x0 > x1 || y0 > y1 || z0 > z1 || y0 < (dim ? 0 : kMinY)
+            || y1 > (dim ? 255 : kMaxY) || x0 < -(1 << 20) || x1 >= (1 << 20)
+            || z0 < -(1 << 20) || z1 >= (1 << 20)) return kInvalid;
+    // A store holds at most 4096 chunks. Never loop through a larger, impossible box.
+    const int cx0 = x0 >> 4, cx1 = x1 >> 4, cz0 = z0 >> 4, cz1 = z1 >> 4;
+    if (static_cast<std::int64_t>(cx1 - cx0 + 1) * (cz1 - cz0 + 1) > 4096) return kNotLoaded;
+    for (int cz = cz0; cz <= cz1; ++cz) {
+        for (int cx = cx0; cx <= cx1; ++cx) {
+            if (!mc_store_chunk_is_loaded(store, cx, cz)) return kNotLoaded;
+        }
+    }
+    std::array<bool, kBiomeCount> allowed{};
+    for (int i = 0; i < filters; ++i) allowed[filter[i]] = true;
+    std::lock_guard lock(st->writer);
+    const auto old = st->chunks.load(std::memory_order_acquire);
+    auto next = std::make_shared<ChunkMap>(*old);
+    std::vector<std::uint64_t> dirty;
+    int matched = 0;
+    for (int cz = cz0; cz <= cz1; ++cz) {
+        for (int cx = cx0; cx <= cx1; ++cx) {
+            const auto key = chunk_key(cx, cz);
+            std::array<std::uint8_t, kCellsPerChunk> values;
+            values.fill(0xff);
+            const auto prev = old->find(key);
+            if (prev != old->end()) {
+                for (const auto& c : *prev->second) values[c.index] = c.value;
+            }
+            std::uint8_t base[kCellsPerChunk];
+            std::uint32_t base_mask = 0;
+            bool base_read = false, changed = false;
+            for (int y = y0; y <= y1; y += 4) {
+                const int layer = ((y - kMinY) >> 2) * 16;
+                for (int z = std::max(z0, cz * 16); z <= std::min(z1, cz * 16 + 12); z += 4) {
+                    for (int x = std::max(x0, cx * 16); x <= std::min(x1, cx * 16 + 12); x += 4) {
+                        const int index = layer + (z & 12) + ((x & 15) >> 2);
+                        auto& value = values[index];
+                        if (filters) {
+                            if (value == 0xff && !base_read) {
+                                base_mask = read_base(store, cx, cz, base);
+                                base_read = true;
+                            }
+                            if (value == 0xff && !(base_mask & (1u << (index / kCellsPerSection)))) {
+                                return kMissingSource;
+                            }
+                            const int id = value == 0xff ? base[index] : value;
+                            if (!valid(id)) return kMissingSource;
+                            if (!allowed[id]) continue;
+                        }
+                        ++matched;
+                        const int id = pick_tag_biome(targets, count, x, y, z);
+                        if (value != id) {
+                            value = static_cast<std::uint8_t>(id);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (!changed) continue;
+            auto cells = std::make_shared<Cells>();
+            for (int i = 0; i < kCellsPerChunk; ++i) {
+                if (values[i] != 0xff) cells->push_back({static_cast<std::uint16_t>(i), values[i]});
+            }
+            (*next)[key] = std::move(cells);
+            dirty.push_back(key);
+        }
+    }
+    if (!dirty.empty()) {
+        if (!persist(st->path, *next, err)) return kPersistFailed;
+        const auto n = next->size();
+        st->chunks.store(std::move(next), std::memory_order_release);
+        st->count.store(n, std::memory_order_release);
+        mc::net::play_request_biome_resync(dim, dirty);
+    }
+    if (out_cells) *out_cells = matched;
+    if (out_chunks) *out_chunks = static_cast<int>(dirty.size());
+    return kOk;
 }
 
-bool save(std::string* err) {
-    State& st = state();
-    std::lock_guard<std::mutex> lock(st.mu);
-    return save_locked(err);
+FillStatus fill_region(int x0, int y0, int z0, int x1, int y1, int z1, int id,
+                       int* cells, int* chunks, std::string* err) {
+    return fill(mc_store_current(), x0, y0, z0, x1, y1, z1, &id, 1, nullptr, 0, cells, chunks, err);
 }
 
-void reset() {
-    State& st = state();
-    std::lock_guard<std::mutex> lock(st.mu);
-    st.overrides.clear();
-    st.region_dir.clear();
-    st.loaded = false;
-    g_generation.fetch_add(1, std::memory_order_acq_rel);
+FillStatus fill_region_multi(int x0, int y0, int z0, int x1, int y1, int z1,
+                             const int* ids, int n, int* cells, int* chunks, std::string* err) {
+    return fill(mc_store_current(), x0, y0, z0, x1, y1, z1, ids, n, nullptr, 0, cells, chunks, err);
 }
 
-} // namespace mc::biomeoverrides
+}  // namespace mc::biomeoverrides

@@ -2,10 +2,11 @@ package com.mcchajian.rt.command.builtin;
 
 import java.util.List;
 
+import com.mcchajian.rt.command.CommandResults;
+
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
-import com.mcchajian.rt.bukkit.McPlayer;
 import com.mcchajian.rt.chat.MessageBridge;
 import com.mcchajian.rt.chat.MessageWire;
 
@@ -70,8 +71,13 @@ public final class MsgCommand implements BuiltinCommand {
             return CommandSupport.usage(sender, this);
         }
         final String targetName = args[TARGET_ARG];
-        final Player target = CommandSupport.onlinePlayer(sender, targetName);
-        if (target == null) {
+        final List<Player> targets;
+        try {
+            targets = CommandSupport.playerTargets(sender, targetName);
+        } catch (IllegalArgumentException invalid) {
+            return CommandSupport.error(sender, invalid.getMessage());
+        }
+        if (targets.isEmpty()) {
             return CommandSupport.error(sender, "Player not found: " + targetName);
         }
         final StringBuilder text = new StringBuilder();
@@ -84,17 +90,25 @@ public final class MsgCommand implements BuiltinCommand {
         final String message = text.toString();
         final String senderName = senderName(sender);
 
-        // 目标：只发给该玩家自己连接（vanilla "A whispers to you: ..."）。
-        deliver(target, senderName + " whispers to you: " + message);
-        // 回执：只发给发送者自己连接（vanilla "You whisper to B: ..."；控制台同文案）。
-        senderSend(sender, "You whisper to " + target.getName() + ": " + message);
+        final String delivery = senderName + " whispers to you: " + message;
+        int delivered = 0;
+        for (final Player target : targets) {
+            if (!deliver(CommandSupport.targetPlayer(target), delivery)) {
+                CommandSupport.send(sender, "Could not deliver message to " + target.getName());
+                continue;
+            }
+            senderSend(sender, "You whisper to " + target.getName() + ": " + message);
+            ++delivered;
+        }
+        CommandResults.report(delivered);
+        if (delivered == 0) return false;
         return true;
     }
 
     @Override
     public List<String> tabComplete(final CommandSender sender, final String[] args) {
         if (args != null && args.length == TARGET_ARG + 1) {
-            return CommandSupport.tabPlayers(sender);
+            return CommandSupport.tabPlayerTargets(sender);
         }
         return List.of();
     }
@@ -125,18 +139,14 @@ public final class MsgCommand implements BuiltinCommand {
      * {@link MessageBridge#sendTo} 定向；没有网络身份（纯 JVM 自检/合成回退）→
      * 既有 Bukkit 通道（此时不存在真实连接，不会外泄）。
      */
-    private static void deliver(final Player target, final String text) {
-        if (target == null || text == null) {
-            return;
-        }
-        final McPlayer networkPlayer =
-                (target instanceof McPlayer) ? (McPlayer) target : null;
-        final int entityId = (networkPlayer != null) ? networkPlayer.getNetworkEntityId() : 0;
+    private static boolean deliver(final Player target, final String text) {
+        if (target == null || text == null) return false;
+        final int entityId = CommandSupport.networkId(target);
         if (entityId > 0) {
-            MessageBridge.sendTo(entityId, MessageWire.PACKET_SYSTEM_CHAT,
-                    MessageWire.systemChatPlain(text, false));
-            return;
+            return MessageBridge.sendTo(entityId, MessageWire.PACKET_SYSTEM_CHAT,
+                    MessageWire.systemChatPlain(text, false)) > 0;
         }
         target.sendMessage(text);
+        return true;
     }
 }

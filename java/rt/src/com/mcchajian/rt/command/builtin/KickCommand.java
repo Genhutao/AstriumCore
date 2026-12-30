@@ -69,8 +69,9 @@ public final class KickCommand implements BuiltinCommand {
         int failed = 0;
         for (final Player target : targets) {
             final boolean ok;
-            if (target instanceof McPlayer) {
-                ok = ((McPlayer) target).sendDisconnect(Component.text(reason));
+            final McPlayer player = CommandSupport.networkPlayer(target);
+            if (player != null) {
+                ok = player.sendDisconnect(Component.text(reason));
             } else {
                 target.kickPlayer(reason);
                 ok = true;

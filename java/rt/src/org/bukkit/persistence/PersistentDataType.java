@@ -7,9 +7,6 @@ package org.bukkit.persistence;
  * <p><b>为什么手写</b>：生成器壳把 13 个类型常量全部生成为 {@code null}，插件拿
  * {@code PersistentDataType.STRING} 会立刻 NPE。这里给出真实常量（身份/布尔转换），
  * 由 {@code com.mcchajian.rt.inventory.McPersistentDataContainer} 负责 NBT 编解码。
- *
- * <p><b>诚实未实现</u></b>：{@link #LIST}（{@code ListPersistentDataTypeProvider}
- * 需要列表类型的 NBT 元素判定；本运行时的 PDC 支持 12 个标量/数组/容器类型）。
  */
 public interface PersistentDataType<P, C> {
 
@@ -42,8 +39,8 @@ public interface PersistentDataType<P, C> {
     PersistentDataType<PersistentDataContainer[], PersistentDataContainer[]> TAG_CONTAINER_ARRAY =
             new PrimitivePersistentDataType<>(PersistentDataContainer[].class,
                     PersistentDataContainer[].class);
-    /** 列表类型（未实现；见类注释）。 */
-    ListPersistentDataTypeProvider LIST = null;
+    /** 列表元素可以是内置类型或插件提供的适配类型。 */
+    ListPersistentDataTypeProvider LIST = new ListPersistentDataTypeProvider();
 
     /** 原语（NBT）类型。 */
     Class<P> getPrimitiveType();

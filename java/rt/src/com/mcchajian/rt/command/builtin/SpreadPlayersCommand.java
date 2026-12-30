@@ -1,12 +1,17 @@
 package com.mcchajian.rt.command.builtin;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 
+import com.mcchajian.rt.BlockRegistry;
+import com.mcchajian.rt.NativeBridge;
+import com.mcchajian.rt.command.CommandResults;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
@@ -15,23 +20,10 @@ import org.bukkit.scoreboard.Scoreboard;
 import org.bukkit.scoreboard.Team;
 
 /**
- * {@code /spreadplayers <centerX> <centerZ> <spreadDistance> <maxRange>
- * <respectTeams> <targets>} —— 把目标玩家真实传送到随机散布点。
- *
- * <p><b>真实路径</b>：{@link Player#teleport(Location)}（{@code McPlayer} 写实体池坐标
- * 并下发 Synchronize Player Position 0x46）；落点高度来自
- * {@link World#getHighestBlockYAt(int, int)}+1（真实方块高度扫描，不是固定 y）。
- *
- * <p>散布算法：在中心 ±maxRange 的方形内随机取点，尽量保证不同组间距 ≥ spreadDistance
- * （最多 64 次尝试）；{@code respectTeams=true} 时同一计分板队伍的成员共享同一落点
- * （通过主计分板 {@code getEntryTeam} 判定）。坐标只取已装载区域，越界落点由
- * {@code teleport} 真实结果决定。
- *
- * <p>权限：{@code minecraft.command.spreadplayers}（默认 OP）。
+ * Spread players or teams onto loaded surfaces in the execution dimension.
+ * Ground checks and horizontal separation precede all teleport requests.
  */
 public final class SpreadPlayersCommand implements BuiltinCommand {
-
-    private static final int PLACEMENT_ATTEMPTS = 64;
 
     @Override
     public String name() {
@@ -51,7 +43,7 @@ public final class SpreadPlayersCommand implements BuiltinCommand {
     @Override
     public String usage() {
         return "/spreadplayers <centerX> <centerZ> <spreadDistance> <maxRange>"
-                + " <respectTeams> <targets>";
+                + " [under <maxHeight>] <respectTeams> <targets>";
     }
 
     @Override
@@ -64,8 +56,9 @@ public final class SpreadPlayersCommand implements BuiltinCommand {
         if (args == null || args.length < 6) {
             return CommandSupport.usage(sender, this);
         }
-        final Double centerX = CommandSupport.parseDouble(args[0]);
-        final Double centerZ = CommandSupport.parseDouble(args[1]);
+        final Location origin = ExecuteCommand.commandOrigin(sender);
+        final Double centerX = center(args[0], origin, true);
+        final Double centerZ = center(args[1], origin, false);
         final Double spread = CommandSupport.parseDouble(args[2]);
         final Double maxRange = CommandSupport.parseDouble(args[3]);
         if (centerX == null || centerZ == null) {
@@ -76,39 +69,58 @@ public final class SpreadPlayersCommand implements BuiltinCommand {
             return CommandSupport.error(sender, "Invalid spread distance: " + args[2]
                     + " (expected a number >= 0)");
         }
-        if (maxRange == null || maxRange.doubleValue() <= 0.0d) {
+        if (maxRange == null || maxRange <= 0.0d || maxRange > 30000000) {
             return CommandSupport.error(sender, "Invalid max range: " + args[3]
-                    + " (expected a number > 0)");
+                    + " (expected a number > 0 and <= 30000000)");
         }
         if (spread.doubleValue() > maxRange.doubleValue()) {
             return CommandSupport.error(sender, "Spread distance (" + spread
                     + ") must not be greater than max range (" + maxRange + ")");
         }
-        final String respectToken = CommandSupport.lower(args[4]);
+        final int dimension = ExecuteCommand.commandDimension(sender);
+        if (dimension < 0 || dimension > 2) return CommandSupport.error(sender, "Player dimension unavailable");
+        final boolean under = "under".equalsIgnoreCase(args[4]);
+        final int respectIndex = under ? 6 : 4;
+        if (args.length <= respectIndex + 1) return CommandSupport.usage(sender, this);
+        final int limit = dimension == 0 ? 318 : 254;
+        final int minimum = dimension == 0 ? -63 : 1;
+        int ceiling = limit;
+        if (under) {
+            final Integer requested = CommandSupport.parseInt(args[5]);
+            if (requested == null || requested < minimum) {
+                return CommandSupport.error(sender, "Invalid maximum height: " + args[5]
+                        + " (minimum " + minimum + ")");
+            }
+            ceiling = Math.min(limit, requested);
+        }
+        final String respectToken = CommandSupport.lower(args[respectIndex]);
         final boolean respectTeams;
         if ("true".equals(respectToken)) {
             respectTeams = true;
         } else if ("false".equals(respectToken)) {
             respectTeams = false;
         } else {
-            return CommandSupport.error(sender, "Invalid respectTeams value: " + args[4]
+            return CommandSupport.error(sender, "Invalid respectTeams value: " + args[respectIndex]
                     + " (expected true|false)");
         }
         // <targets> 可为一个选择器，或直接列多个玩家名（最后一参数位起全部消费）。
-        final String targetText = join(args, 5);
-        final List<Player> targets = new ArrayList<>();
-        for (int i = 5; i < args.length; i++) {
+        final int first = respectIndex + 1;
+        final Map<String, Player> targets = new LinkedHashMap<>();
+        for (int i = first; i < args.length; i++) {
             try {
-                targets.addAll(CommandSupport.playerTargets(sender, args[i]));
+                for (Player selected : CommandSupport.playerTargets(sender, args[i])) {
+                    final Player target = CommandSupport.targetPlayer(selected);
+                    targets.putIfAbsent(target.getName(), target);
+                }
             } catch (IllegalArgumentException ex) {
                 return CommandSupport.error(sender, ex.getMessage());
             }
         }
         if (targets.isEmpty()) {
-            if (args.length == 6 && !args[5].startsWith("@")) {
-                return CommandSupport.error(sender, "Player not found: " + args[5]);
+            if (args.length == first + 1 && !args[first].startsWith("@")) {
+                return CommandSupport.error(sender, "Player not found: " + args[first]);
             }
-            return CommandSupport.error(sender, "No player was found matching " + targetText);
+            return CommandSupport.error(sender, "No player was found matching " + join(args, first));
         }
 
         final Server server = CommandSupport.server(sender);
@@ -118,7 +130,7 @@ public final class SpreadPlayersCommand implements BuiltinCommand {
         }
         // 分组：respectTeams=true 时同队成员共享落点；否则每人独立。
         final Map<String, List<Player>> groups = new LinkedHashMap<>();
-        for (final Player player : targets) {
+        for (final Player player : targets.values()) {
             String key = "player:" + player.getName();
             if (respectTeams) {
                 final Team team = (board == null) ? null : board.getEntryTeam(player.getName());
@@ -129,70 +141,156 @@ public final class SpreadPlayersCommand implements BuiltinCommand {
             groups.computeIfAbsent(key, k -> new ArrayList<>()).add(player);
         }
 
-        final ThreadLocalRandom random = ThreadLocalRandom.current();
-        final List<double[]> placed = new ArrayList<>();
-        int teleported = 0;
-        final double cx = centerX.doubleValue();
-        final double cz = centerZ.doubleValue();
-        final double range = maxRange.doubleValue();
-        final double minDistance = spread.doubleValue();
+        final World world = CommandSupport.world(sender);
+        if (world == null) return CommandSupport.error(sender, "No world is available.");
+        final List<Location> positions;
+        try {
+            positions = new Terrain(dimension, ceiling).plan(world, groups.size(), centerX, centerZ,
+                    maxRange, spread);
+        } catch (LinkageError | UnsupportedOperationException unavailable) {
+            return CommandSupport.error(sender, "Spread terrain is unavailable.");
+        }
+        if (positions.size() != groups.size()) {
+            return CommandSupport.error(sender, "Could not spread players: no safe loaded positions"
+                    + " satisfying the requested distance and height");
+        }
+        int teleported = 0, complete = 0, index = 0;
         for (final List<Player> group : groups.values()) {
-            double bestX = cx;
-            double bestZ = cz;
-            double bestMinDist = -1.0d;
-            for (int attempt = 0; attempt < PLACEMENT_ATTEMPTS; attempt++) {
-                final double px = Math.round(cx + (random.nextDouble() * 2.0d - 1.0d) * range);
-                final double pz = Math.round(cz + (random.nextDouble() * 2.0d - 1.0d) * range);
-                double nearest = Double.MAX_VALUE;
-                for (final double[] p : placed) {
-                    final double dx = p[0] - px;
-                    final double dz = p[1] - pz;
-                    nearest = Math.min(nearest, Math.sqrt(dx * dx + dz * dz));
+            final Location destination = positions.get(index++);
+            boolean accepted = true;
+            for (final Player player : group) {
+                try {
+                    if (TeleportCommand.move(player, destination, dimension, false)) {
+                        ++teleported;
+                        continue;
+                    }
+                } catch (RuntimeException unavailable) {
+                    // A disconnected player or plugin veto can still refuse a prepared move.
                 }
-                if (nearest > bestMinDist) {
-                    bestMinDist = nearest;
-                    bestX = px;
-                    bestZ = pz;
-                }
-                if (nearest >= minDistance) {
+                accepted = false;
+                CommandSupport.send(sender, "Teleport failed for " + player.getName() + ".");
+            }
+            if (accepted) ++complete;
+        }
+        CommandResults.report(complete);
+        if (teleported == 0) return CommandSupport.error(sender, "No players were spread");
+        CommandSupport.send(sender, "Spread " + teleported + " player(s) around "
+                + TeleportCommand.format(centerX) + ", " + TeleportCommand.format(centerZ)
+                + (respectTeams ? " (respecting teams)" : ""));
+        return complete > 0;
+    }
+
+    /** Scan only loaded columns and reserve all destinations before moving anyone. */
+    private static final class Terrain {
+        private static final int ABSENT = Integer.MIN_VALUE;
+        private static final int MAX_COLUMNS = 1024;
+        private final int dimension;
+        private final int bottom;
+        private final int height;
+        private final long[] column;
+        private final Map<Long, Integer> heights = new HashMap<>();
+        private int comparisons = 262144;
+
+        Terrain(int dimension, int ceiling) {
+            this.dimension = dimension;
+            bottom = dimension == 0 ? -64 : 0;
+            // ceiling is the highest permitted feet position. Read its head cell too.
+            height = ceiling + 2 - bottom;
+            column = new long[2 * height];
+        }
+
+        private int feet(int x, int z) {
+            final long key = ((long) x << 32) | (z & 0xffffffffL);
+            final Integer cached = heights.get(key);
+            if (cached != null) return cached;
+            if (heights.size() == MAX_COLUMNS) return ABSENT;
+            int result = ABSENT;
+            if (NativeBridge.worldReadCommandBlocks(dimension, x, bottom, z, 1, height, 1, column)
+                    == height) {
+                for (int i = height - 1; i >= 0; --i) {
+                    final int state = (int) column[2 * i];
+                    if (BlockStates.isAir(state)) continue;
+                    if (i + 2 < height && safeFloor(state)) result = bottom + i + 1;
+                    // Never search through a fluid, hazardous surface or solid roof.
                     break;
                 }
             }
-            placed.add(new double[] {bestX, bestZ});
-            final int bx = (int) Math.floor(bestX);
-            final int bz = (int) Math.floor(bestZ);
-            for (final Player player : group) {
-                final World world = player.getWorld();
-                if (world == null) {
-                    CommandSupport.error(sender, "Player " + player.getName()
-                            + " has no world to teleport in.");
-                    continue;
+            heights.put(key, result);
+            return result;
+        }
+
+        private static boolean safeFloor(int state) {
+            final Material material = BlockRegistry.materialOfState(state);
+            if (material == null || !material.isSolid()) return false;
+            return switch (material) {
+                case CACTUS, MAGMA_BLOCK, CAMPFIRE, SOUL_CAMPFIRE, FIRE, SOUL_FIRE,
+                        POWDER_SNOW, SWEET_BERRY_BUSH, WITHER_ROSE, POINTED_DRIPSTONE,
+                        LAVA, WATER, BUBBLE_COLUMN -> false;
+                case GLASS, TINTED_GLASS, ICE, PACKED_ICE, BLUE_ICE -> true;
+                default -> material.isOccluding() || material.name().endsWith("_STAINED_GLASS");
+            };
+        }
+
+        private boolean farEnough(List<Location> reserved, double x, double z, double minimumSquared) {
+            if (minimumSquared == 0) return true;
+            for (Location previous : reserved) {
+                if (--comparisons < 0) return false;
+                double dx = previous.getX() - x, dz = previous.getZ() - z;
+                if (dx * dx + dz * dz < minimumSquared) return false;
+            }
+            return true;
+        }
+
+        List<Location> plan(World world, int groups, double cx, double cz, double radius, double spread) {
+            // Test the actual half-block centres, including on the negative side of zero.
+            int x0 = (int) Math.max(-30000000, Math.ceil(cx - radius - 0.5));
+            int z0 = (int) Math.max(-30000000, Math.ceil(cz - radius - 0.5));
+            int x1 = (int) Math.min(29999999, Math.floor(cx + radius - 0.5));
+            int z1 = (int) Math.min(29999999, Math.floor(cz + radius - 0.5));
+            if (x1 < x0 || z1 < z0) return List.of();
+            final int width = x1 - x0 + 1;
+            final long area = (long) width * (z1 - z0 + 1);
+            if (spread > 0 && groups > area) return List.of();
+            final ThreadLocalRandom rng = ThreadLocalRandom.current();
+            final int size = (int) Math.min(area, MAX_COLUMNS);
+            final long[] candidates = new long[size];
+            // Small squares are exhaustive. Large squares use a bounded random sample.
+            for (int i = 0; i < size; ++i) candidates[i] = size == area ? i : rng.nextLong(area);
+            final List<Location> reserved = new ArrayList<>(groups);
+            final double minimumSquared = spread * spread;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                reserved.clear();
+                for (int i = 0; i < size; ++i) {
+                    final int j = rng.nextInt(i, size);
+                    final long index = candidates[j];
+                    candidates[j] = candidates[i];
+                    candidates[i] = index;
+                    final int x = x0 + (int) (index % width), z = z0 + (int) (index / width);
+                    if (comparisons < 0) return List.of();
+                    if (!farEnough(reserved, x + 0.5, z + 0.5, minimumSquared)) continue;
+                    final int y = feet(x, z);
+                    if (y == ABSENT) continue;
+                    reserved.add(new Location(world, x + 0.5, y, z + 0.5));
+                    if (reserved.size() == groups) return reserved;
                 }
-                final Location current = player.getLocation();
-                final int topY = world.getHighestBlockYAt(bx, bz);
-                final int y = Math.max(topY + 1, world.getMinHeight() + 1);
-                final Location destination = new Location(world, bx + 0.5d, y, bz + 0.5d,
-                        current == null ? 0.0f : current.getYaw(),
-                        current == null ? 0.0f : current.getPitch());
-                try {
-                    if (player.teleport(destination)) {
-                        teleported++;
-                    } else {
-                        CommandSupport.error(sender, "Teleport failed for " + player.getName());
-                    }
-                } catch (RuntimeException ex) {
-                    CommandSupport.error(sender, "Teleport failed for " + player.getName()
-                            + ": " + ex.getMessage());
+                if (reserved.isEmpty()) return List.of();
+                if (spread == 0) {
+                    while (reserved.size() < groups) reserved.add(reserved.get(rng.nextInt(reserved.size())));
+                    return reserved;
                 }
             }
+            return List.of();
         }
-        if (teleported == 0) {
-            return CommandSupport.error(sender, "No players were spread");
-        }
-        CommandSupport.send(sender, "Spread " + teleported + " player(s) around "
-                + format(cx) + ", " + format(cz)
-                + (respectTeams ? " (respecting teams)" : ""));
-        return true;
+    }
+
+    private static Double center(String token, Location origin, boolean x) {
+        final boolean relative = token.startsWith("~");
+        if (relative && origin == null) return null;
+        final Double value = "~".equals(token) ? Double.valueOf(0)
+                : CommandSupport.parseDouble(relative ? token.substring(1) : token);
+        if (value == null) return null;
+        final double result = value + (relative ? (x ? origin.getX() : origin.getZ()) : 0);
+        return result >= -30000000 && result < 30000000 ? result : null;
     }
 
     private static String join(final String[] args, final int from) {
@@ -206,24 +304,17 @@ public final class SpreadPlayersCommand implements BuiltinCommand {
         return sb.toString();
     }
 
-    private static String format(final double value) {
-        if (value == Math.rint(value)) {
-            return Long.toString((long) value);
-        }
-        return String.format(java.util.Locale.ROOT, "%.3f", value);
-    }
-
     @Override
     public List<String> tabComplete(final CommandSender sender, final String[] args) {
         if (args == null || args.length == 0) {
             return List.of();
         }
-        if (args.length == 5) {
-            return List.of("true", "false");
+        if (args.length == 5) return List.of("true", "false", "under");
+        if (args.length >= 6 && "under".equalsIgnoreCase(args[4])) {
+            if (args.length == 6) return List.of();
+            if (args.length == 7) return List.of("true", "false");
         }
-        if (args.length >= 6) {
-            return CommandSupport.tabPlayerTargets(sender);
-        }
+        if (args.length >= 6) return CommandSupport.tabPlayerTargets(sender);
         return List.of();
     }
 }

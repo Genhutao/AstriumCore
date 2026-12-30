@@ -1,0 +1,4 @@
+name: VisibilityOwnerProbe
+main: probe.VisibilityOwnerProbe
+version: '1.0'
+api-version: '1.21'

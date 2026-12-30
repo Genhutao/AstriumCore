@@ -1,0 +1,11 @@
+name: PlacementSupportProbe
+version: "1.0"
+main: org.astrium.probe.PlacementSupportProbe
+api-version: "1.21"
+commands:
+  supportprobe:
+    description: Check placement against nearby blocks in a disposable world
+    permission: supportprobe.admin
+permissions:
+  supportprobe.admin:
+    default: op

@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -42,82 +43,63 @@ public final class RecipeBook {
     private final Nbt.CompoundTag preservedFields = new Nbt.CompoundTag();
     private boolean dirty;
 
-    /**
-     * Advancement reward path: resolve and send newly discovered recipes before committing.
-     * Entries use highlight-only flags (no toast notification), matching the prior
-     * first-tick advancement reward behaviour. A false result leaves the book untouched so
-     * the advancement can retry; an already-known or display-less recipe is a no-op.
-     */
-    public synchronized boolean discover(final Collection<String> ids, final Predicate<byte[]> sendAdd) {
-        Objects.requireNonNull(sendAdd, "sendAdd");
-        final Set<String> added = new LinkedHashSet<>();
-        final List<byte[]> raws = new ArrayList<>();
-        for (final String id : ids) {
-            final String key = canonicalId(id);
-            if (key == null) {
-                return false;
-            }
-            if (known.contains(key) || added.contains(key)) {
-                continue;
-            }
-            final RecipeBookDisplays.Entry entry = RecipeBookDisplays.entry(key);
-            if (entry == null) {
-                return false; // unknown recipe id: preserve retry/fail semantics
-            }
-            final byte[] raw = RecipeBookDisplays.rawEntry(key,
-                    RecipeBookDisplays.FLAG_HIGHLIGHT);
-            if (raw == null) {
-                continue; // custom/special recipe: no display to unlock
-            }
-            added.add(key);
-            raws.add(raw);
-        }
-        if (raws.isEmpty()) {
-            return true;
-        }
-        if (!sendAdd.test(RecipeBookWire.addRaw(raws, false))) {
-            return false;
-        }
-        known.addAll(added);
-        highlight.addAll(added);
-        dirty = true;
-        return true;
+    /** Return the client flags for this discovery, or a negative value to cancel. */
+    @FunctionalInterface
+    public interface Discovery {
+        int flags(String key, int defaults);
     }
 
-    /**
-     * {@code /recipe give}: unlock the given recipes' displays. Returns the number of
-     * display entries added (0 = nothing new; -1 = send failed, book unchanged). Entries
-     * replay Paper's captured flags (notification + highlight).
-     */
-    public synchronized int learn(final Collection<String> ids, final Predicate<byte[]> sendAdd) {
+    public synchronized boolean contains(String id) { return known.contains(id); }
+
+    public boolean discover(Collection<String> ids, Predicate<byte[]> sendAdd) {
+        return grant(ids, sendAdd, null, true) >= 0;
+    }
+
+    public int learn(Collection<String> ids, Predicate<byte[]> sendAdd) {
+        return grant(ids, sendAdd, null, false);
+    }
+
+    /** Advancement grants require every ID to be known. A vanilla command
+     * ignores unrecognized IDs and uses the notification flag of each display.
+     * Stage unique candidates in order, outside plugin code. A listener can
+     * recursively learn a different recipe, so recheck membership on commit. */
+    public int grant(Collection<String> ids, Predicate<byte[]> sendAdd,
+                     Discovery listener, boolean advancement) {
         Objects.requireNonNull(sendAdd, "sendAdd");
-        final List<String> added = new ArrayList<>();
-        final List<byte[]> raws = new ArrayList<>();
-        for (final String id : ids) {
-            final String key = canonicalId(id);
-            if (key == null || known.contains(key) || added.contains(key)) {
-                continue;
+        final var pending = new LinkedHashMap<String, byte[]>();
+        synchronized (this) {
+            for (String id : ids) {
+                final var entry = RecipeBookDisplays.entry(id);
+                if (entry == null) {
+                    if (advancement) return -1;
+                    continue;
+                }
+                if (entry.raw == null || known.contains(entry.id) || pending.containsKey(entry.id)) continue;
+                final byte[] raw = entry.raw.clone();
+                if (advancement) raw[raw.length - 1] = RecipeBookDisplays.FLAG_HIGHLIGHT;
+                pending.put(entry.id, raw);
             }
-            if (!RecipeBookDisplays.isKnownRecipe(key)) {
-                continue;
+        }
+        if (listener != null) {
+            var iter = pending.entrySet().iterator();
+            while (iter.hasNext()) {
+                final var candidate = iter.next();
+                final byte[] raw = candidate.getValue();
+                if (contains(candidate.getKey())) { iter.remove(); continue; }
+                final int flags = listener.flags(candidate.getKey(), raw[raw.length - 1] & 255);
+                if (flags < 0) iter.remove();
+                else raw[raw.length - 1] = (byte) flags;
             }
-            final byte[] raw = RecipeBookDisplays.rawEntry(key, -1);
-            if (raw == null) {
-                continue; // special recipe: no display
-            }
-            added.add(key);
-            raws.add(raw);
         }
-        if (raws.isEmpty()) {
-            return 0;
+        synchronized (this) {
+            pending.keySet().removeIf(known::contains);
+            if (pending.isEmpty()) return 0;
+            if (!sendAdd.test(RecipeBookWire.addRaw(pending.values(), false))) return -1;
+            known.addAll(pending.keySet());
+            highlight.addAll(pending.keySet());
+            dirty = true;
+            return pending.size();
         }
-        if (!sendAdd.test(RecipeBookWire.addRaw(raws, false))) {
-            return -1;
-        }
-        known.addAll(added);
-        highlight.addAll(added);
-        dirty = true;
-        return raws.size();
     }
 
     /**
@@ -126,15 +108,12 @@ public final class RecipeBook {
      */
     public synchronized int forget(final Collection<String> ids, final Predicate<byte[]> sendRemove) {
         Objects.requireNonNull(sendRemove, "sendRemove");
-        final List<String> removed = new ArrayList<>();
+        final Set<String> removed = new LinkedHashSet<>();
         final List<Integer> displayIds = new ArrayList<>();
         for (final String id : ids) {
-            final String key = canonicalId(id);
-            if (key == null || !known.contains(key) || removed.contains(key)) {
-                continue;
-            }
-            removed.add(key);
-            final RecipeBookDisplays.Entry entry = RecipeBookDisplays.entry(key);
+            final RecipeBookDisplays.Entry entry = RecipeBookDisplays.entry(id);
+            final String key = entry == null ? canonicalId(id) : entry.id;
+            if (key == null || !known.contains(key) || !removed.add(key)) continue;
             if (entry != null && entry.raw != null) {
                 displayIds.add(Integer.valueOf(entry.displayId));
             }

@@ -13,6 +13,22 @@ namespace mc::net::modern778 {
 
 // Mojang 26.4 LOGIN registrations in LoginProtocols.
 inline constexpr std::int32_t kProtocolVersion = 778;
+enum class Release : std::int32_t { v263 = 777, v264 = kProtocolVersion };
+
+// 26.4 inserted ADD_ENTITY_MOTION at 0x02. All later clientbound PLAY
+// registrations shifted by one. Serverbound PLAY IDs did not change.
+constexpr std::int32_t clientbound_play(Release release, std::int32_t id) noexcept {
+    return release == Release::v263 && id > 2 ? id - 1 : id;
+}
+
+inline std::string release_message(Release release, std::string message) {
+    if (release == Release::v263) {
+        const auto pos = message.find("26.4");
+        if (pos != std::string::npos) message[pos + 3] = '3';
+    }
+    return message;
+}
+
 inline constexpr std::int32_t kServerboundLoginStart = 0x00;
 inline constexpr std::int32_t kServerboundLoginAcknowledged = 0x03;
 inline constexpr std::int32_t kServerboundOptionsApplied = 0x05;
@@ -70,7 +86,7 @@ struct LoginSuccess {
 // Login Start accepts well-formed UTF-8 up to the wire limit of 16 UTF-16 units.
 CodecError parse_login_start(const PacketView& packet, LoginStart& start);
 bool append_key_request(WriteBuffer& out, const KeyRequest& request);
-bool append_login_success(WriteBuffer& out, const LoginSuccess& success);
+bool append_login_success(WriteBuffer& out, const LoginSuccess& success, Release release = Release::v264);
 void append_set_compression(WriteBuffer& out, std::int32_t threshold);
 void append_apply_options(WriteBuffer& out, ConnectionOptions options);
 CodecError parse_options_applied(const PacketView& packet) noexcept;

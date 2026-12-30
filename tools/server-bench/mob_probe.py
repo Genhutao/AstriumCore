@@ -120,17 +120,83 @@ def wait_for(pred, timeout=3.0, interval=0.05):
     return None
 
 
+def movement_course(bot, result):
+    """Exercise collision through the actual mob AI, world store and 0x23 stream."""
+    def run(line, containing=None):
+        start = len(bot.packets)
+        bot.command(line)
+        reply = wait_for(lambda: chat_text(bot.packets, start, containing), 5.0)
+        if not reply:
+            raise AssertionError(f'No response for {line}: {chat_text(bot.packets, start)[:180]}')
+        return reply
+
+    run('gamemode creative')
+    run('gamerule doMobSpawning false')
+    # Place a fresh floor well above the flat fixture. The old mobs remain
+    # outside pursuit range, so they cannot satisfy these checks.
+    for line in ('fill -12 79 -10 12 79 10 minecraft:stone',
+                 'fill -9 80 -3 -6 80 3 minecraft:stone_slab',
+                 'fill 4 80 -2 4 80 2 minecraft:stone_slab',
+                 'fill -2 80 4 2 80 4 minecraft:stone',
+                 'fill -12 80 -4 12 82 -4 minecraft:glass'):
+        run(line)
+    run('tp ProbeA 0.5 80 0.5')
+    if not wait_for(lambda: abs(bot.pos[1] - 80) < 1e-5, 4.0):
+        raise AssertionError(f'Course teleport was not confirmed: {bot.pos}')
+    cursor = len(bot.packets)
+    ids = {}
+    for label, args in (('pig', 'pig -7.5 84 0.5'), ('step', 'zombie 7.5 80 0.5'),
+                        ('jump', 'zombie 0.5 80 7.5'), ('wall', 'zombie 0.5 80 -7.5')):
+        reply = run('summon ' + args, 'Summoned new')
+        match = re.search(r'network entity id (\d+)', reply)
+        if not match:
+            raise AssertionError(f'No entity id: {args}, {reply}')
+        ids[int(match.group(1))] = label
+    history = {label: [] for label in ids.values()}
+    result['details']['movement'] = history
+    end = time.monotonic() + 7.5
+    while time.monotonic() < end:
+        batch = bot.packets[cursor:]
+        cursor += len(batch)
+        for packet in batch:
+            if packet[0] != 0x23:
+                continue
+            point = parse_sync_position(packet[1])
+            if point['id'] in ids:
+                history[ids[point['id']]].append([round(point[d], 6) for d in 'xyz'])
+        if (any(p[0] < 2 for p in history['step']) and any(p[2] < 2 for p in history['jump'])
+                and history['wall'] and history['wall'][-1][2] >= -4.301):
+            break
+        time.sleep(.1)
+
+    pig, step, jump, wall = (history[key] for key in ('pig', 'step', 'jump', 'wall'))
+    result['checks'].update({
+        'mob_lands_on_lower_slab': any(y == 80.5 and -9 < x < -6 for x, y, z in pig),
+        'mob_steps_onto_slab': any(y == 80.5 and 4 < x < 5 for x, y, z in step),
+        'mob_steps_down_from_slab': any(y == 80 and x < 3 for x, y, z in step),
+        'mob_jumps_full_block': any(81.1 < y < 81.4 for x, y, z in jump),
+        'mob_passes_obstacle': any(y == 80 and z < 3 for x, y, z in jump),
+        'mob_body_stops_at_wall': (any(abs(z + 4.3) < .001 for x, y, z in wall)
+                                   and all(z <= -4.299 for x, y, z in wall)),
+    })
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', type=Path, required=True)
     ap.add_argument('--region', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--seconds', type=int, default=45)
+    ap.add_argument('--classes', type=Path, help='Override the runtime classes directory')
+    ap.add_argument('--demo', type=Path, help='Override the demo classes directory')
+    ap.add_argument('--movement', action='store_true', help='Also run a slab, jump and wall course')
     args = ap.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     root = Path(__file__).resolve().parents[2]
-    classes = f'{root}/java/rt/build/classes;{root}/java/demo/build/classes'
+    runtime = args.classes.resolve() if args.classes else root / 'java/rt/build/classes'
+    demo = args.demo.resolve() if args.demo else root / 'java/demo/build/classes'
+    classes = os.pathsep.join((str(runtime), str(demo)))
     port = free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
     env['ASTRIUM_LITE'] = '0'
@@ -451,8 +517,12 @@ def main() -> int:
         result['checks']['summon_unloaded_chunk_error'] = bool(unloaded)
         result['details']['unloaded_text'] = (unloaded or '')[:240]
 
+        if args.movement:
+            movement_course(a, result)
         result['keepalive_answered'] = sum(1 for p in a.packets if p[0] == 0x2B)
         result['bot_error'] = a.error
+        a.command('stop')
+        proc.wait(timeout=45)
     except Exception as exc:  # noqa: BLE001 - recorded in JSON
         result['error'] = repr(exc)
     finally:
@@ -465,10 +535,12 @@ def main() -> int:
             proc.wait(timeout=max(10, args.seconds + 15))
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=10)
         log.close()
         result['host_exit'] = proc.returncode
 
     checks = result.get('checks', {})
+    checks['clean_host_exit'] = result['host_exit'] == 0
     failed = [k for k, v in checks.items() if not v]
     result['failed'] = failed
     result['pass'] = not failed and 'error' not in result

@@ -79,6 +79,11 @@ class Protocol393Test(unittest.TestCase):
                           probe.SB_KEEP_ALIVE, probe.SB_PLAYER_POSITION_LOOK),
                          (0x00, 0x04, 0x0e, 0x11))
 
+    def test_play_disconnect_is_1b_not_named_sound_1a(self):
+        packet = (0x1b, via.encode_string('server stopped'))
+        with self.assertRaisesRegex(ValueError, 'Play Disconnect: server stopped'):
+            probe.play_393(Transcript([(0x1a, b''), packet]))
+
     def test_login_393_uses_protocol_393_and_string_uuid(self):
         uuid = '01234567-89ab-cdef-1234-fedcba987654'
         wire = Transcript([(2, via.encode_string(uuid) + via.encode_string('Probe393'))])

@@ -22,6 +22,10 @@ public abstract class EntityEvent extends Event {
         this.entity = what;
     }
 
+    public org.bukkit.entity.EntityType getEntityType() {
+        return entity == null ? null : entity.getType();
+    }
+
     /** 事件涉及的实体。 */
     public Entity getEntity() {
         return entity;

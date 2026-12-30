@@ -338,6 +338,15 @@ public final class NativeBridge {
     public static native boolean worldtimeWeatherCycle();
     public static native void worldtimeSetWeatherCycle(boolean enable);
 
+    /** Live weather flags on the server tick thread. Bit 0 is rain and bit 1 is thunder. */
+    public static native int worldtimeWeatherFlags();
+
+    /** Remaining ticks for clear (0), rain (1), or thunder (2), or -1 for other modes. */
+    public static native long worldtimeWeatherDuration(int mode);
+
+    /** Submit one validated state after the weather and thunder events have both passed. */
+    public static native boolean worldtimeApplyWeather(int flags, long clearTime, long rainTime, long thunderTime);
+
     /** Weather command modes: 0 clear, 1 rain, 2 thunder. */
     public static native void worldtimeCommandWeather(int mode, int durationTicks);
 
@@ -381,19 +390,36 @@ public final class NativeBridge {
     /** {@code (III)I} —— 世界坐标群系数值 id；0 = 未知（无数据/越界），绝不返回编造 id。 */
     public static native int worldBiomeAt(int x, int y, int z);
 
-    /**
-     * /locate biome 混合最近群系搜索（已载入存档 attrs + 未载入世界生成；flat 世界仅存档）。
-     * 返回 {@code int[4]{found, x, z, flags}}：flags bit0=worldgen 启用、bit1=检查过 attrs
-     * 区块；参数非法/无世界数据返回 null（调用方回退旧 ±64 已载入扫描）。
-     */
-    public static native int[] worldLocateBiome(int wireId, int originX, int originY,
-                                                int originZ, int radius);
+    /** Effective wire ID in a loaded chunk, including /fillbiome. Missing data returns -1. */
+    public static native int worldBiomeWireAt(int dimension, int x, int y, int z);
+
+    /** Immutable [generation seed, possible wire IDs...] for a world's biome source. */
+    public static native long[] worldBiomeSource(int dimension);
+    public static native int worldSampleBiome(long seed, int dimension, int x, int z);
+    /** Spiral search in generator space. Returns [x, z, wire ID], or null. */
+    public static native int[] worldFindBiome(long seed, int dimension, int x, int z, int radius,
+                                               int spacing, int[] candidates);
+
+    /** 保留旧的主世界调用签名和四元素结果。 */
+    public static int[] worldLocateBiome(int wireId, int originX, int originY,
+                                         int originZ, int radius) {
+        int[] result = worldLocateBiomeInDimension(wireId, originX, originY, originZ, radius, 0);
+        return result == null ? null : java.util.Arrays.copyOf(result, 4);
+    }
 
     /**
-     * 结构选址（round 147）：overworld 地表/固定站点结构（kind 表见 LocateCommand）的
-     * 最近站点锚点。返回 {@code [found, x, z, flags]}：flags bit0=worldgen 启用、
-     * bit1=当前维度被索引（overworld）；非 overworld / flat 世界 found=0 且 flags 说明
-     * 原因；数组为空/长度不足表示原生不可用。
+     * 群系定位结果为 {@code [found, x, z, flags, originWireId]}。
+     * flags 的 1、2、4 位值分别表示启用世界生成、读过存档、读过运行期群系覆盖。
+     */
+    public static native int[] worldLocateBiomeInDimension(int wireId, int originX, int originY,
+                                                            int originZ, int radius, int dimension);
+
+    /** 协议群系 id 转 key，与存档 side 表的本地 id 分开。 */
+    public static native String worldBiomeWireKey(int wireId);
+
+    /**
+     * 返回 {@code [found, x, z, flags]}。flags bit0=世界生成，bit1=维度匹配，
+     * bits 8..9=目标结构的维度。无数据源时返回 null。
      */
     public static native int[] worldLocateStructure(int kind, int originX, int originZ,
                                                     int radius, int dimension);
@@ -409,6 +435,9 @@ public final class NativeBridge {
 
     /** Canonical namespaced block state, including all properties, from the native registry. */
     public static native String blockStateString(int stateId);
+
+    /** Immutable vanilla state metadata indexed by state id. The low nibble is emitted light. */
+    public static native byte[] blockStateTraits();
 
     /**
      * 第 137 轮：stateId 的方块是否属于真实 vanilla block tag（如 "minecraft:logs"）。
@@ -445,6 +474,9 @@ public final class NativeBridge {
      */
     public static native int worldSummon(String type, double x, double y, double z);
 
+    /** As worldSummon, with a validated command-source dimension (0, 1, 2). */
+    public static native int worldSummonInDimension(String type, double x, double y, double z, int dimension);
+
     /** 最近一次 worldSummon 失败原因（无错误返回空串，绝不为 null）。 */
     public static native String worldLastError();
 
@@ -459,6 +491,11 @@ public final class NativeBridge {
     /** doFireTick：worldplay 火方块刻是否执行（真实火刻排程/老化/蔓延/烧尽门控）。 */
     public static native boolean worldplayDoFireTick();
     public static native void worldplaySetDoFireTick(boolean enable);
+    /** Extra native simulation rules, keyed by canonical path. Negative means unavailable. */
+    public static native int worldLiveRule(String path);
+    public static native boolean worldSetLiveRule(String path, int value);
+    public static native int worldplayFireSpreadRadius();
+    public static native boolean worldplaySetFireSpreadRadius(int blocks);
 
     /** randomTickSpeed：worldplay 随机刻每段每 tick 采样数（0=停随机刻；默认 3）。 */
     public static native int worldplayRandomTickSpeed();
@@ -478,6 +515,61 @@ public final class NativeBridge {
      * {@code "ERROR:<msg>"}；纯 JVM 未绑定 native 或宿主无 store 时抛错/返回 null。
      */
     public static native String worldBlockData(int x, int y, int z);
+
+    /**
+     * 读取与 worldBlockData 相同的容器快照，并写入 {@code version[2]={revision, slotCount}}。
+     * 仅命令写入路径需要此版本凭据，单纯查询仍可用 worldBlockData。
+     */
+    public static native String worldContainerRead(int x, int y, int z, long[] version);
+
+    /**
+     * 原子提交一份完整的容器槽位表。空槽为 null/0，新物品的 source 为 -1，
+     * 其余 source 指向同一快照里唯一的原槽，用于保留服务端物品组件（移动或调整数量）。
+     * 返回 0 成功、-2 快照过期、-1 校验失败。失败不发布任何槽位变更。
+     */
+    public static native int worldContainerCommit(int x, int y, int z, long revision,
+                                                   String[] ids, int[] counts, int[] sources);
+
+    /** 读取已核对版本的单栈磁盘组件。空数组表示无组件，null 表示快照失效或请求不合法。 */
+    public static native byte[] worldContainerPayload(int x, int y, int z, long revision, int slot);
+
+    /** 仅写入服务端物品编码器生成的完整组件。0 成功，-2 快照过期，-1 参数或载荷无效。 */
+    public static native int worldContainerReplace(int x, int y, int z, long revision, int slot,
+                                                    String id, int count, byte[] payload);
+
+    /** The dimension is fixed for a snapshot and every subsequent operation on its revision.
+     * Pass a null version array for read-only SNBT, or a long[2] for a conditional edit. */
+    public static native String worldContainerReadInDimension(int dimension, int x, int y, int z, long[] version);
+    public static native int worldContainerCommitInDimension(int dimension, int x, int y, int z,
+            long revision, String[] ids, int[] counts, int[] sources);
+    public static native byte[] worldContainerPayloadInDimension(int dimension, int x, int y, int z,
+            long revision, int slot);
+    public static native int worldContainerReplaceInDimension(int dimension, int x, int y, int z,
+            long revision, int slot, String id, int count, byte[] payload);
+    public static native int worldContainerCopyInDimension(int dimension, int x, int y, int z,
+            long revision, int slot, int sx, int sy, int sz, long sourceRevision, int sourceSlot);
+
+    /** Static block tag registry. Unknown identifiers are rejected during command parsing. */
+    public static native int blockTagKnown(String tagId);
+
+    /** Row-major Y-Z-X pairs of state id and container revision. Never requests chunk generation. */
+    public static native int worldReadCommandBlocks(int dimension,
+            int x, int y, int z, int nx, int ny, int nz, long[] out);
+
+    /** Conditional same-dimension block writes, including managed block entity snapshots. */
+    public static native int worldApplyCommandBlocks(int dimension, long[] edits, int count, boolean destroy);
+
+    /** Atomically attach sorted [row, byte length, named NBT] records to the same block batch. */
+    public static native int worldApplyCommandTemplate(int dimension, long[] edits, int count, byte[] entities);
+
+    /** >=0 matched cells. -1 unequal, -2 invalid bounds, -3 unloaded, -4 unavailable container data. */
+    public static native int worldCompareBlocks(int dimension,
+            int sx, int sy, int sz, int dx, int dy, int dz, int nx, int ny, int nz, boolean masked);
+
+    /** 两端都按快照版本核验，直接复制原生栈，不解码或截断未知组件。 */
+    public static native int worldContainerCopy(int x, int y, int z, long revision, int slot,
+                                                 int sx, int sy, int sz, long sourceRevision, int sourceSlot);
+
 
     /**
      * 区块 (cx, cz) 是否已在权威 store 加载（round 136；{@code /execute if loaded}）。
@@ -557,7 +649,7 @@ public final class NativeBridge {
     /**
      * 应用已量化（4 的倍数）的 /fillbiome 区域。
      *
-     * @return 0=成功；-1=区域内有区块未装载；-2=参数/范围非法；-3=已应用并重发但 biomes.dat 写回失败
+     * @return 0=成功；-1=区域内有区块未装载；-2=参数/范围非法；-3=biomes.dat 写回失败，未应用
      */
     public static native int worldFillBiome(int minX, int minY, int minZ,
                                             int maxX, int maxY, int maxZ,
@@ -565,13 +657,22 @@ public final class NativeBridge {
 
     /**
      * 群系 tag 填充：区域量化/校验/持久化同 {@link #worldFillBiome}；每个 4×4×4 cell 从
-     * {@code wireIds}（tag 的已注册群系 id 集合，1..64）以坐标确定性哈希选一个。
+     * {@code wireIds}（tag 的已注册群系 id 集合，1..65）以坐标确定性哈希选一个。
      *
-     * @return 同 {@link #worldFillBiome}（0=成功；-1=未装载；-2=非法；-3=已应用但落盘失败）
+     * @return 同 {@link #worldFillBiome}（0=成功；-1=未装载；-2=非法；-3=落盘失败，未应用）
      */
     public static native int worldFillBiomeTags(int minX, int minY, int minZ,
                                                 int maxX, int maxY, int maxZ,
                                                 int[] wireIds, int[] outCounts);
+
+    /**
+     * Fill the selected dimension. Empty or null filter means all cells.
+     * outCounts contains matched cells and modified chunks. A failed save publishes nothing.
+     * @return as for {@link #worldFillBiome}, or -4 when a filter cannot read source data
+     */
+    public static native int worldFillBiomeInDimension(int dimension,
+            int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+            int[] targets, int[] filter, int[] outCounts);
 
     /**
      * B2：/execute in &lt;dimension&gt; run tp 的跨维度传送请求。dim: 0=overworld /
@@ -581,8 +682,100 @@ public final class NativeBridge {
     public static native boolean dimensionTeleport(int entityId, int dimension,
                                                    double x, double y, double z);
 
+    /** Same request with a validated explicit rotation, carried through the dimension sync packet. */
+    public static native boolean dimensionTeleportFacing(int entityId, int dimension,
+                                                         double x, double y, double z, float yaw, float pitch);
+
+    /** Absolute target and orientation, with optional velocity retention bits 5..8. */
+    public static native boolean dimensionTeleportRelative(int entityId, int dimension,
+            double x, double y, double z, float yaw, float pitch, int velocityRelatives);
+
     /** B2：在线玩家当前维度（0=overworld / 1=the_nether / 2=the_end）；不在线 -1。 */
     public static native int playerDimension(int entityId);
+
+    /** Synchronous playerdata operations on the server thread. */
+    public static native int playerSaveData(int entityId, int dimension, double x, double y, double z,
+                                            float yaw, float pitch, int mode, int held);
+    public static native int playerLoadData(int entityId);
+
+    /** Loaded states only. A missing dimension, unloaded chunk or out-of-bounds position returns -1. */
+    public static native int worldStateInDimension(int dimension, int x, int y, int z);
+
+    /** Bit n is set only if the native host attached a store for dimension n. */
+    public static native int worldDimensionMask();
+    public static native int worldRollbackInDimension(int dimension, int x, int y, int z,
+                                                        int expected, int prior);
+    public static native boolean worldChunkLoadedInDimension(int dimension, int cx, int cz);
+    public static native int worldChunkCount(int dimension);
+    public static native long[] worldLoadedChunks(int dimension);
+    /** Packed section states and optional quart biomes (1) and light nibbles (2). */
+    public static native short[] worldChunkSnapshot(int dimension, int cx, int cz, int flags);
+    public static native int worldSaveInDimension(int dimension);
+    public static native long[] worldForcedChunks(int dimension);
+    public static native boolean worldChunkForced(int dimension, int cx, int cz);
+    public static native boolean worldSetChunkForced(int dimension, int cx, int cz, boolean force);
+    public static native byte[] worldPersistentData(int dimension);
+    public static native boolean worldSetPersistentData(int dimension, byte[] namedCompound);
+    public static native byte[] worldChunkData(int dimension, int cx, int cz);
+    /** Locate a map target. Returns [index into keys, block X, block Z]. */
+    public static native int[] worldSearchStructures(int dimension, int x, int z, int chunkRadius,
+                                                     boolean unexplored, String[] keys);
+
+    /** Named structures document, or zero bytes when the chunk has no structures. */
+    public static native byte[] worldChunkStructures(int dimension, int cx, int cz);
+    /** A null document claims an unreferenced start. Otherwise replace only its plugin data. */
+    public static native boolean worldSetStructureData(int dimension, int cx, int cz,
+                                                       String key, boolean generated, byte[] document);
+    public static native boolean worldSetChunkData(int dimension, int cx, int cz, byte[] namedCompound);
+    public static native long worldChunkInhabitedTime(int dimension, int cx, int cz);
+    public static native boolean worldSetChunkInhabitedTime(int dimension, int cx, int cz, long ticks);
+    public static native byte[] worldHeightFlags();
+    public static native int worldColumnHeightFor(int dimension, int x, int z, int mask);
+    public static native boolean worldChunkGenerated(int dimension, int cx, int cz);
+    public static native boolean worldLoadChunk(int dimension, int cx, int cz, boolean generate);
+    public static native boolean playerSeesChunk(int player, int dimension, int cx, int cz);
+    public static native long[] playerSentChunks(int player, int dimension);
+    public static native int playerViewDistance(int player, boolean requested);
+
+    /** Last on-ground flag from accepted movement for an online player. */
+    public static native boolean playerOnGround(int entityId);
+    public static native int serverViewDistance(boolean simulation);
+    public static native int worldColumnHeight(int dimension, int x, int z);
+    public static native int worldLightInDimension(int dimension, int x, int y, int z);
+
+    /** Strict one-charge CAS. Returns the new state, or -1 on contention or invalid input. */
+    public static native int worldAdjustRespawnAnchor(int dimension, int x, int y, int z,
+                                                       int expectedState, int delta);
+
+    /** Tag an unpublished non-overworld drop without extending the shared slot layout. */
+    public static native boolean itemDropDimension(int slot, int entityId, int dimension);
+
+    /** Set the UUID pickup target while claiming the row, or on an existing live handle. */
+    public static native boolean itemDropOwner(int slot, int entityId, boolean claimed,
+                                               boolean assigned, long most, long least);
+
+    /** Native item identities in loaded chunks, optionally restricted to one wire ID. */
+    public static native long[] itemDropSnapshot(int dimension, int entityId);
+
+    /** Players actually sent this item's current generation, identified by network ID. */
+    public static native int[] itemDropTrackers(int dimension, int entityId);
+
+    /** Observers which have received this exact player generation. Excludes self. */
+    public static native int[] playerTrackers(int entityId);
+    /** Main hand (1), off hand (3) or released (0), including replay on a fresh pairing. */
+    public static native boolean publishActiveHand(int entityId, int flags);
+    /** Bukkit-driven swings are also sent to the player's own connection. */
+    public static native boolean publishPlayerSwing(int entityId, boolean offHand);
+    /** The two effective stance bits. A plugin setter also updates the player's own client. */
+    public static native boolean publishPlayerMotion(int entityId, int flags, boolean echo);
+    /** AABB check against loaded, living, hostile overworld mobs. */
+    public static native boolean worldBedSafe(int x, int y, int z);
+    /** Exact two-part overworld bed CAS. Zero reports an unloaded or changed pair. */
+    public static native long worldSetBedOccupied(int x, int y, int z, int head, int foot, boolean occupied);
+    /** Publish an optional sleeping BlockPos alongside the actual player pose. */
+    public static native boolean publishPlayerBed(int entityId, long position, boolean sleeping);
+    /** Keep visibility by player UUID so reconnecting with a new network ID cannot bypass hiding. */
+    public static native boolean playerVisibility(int viewer, long most, long least, boolean visible);
 
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
@@ -624,6 +817,19 @@ public final class NativeBridge {
      */
     public static native int sendPlayPacket(int target, int packetId, byte[] payload);
 
+    /** Single-target packet. Rechecks the dimension while enqueuing against respawn and travel. */
+    public static native int sendPlayPacketInDimension(int target, int dimension, int packetId, byte[] payload);
+
+    /** Single viewer. Its dimension and committed chunk view must match at enqueue. */
+    public static native int sendPlayPacketInChunk(int target, int dimension, int cx, int cz,
+                                                  int packetId, byte[] payload);
+
+    /** Maximum recipients per frame. Mirrors mc::net::kPlayDimensionBatchLimit. */
+    public static final int PLAY_DIMENSION_BATCH_LIMIT = 256;
+    /** Send to the first count IDs, each unique online recipient at most once. Empty never means broadcast. */
+    public static native int sendPlayPacketInDimensionBatch(int[] targets, int count, int dimension,
+                                                            int packetId, byte[] payload);
+
     /** Publish the runtime's current set of incoming channels. */
     public static native void setPlayPluginChannels(String[] channels);
 
@@ -658,6 +864,9 @@ public final class NativeBridge {
      */
     public static native void mirrorDeathRules(boolean keepInventory,
                                                boolean immediateRespawn);
+
+    /** Mark a changed natural_health_regeneration rule for World.save() / shutdown. */
+    public static native void mirrorNaturalRegeneration(boolean enabled);
 
     /**
      * 运行期 gamerules 持久化（round 146）：把 Java 侧 {@code max_block_modifications}
@@ -878,6 +1087,11 @@ public final class NativeBridge {
      * @return {@code true} = 已发布；{@code false} = 通知环未挂载/环满（不改语义，掉落按默认）
      */
     public static boolean cmdRingPublishDropGuard(final int x, final int y, final int z) {
+        return cmdRingPublishDropGuard(0, x, y, z);
+    }
+
+    public static boolean cmdRingPublishDropGuard(int dimension, int x, int y, int z) {
+        if (dimension < 0 || dimension > 2) return false;
         final long tail = cmdRingReserve();
         if (tail < 0L) {
             return false;
@@ -886,7 +1100,7 @@ public final class NativeBridge {
         UnsafeAccess.putLong(rec, ((long) x & 0xFFFFFFFFL) | (((long) y & 0xFFFFFFFFL) << 32));
         UnsafeAccess.putLong(rec + 8L, ((long) z & 0xFFFFFFFFL));  // newState 不用（=0）
         // w2 = flags<<32 | oldState(0)：C++ 读 w2 高 32 位为通知种类。
-        UnsafeAccess.putLong(rec + 16L, CMD_RING_FLAG_DROP_GUARD << 32);
+        UnsafeAccess.putLong(rec + 16L, (CMD_RING_FLAG_DROP_GUARD | dimension) << 32);
         UnsafeAccess.putLong(rec + CR_REC_SEQ, tail);
         UnsafeAccess.putLongVolatile(crTailAddr, tail + 1L);
         cmdRingWrites++;

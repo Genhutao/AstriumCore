@@ -5,7 +5,7 @@
 #include <span>
 #include <string_view>
 
-#include "packet.h"
+#include "modern778.h"
 
 namespace mc::net::modern778 {
 
@@ -110,10 +110,11 @@ struct TeleportAcknowledgement {
 // The registry holder ID is the position of spawn.dimension_type in that sequence.
 // Supply canonical namespace:path Identifiers and world metadata from the active level.
 bool append_play_login(WriteBuffer& out, const PlayLogin& login,
-                       std::span<const std::string_view> dimension_types);
+                       std::span<const std::string_view> dimension_types,
+                       Release release = Release::v264, std::int64_t biome_seed = 0);
 bool append_play_respawn(WriteBuffer& out, const CommonPlayerSpawnInfo& spawn,
                          std::uint8_t data_to_keep, std::span<const std::string_view> dimension_types);
-bool append_play_player_position(WriteBuffer& out, const PlayerPosition& position);
+bool append_play_player_position(WriteBuffer& out, const PlayerPosition& position, Release release = Release::v264);
 void append_play_player_rotation(WriteBuffer& out, const PlayerRotation& rotation);
 
 // Parse one complete decoded PLAY PacketView. On error, out is unchanged.

@@ -37,7 +37,7 @@ public class Permission {
 
     private final String name;
     private final Map<String, Boolean> children = new LinkedHashMap<>();
-    private PermissionDefault defaultValue = DEFAULT_PERMISSION;
+    private volatile PermissionDefault defaultValue = DEFAULT_PERMISSION;
     private String description = "";
 
     public Permission(final String name) {

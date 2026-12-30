@@ -31,8 +31,12 @@
 //  返回 MC_ITEMDROP_NO_JNI 且**物品不消失**（绝不把"通道不可用"伪装成"已拾取"）。
 // ============================================================================
 #include "itemdrop.h"
+#include "itemdrop_dimension.h"
+#include "../world/itemdrop_storage.h"
+#include "../net/dimension_bridge.h"
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -121,6 +125,13 @@ struct JavaItemDrop {
     JavaVM* vm = nullptr;
     jclass cls = nullptr;
     jmethodID collect = nullptr;
+    jmethodID collect_live = nullptr;
+    jmethodID drop_mask = nullptr;
+    jmethodID drop_merge = nullptr;
+    jmethodID drop_expire = nullptr;
+    jmethodID drop_limit = nullptr;
+    jmethodID validate_patch = nullptr;
+    jmethodID validate_stack = nullptr;
     jmethodID selftest_drop = nullptr;
     jmethodID selftest_final = nullptr;
     jmethodID ready = nullptr;      /* McItem.ready() -> int（自测就绪探针） */
@@ -214,6 +225,21 @@ bool java_init(JavaItemDrop& j) {
         }
         return false;
     }
+    // Optional for older runtimes. javap -s McItem supplies the live descriptor.
+    j.collect_live = env->GetStaticMethodID(j.cls, "collectItemFromDrop", "(IIIII[BD)J");
+    if (!j.collect_live && env->ExceptionCheck()) env->ExceptionClear();
+    const auto optional = [&](const char* name, const char* descriptor) {
+        auto method = env->GetStaticMethodID(j.cls, name, descriptor);
+        if (!method && env->ExceptionCheck()) env->ExceptionClear();
+        return method;
+    };
+    j.drop_mask = optional("dropEventMask", "()I");
+    j.drop_merge = optional("allowDropMerge", "(IIIII)Z");
+    j.drop_expire = optional("allowDropExpiry", "(III)Z");
+    j.drop_limit = optional("dropStackLimit", "(II)I");
+    j.validate_stack = optional("validateSavedStack", "([BI)Z");
+    j.validate_patch = env->GetStaticMethodID(j.cls, "validateSavedPatch", "([B)Z");
+    if (!j.validate_patch && env->ExceptionCheck()) env->ExceptionClear();
     // 自测入口（可选）：仅自测环境变量存在时才要求存在。
     j.selftest_drop = env->GetStaticMethodID(j.cls, "selftestDrop", "()Ljava/lang/String;");
     j.selftest_inventory =
@@ -256,7 +282,8 @@ void log_java_exception(JNIEnv* env, const char* what) {
  * （可为 nullptr/0 = 无补丁）。Java 侧解码后按完整 ItemStack 入包 —— B2 修复。
  */
 int java_collect_item(int player_entity_id, int item_id, int count,
-                      const std::uint8_t* patch, int patch_len) {
+                      const std::uint8_t* patch, int patch_len, int slot = -1,
+                      int entity_id = 0, double range_sq = 0, int* animate = nullptr) {
     JavaItemDrop& j = java_itemdrop();
     if (!java_init(j) || j.collect == nullptr) {
         // 通道不可用也**不静默**：每进程只打一行（避免每 tick 刷屏），
@@ -286,11 +313,21 @@ int java_collect_item(int player_entity_id, int item_id, int count,
                                     reinterpret_cast<const jbyte*>(patch));
         }
     }
-    jint added = env->CallStaticIntMethod(j.cls, j.collect,
-                                          static_cast<jint>(player_entity_id),
-                                          static_cast<jint>(item_id),
-                                          static_cast<jint>(count),
-                                          patch_array);
+    jint added = -1;
+    if (!env->ExceptionCheck() && (patch_len == 0 || patch_array != nullptr)) {
+        if (j.collect_live && slot >= 0 && entity_id > 0) {
+            const auto result = static_cast<std::uint64_t>(env->CallStaticLongMethod(
+                    j.cls, j.collect_live, static_cast<jint>(player_entity_id), static_cast<jint>(slot),
+                    static_cast<jint>(entity_id), static_cast<jint>(item_id), static_cast<jint>(count),
+                    patch_array, static_cast<jdouble>(range_sq)));
+            added = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(result));
+            if (animate) *animate = static_cast<int>(result >> 32);
+        } else {
+            added = env->CallStaticIntMethod(j.cls, j.collect, static_cast<jint>(player_entity_id),
+                    static_cast<jint>(item_id), static_cast<jint>(count), patch_array);
+            if (animate && added > 0) *animate = added;
+        }
+    }
     if (patch_array != nullptr) {
         env->DeleteLocalRef(patch_array);
     }
@@ -763,6 +800,10 @@ int mc_itemdrop_batch::reserve(double x, double y, double z,
 }
 
 void mc_itemdrop_batch::publish() noexcept {
+    publish(0);
+}
+
+void mc_itemdrop_batch::publish(int dimension) noexcept {
     if (size_ == 0u) {
         return;
     }
@@ -770,6 +811,9 @@ void mc_itemdrop_batch::publish() noexcept {
     std::atomic_ref<uint64_t>(b.header.spawned_total).fetch_add(size_, std::memory_order_relaxed);
     for (uint32_t i = 0; i < size_; ++i) {
         const uint32_t entity_id = mcchajian::bridge::hot::itemdrop_alloc_entity_id();
+        if (dimension > 0) {
+            mcchajian::bridge::hot::itemdrop_tag_dimension(slots_[i], entity_id, dimension);
+        }
         std::atomic_ref<uint32_t>(b.core[slots_[i]].id).store(entity_id, std::memory_order_release);
     }
     size_ = 0u;
@@ -797,7 +841,9 @@ void mc_itemdrop_ensure_init(void) {
         h->extra_stride = MC_ITEMDROP_EXTRA_STRIDE;
         h->nbt_offset = MC_ITEMDROP_NBT_OFFSET;
         h->nbt_stride = MC_ITEMDROP_NBT_STRIDE;
-        h->next_entity_id = 0ull;
+        // A bridge user may already have allocated a pool ID before first
+        // exporting the sidecar. Never rewind that sequence during setup.
+        if (h->next_entity_id == 0ull) h->next_entity_id = 1ull;
         h->spawned_total = 0ull;
         h->picked_total = 0ull;
         h->merged_total = 0ull;
@@ -947,6 +993,178 @@ int mc_itemdrop_pickup_with_events(int player_slot, uint32_t player_entity_id, d
 
 } // extern "C"
 
+namespace {
+// Lazily attach to the existing host JNIEnv. Most ticks never need to query
+// listeners. A standalone mc_itemdrop_tick never installs this callback object.
+struct LiveDropTick final : mcchajian::bridge::hot::ItemDropLifecycle {
+    JavaItemDrop* java = nullptr;
+    JNIEnv* env = nullptr;
+    int listeners = -1;
+
+    int mask() noexcept {
+        if (listeners >= 0) return listeners;
+        listeners = 0;
+        java = &java_itemdrop();
+        if (!java_init(*java) || !java->drop_mask ||
+                java->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK || !env) return 0;
+        listeners = static_cast<int>(env->CallStaticIntMethod(java->cls, java->drop_mask));
+        if (env->ExceptionCheck()) {
+            log_java_exception(env, "McItem.dropEventMask");
+            listeners = 0;
+        }
+        return listeners;
+    }
+
+    bool merge_listeners() noexcept override {
+        return (mask() & 1) && java->drop_merge;
+    }
+
+    bool merge(int source, int source_id, int target, int target_id, int dimension) noexcept override {
+        const auto result = env->CallStaticBooleanMethod(java->cls, java->drop_merge, source, source_id,
+                                                          target, target_id, dimension);
+        if (env->ExceptionCheck()) {
+            log_java_exception(env, "McItem.allowDropMerge");
+            return false;
+        }
+        return result == JNI_TRUE;
+    }
+
+    bool expire(int slot, int id, int dimension) noexcept override {
+        if (!(mask() & 2) || !java->drop_expire) return true;
+        const auto result = env->CallStaticBooleanMethod(java->cls, java->drop_expire, slot, id, dimension);
+        if (env->ExceptionCheck()) {
+            log_java_exception(env, "McItem.allowDropExpiry");
+            return false;
+        }
+        return result == JNI_TRUE;
+    }
+
+    int component_limit(int slot, int id) noexcept override {
+        (void)mask();
+        if (!env || !java->drop_limit) return -1;
+        const auto result = env->CallStaticIntMethod(java->cls, java->drop_limit, slot, id);
+        if (env->ExceptionCheck()) {
+            log_java_exception(env, "McItem.dropStackLimit");
+            return -1;
+        }
+        return static_cast<int>(result);
+    }
+};
+} // namespace
+
+int mcchajian::bridge::hot::itemdrop_tick_host(mc_chunk_store* store, double dt) noexcept {
+    if (itemdrop_events) return mc_itemdrop_active_count();
+    LiveDropTick context;
+    itemdrop_events = &context;
+    const auto count = mc_itemdrop_tick(store, dt);
+    itemdrop_events = nullptr;
+    return count;
+}
+
+bool mc::drops::valid_patch(const std::uint8_t* patch, std::size_t size, int count) noexcept {
+    if (count < 1 || count > 99) return false;
+    if (size == 0) return count <= 64;
+    if (!patch || size > MC_ITEMDROP_NBT_STRIDE) return false;
+    // Storage runs on the already attached host thread. A missing codec
+    // rejects the file as a whole, leaving its original bytes untouched.
+    auto& java = java_itemdrop();
+    if (!java_init(java) || !java.validate_patch || (count > 64 && !java.validate_stack)) return false;
+    JNIEnv* env = nullptr;
+    if (java.vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK || !env) return false;
+    const auto len = static_cast<jsize>(size);
+    jbyteArray bytes = env->NewByteArray(len);
+    if (bytes == nullptr) {
+        log_java_exception(env, "NewByteArray(saved item)");
+        return false;
+    }
+    env->SetByteArrayRegion(bytes, 0, len, reinterpret_cast<const jbyte*>(patch));
+    const bool valid = !env->ExceptionCheck() && (java.validate_stack
+        ? env->CallStaticBooleanMethod(java.cls, java.validate_stack, bytes, static_cast<jint>(count))
+        : env->CallStaticBooleanMethod(java.cls, java.validate_patch, bytes)) == JNI_TRUE;
+    env->DeleteLocalRef(bytes);
+    if (env->ExceptionCheck()) {
+        log_java_exception(env, "McItem.validateSavedPatch");
+        return false;
+    }
+    return valid;
+}
+
+bool mc_itemdrop_assign_dimension(int slot, int entity_id, int dimension) noexcept {
+    using namespace mcchajian::bridge::hot;
+    if (static_cast<unsigned>(slot) >= kItemDropCapacity || entity_id <= 0 ||
+        dimension < 1 || dimension > 2) return false;
+    if (std::atomic_ref<std::uint32_t>(g_itemdrop_block.core[slot].id)
+            .load(std::memory_order_acquire) != kItemDropClaimId) return false;
+    itemdrop_tag_dimension(slot, static_cast<std::uint32_t>(entity_id), dimension);
+    return true;
+}
+
+bool mc_itemdrop_assign_owner(int slot, int entity_id, bool claimed, bool assigned,
+                              std::uint64_t most, std::uint64_t least) noexcept {
+    using namespace mcchajian::bridge::hot;
+    if (static_cast<unsigned>(slot) >= kItemDropCapacity || entity_id <= 0) return false;
+    const auto expected = claimed ? kItemDropClaimId : static_cast<std::uint32_t>(entity_id);
+    ItemDropOwner target;
+    target.assigned = assigned;
+    if (assigned) {
+        for (int i = 0; i < 8; ++i) {
+            target.uuid[i] = static_cast<std::uint8_t>(most >> (56 - 8 * i));
+            target.uuid[i + 8] = static_cast<std::uint8_t>(least >> (56 - 8 * i));
+        }
+    }
+    std::lock_guard lock(itemdrop_owner_mu);
+    if (std::atomic_ref<std::uint32_t>(g_itemdrop_block.core[slot].id)
+            .load(std::memory_order_acquire) != expected) return false;
+    itemdrop_owners[slot] = target;
+    itemdrop_owner_ids[slot].store(assigned ? static_cast<std::uint32_t>(entity_id) : 0,
+                                   std::memory_order_release);
+    return true;
+}
+
+void mc_itemdrop_snapshot(mc_chunk_store* store, int dimension, std::uint32_t wanted,
+                          std::vector<std::int64_t>& out) {
+    using namespace mcchajian::bridge::hot;
+    out.clear();
+    if (!store || dimension < 0 || dimension > 2) return;
+    int last_x = 0, last_z = 0;
+    bool first = true, loaded = false;
+    for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
+        auto bits = std::atomic_ref<std::uint64_t>(g_itemdrop_block.active[w]).load(std::memory_order_acquire);
+        while (bits) {
+            const auto slot = static_cast<int>(w * 64u + std::countr_zero(bits));
+            bits &= bits - 1;
+            auto& core = g_itemdrop_block.core[slot];
+            const auto generation = std::atomic_ref<std::uint32_t>(core.id);
+            const auto id = generation.load(std::memory_order_acquire);
+            if (!id || id == kItemDropClaimId || (wanted && wanted != id) || core.dead ||
+                    itemdrop_dimension(slot, id) != dimension) continue;
+            const auto cx = itemdrop_ifloor(core.x) >> 4;
+            const auto cz = itemdrop_ifloor(core.z) >> 4;
+            if (first || cx != last_x || cz != last_z) {
+                first = false;
+                last_x = cx;
+                last_z = cz;
+                loaded = mc_store_chunk_is_loaded(store, cx, cz) != 0;
+            }
+            if (!loaded) continue;
+            const auto owner = itemdrop_owner(slot, id);
+            const auto thrower = g_itemdrop_block.extra[slot].thrower_entity_id;
+            if (generation.load(std::memory_order_acquire) != id) continue;
+            // Two longs on ordinary rows. Assigned UUIDs append two big-endian halves.
+            out.push_back((static_cast<std::int64_t>(id) << 32) | slot);
+            out.push_back((static_cast<std::int64_t>(thrower) << 1) | (owner.assigned ? 1 : 0));
+            if (owner.assigned) {
+                for (int offset : {0, 8}) {
+                    std::uint64_t value = 0;
+                    for (int i = 0; i < 8; ++i) value = (value << 8) | owner.uuid[offset + i];
+                    out.push_back(std::bit_cast<std::int64_t>(value));
+                }
+            }
+            if (wanted) return;
+        }
+    }
+}
+
 int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entity_id,
                           double range, mc_itemdrop_pickup_event* events, uint32_t* event_count) {
     if (event_count) *event_count = 0;
@@ -957,6 +1175,8 @@ int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entit
     try {
         ItemDropBlock& b = g_itemdrop_block;
         const double range_sq = range * range;
+        std::array<std::uint8_t, 16> player_uuid{};
+        const int player_dim = mc_play_player_identity(static_cast<int>(player_entity_id), player_uuid.data());
         int added_total = 0;
         for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
             std::uint64_t bits =
@@ -973,6 +1193,8 @@ int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entit
             if (e.pickup_delay > 0u) {
                 continue;
             }
+            if (mcchajian::bridge::hot::itemdrop_dimension(slot, c->id) !=
+                (player_dim > 0 ? player_dim : 0)) continue;
             if ((e.flags & MC_ITEMDROP_FLAG_NO_PLAYER_PICKUP) != 0u) {
                 continue; /* Item.setCanPlayerPickup(false)：C++ 侧真实生效 */
             }
@@ -982,10 +1204,14 @@ int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entit
             if (dx * dx + dy * dy + dz * dz > range_sq) {
                 continue;
             }
+            const auto owner = mcchajian::bridge::hot::itemdrop_owner(slot, c->id);
+            if (owner.assigned && (player_dim < 0 || owner.uuid != player_uuid)) continue;
+            const auto wire = std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_acquire);
+            int animate = 0;
             const int added = java_collect_item(
                 static_cast<int>(player_entity_id), e.item_id, e.count,
                 (e.nbt_len > 0u) ? b.nbt[static_cast<std::size_t>(i)] : nullptr,
-                static_cast<int>(e.nbt_len));
+                static_cast<int>(e.nbt_len), slot, static_cast<int>(wire), range_sq, &animate);
             if (added == kJavaNoInventory) {
                 // 该 entity id 没有已登记背包（如 onJoin 尚未完成）：物品原地保留，
                 // 继续尝试其余物品（不把整批拾取打成通道失败）。
@@ -998,14 +1224,16 @@ int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entit
                                std::memory_order_relaxed);
                 return (added_total > 0) ? added_total : MC_ITEMDROP_NO_JNI;
             }
-            if (added == 0) {
-                continue; /* 背包满：物品留在原地 */
+            // A listener may remove this entity and spawn another into its slot.
+            // Never debit a replacement or publish an animation for a stale id.
+            if (std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_acquire) != wire) continue;
+            if (added > e.count) {
+                std::fprintf(stderr, "[itemdrop] invalid credit %d for #%u x%d\n", added, wire, e.count);
+                continue;
             }
+            if (animate > 0 && events && event_count) events[(*event_count)++] = {wire, animate};
+            if (!added) continue;
             added_total += added;
-            if (events != nullptr && event_count != nullptr) {
-                events[(*event_count)++] = {
-                    std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_relaxed), added};
-            }
             e.count -= added;
             if (e.count <= 0) {
                 (void)mc_itemdrop_despawn(slot);

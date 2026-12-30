@@ -22,11 +22,14 @@
 #endif
 #include "../world/worldtime.h"
 #include "../world/worldgen.h"
+#include "../world/forceload.h"
 #include "../world/worldsave.h"   // N6：level.dat 退出写回（时间/天气持久化）
 #include "../world/leveldat.h"    // P0：出生点（Data.SpawnX/Y/Z）读取
 #include "../world/wire_replay.h"
 #include "../world/blockupdates.h"  // P1-13：方块刻引擎（接线 + 内置最小规则）
 #include "../world/redstone.h"      // G2：最小可用红石体系（规则/交互/延迟刻/探针）
+#include "../world/experience_orbs.h"
+#include "../world/itemdrop_storage.h"
 #include "../world/mobs.h"          // 生物子系统：/summon、AI、刷怪、网络同步、探针
 #include "../world/worldplay.h"     // 世界模拟：流体/重力方块/随机刻/火（规则+tick）
 #include "../world/light.h"         // P1-13：光照域缓存/增量重算（启动探针用）
@@ -36,8 +39,11 @@
 
 #include "anvil.h"
 #include "attrs.h"
+#include "chunk_metadata.h"
+#include "tick_pacer.h"
 #include "blockentity.h"
 #include "store.h"
+#include "chunk_extras.h"
 #include "storeview.h"
 #include "entitypool.h"
 #include "regionwrite.h"
@@ -49,6 +55,7 @@
 #include "acceptor.h"
 #include "legacy340_session.h"
 #include "modern778_preview.h"
+#include "protocol773.h"
 #include "jvm_host.h"
 #include "tick_control.h"   // /tick：冻结/单步/冲刺/目标速率（hold tick 循环）
 #include "lite.h"
@@ -330,12 +337,22 @@ struct Options {
     bool net_enabled = false;
     bool net_disabled = false;
     std::string legacy_world;
+    std::string legacy_preview_build;
+    int legacy_preview_sessions = 1;
+    int legacy_preview_radius = 1;
+    bool legacy_preview_mixed = false;
+    bool legacy_preview_room = false;
+    std::int32_t legacy_protocol = 0;
     std::string modern_world;
     std::string modern_registry;
     int modern_roam_radius = 0;
     bool modern_roam_given = false;
     std::int32_t modern_preview_sessions = 1;
     bool modern_preview_sessions_given = false;
+    bool modern_preview_presence = false;
+    std::string modern_preview_build;
+    std::string modern_preview_263;
+    std::string compatibility773_directory;
     // 持续运行模式：tick 跑完后保持进程存活 N 秒（真实服务端行为；也用于自动化测试）
     unsigned hold_seconds = 0;
     // Tier 1：datapack 目录（纯 C++ 扫描/解析）
@@ -461,11 +478,59 @@ bool parse_args(int argc, char** argv, Options& opt, std::string& error) {
             opt.net_port = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 10));
             opt.net_enabled = true;
         } else if (std::strcmp(arg, "--legacy-world") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || std::strncmp(argv[i + 1], "--", 2) == 0) {
                 error = "--legacy-world requires a Minecraft 1.12.2 world path";
                 return false;
             }
             opt.legacy_world = argv[++i];
+        } else if (std::strcmp(arg, "--legacy-preview-build") == 0 ||
+                   std::strcmp(arg, "--legacy-preview-room") == 0) {
+            if (!opt.legacy_preview_build.empty() || i + 1 >= argc || !*argv[i + 1] ||
+                std::strncmp(argv[i + 1], "--", 2) == 0) {
+                error = "Use --legacy-preview-build or --legacy-preview-room with one directory outside the save";
+                return false;
+            }
+            opt.legacy_preview_room = std::strcmp(arg, "--legacy-preview-room") == 0;
+            opt.legacy_preview_build = argv[++i];
+        } else if (std::strcmp(arg, "--legacy-preview-sessions") == 0) {
+            const char* message = "--legacy-preview-sessions requires one integer from 2 to 4";
+            if (i + 1 >= argc || opt.legacy_preview_sessions != 1) { error = message; return false; }
+            const char* first = argv[++i];
+            const char* last = first + std::strlen(first);
+            const auto parsed = std::from_chars(first, last, opt.legacy_preview_sessions);
+            if (parsed.ec != std::errc{} || parsed.ptr != last ||
+                opt.legacy_preview_sessions < 2 || opt.legacy_preview_sessions > 4) {
+                error = message;
+                return false;
+            }
+        } else if (std::strcmp(arg, "--legacy-preview-radius") == 0) {
+            const char* message = "--legacy-preview-radius requires one integer from 2 to 6";
+            if (i + 1 >= argc || opt.legacy_preview_radius != 1) { error = message; return false; }
+            const auto* first = argv[++i];
+            const auto* last = first + std::strlen(first);
+            const auto parsed = std::from_chars(first, last, opt.legacy_preview_radius);
+            if (parsed.ec != std::errc{} || parsed.ptr != last ||
+                opt.legacy_preview_radius < 2 || opt.legacy_preview_radius > 6) {
+                error = message;
+                return false;
+            }
+        } else if (std::strcmp(arg, "--legacy-preview-mixed") == 0) {
+            if (opt.legacy_preview_mixed) { error = "Repeated --legacy-preview-mixed"; return false; }
+            opt.legacy_preview_mixed = true;
+        } else if (std::strcmp(arg, "--legacy-protocol") == 0) {
+            const char* message = "--legacy-protocol requires one of 340, 393, 401, 404, 477, 480, "
+                                  "485, 490, 498, 573, 575, 578, 735, 736, 751, 753, 754, 755, 756, "
+                                  "757, 758, 759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, "
+                                  "770, 771, 772, 773, 774, 775, 776, 777, 778 (build only)";
+            if (i + 1 >= argc || opt.legacy_protocol != 0) { error = message; return false; }
+            const char* first = argv[++i];
+            const char* last = first + std::strlen(first);
+            const auto parsed = std::from_chars(first, last, opt.legacy_protocol);
+            if (parsed.ec != std::errc{} || parsed.ptr != last ||
+                !mc::net::legacy340::version_name(opt.legacy_protocol)) {
+                error = message;
+                return false;
+            }
         } else if (std::strcmp(arg, "--modern-world") == 0 ||
                    std::strcmp(arg, "--modern-registry") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || std::strncmp(argv[i + 1], "--", 2) == 0) {
@@ -486,6 +551,30 @@ bool parse_args(int argc, char** argv, Options& opt, std::string& error) {
                 return false;
             }
             opt.modern_roam_given = true;
+        } else if (std::strcmp(arg, "--compat-773") == 0) {
+            if (!opt.compatibility773_directory.empty() || i + 1 >= argc || !*argv[i + 1] ||
+                std::strncmp(argv[i + 1], "--", 2) == 0) {
+                error = "--compat-773 requires one directory with a pinned protocol-773.bin";
+                return false;
+            }
+            opt.compatibility773_directory = argv[++i];
+        } else if (std::strcmp(arg, "--modern-preview-26-3") == 0) {
+            if (!opt.modern_preview_263.empty() || i + 1 >= argc || !*argv[i + 1] ||
+                std::strncmp(argv[i + 1], "--", 2) == 0) {
+                error = "--modern-preview-26-3 requires one 26.3 registry and projection directory";
+                return false;
+            }
+            opt.modern_preview_263 = argv[++i];
+        } else if (std::strcmp(arg, "--modern-preview-presence") == 0) {
+            if (opt.modern_preview_presence) { error = "duplicate --modern-preview-presence"; return false; }
+            opt.modern_preview_presence = true;
+        } else if (std::strcmp(arg, "--modern-preview-build") == 0) {
+            if (!opt.modern_preview_build.empty() || i + 1 >= argc || !*argv[i + 1] ||
+                std::strncmp(argv[i + 1], "--", 2) == 0) {
+                error = "--modern-preview-build requires one dedicated directory outside the save";
+                return false;
+            }
+            opt.modern_preview_build = argv[++i];
         } else if (std::strcmp(arg, "--modern-preview-sessions") == 0) {
             const char* message = "--modern-preview-sessions requires an integer in 1..4";
             if (i + 1 >= argc || opt.modern_preview_sessions_given) { error = message; return false; }
@@ -602,6 +691,30 @@ bool parse_args(int argc, char** argv, Options& opt, std::string& error) {
             error = std::string("未知参数: ") + arg;
             return false;
         }
+    }
+    if (opt.legacy_preview_room) {
+        opt.legacy_preview_mixed = true;
+        if (opt.legacy_preview_sessions == 1) opt.legacy_preview_sessions = 4;
+    }
+    if (!opt.legacy_preview_build.empty() && opt.legacy_world.empty()) {
+        error = "--legacy-preview-build and --legacy-preview-room require --legacy-world";
+        return false;
+    }
+    if ((opt.legacy_preview_sessions != 1 || opt.legacy_protocol == 778) && opt.legacy_preview_build.empty()) {
+        error = "--legacy-preview-sessions and --legacy-protocol 778 require --legacy-preview-build";
+        return false;
+    }
+    if (opt.legacy_preview_mixed && opt.legacy_preview_sessions == 1) {
+        error = "--legacy-preview-mixed requires --legacy-preview-sessions 2..4";
+        return false;
+    }
+    if (opt.legacy_preview_radius != 1 && opt.legacy_preview_build.empty()) {
+        error = "--legacy-preview-radius requires --legacy-preview-build or --legacy-preview-room";
+        return false;
+    }
+    if (opt.legacy_protocol != 0 && opt.legacy_world.empty()) {
+        error = "--legacy-protocol requires --legacy-world";
+        return false;
     }
     return true;
 }
@@ -1325,7 +1438,11 @@ int run_modern_world(const Options& opt, const mc_serverprops& props) {
         !opt.store_attach.empty() || !opt.store_load.empty() || !opt.load_world.empty() ||
         !opt.region_write_dir.empty() || opt.store_fill || !opt.datapack_dir.empty() ||
         !opt.plugins_dir.empty() || !opt.mods_dir.empty() || !opt.astrium_plugins_dir.empty()) {
-        std::fprintf(stderr, "[778] 26.4 preview is a loopback offline, read-only listener without plugins or mods\n");
+        std::fprintf(stderr, "[778] 26.4 preview is a loopback offline listener without plugins or mods\n");
+        return 1;
+    }
+    if (opt.modern_preview_presence && opt.modern_preview_sessions < 2) {
+        std::fprintf(stderr, "[778] --modern-preview-presence requires --modern-preview-sessions 2..4\n");
         return 1;
     }
     if ((opt.max_players_given && opt.max_players != opt.modern_preview_sessions) ||
@@ -1334,7 +1451,9 @@ int run_modern_world(const Options& opt, const mc_serverprops& props) {
         return 1;
     }
     std::string why;
-    auto preview = mc::net::modern778::load_preview(opt.modern_world, opt.modern_registry, why, opt.modern_roam_radius);
+    auto preview = mc::net::modern778::load_preview(opt.modern_world, opt.modern_registry, why,
+                                                     opt.modern_roam_radius, opt.modern_preview_presence,
+                                                     opt.modern_preview_build, opt.modern_preview_263);
     if (!preview) {
         std::fprintf(stderr, "[778] cannot open 26.4 preview: %s\n", why.c_str());
         return 1;
@@ -1343,7 +1462,14 @@ int run_modern_world(const Options& opt, const mc_serverprops& props) {
     const auto cached_chunks = preview->roam_chunks.size();
     const auto retained_bytes = preview->retained_terrain_bytes;
     mc::net::StatusConfig status;
-    status.description = opt.motd + " (26.4 read-only preview)";
+    status.description = opt.motd + (preview->build ? " (26.4 creative preview)" : " (26.4 read-only preview)");
+    if (preview->alternate) {
+        status.description = opt.motd + (preview->build ? " (26.3/26.4 creative preview, sampled biomes)"
+                                                      : " (26.3/26.4 read-only preview, sampled biomes)");
+        std::printf("[777] projected 26.4 noise terrain, 26.3 biomes sampled at (2,2,2) per 4x4x4 cube, "
+                    "source read-only, chunks=%zu retained_terrain_bytes=%zu\n",
+                    preview->alternate->roam_chunks.size(), preview->alternate->retained_terrain_bytes);
+    }
     mc::net::Acceptor listener(static_cast<std::uint16_t>(opt.net_port), std::move(preview), std::move(status),
                                opt.modern_preview_sessions);
     if (!listener.start(why)) {
@@ -1374,12 +1500,37 @@ int run_legacy_world(const Options& opt, const mc_serverprops& props) {
         !opt.store_attach.empty() || !opt.plugins_dir.empty() || !opt.mods_dir.empty() ||
         !opt.astrium_plugins_dir.empty() || (opt.max_players_given && opt.max_players != 1) ||
         (props.has_max_players && props.max_players != 1 && !opt.max_players_given)) {
-        std::fprintf(stderr, "[legacy] 1.12.2 preview is a loopback offline, single-player, read-only listener\n");
+        std::fprintf(stderr, "[legacy] preview requires loopback, offline mode and max-players=1; use preview options for capacity\n");
         return 1;
     }
     mc::net::legacy340::SessionConfig config;
     config.world_directory = opt.legacy_world;
+    config.build_directory = opt.legacy_preview_build;
+    config.max_sessions = static_cast<std::uint8_t>(opt.legacy_preview_sessions);
+    config.mixed = opt.legacy_preview_mixed;
+    config.show_players = opt.legacy_preview_room;
+    config.build_radius = opt.legacy_preview_radius;
+    if (opt.legacy_protocol != 0) config.protocol = opt.legacy_protocol;
+    if (const char* value = mc_serverprops_get(&props, "legacy-preview-cache-mib")) {
+        const auto* end = value + std::strlen(value);
+        const auto parsed = std::from_chars(value, end, config.cache_mib);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || config.cache_mib > 32) {
+            std::fprintf(stderr, "[legacy] legacy-preview-cache-mib requires 0..32\n");
+            return 1;
+        }
+    }
     if (props.has_view_distance) config.view_distance = props.view_distance;
+    std::int32_t threshold = -1;  // Uncompressed unless explicitly configured for this preview.
+    if (const char* value = mc_serverprops_get(&props, "network-compression-threshold")) {
+        const auto* end = value + std::strlen(value);
+        const auto parsed = std::from_chars(value, end, threshold);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || threshold < -1 ||
+            threshold > static_cast<std::int32_t>(mc::net::kMaxPacketLength)) {
+            std::fprintf(stderr, "[legacy] network-compression-threshold requires -1..%zu\n",
+                         mc::net::kMaxPacketLength);
+            return 1;
+        }
+    }
     std::string why;
     const auto world = mc::net::legacy340::open_world(config, why);
     if (!world) {
@@ -1387,16 +1538,23 @@ int run_legacy_world(const Options& opt, const mc_serverprops& props) {
         return 1;
     }
     mc::net::StatusConfig status;
-    status.description = opt.motd + " (1.12.2 read-only preview)";
-    status.max_players = 1;
-    mc::net::Acceptor listener(static_cast<std::uint16_t>(opt.net_port), world, std::move(status));
+    status.description = opt.motd + (config.build_directory.empty()
+        ? " (1.12.2 read-only preview)" : " (1.12.2 creative preview)");
+    status.max_players = config.max_sessions;
+    mc::net::Acceptor listener(static_cast<std::uint16_t>(opt.net_port), world, std::move(status), threshold);
     if (!listener.start(why)) {
         std::fprintf(stderr, "[legacy] %s\n", why.c_str());
         return 1;
     }
-    std::printf("[legacy] ready 127.0.0.1:%u world=%s\n", opt.net_port, opt.legacy_world.c_str());
+    std::printf("[legacy] ready 127.0.0.1:%u world=%s protocol=%d\n",
+                opt.net_port, opt.legacy_world.c_str(), config.protocol);
     std::this_thread::sleep_for(std::chrono::seconds(opt.hold_seconds));
     listener.stop();
+    const auto stats = mc::net::legacy340::world_cache_stats(*world);
+    std::printf("[legacy] cache budget=%zu bytes=%zu entries=%zu hits=%llu misses=%llu stale=%llu evicted=%llu\n",
+                stats.limit, stats.bytes, stats.entries, static_cast<unsigned long long>(stats.hits),
+                static_cast<unsigned long long>(stats.misses), static_cast<unsigned long long>(stats.stale),
+                static_cast<unsigned long long>(stats.evicted));
     return 0;
 }
 
@@ -1424,7 +1582,7 @@ static std::string mobs_world_dir_for(const Options& opt, const mc_chunk_store* 
 // round 145：把 level.dat 的 game_rules 应用到运行期子系统（启动加载；缺失项不覆盖）。
 // 幂等：可在 worldtime 初始化后先应用一次（天气循环等），并在 mobs/worldplay 初始化
 // （会重置各自默认值）之后再应用一次。
-static void apply_level_gamerules(const mc_leveldat& ld, mc_worldtime* wt) {
+static void apply_level_gamerules(const mc_leveldat& ld, mc_worldtime* wt, int fire_radius) {
     if (ld.has_pvp) {
         mc_acceptor_set_pvp(ld.pvp);
     }
@@ -1442,7 +1600,7 @@ static void apply_level_gamerules(const mc_leveldat& ld, mc_worldtime* wt) {
         (void)mc_worldplay_set_random_tick_speed(ld.random_tick_speed);
     }
     if (ld.has_do_fire_tick) {
-        mc_worldplay_set_do_fire_tick(ld.do_fire_tick);
+        (void)mc_worldplay_set_fire_spread_radius(fire_radius);
     }
     if (ld.has_do_weather_cycle && wt != nullptr) {
         mc_worldtime_set_weather_cycle(wt, ld.do_weather_cycle);
@@ -1526,8 +1684,25 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!opt.modern_world.empty() || !opt.modern_registry.empty() || opt.modern_roam_given ||
-        opt.modern_preview_sessions_given) {
+    const bool modern_preview = !opt.modern_world.empty() || !opt.modern_registry.empty() || opt.modern_roam_given ||
+        opt.modern_preview_sessions_given || opt.modern_preview_presence || !opt.modern_preview_build.empty() ||
+        !opt.modern_preview_263.empty();
+    std::shared_ptr<const mc::net::protocol773::Tables> compatibility773;
+    if (!opt.compatibility773_directory.empty()) {
+        if (modern_preview || !opt.legacy_world.empty() || opt.bind_ip != "127.0.0.1" ||
+            opt.net_disabled || !opt.net_enabled || opt.net_port == 0 || opt.net_port > 65535) {
+            std::fprintf(stderr, "[773] --compat-773 requires the regular listener, --net-port and --bind-ip 127.0.0.1\n");
+            return 1;
+        }
+        std::string why;
+        compatibility773 = mc::net::protocol773::Tables::open(opt.compatibility773_directory, why);
+        if (!compatibility773) {
+            std::fprintf(stderr, "[773] %s\n", why.c_str());
+            return 1;
+        }
+        std::printf("[773] enabled local 1.21.9/1.21.10 compatibility on the writable 774 world\n");
+    }
+    if (modern_preview) {
         return run_modern_world(opt, server_props);
     }
     if (!opt.legacy_world.empty()) {
@@ -1820,9 +1995,11 @@ int main(int argc, char** argv) {
             std::printf("[storehash] fnv=0x%016llX\n",
                         static_cast<unsigned long long>(mc_store_hash(st)));
         }
+        mc_be_stats bs{};
         if (opt.attrs) {
             mc_attrs_stats as{};
-            const int arc = mc_attrs_load(st, opt.store_load.c_str(), &as);
+            const int arc = mc_load_chunk_metadata(st, opt.store_load.c_str(), &as,
+                                                    opt.blockentities ? &bs : nullptr);
             std::printf("[attrs] biomes=%llu heights=%llu lights=%llu\n",
                         static_cast<unsigned long long>(as.chunks_with_biomes),
                         static_cast<unsigned long long>(as.chunks_with_heightmap),
@@ -1837,8 +2014,7 @@ int main(int argc, char** argv) {
                         mc_attrs_light_sky(st, 0, 0, 0), mc_attrs_light_block(st, 0, 0, 0));
         }
         if (opt.blockentities) {
-            mc_be_stats bs{};
-            const int brc = mc_be_load(st, opt.store_load.c_str(), &bs);
+            const int brc = opt.attrs ? 0 : mc_be_load(st, opt.store_load.c_str(), &bs);
             std::printf("[be] total=%llu with_items=%llu with_text=%llu\n",
                         static_cast<unsigned long long>(bs.total),
                         static_cast<unsigned long long>(bs.with_items),
@@ -1973,6 +2149,26 @@ int main(int argc, char** argv) {
     }
 
     // ---- 2. 创建 JVM ----
+    // Construct before the JVM so early returns also drop Java references
+    // before releasing the shared mapping. Own only stores created here.
+    struct AttachedWorlds {
+        mc_chunk_store* stores[3]{};
+        void* view = nullptr;
+
+        void unbind() const noexcept {
+            for (auto* store : stores) if (store) mc_store_bind_bridge(store, nullptr);
+        }
+
+        ~AttachedWorlds() {
+            if (view) {
+                if (mc_store_view_ptr() == view) mc_store_view_set_current_ptr(nullptr);
+                if (!mc_store_view_release(view)) {
+                    std::fprintf(stderr, "[store-attach] view still in use at host shutdown\n");
+                }
+            }
+            for (auto* store : stores) mc_store_destroy(store);
+        }
+    } worlds;
     mcchajian::host::JvmHost jvm;
 
     // ---- 统一清理路径（审计 #5）------------------------------------------------
@@ -1986,7 +2182,7 @@ int main(int argc, char** argv) {
     // 错误返回路径与正常退出共用这三个 lambda，避免再出现“直接 destroy 不清理”。
     // JVM / 原生插件的关停只在各自创建成功后才需要，由调用点在这两步之间完成。
     mc::net::Acceptor* g_net = nullptr;        // 提前声明：所有清理路径都可见
-    mc_chunk_store* attached_store = nullptr;  // --store-attach 创建的 store
+    auto& attached_store = worlds.stores[0];
     auto shutdown_net = [&g_net]() noexcept {
         if (g_net != nullptr) {
             g_net->stop();  // 停 accept 线程并等连接线程 active_clients_ 归零
@@ -1994,10 +2190,8 @@ int main(int argc, char** argv) {
             g_net = nullptr;
         }
     };
-    auto detach_bridge = [&attached_store]() noexcept {
-        if (attached_store != nullptr) {
-            mc_store_bind_bridge(attached_store, nullptr);  // 解绑 store->bridge（防悬垂）
-        }
+    auto detach_bridge = [&worlds]() noexcept {
+        worlds.unbind();
         mc_shadow_dispatch_unbind_worldtime();  // 影子层不再读 main() 局部的 world_time
         mc_bridge_set_current(nullptr);         // 此后连接线程拿不到 bridge
     };
@@ -2034,6 +2228,7 @@ int main(int argc, char** argv) {
             return 15;
         }
         // v2 视图登记（v1 回退时 base 的 magic 不匹配，refresh 会自行判定为空操作）
+        worlds.view = vb;
         mc_store_view_set_current_ptr(vb);
         std::printf("[store-attach] chunks=%llu bytes=%llu base=0x%llx\n",
                     static_cast<unsigned long long>(vs.chunks),
@@ -2119,12 +2314,23 @@ int main(int argc, char** argv) {
                     mc_store_destroy(ds);
                     continue;
                 }
+                worlds.stores[spec.dim] = ds;
                 mc_store_bind_bridge(ds, bridge);
                 mc_store_register_dimension(spec.dim, ds);
                 std::printf("[dim %d] store attached: region=%s chunks=%llu worldgen=%d\n",
                             spec.dim, dim_region.c_str(),
                             static_cast<unsigned long long>(dss.chunks_loaded),
                             mc::worldgen::env_enabled() ? 1 : 0);
+            }
+        }
+        // Restore saved force-load tickets before plugins inspect any world.
+        for (int dim = 0; dim < 3; ++dim) {
+            auto* ds = mc_store_dimension_store(dim);
+            if (!ds) continue;
+            std::string why;
+            if (!mc::tickets::restore(ds, why)) {
+                std::fprintf(stderr, "[forceload] dim=%d restore failed, file left untouched: %s\n",
+                             dim, why.c_str());
             }
         }
         char envbuf[32];
@@ -2263,6 +2469,7 @@ int main(int argc, char** argv) {
             static_cast<unsigned>(opt.store_area > 0 ? opt.store_area : 4),
             opt.players_hint, opt.shm_max_mb, opt.shm_report);
         if (sbm != 0) {
+            astrium_host_shutdown();
             destroy_bridge();
             return sbm;
         }
@@ -2385,6 +2592,8 @@ int main(int argc, char** argv) {
     const auto perf_jvm_t0 = std::chrono::steady_clock::now();
     if (!jvm.create(runtime_cp, cds_plan.options, error)) {
         std::printf("[host] jvm create failed: %s\n", error.c_str());
+        astrium_host_shutdown();
+        jvm.destroy();
         destroy_bridge();
         return 2;
     }
@@ -2487,8 +2696,12 @@ int main(int argc, char** argv) {
     const bool serving = !opt.net_disabled && (opt.net_enabled || std::getenv("MC_NET_PORT") != nullptr);
     mc_leveldat ld{};
     double spawn_pitch = 0.0;
+    int fire_radius = 128;
+    mc_gameplay_values gameplay{};
     const bool have_level = !level_dat_path.empty() &&
-        mc_leveldat_load_with_pitch(level_dat_path.c_str(), &ld, &spawn_pitch) == MC_LEVELDAT_OK;
+        mc_leveldat_load_gameplay(level_dat_path.c_str(), &ld, &spawn_pitch,
+                                  &fire_radius, &gameplay) == MC_LEVELDAT_OK;
+    mc::rules::initialize(have_level ? gameplay : mc_gameplay_values{});
     mc::net::PlayWorldSpawn spawn;
     if (have_level && ld.has_spawn_pos) {
         spawn = {ld.spawn_x, ld.spawn_y, ld.spawn_z,
@@ -2558,7 +2771,7 @@ int main(int argc, char** argv) {
             }
             mc::net::play_set_join_game_config(join_cfg);
         }
-        g_net = new mc::net::Acceptor(port, status_cfg, opt.bind_ip);
+        g_net = new mc::net::Acceptor(port, status_cfg, opt.bind_ip, std::move(compatibility773));
         g_net->set_login_ready(false);
         g_net->set_max_players(has_max_players ? opt.max_players : -1);
         // online-mode=true：正版加密/会话校验已启用（RSA-1024 + Encryption Response → sessionserver hasJoined）；net 层启动日志见 acceptor 的 online_mode=1 / rsa=RSA-1024。
@@ -2572,6 +2785,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[host] net start failed: %s\n", net_error.c_str());
             shutdown_net();
             astrium_host_shutdown();
+            jvm.destroy();
             destroy_bridge();
             return 7;
         } else {
@@ -2599,7 +2813,7 @@ int main(int argc, char** argv) {
         // 缺失的规则保持各子系统默认（不覆盖）；worldplay/mobs 初始化会重置各自默认值，
         // 故在 main 后段（mc_worldplay_init 之后）会再应用一次（幂等）。
         if (have_level) {
-            apply_level_gamerules(ld, &world_time);
+            apply_level_gamerules(ld, &world_time, fire_radius);
         }
         if (!have_level) {
             mc_worldtime_set_day_time(&world_time, mc::net::resolve_play_world_time());
@@ -2756,12 +2970,26 @@ int main(int argc, char** argv) {
         if (mc_store_current() != nullptr) {
             const std::string mobs_dir = mobs_world_dir_for(opt, mc_store_current());
             if (!mobs_dir.empty()) {
+                const int drops = mc_itemdrop_storage_load(mobs_dir.c_str());
+                if (drops > 0) {
+                    std::printf("[itemdrop] restored %d drop(s) <- %s/item-drops.dat\n", drops, mobs_dir.c_str());
+                } else if (drops < 0) {
+                    std::fprintf(stderr, "[itemdrop] invalid or unreadable %s/item-drops.dat; preserving original\n",
+                                 mobs_dir.c_str());
+                }
+                const int xp = mc_experience_load(mobs_dir.c_str());
+                if (xp > 0) {
+                    std::printf("[xp] restored %d orb(s) <- %s/experience-orbs.dat\n", xp, mobs_dir.c_str());
+                } else if (xp < 0) {
+                    std::fprintf(stderr, "[xp] failed to load %s/experience-orbs.dat; preserving original\n",
+                                 mobs_dir.c_str());
+                }
                 const int restored = mc_mobs_load(mobs_dir.c_str());
                 if (restored > 0) {
-                    std::printf("[mobs] 从存档恢复 %d 只生物 <- %s/mobs.dat\n", restored,
+                    std::printf("[mobs] 从各维存档读取 %d 只生物（含暂未加载区块）<- %s 下的 mobs.dat\n", restored,
                                 mobs_dir.c_str());
                 } else if (restored < 0) {
-                    std::fprintf(stderr, "[mobs] mobs.dat 损坏/不可读（忽略，按空生物表启动）: %s/mobs.dat\n",
+                    std::fprintf(stderr, "[mobs] %s 下部分维度 mobs.dat 损坏或不可读，已保留原文件\n",
                                  mobs_dir.c_str());
                 }
             }
@@ -2783,7 +3011,7 @@ int main(int argc, char** argv) {
         // round 145：mobs_init/worldplay_init 已重置默认值 → 再应用一次 level.dat 规则
         // （random_tick_speed / do_fire_tick 等必须覆盖 init 后的默认值；幂等）。
         if (have_level) {
-            apply_level_gamerules(ld, &world_time);
+            apply_level_gamerules(ld, &world_time, fire_radius);
         }
     }
 
@@ -2791,6 +3019,7 @@ int main(int argc, char** argv) {
     std::uint64_t events_pushed = 0;
     std::uint64_t commands_drained = 0;
     const auto tick_period = std::chrono::milliseconds(mcchajian::kTickMs);
+    mc::host::TickPacer tick_pacer;
     auto next_tick = std::chrono::steady_clock::now();
 
     tick_guard_init();
@@ -2833,7 +3062,7 @@ int main(int argc, char** argv) {
         }
         host_light_flush(tick_index);
         mc_bridge_begin_tick(bridge, tick_index);
-        mc_worldtime_tick(&world_time);
+        jvm.advance_worldtime(&world_time);
 
         // ---- 第21轮：原生插件 tick 事件 + 方块事件泵（仅 --astrium-plugins 时执行）----
         // 全在 tick 线程同步执行；未启用插件时这里是两个 bool 判断，0 输出差异。
@@ -2905,7 +3134,7 @@ int main(int argc, char** argv) {
         if (!opt.fast) {
             const auto now = std::chrono::steady_clock::now();
             if (now < next_tick) {
-                std::this_thread::sleep_until(next_tick);
+                tick_pacer.wait_until(next_tick);
             } else {
                 next_tick = now;
             }
@@ -2942,6 +3171,8 @@ int main(int argc, char** argv) {
             std::min(static_cast<std::uint64_t>(opt.hold_seconds) * 20 + 1, kMaxSamples));
         std::unique_ptr<HoldTickSample[]> samples;
         if (sample_path != nullptr && sample_path[0] != '\0') {
+            std::printf("[tick-samples] tick wait=%s\n",
+                        tick_pacer.high_resolution() ? "high-resolution" : "standard");
             samples.reset(new (std::nothrow) HoldTickSample[sample_capacity]);
             if (!samples) {
                 std::fprintf(stderr, "[tick-samples] cannot allocate sample buffer\n");
@@ -2985,7 +3216,7 @@ int main(int argc, char** argv) {
                 const auto frozen_period = std::chrono::microseconds(
                     1000000 / mcchajian::host::tickctl::rate());
                 hold_next = HoldClock::now() + frozen_period;
-                std::this_thread::sleep_until(hold_next);
+                tick_pacer.wait_until(hold_next);
                 if (g_tick_guard.degraded) {
                     break;
                 }
@@ -3014,7 +3245,7 @@ int main(int argc, char** argv) {
             host_light_flush(hold_index);
             const auto plugins_start = timed ? HoldClock::now() : HoldClock::time_point{};
             mc_bridge_begin_tick(bridge, hold_index);
-            mc_worldtime_tick(&world_time);
+            jvm.advance_worldtime(&world_time);
             // 第21轮：原生插件在 hold 期间同样按 tick 派发（未启用时 0 输出差异）。
             if (astrium_active) {
                 astrium_host_set_tick_index(hold_index);
@@ -3097,7 +3328,7 @@ int main(int argc, char** argv) {
                         std::chrono::duration_cast<Ns>(tick_end - tick_start).count(),
                     };
                 }
-                std::this_thread::sleep_until(hold_next);
+                tick_pacer.wait_until(hold_next);
             }
             if (g_tick_guard.degraded) {
                 break;  // 连续异常超阈值：停机（下方统一清理路径照常执行）
@@ -3109,6 +3340,7 @@ int main(int argc, char** argv) {
     }
     // #5：正常退出同样走统一清理顺序（先网络、再插件/JVM、最后解绑 + destroy bridge）。
     const bool net_session_ran = (g_net != nullptr);  // 只有真实服务端会话才写回存档
+    if (net_session_ran) jvm.finish_player_events();
     shutdown_net();
     // ---- N6（新接线）：时间 / 天气持久化 --------------------------------------
     // 时机：g_net->stop() 之后（连接线程已排空、世界状态不再被 tick 推进）、
@@ -3136,6 +3368,7 @@ int main(int argc, char** argv) {
         ld_patch.gr_random_tick_speed = mc_worldplay_random_tick_speed();
         ld_patch.gr_do_weather_cycle = mc_worldtime_weather_cycle(&world_time);
         ld_patch.gr_do_fire_tick = mc_worldplay_do_fire_tick();
+        mc::net::play_store_fire_spread_radius(mc_worldplay_fire_spread_radius());
         ld_patch.gr_keep_inventory = mc_acceptor_keep_inventory();
         ld_patch.gr_immediate_respawn = mc_acceptor_immediate_respawn();
         ld_patch.gr_max_block_modifications = mc_acceptor_max_block_modifications();
@@ -3166,7 +3399,7 @@ int main(int argc, char** argv) {
     // ---- P0 持久化接线：region（区块）写回 -------------------------------------
     // 玩家建造/破坏/红石/方块刻引擎的修改在运行时只落在权威 store 内存里，
     // 写路径用 mc_world_dirty_mark_block 登记脏区块（O(1)、不写盘）；这里统一
-    // 落盘，**只写脏区块**（其余槽位逐字节保留，走 worldsave 的原子事务：
+    // 落盘，写脏区块与模拟过的居住时长（其他槽位逐字节保留，走 worldsave 的原子事务：
     // .tmp + fsync + rename，强杀也不会留下半写文件）。
     // 时机：网络已停（连接线程排空、不再有并发写）、store 仍存活、bridge 尚未
     // 销毁 —— 与 level.dat 写回同一收尾段。
@@ -3178,8 +3411,12 @@ int main(int argc, char** argv) {
         for (int dim = 0; dim < 3; ++dim) {
             mc_chunk_store* ds = dim == 0 ? attached_store : mc_store_dimension_store(dim);
             if (ds == nullptr) continue;
+            std::string ticket_error;
+            if (!mc::tickets::flush(ds, ticket_error)) {
+                std::fprintf(stderr, "[forceload] dim=%d save failed: %s\n", dim, ticket_error.c_str());
+            }
             const std::uint64_t dirty_chunks = mc_world_dirty_count_dim(dim);
-            if (dirty_chunks == 0) continue;
+            if (dirty_chunks == 0 && !mc::chunkdata::has_activity(ds)) continue;
             // 证据行（stderr）：本次只写这些区块（不含全量重写）。
             int dcx[32] = {0};
             int dcz[32] = {0};
@@ -3221,12 +3458,24 @@ int main(int argc, char** argv) {
             attached_store != nullptr ? attached_store : mc_store_current();
         const std::string mobs_dir = mobs_world_dir_for(opt, mobs_store);
         if (!mobs_dir.empty()) {
+            const int drops = mc_itemdrop_storage_save(mobs_dir.c_str());
+            if (drops > 0) {
+                std::printf("[itemdrop] saved %d drop(s) -> %s/item-drops.dat\n", drops, mobs_dir.c_str());
+            } else if (drops < 0) {
+                std::fprintf(stderr, "[itemdrop] save skipped or failed: %s/item-drops.dat\n", mobs_dir.c_str());
+            }
+            const int xp = mc_experience_save(mobs_dir.c_str());
+            if (xp > 0) {
+                std::printf("[xp] saved %d orb(s) -> %s/experience-orbs.dat\n", xp, mobs_dir.c_str());
+            } else if (xp < 0) {
+                std::fprintf(stderr, "[xp] save failed: %s/experience-orbs.dat\n", mobs_dir.c_str());
+            }
             const int saved = mc_mobs_save(mobs_dir.c_str());
             if (saved >= 0) {
-                std::printf("[mobs] 已写回 %d 只生物 -> %s/mobs.dat\n", saved,
+                std::printf("[mobs] 已按维度写回 %d 只生物 -> %s 下的 mobs.dat\n", saved,
                             mobs_dir.c_str());
             } else {
-                std::fprintf(stderr, "[mobs] mobs.dat 写回失败 -> %s/mobs.dat\n",
+                std::fprintf(stderr, "[mobs] %s 下部分维度 mobs.dat 写回失败或被保护\n",
                              mobs_dir.c_str());
             }
         }

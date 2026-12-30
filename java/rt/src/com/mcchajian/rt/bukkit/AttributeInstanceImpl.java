@@ -1,5 +1,6 @@
 package com.mcchajian.rt.bukkit;
 
+import com.mcchajian.rt.entity.EntityDefaults;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -20,21 +21,8 @@ import org.bukkit.attribute.AttributeModifier;
  * 玩家属性真实实现（{@link AttributeInstance}）——直连 {@code /attribute} 与
  * {@code ClientboundUpdateAttributes(0x81)} 协议下发。
  *
- * <p><b>数据源</b>：35 个原版属性的默认值 / 上下限 / 网络注册表 id（与客户端/Paper 1.21.11
- * {@code Attributes} 注册序一致：6=block_interaction_range、10=entity_interaction_range、
- * 19=max_health、22=movement_speed，与既有 join 属性包交叉核对）。{@code movement_speed} 默认值
- * 取本运行时 join 属性包实际下发的 {@code (double) 0.1F}（0.10000000149011612），保持
- * {@code /attribute get} 与客户端已收到值一致（注：Paper jar 的 spigot 配置实参为 0.7，本运行时
- * join 基线是 0.1f，二者不一致时以运行时已下发值为准）。
- *
- * <p><b>数值语义（vanilla {@code AttributeInstance#calculateValue}）</b>：
- * {@code value = base}；先叠加所有 {@code add_value}（+amount）；再叠加所有
- * {@code add_multiplied_base}（+ base*amount）；最后乘所有 {@code add_multiplied_total}（*(1+amount)）。
- *
- * <p><b>服务端真实效果</b>：{@code max_health} 直接驱动 {@link McPlayer#getMaxHealth()} /
- * {@code heal} 上限 / 降低上限时钳制当前血量并经 {@code Set Health(0x66)} 同步；其余属性值经
- * {@code UpdateAttributes(0x81)} 真实下发到该玩家连接（客户端据此更新 HUD/交互距离/移动速度等）。
- * 本运行时的服务端移动/攻击/交互校验暂不读取这些属性（除 max_health 外），见审计文档边界说明。
+ * <p>网络 ID、范围、属性定义的默认值和玩家初始值从同一注册表导入。
+ * 乘基数前先累加固定值，所有修正计算完成后再按属性范围限制最终数值。
  */
 public final class AttributeInstanceImpl implements AttributeInstance {
 
@@ -60,57 +48,19 @@ public final class AttributeInstanceImpl implements AttributeInstance {
 
     private static final Map<Attribute, Spec> SPECS = new java.util.LinkedHashMap<Attribute, Spec>();
 
-    private static void def(final String name, final int networkId, final double defaultValue,
-                            final double min, final double max) {
-        final Attribute attr = Attribute.getAttribute(name);
-        if (attr == null) {
-            throw new IllegalStateException("Attribute shim missing: " + name);
-        }
-        SPECS.put(attr, new Spec(attr, "minecraft:" + name, networkId, defaultValue, min, max));
-    }
-
     static {
-        // 顺序 = 1.21.11 Attributes 注册序（网络 attribute id）；默认值/上下限来自
-        // reference/mcdata/attributes.json（客户端 jar 导出），movement_speed 例外见类注释。
-        def("armor", 0, 0.0, 0.0, 30.0);
-        def("armor_toughness", 1, 0.0, 0.0, 20.0);
-        def("attack_damage", 2, 2.0, 0.0, 2048.0);
-        def("attack_knockback", 3, 0.0, 0.0, 5.0);
-        def("attack_speed", 4, 4.0, 0.0, 1024.0);
-        def("block_break_speed", 5, 1.0, 0.0, 1024.0);
-        def("block_interaction_range", 6, 4.5, 0.0, 64.0);
-        def("burning_time", 7, 1.0, 0.0, 1024.0);
-        def("camera_distance", 8, 4.0, 0.0, 32.0);
-        def("explosion_knockback_resistance", 9, 0.0, 0.0, 1.0);
-        def("entity_interaction_range", 10, 3.0, 0.0, 64.0);
-        def("fall_damage_multiplier", 11, 1.0, 0.0, 100.0);
-        def("flying_speed", 12, 0.4, 0.0, 1024.0);
-        def("follow_range", 13, 32.0, 0.0, 2048.0);
-        def("gravity", 14, 0.08, -1.0, 1.0);
-        def("jump_strength", 15, 0.41999998688697815, 0.0, 32.0);
-        def("knockback_resistance", 16, 0.0, 0.0, 1.0);
-        def("luck", 17, 0.0, -1024.0, 1024.0);
-        def("max_absorption", 18, 0.0, 0.0, 2048.0);
-        def("max_health", 19, 20.0, 1.0, 1024.0);
-        def("mining_efficiency", 20, 0.0, 0.0, 1024.0);
-        def("movement_efficiency", 21, 0.0, 0.0, 1.0);
-        // 与 join 属性包下发的 (double) 0.1F 一致（见类注释）。
-        def("movement_speed", 22, (double) 0.1F, 0.0, 1024.0);
-        def("oxygen_bonus", 23, 0.0, 0.0, 1024.0);
-        def("safe_fall_distance", 24, 3.0, -1024.0, 1024.0);
-        def("scale", 25, 1.0, 0.0625, 16.0);
-        def("sneaking_speed", 26, 0.3, 0.0, 1.0);
-        def("spawn_reinforcements", 27, 0.0, 0.0, 1.0);
-        def("step_height", 28, 0.6, 0.0, 10.0);
-        def("submerged_mining_speed", 29, 0.2, 0.0, 20.0);
-        def("sweeping_damage_ratio", 30, 0.0, 0.0, 1.0);
-        def("tempt_range", 31, 10.0, 0.0, 2048.0);
-        def("water_movement_efficiency", 32, 0.0, 0.0, 1.0);
-        def("waypoint_transmit_range", 33, 0.0, 0.0, 60000000.0);
-        def("waypoint_receive_range", 34, 0.0, 0.0, 60000000.0);
+        var player = org.bukkit.entity.EntityType.PLAYER.getDefaultAttributes();
+        for (Attribute attribute : Attribute.values()) {
+            String key = attribute.getKey().getKey();
+            EntityDefaults.Definition definition = EntityDefaults.definition(key);
+            AttributeInstance initial = player.getAttribute(attribute);
+            double base = initial == null ? definition.fallback() : initial.getBaseValue();
+            SPECS.put(attribute, new Spec(attribute, "minecraft:" + key, definition.id(),
+                    base, definition.min(), definition.max()));
+        }
     }
 
-    private final McPlayer owner;
+    private final java.util.function.Consumer<AttributeInstanceImpl> listener;
     private final Attribute attribute;
     private final Spec spec;
     private double baseValue;
@@ -118,7 +68,12 @@ public final class AttributeInstanceImpl implements AttributeInstance {
     private final Map<String, AttributeModifier> modifiers = new LinkedHashMap<String, AttributeModifier>();
 
     AttributeInstanceImpl(final McPlayer owner, final Attribute attribute) {
-        this.owner = owner;
+        this(attribute, owner::onAttributeChanged);
+    }
+
+    AttributeInstanceImpl(final Attribute attribute,
+                          final java.util.function.Consumer<AttributeInstanceImpl> listener) {
+        this.listener = java.util.Objects.requireNonNull(listener, "listener");
         this.attribute = attribute;
         this.spec = SPECS.get(attribute);
         if (this.spec == null) {
@@ -186,9 +141,10 @@ public final class AttributeInstanceImpl implements AttributeInstance {
                     value += mod.getAmount();
                 }
             }
+            final double adjustedBase = value;
             for (final AttributeModifier mod : mods) {
                 if (mod != null && mod.getOperation() == AttributeModifier.Operation.ADD_SCALAR) {
-                    value += base * mod.getAmount();
+                    value += adjustedBase * mod.getAmount();
                 }
             }
             for (final AttributeModifier mod : mods) {
@@ -229,22 +185,21 @@ public final class AttributeInstanceImpl implements AttributeInstance {
         if (Double.isNaN(value) || Double.isInfinite(value)) {
             throw new IllegalArgumentException("Invalid attribute base value: " + value);
         }
-        final double clamped = Math.max(spec.min, Math.min(spec.max, value));
-        if (Double.compare(clamped, baseValue) == 0) {
-            return;
-        }
-        baseValue = clamped;
-        owner.onAttributeChanged(this);
+        if (Double.compare(value, baseValue) == 0) return;
+        baseValue = value;
+        listener.accept(this);
     }
 
     @Override
     public double getValue() {
-        return computeValue(baseValue, modifiers.values());
+        double value = modifiers.isEmpty() ? baseValue : computeValue(baseValue, modifiers.values());
+        // Preserve negative zero when the lower bound is +0.0 (NMS Mth.clamp).
+        return Double.isNaN(value) || value < spec.min ? spec.min : Math.min(value, spec.max);
     }
 
     @Override
     public double getDefaultValue() {
-        return spec.defaultValue;
+        return EntityDefaults.definition(attribute.getKey().getKey()).fallback();
     }
 
     @Override
@@ -266,7 +221,7 @@ public final class AttributeInstanceImpl implements AttributeInstance {
             return;
         }
         if (modifiers.remove(key.asString()) != null) {
-            owner.onAttributeChanged(this);
+            listener.accept(this);
         }
     }
 
@@ -296,7 +251,7 @@ public final class AttributeInstanceImpl implements AttributeInstance {
             }
         }
         if (found != null && modifiers.remove(found) != null) {
-            owner.onAttributeChanged(this);
+            listener.accept(this);
         }
     }
 
@@ -313,20 +268,12 @@ public final class AttributeInstanceImpl implements AttributeInstance {
             throw new IllegalArgumentException("Modifier " + key + " is already present");
         }
         modifiers.put(key, modifier);
-        owner.onAttributeChanged(this);
+        listener.accept(this);
     }
 
     @Override
     public void addTransientModifier(final AttributeModifier modifier) {
-        if (modifier == null) {
-            throw new IllegalArgumentException("modifier must not be null");
-        }
-        if (!Double.isFinite(modifier.getAmount())) {
-            throw new IllegalArgumentException("Invalid modifier amount: " + modifier.getAmount());
-        }
-        // 本运行时无持久化 modifier 概念：transient 与普通 modifier 同样参与计算（替换同 key）。
-        modifiers.put(modifierKeyString(modifier), modifier);
-        owner.onAttributeChanged(this);
+        addModifier(modifier);
     }
 
     @Override
@@ -336,7 +283,7 @@ public final class AttributeInstanceImpl implements AttributeInstance {
         }
         final String key = modifierKeyString(modifier);
         if (modifiers.remove(key) != null) {
-            owner.onAttributeChanged(this);
+            listener.accept(this);
         }
     }
 

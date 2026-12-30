@@ -82,8 +82,9 @@ public final class BanCommand implements BuiltinCommand {
         final Player online = AdminSupport.onlinePlayer(sender, name);
         if (online != null) {
             final boolean kicked;
-            if (online instanceof McPlayer) {
-                kicked = ((McPlayer) online).sendDisconnect(
+            final McPlayer player = CommandSupport.networkPlayer(online);
+            if (player != null) {
+                kicked = player.sendDisconnect(
                         Component.text("You are banned from this server.\nReason: " + reason));
             } else {
                 online.kickPlayer("You are banned from this server.\nReason: " + reason);

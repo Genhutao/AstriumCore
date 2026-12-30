@@ -164,6 +164,8 @@ int mc_nbt_set(mc_nbt_tag* parent, mc_nbt_tag* child);
 #include <vector>
 
 namespace mc_nbt {
+// Caller owns the returned tree until a successful append/set.
+mc_nbt_tag* clone(const mc_nbt_tag* source);
 
 // 序列化整棵树到 out；失败返回 false（out 清空）。
 bool serialize_to(const mc_nbt_tag* root, std::vector<std::uint8_t>& out);

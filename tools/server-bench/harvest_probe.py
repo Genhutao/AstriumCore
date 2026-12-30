@@ -179,7 +179,7 @@ def run(host, region, out, args, ck):
     ops.write_text('[{"uuid": "%s", "name": "ProbeA", "level": 4, '
                    '"bypassesPlayerLimit": false}]'
                    % uuid.UUID(bytes=offline_uuid('ProbeA')), encoding='utf8')
-    classes = f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
+    classes = args.classes
     result = {'checks': {}}
     port = free_port()
     proc = start_host(host, out, world, port, args.seconds + 30, ops, classes)
@@ -188,6 +188,9 @@ def run(host, region, out, args, ck):
         bot = connect(port, result)
         time.sleep(1.0)
         run_cmd(bot, '/gamemode survival', 'Set ProbeA')
+        # Mining duration uses the last actual movement flag. Establish ground contact
+        # explicitly, and keep all targets in range of the fixture floor.
+        bot.move(1.5, -59.0, 1.5)
         time.sleep(0.4)
         run_cmd(bot, '/kill @e[type=minecraft:item]', None)
         time.sleep(0.3)
@@ -281,6 +284,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', type=Path,
                     default=ROOT / 'build' / 'native' / 'msvc-x64-rel' / 'mcchajian_host.exe')
+    ap.add_argument('--classes', default=f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes')
     ap.add_argument('--region', type=Path, default=None)
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'harvest-probe')
     ap.add_argument('--seconds', type=int, default=24)

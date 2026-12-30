@@ -30,6 +30,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,8 @@
 #include "varint.h"
 
 namespace mc::net {
+
+class ChunkCompressionCache;
 
 // server.properties `network-compression-threshold` 的 vanilla 默认值。
 inline constexpr std::int32_t kDefaultCompressionThreshold = 256;
@@ -119,6 +122,8 @@ public:
         std::uint64_t wire_bytes = 0;       // 压缩线缆字节合计（不含外层长度前）
         std::uint64_t compressed_raw_bytes = 0;   // 压缩帧 body 原始字节
         std::uint64_t compressed_wire_bytes = 0;  // 压缩帧线缆字节（含 data_length 前缀）
+        std::uint64_t chunk_hits = 0;
+        std::uint64_t chunk_misses = 0;
         std::uint64_t zlib_ns = 0;          // zlib 压缩耗时（profile 打开时有效）
     };
 
@@ -135,6 +140,12 @@ public:
     std::int32_t level() const noexcept { return level_; }
     // profile：逐帧 clock 调用（约 20-40 ns/帧）。默认关闭，热路径零开销；
     // 由上层按 MCCHAJIAN_NET_PROFILE 打开，仅用于性能实测日志。
+    // Opt in only after entering PLAY. No login, registry or translated packets.
+    void set_chunk_cache(const std::shared_ptr<ChunkCompressionCache>& cache,
+                         std::uint8_t packet_id) noexcept {
+        chunk_cache_ = cache;
+        chunk_packet_id_ = packet_id;
+    }
     void set_profile(bool on) noexcept { profile_ = on; }
     bool profile() const noexcept { return profile_; }
     std::int32_t threshold() const noexcept { return threshold_; }
@@ -154,6 +165,8 @@ private:
     std::int32_t threshold_ = -1;
     std::int32_t pending_ = -1;
     std::int32_t level_ = kDefaultCompressionLevel;
+    std::shared_ptr<ChunkCompressionCache> chunk_cache_;
+    std::uint8_t chunk_packet_id_ = 0;
     bool profile_ = false;
     ZlibCompressor zlib_;
     Stats stats_;

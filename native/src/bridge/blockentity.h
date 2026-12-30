@@ -82,6 +82,35 @@ int mc_be_data_snbt(const struct mc_chunk_store* store, int x, int y, int z,
                     char* out, int cap, char* id_out, int id_cap,
                     char* err_out, int err_cap);
 
+// 命令的“读快照 → 修改 → 整批提交”。revision 是仅限当前版本的凭据；slot_count
+// 来自容器本身（含酿造台燃料槽）。读取不创建缺失的磁盘 BE，旧接口语义不变。
+int mc_be_data_snbt_versioned(const struct mc_chunk_store* store, int x, int y, int z,
+                              char* out, int cap, char* id_out, int id_cap,
+                              char* err_out, int err_cap, uint64_t* revision, int* slot_count);
+typedef struct mc_container_command_slot {
+    const char* item; // count==0 时为空
+    int count;
+    int source;       // -1 为新栈，或原快照中的唯一来源槽（复用服务端物品组件）
+} mc_container_command_slot;
+
+// 必须完整提交 slot_count 个槽，全部候选校验完成后才发布。0 成功，-1 无效，-2 快照已过期。
+int mc_container_commit_items(const struct mc_chunk_store* store, int x, int y, int z,
+                              uint64_t revision, const mc_container_command_slot* slots,
+                              int slot_count);
+
+// /item：版本凭据与上述快照一致。读取返回载荷实际长度，容量不足时不复制。
+// replace 仅接收服务器物品编解码器产生的磁盘 NBT。copy 在同一把锁内核对两端
+// 的版本并复制整栈，保留不经过 Java 物品模型的原始组件。-2 过期，-1 参数或数据无效。
+#define MC_CONTAINER_COMMAND_MAX_PAYLOAD (2 * 1024 * 1024)
+int mc_container_command_payload(const struct mc_chunk_store* store, int x, int y, int z,
+                                 uint64_t revision, int slot, unsigned char* out, int capacity);
+int mc_container_command_replace(const struct mc_chunk_store* store, int x, int y, int z,
+                                 uint64_t revision, int slot, const char* item, int count,
+                                 const unsigned char* payload, int payload_len);
+int mc_container_command_copy(const struct mc_chunk_store* store, int x, int y, int z,
+                              uint64_t revision, int slot, int sx, int sy, int sz,
+                              uint64_t source_revision, int source_slot);
+
 #ifdef __cplusplus
 }
 
@@ -121,6 +150,13 @@ struct Position {
     int x, y, z;
     auto operator<=>(const Position&) const = default;
 };
+
+struct CommandCompareBudget {
+    int cold_reads = 32;
+    std::size_t bytes = 16U * 1024U * 1024U;
+};
+int compare_command_data(const mc_chunk_store* store, Kind kind, Position a, Position b,
+                         CommandCompareBudget& budget);
 
 struct Stack {
     std::string id;

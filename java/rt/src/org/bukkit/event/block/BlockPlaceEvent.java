@@ -15,12 +15,14 @@ import org.bukkit.event.Cancellable;
  */
 public class BlockPlaceEvent extends BlockEvent implements Cancellable {
     /** 是否允许建造（真实 Bukkit：能放置即 true）。 */
-    private boolean canBuild = true;
+    protected boolean canBuild;
+    protected volatile boolean cancelled;
+    protected org.bukkit.inventory.EquipmentSlot hand;
 
 
     private final Block placedBlock;
-    private final Block against;
-    private final Player player;
+    protected Block placedAgainst;
+    protected Player player;
     /**
      * 被替换前的方块状态快照（P0-03：真实实现）。
      *
@@ -32,12 +34,12 @@ public class BlockPlaceEvent extends BlockEvent implements Cancellable {
      * <p>成本：每次合成事件 1 次 store 读（≈10 ns）+ 1 个小对象分配。这与 CraftBukkit
      * 的行为一致（它也 eager 建 {@code replacedBlockState}），且相对事件派发本身可忽略。
      */
-    private final org.bukkit.block.BlockState replacedBlockState;
+    protected org.bukkit.block.BlockState replacedBlockState;
     /**
      * 被放置的物品（真实 ItemStack；{@code null} = 事件构造时未提供，此时
      * {@link #getItemInHand()} 从玩家主手实时读取）。
      */
-    private final org.bukkit.inventory.ItemStack itemInHand;
+    protected org.bukkit.inventory.ItemStack itemInHand;
 
     /**
      * @param placedBlock  被放置的方块
@@ -58,14 +60,30 @@ public class BlockPlaceEvent extends BlockEvent implements Cancellable {
      */
     public BlockPlaceEvent(Block placedBlock, Block against, Player player,
                            org.bukkit.inventory.ItemStack itemInHand) {
+        this(placedBlock, placedBlock == null ? null : placedBlock.getState(), against,
+                itemInHand, player, true, org.bukkit.inventory.EquipmentSlot.HAND);
+    }
+
+    public BlockPlaceEvent(Block placedBlock, org.bukkit.block.BlockState previous, Block against,
+                           org.bukkit.inventory.ItemStack item, Player player, boolean canBuild) {
+        this(placedBlock, previous, against, item, player, canBuild, org.bukkit.inventory.EquipmentSlot.HAND);
+    }
+
+    public BlockPlaceEvent(Block placedBlock, org.bukkit.block.BlockState previous, Block against,
+                           org.bukkit.inventory.ItemStack item, Player player, boolean canBuild,
+                           org.bukkit.inventory.EquipmentSlot hand) {
         super(placedBlock);
         this.placedBlock = placedBlock;
-        this.against = against;
+        this.placedAgainst = against;
         this.player = player;
-        this.itemInHand = itemInHand;
-        // P0-03：构造时抓取"被替换前"的真实状态快照（世界尚未被本事件之后的写入改动）
-        this.replacedBlockState = (placedBlock == null) ? null : placedBlock.getState();
+        this.itemInHand = item;
+        this.replacedBlockState = previous;
+        this.canBuild = canBuild;
+        this.hand = hand;
     }
+
+    @Override public boolean isCancelled() { return cancelled; }
+    @Override public void setCancelled(boolean value) { cancelled = value; }
 
     /** 被放置的方块。 */
     public Block getBlockPlaced() {
@@ -74,7 +92,7 @@ public class BlockPlaceEvent extends BlockEvent implements Cancellable {
 
     /** 放置所依附的方块。 */
     public Block getBlockAgainst() {
-        return against;
+        return placedAgainst;
     }
 
     /** 触发放置的玩家；运行时可能为 {@code null}。 */
@@ -127,7 +145,7 @@ public class BlockPlaceEvent extends BlockEvent implements Cancellable {
         this.canBuild = p0;
     }
     public  org.bukkit.inventory.EquipmentSlot getHand() {
-        return org.bukkit.inventory.EquipmentSlot.HAND;
+        return hand;
     }
     private static final org.bukkit.event.HandlerList HANDLERS =
             new org.bukkit.event.HandlerList();

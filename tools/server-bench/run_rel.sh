@@ -32,23 +32,17 @@
 #         rel-stonecutter（切石机配方对照 vanilla jar + 交互）、rel-smithing（锻造升级对照 vanilla jar）；
 #         后两者需 vanilla server jar（J:/MC-chajian/build/tmp/server-1.21.11.jar，可用
 #         MCCHAJIAN_VANILLA_JAR 覆盖），缺失时 SKIP
-#    B. REL 9 项（45/36/9 与容器/命令/功能/采集/生物/维度）：
-#       [1] CommandExecutionSelfTest（504）
-#       [2] crafting_probe（15）
-#       [3] container_round2_probe（66）
-#       [4] command_probe（485）
-#       [5] functional_probe --mode op（45）
-#       [6] functional_probe --mode nonop（36）
-#       [7] harvest_probe（44）
-#       [8] mob_probe（16；round 129 +doMobSpawning 抑制/恢复；round 130 +doMobLoot 击杀掉落正反对照）
-#       [9] dimension_probe（14）
+#    B. REL 包含命令、自测、容器、功能、采集、生物、维度及以下集成检查
+#       容器命令与并发区块存储的 C 层探针
+#       带玩家选择器、物品溢出与全部特征预设的命令联测
+#       多次启动的计划函数、Paper 游戏规则和死亡/重生/经验/掉落物联测
 #
 #  用法：
 #    bash tools/server-bench/run_rel.sh                 # 全部（A + B）
-#    bash tools/server-bench/run_rel.sh --rel-only      # 只跑 REL 9 项
+#    bash tools/server-bench/run_rel.sh --rel-only      # 只跑 REL
 #    bash tools/server-bench/run_rel.sh --extras-only   # 只跑探针/自测（A）
 #    bash tools/server-bench/run_rel.sh --with-worldgen --with-screen
-#                                                       # A 13 项 + B 9 项 + worldgen 112 项 + screen 19 项
+#                                                       # 含 worldgen 和 screen heavy
 #    bash tools/server-bench/run_rel.sh --out build/rel-r142 --log build/tmp/lead17/rel-r142
 #
 #  前置（默认值可用环境变量覆盖）：
@@ -274,43 +268,76 @@ if [ "$REL_ONLY" -eq 0 ]; then
   fi
 fi
 
-# --- B. REL 9 项 -------------------------------------------------------------
+# --- B. REL -------------------------------------------------------------
 if [ "$EXTRAS_ONLY" -eq 1 ]; then
   : # --extras-only：跳过 REL
 else
   if [ -n "$JAVA_BIN" ]; then
     CP="java/rt/build/classes;java/demo/build/classes;$(cat tools/codegen/deps-cp.txt)"
+    run_logged rel-runtime 720 python -B -X utf8 tools/server-bench/runtime_selftest.py --java "$JAVA_BIN"
     run_logged rel-command-selftest 180 "$JAVA_BIN" -cp "$CP" \
       com.mcchajian.rt.command.CommandExecutionSelfTest
   else
+    skip rel-runtime "java not found"
     skip rel-command-selftest "java not found"
   fi
 
+  if [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged rel-light-parity 240 python -B -X utf8 native/tests/light_flat_parity.py \
+      "$BRIDGE_ABS" --runs 20 --out "$OUT/light-flat.json"
+    run_logged rel-chunk-metadata 240 python -B -X utf8 tools/server-bench/chunk_metadata_probe.py \
+      --dll "$BRIDGE_ABS" --world-dir "$WORLD" --out "$OUT/chunk-metadata.json"
+    run_logged rel-container-command 240 python -B -X utf8 tools/server-bench/container_command_probe.py \
+      --dll "$BRIDGE_ABS" --region "$WORLD/region"
+    # Compare the generated contents and exercise the capacity limit. Elapsed
+    # times are evidence only, never a flaky pass/fail threshold.
+    run_logged rel-store 300 python -B -X utf8 tools/server-bench/bench_store_concurrency.py \
+      --dll "$BRIDGE_ABS" --chunks 64 --rounds 1 --stress-limits --out "$OUT/store.json"
+  else
+    skip rel-light-parity "bridge or fixture world missing"
+    skip rel-chunk-metadata "bridge or fixture world missing"
+    skip rel-container-command "bridge or fixture world missing"
+    skip rel-store "bridge or fixture world missing"
+  fi
+
+  PAPER_CHECKS=(grindstone managed_dimension dimension_light chunk_api inhabited_time world_query persistent_api checkpoint recipe_api
+                ray world_handle blockdata dig_progress placement_support vertical_placement offhand_placement)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \
+      --players 4 --seconds 8 --view 3 --verify-payloads
+    run_logged rel-play-stream 900 python -B -X utf8 tools/server-bench/play_stream_probe.py \
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-stream" --all
+    for probe in "${PAPER_CHECKS[@]}"; do
+      # Give every invocation an empty directory so re-running into --out
+      # never invalidates a previous staged world or accidentally reuses it.
+      name="${probe//_/-}"
+      probe_out="$(mktemp -d "$OUT/$name.XXXXXX")" || { record "rel-$name" FAIL; continue; }
+      run_logged "rel-$name" 1200 python -B -X utf8 "tools/server-bench/${probe}_probe.py" \
+        --host "$HOST_ABS" --world-dir "$WORLD" --out "$probe_out"
+    done
     run_logged rel-crafting 240 python -B -X utf8 tools/server-bench/crafting_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/crafting" --seconds 55
     run_logged rel-container 300 python -B -X utf8 tools/server-bench/container_round2_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/container" --seconds 70
     if [ -d build/cmd-probe/plugins ]; then
-      # round 128: host hold 60s -> 120s（501 检查 + 慢机命令/重连可能接近或超过 60s，
-      # host 到点自动停服会在 ban/pardon 段中止探针；探针完成即退出，加长仅留裕量）。
-      run_logged rel-command 360 python -B -X utf8 tools/server-bench/command_probe.py \
+      run_logged rel-command 960 python -B -X utf8 tools/server-bench/command_probe.py \
         --host "$HOST_ABS" --world-dir "$WORLD" --plugins build/cmd-probe/plugins \
-        --out "$OUT/command" --seconds 120
+        --out "$OUT/command" --seconds 540 --startup-timeout 240 --all-feature-presets --give-overflow
     else
       skip rel-command "build/cmd-probe/plugins missing"
     fi
     if [ -d build/functional-probe-op/plugins ]; then
-      run_logged rel-func-op 240 python -B -X utf8 tools/server-bench/functional_probe.py \
+      run_logged rel-func-op 320 python -B -X utf8 tools/server-bench/functional_probe.py \
         --host "$HOST_ABS" --region "$WORLD/region" --plugins build/functional-probe-op/plugins \
-        --out "$OUT/func-op" --mode op --seconds 24
+        --out "$OUT/func-op" --mode op --seconds 65
     else
       skip rel-func-op "build/functional-probe-op/plugins missing"
     fi
     if [ -d build/functional-probe-nonop/plugins ]; then
-      run_logged rel-func-nonop 240 python -B -X utf8 tools/server-bench/functional_probe.py \
+      run_logged rel-func-nonop 320 python -B -X utf8 tools/server-bench/functional_probe.py \
         --host "$HOST_ABS" --region "$WORLD/region" --plugins build/functional-probe-nonop/plugins \
-        --out "$OUT/func-nonop" --mode nonop --seconds 24
+        --out "$OUT/func-nonop" --mode nonop --seconds 65
     else
       skip rel-func-nonop "build/functional-probe-nonop/plugins missing"
     fi
@@ -319,10 +346,21 @@ else
     # round 129: mob_probe 增加 doMobSpawning 关闭窗口（4.5s）+ 恢复后自然刷怪等待，
     # host hold 45s -> 90s，runner 超时 300 -> 360。
     run_logged rel-mob 360 python -B -X utf8 tools/server-bench/mob_probe.py \
-      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/mob" --seconds 90
-    run_logged rel-dimension 240 python -B -X utf8 tools/server-bench/dimension_probe.py \
-      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/dimension" --seconds 24
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/mob" --seconds 90 --movement
+    run_logged rel-dimension 900 python -B -X utf8 tools/server-bench/dimension_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/dimension" --seconds 48 --startup-timeout 240
+    run_logged rel-schedule 1200 python -B -X utf8 tools/server-bench/schedule_command_probe.py \
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/schedule"
+    run_logged rel-gamerule 1200 python -B -X utf8 tools/server-bench/gamerule_probe.py \
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/gamerule"
+    run_logged rel-player-death 3600 python -B -X utf8 tools/server-bench/player_death_probe.py \
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/player-death" --all
   else
+    for probe in "${PAPER_CHECKS[@]}"; do
+      skip "rel-${probe//_/-}" "host or fixture world missing"
+    done
+    skip rel-play-load "host or fixture world missing"
+    skip rel-play-stream "host or fixture world missing"
     skip rel-crafting "host or fixture world missing"
     skip rel-container "host or fixture world missing"
     skip rel-command "host or fixture world missing"
@@ -331,16 +369,20 @@ else
     skip rel-harvest "host or fixture world missing"
     skip rel-mob "host or fixture world missing"
     skip rel-dimension "host or fixture world missing"
+    skip rel-schedule "host or fixture world missing"
+    skip rel-gamerule "host or fixture world missing"
+    skip rel-player-death "host or fixture world missing"
   fi
 fi
 
-# --- C. 可选：worldgen 全量（101 项含协议 bot）与 screen heavy（19/19） ------
+# --- C. 可选：worldgen 全量与 screen heavy ---------------------------------
 if [ "$WITH_WORLDGEN" -eq 1 ]; then
-  if [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
-    run_logged worldgen 600 python -B -X utf8 tools/server-bench/worldgen_probe.py \
-      --out "$OUT/worldgen"
+  if [ -f "$BRIDGE_ABS" ] && [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged worldgen 900 python -B -X utf8 tools/server-bench/worldgen_probe.py \
+      --dll "$BRIDGE_ABS" --host "$HOST_ABS" --region "$WORLD" --out "$OUT/worldgen" \
+      --startup-timeout 240 --bot-hold 55
   else
-    skip worldgen "bridge/fixture world missing"
+    skip worldgen "bridge/host/fixture world missing"
   fi
 fi
 

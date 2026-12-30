@@ -131,8 +131,8 @@ public final class TitleCommand implements BuiltinCommand {
     }
 
     private static void applyText(final Player target, final String action, final String text) {
-        if (target instanceof McPlayer) {
-            final McPlayer mc = (McPlayer) target;
+        final McPlayer mc = CommandSupport.networkPlayer(target);
+        if (mc != null) {
             if ("title".equals(action)) {
                 mc.sendTitle(text, null);
             } else if ("subtitle".equals(action)) {

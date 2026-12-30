@@ -52,6 +52,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "gameplay_rules.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -248,7 +249,7 @@ typedef struct mc_ws_leveldat_patch {
     int32_t gr_do_mob_spawning;     // Byte  minecraft:spawn_mobs
     int32_t gr_random_tick_speed;   // Int   minecraft:random_tick_speed
     int32_t gr_do_weather_cycle;    // Byte  minecraft:advance_weather
-    int32_t gr_do_fire_tick;        // Int   fire_spread_radius_around_player (>0 true; 0 false)
+    int32_t gr_do_fire_tick;        // Int   fire_spread_radius_around_player (!=0 true; 0 false)
     int32_t gr_keep_inventory;      // Byte  minecraft:keep_inventory
     int32_t gr_immediate_respawn;   // Byte  minecraft:immediate_respawn
     int32_t gr_max_block_modifications; // Int minecraft:max_block_modifications (>=1)
@@ -287,6 +288,21 @@ int mc_world_save_leveldat(const char* level_dat_path,
 int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
                                       const mc_ws_leveldat_patch* patch,
                                       const mc_ws_spawn_patch* spawn,
+                                      mc_ws_leveldat_stats* out);
+
+// Extra runtime rule changes are optional. Keep both the original C patch and
+// the spawn API layout intact for consumers built against older runtimes.
+typedef struct mc_ws_extra_rules {
+    int32_t set_natural_regeneration;
+    int32_t natural_regeneration;
+    int32_t set_fire_spread_radius;
+    int32_t fire_spread_radius;
+    mc_gameplay_values gameplay;
+} mc_ws_extra_rules;
+int mc_world_save_leveldat_with_rules(const char* level_dat_path,
+                                      const mc_ws_leveldat_patch* patch,
+                                      const mc_ws_spawn_patch* spawn,
+                                      const mc_ws_extra_rules* rules,
                                       mc_ws_leveldat_stats* out);
 
 // ============================================================================
@@ -343,6 +359,7 @@ int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region_dir,
 // MC_WS_ERR_DATA. Invalid framing or decompression returns an error without a tree.
 namespace mc::worldsave {
 void mark_dirty_chunks(std::span<const std::pair<int, int>> chunks);
+void mark_dirty_chunks(int dimension, std::span<const std::pair<int, int>> chunks);
 void publish_dirty_chunk(int cx, int cz, void* context, void (*publish)(void*) noexcept);
 int read_chunk_nbt(const mc_chunk_store* store, int cx, int cz,
                    std::vector<uint8_t>& nbt, std::string& error);

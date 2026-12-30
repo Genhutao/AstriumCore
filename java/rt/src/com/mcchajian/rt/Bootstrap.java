@@ -25,7 +25,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
-import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.event.world.WorldLoadEvent;
@@ -64,7 +64,10 @@ public final class Bootstrap {
     private static McPlugin plugin;
     private static String   pluginName = "";
 
-    private static long tickCount = 0L;
+    private static volatile long tickCount = 0L;
+
+    /** Monotonic host tick for player cooldowns. No JNI poll per player. */
+    public static long playerTick() { return tickCount; }
     private static long lastNativeTicks = -1L;
     private static long lastUnsafeTicks = -1L;
     /**
@@ -281,6 +284,8 @@ public final class Bootstrap {
         eventBus = new EventBus();
         // Bukkit 调度器：每轮 start 重建（优雅关闭上一轮线程池 + 取消残留任务）。
         // 默认运行（无插件、无异步任务）时零线程、零输出 —— 43 行默认输出不变。
+        com.mcchajian.rt.bukkit.ChunkRequests.reset();
+        com.mcchajian.rt.bukkit.PlayerTeleports.reset();
         com.mcchajian.rt.scheduler.McScheduler.reset();
         // P5b：复位 Bukkit 桥状态，创建 SimplePluginManager 与 Server 代理（先于插件实例化）
         bukkitDispatched = 0L;
@@ -610,54 +615,18 @@ public final class Bootstrap {
     }
 
     /**
-     * fix-gm-reconn-give（1.7 根因补充）：进服时把 Java {@code McPlayer} 的游戏模式
-     * 初始化为**本连接的 Join Game 模式**（playerdata 存档恢复值或 server.properties）。
-     *
-     * <p><b>为什么必须</b>：{@code McPlayer} 的 gameMode 字段硬编码默认 {@code SURVIVAL}，
-     * 与 Join Game/存档无关。于是在 creative 服务器上：
-     * <ul>
-     *   <li>玩家 {@code /gamemode survival} → Java 认为"模式没变"（本来就是 SURVIVAL）
-     *       → 不发包、也不 bump {@link #noteGameModeChanged} 的 version → native 的
-     *       {@link #pullGameModeSync} 永远拿到 version=0 → 退服写档写回 creative
-     *       （用户实测：Java 日志 state_before/after 都是 SURVIVAL，.dat playerGameType=1）；</li>
-     *   <li>插件 API {@code player.getGameMode()} 与真实客户端模式不符。</li>
-     * </ul>
-     * native 在**本连接 PlaySlot 登记后**调用一次（0x30/0x3E 已发），这里走
-     * {@code McPlayer.setGameMode}：模式不同时它按既有 fix-command-visual 路径发
-     * Player Info Update(0x44) + Abilities(0x3E) 并登记 version，之后的 /gamemode
-     * 才有"真实变化"可比对。
-     *
-     * @param entityId 网络实体 id（{@code >0}）
-     * @param gamemodeOrdinal 0=生存 1=创造 2=冒险 3=旁观
-     * @return 1 = 已设置；0 = 该 entityId 没有在线 Java 玩家（已断开/未注册）；
-     *         -1 = 非法参数（不猜默认值）
+     * Current PlayerRegistry initializes the mode before PlayerJoinEvent. A late
+     * native login confirmation must not override a decision made by a listener.
      */
-    public static int applyGameModeFromServer(final int entityId, final int gamemodeOrdinal) {
-        if (entityId <= 0 || gamemodeOrdinal < 0 || gamemodeOrdinal > 3) {
-            return -1;
-        }
-        final com.mcchajian.rt.bukkit.McPlayer player =
-                com.mcchajian.rt.player.PlayerRegistry.get(entityId);
-        if (player == null) {
-            return 0;
-        }
-        final org.bukkit.GameMode mode;
-        switch (gamemodeOrdinal) {
-            case 0:
-                mode = org.bukkit.GameMode.SURVIVAL;
-                break;
-            case 1:
-                mode = org.bukkit.GameMode.CREATIVE;
-                break;
-            case 2:
-                mode = org.bukkit.GameMode.ADVENTURE;
-                break;
-            default:
-                mode = org.bukkit.GameMode.SPECTATOR;
-                break;
-        }
-        player.setGameMode(mode);
-        return 1;
+    public static int applyGameModeFromServer(int entityId, int mode) {
+        if (entityId <= 0 || mode < 0 || mode > 3) return -1;
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        return player == null ? 0 : 1;
+    }
+
+    public static void forgetPlayerSync(int entityId) {
+        GAME_MODE_SYNC.remove(entityId);
+        PENDING_TELEPORT.remove(entityId);
     }
 
     /**
@@ -1048,12 +1017,12 @@ public final class Bootstrap {
         placeBenchActive = true;
         try {
             for (int i = 0; i < warmup; i++) {
-                dispatchBukkitPlace(0, 0, 0, 1, 0, 1, 1, 1, 0);
+                dispatchBukkitPlace(bukkitWorld, 0, 0, 0, 1, 0, 1, 1, 1, 0);
             }
             long t0 = System.nanoTime();
             for (int i = 0; i < ops; i++) {
                 final long s0 = System.nanoTime();
-                dispatchBukkitPlace(0, 0, 0, 1, 0, 1, 1, 1, 0);
+                dispatchBukkitPlace(bukkitWorld, 0, 0, 0, 1, 0, 1, 1, 1, 0);
                 samples[i] = System.nanoTime() - s0;
             }
             final long dispatchTotal = System.nanoTime() - t0;
@@ -1136,8 +1105,11 @@ public final class Bootstrap {
         // /debug start|stop：激活期间逐 tick 采样墙钟间隔（真实 tick 分析器）。
         com.mcchajian.rt.command.DebugProfiler.onTick(tick);
         tickCount++;
-        // round 142：玩家死亡掉落 / keepInventory —— 扫描真实在线玩家池血量归零。
-        com.mcchajian.rt.player.PlayerDeathHandler.onTick(tick);
+        for (int n = 0; n < 256; n++) {
+            final var task = PLAYER_ACTIONS.poll();
+            if (task == null) break;
+            task.run();
+        }
 
         // P16/R29：readTicks A/B 校准改在【首个 tick>0】做一次（tick 0 之前 native/unsafe
         // 恒为 0，"0==0" 使校验名存实亡）。1 次 JNI / 运行。
@@ -1155,6 +1127,8 @@ public final class Bootstrap {
         // （本方法就是宿主 tick 的唯一入口）。无 Fabric 模组时 sets 为空数组：1 次 volatile
         // 读 + 循环 0 次，零反射、零事件对象构造（满足"不要每 tick 全量遍历"）。
         com.mcchajian.rt.mod.FabricEventHooks.onTickStart(tick);
+        com.mcchajian.rt.bukkit.ChunkRequests.tick();
+        com.mcchajian.rt.bukkit.PlayerTeleports.tick();
         com.mcchajian.rt.scheduler.McScheduler.instance().tick(tick);
         // 数据包函数：/schedule 到期执行 + #minecraft:load（首个 tick 一次）/ #minecraft:tick。
         com.mcchajian.rt.command.CommandFunctions.onTick(tick);
@@ -1312,6 +1286,7 @@ public final class Bootstrap {
         com.mcchajian.rt.command.JfrRecordings.stopAll();
         com.mcchajian.rt.command.DebugProfiler.shutdown();
         com.mcchajian.rt.command.CommandFunctions.shutdown();
+        com.mcchajian.rt.bukkit.ChunkRequests.shutdown();
         com.mcchajian.rt.scheduler.McScheduler.instance().shutdown();
         if (!summaryPrinted) {
             printSummary();
@@ -1403,18 +1378,22 @@ public final class Bootstrap {
                     // store 写入 / 覆盖层 commit 的事件没有玩家交互语义（Paper 也不会给
                     // 它们派发 interact），否则插件会看到大量伪造交互并被取消回滚。
                     final boolean networkOrigin = wide && EventRing.isNetworkOrigin(a);
+                    final McWorld world = networkOrigin
+                            ? BukkitBridge.world(EventRing.blockDimension(reserved)) : bukkitWorld;
+                    if (world == null) continue;
                     // An authoritative container write has already committed its block entity.
                     if (wide && !networkOrigin && (reserved & Long.MIN_VALUE) != 0L) {
                         continue;
                     }
                     final int writtenState = (int) (b & 0xFFFFL);
-                    if (networkOrigin && dispatchInteractBreak(x, y, z, actorEntityId)) {
+                    if (networkOrigin && dispatchInteractBreak(world, x, y, z, actorEntityId,
+                            (int) (reserved & 0xFFFFL))) {
                         interactCancelledBreaks++;
-                        rollbackBlockState(x, y, z, writtenState, (int) (reserved & 0xFFFFL));
+                        rollbackBlockState(world, x, y, z, writtenState, (int) (reserved & 0xFFFFL));
                         logInteractCancelled("break", x, y, z, (int) (reserved & 0xFFFFL));
                         continue;
                     }
-                    dispatchBukkit2(x, y, z, writtenState, (int) (reserved & 0xFFFFL),
+                    dispatchBukkit2(world, x, y, z, writtenState, (int) (reserved & 0xFFFFL),
                             networkOrigin, actorEntityId);
                 } else if (type == EventRing.EV_BLOCK_PLACE
                         || type == EventRing.EV_BLOCK_PLACE_WIDE) {
@@ -1446,20 +1425,23 @@ public final class Bootstrap {
                     // 连接线程 place_refund 观察到回滚后向客户端纠正并退还物品。
                     // P0：同上 —— interact 只对真实网络放块派发（a[61]=1）。
                     final boolean networkOrigin = wide && EventRing.isNetworkOrigin(a);
-                    if (networkOrigin && dispatchInteractPlace(entityId, x, y, z, oldState,
-                            (itemId == 0xFFFF) ? -1 : itemId, face)) {
+                    final McWorld world = networkOrigin
+                            ? BukkitBridge.world(EventRing.blockDimension(reserved)) : bukkitWorld;
+                    if (world == null) continue;
+                    if (networkOrigin && dispatchInteractPlace(world, entityId, x, y, z,
+                            (itemId == 0xFFFF) ? -1 : itemId, face, null)) {
                         interactCancelledPlaces++;
-                        rollbackBlockState(x, y, z, newState, oldState);
+                        rollbackBlockState(world, x, y, z, newState, oldState);
                         logInteractCancelled("place", x, y, z, oldState);
                         continue;
                     }
-                    dispatchBukkitPlace(x, y, z, newState, oldState, entityId,
+                    dispatchBukkitPlace(world, x, y, z, newState, oldState, entityId,
                             (itemId == 0xFFFF) ? -1 : itemId, face, remaining);
                 } else if (type == EventRing.EV_ENTITY_DAMAGE) {
                     // 事件生产者修复：真实客户端攻击实体（Use Entity 0x19 mouse=attack）。
                     // C++ 已在 tick 线程用 mc_combat_attack 结算（扣血/无敌帧/死亡/击退）；
                     // 这里派发真实 Bukkit EntityDamageEvent（受害者 = 真实 McPlayer）。
-                    // 取消 → JNI 回滚 C++ 结算；致死且未取消 → 再派发 EntityDeathEvent。
+                    // 取消 → JNI 回滚 C++ 结算；致死事件统一由网络 tick 在回滚之后派发。
                     final int victimId = EventRing.damageVictimEntityId(a);
                     final int attackerId = EventRing.damageAttackerEntityId(a);
                     final double damage = EventRing.damageAmount(b);
@@ -1612,13 +1594,14 @@ public final class Bootstrap {
         // 一处派发 → 两个订阅者：世界数据真正就绪时同时 post Forge LevelEvent.Load。
         // Forge 侧是否派发由 ForgeGameEvents 自己判断（零订阅者时 1 次 volatile 读），
         // 不复用 Bukkit 的"有无监听器"门控 —— 否则 Forge 订阅者会被 Bukkit 侧状态误伤。
-        com.mcchajian.rt.mod.forge.ForgeGameEvents.postLevelLoad(
-                bukkitWorld, bukkitWorld.getName());
+        for (var world : BukkitBridge.worlds()) {
+            com.mcchajian.rt.mod.forge.ForgeGameEvents.postLevelLoad((McWorld) world, world.getName());
+        }
         final McPluginManager pm = bukkitPluginManager;
         if (pm == null || pm.listenersFor(WorldLoadEvent.class) <= 0) {
             return;
         }
-        pm.call(new WorldLoadEvent(bukkitWorld));
+        for (var world : BukkitBridge.worlds()) pm.call(new WorldLoadEvent(world));
     }
 
     /**
@@ -1642,7 +1625,7 @@ public final class Bootstrap {
         if (pm == null || bukkitWorld == null || pm.listenersFor(WorldSaveEvent.class) <= 0) {
             return;
         }
-        pm.call(new WorldSaveEvent(bukkitWorld));
+        for (var world : BukkitBridge.worlds()) pm.call(new WorldSaveEvent(world));
     }
 
     /**
@@ -1654,7 +1637,7 @@ public final class Bootstrap {
         if (pm == null || bukkitWorld == null || pm.listenersFor(WorldUnloadEvent.class) <= 0) {
             return;
         }
-        pm.call(new WorldUnloadEvent(bukkitWorld));
+        for (var world : BukkitBridge.worlds()) pm.call(new WorldUnloadEvent(world));
     }
 
     /**
@@ -1669,8 +1652,8 @@ public final class Bootstrap {
      * commit 没有连接上下文）时才回退到旧"恰好 1 名真实在线玩家"启发式；携带了 entity id
      * 但该玩家已离线 → 不派发（绝不把事件归属到另一个玩家）。
      */
-    private static boolean dispatchInteractBreak(final int x, final int y, final int z,
-                                                 final int actorEntityId) {
+    private static boolean dispatchInteractBreak(final McWorld world, final int x, final int y, final int z,
+                                                 final int actorEntityId, final int prior) {
         final McPluginManager pm = bukkitPluginManager;
         if (pm == null) {
             return false;
@@ -1679,13 +1662,18 @@ public final class Bootstrap {
         if (player == null) {
             return false;
         }
-        final Block block = BukkitBridge.createBlock(x, y, z);
+        // Direct writes may already have installed air on the network thread.
+        final BlockPreview block = new BlockPreview(world, x, y, z, prior);
         final ItemStack item = player.getInventory().getItemInMainHand();
         final org.bukkit.event.player.PlayerInteractEvent event =
                 new org.bukkit.event.player.PlayerInteractEvent(player,
                         org.bukkit.event.block.Action.LEFT_CLICK_BLOCK,
                         item, block, org.bukkit.block.BlockFace.SELF);
-        pm.call(event);
+        try {
+            pm.call(event);
+        } finally {
+            block.active = false;
+        }
         // P0：返回值 = 插件是否取消。调用方据此**不进入**破块路径（Paper 语义）。
         return event.isCancelled();
     }
@@ -1710,9 +1698,17 @@ public final class Bootstrap {
      * {@link Material}；点击方块 = 放置位置 - 面法向（与 BlockPlaceEvent 的 against 同式）。
      * 未知 entity id（已断线/-1）→ 不派发（不伪造玩家）。
      */
-    private static boolean dispatchInteractPlace(final int entityId, final int x, final int y,
-                                                 final int z, final int oldState,
-                                                 final int itemId, final int face) {
+    // Managed placements encode whether the clicked cell itself is being replaced (8)
+    // and which hand supplied the item (16). Negative values are legacy unknown faces.
+    private static int placementFace(int face) { return face < 0 ? face : face & ~16; }
+    private static org.bukkit.inventory.EquipmentSlot placementHand(int face) {
+        return face >= 0 && (face & 16) != 0 ? org.bukkit.inventory.EquipmentSlot.OFF_HAND
+                                            : org.bukkit.inventory.EquipmentSlot.HAND;
+    }
+
+    private static boolean dispatchInteractPlace(final McWorld world, final int entityId, final int x, final int y,
+                                                 final int z, final int itemId, final int face,
+                                                 final ItemStack original) {
         final McPluginManager pm = bukkitPluginManager;
         if (pm == null) {
             return false;
@@ -1725,7 +1721,7 @@ public final class Bootstrap {
         int againstX = x;
         int againstY = y;
         int againstZ = z;
-        switch (face) {
+        switch (placementFace(face)) {
             case 0: againstY = y + 1; break;
             case 1: againstY = y - 1; break;
             case 2: againstZ = z + 1; break;
@@ -1734,27 +1730,30 @@ public final class Bootstrap {
             case 5: againstX = x - 1; break;
             default: break;
         }
-        final org.bukkit.block.BlockFace clickedFace = blockFaceOf(face);
+        // Bit 3 marks a merge into the block that was clicked. Retain the physical face for Bukkit.
+        final org.bukkit.block.BlockFace clickedFace = blockFaceOf(face >= 8 ? face & 7 : face);
         final org.bukkit.block.Block clicked =
-                BukkitBridge.createBlock(againstX, againstY, againstZ);
-        final Material material = (itemId >= 0) ? BukkitBridge.materialOfState(oldState) : null;
-        final ItemStack item = (material != null && material != Material.AIR)
-                ? new ItemStack(material, 1) : null;
+                world.getBlockAt(againstX, againstY, againstZ);
+        final Material material = com.mcchajian.rt.inventory.InventoryBridge.placementMaterial(itemId);
+        final ItemStack item = original != null ? original.clone()
+                : material != null ? new ItemStack(material, 1) : null;
         final org.bukkit.event.player.PlayerInteractEvent event =
                 new org.bukkit.event.player.PlayerInteractEvent(eventPlayer,
                         org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK, item, clicked,
-                        clickedFace, org.bukkit.inventory.EquipmentSlot.HAND);
+                        clickedFace, placementHand(face));
         pm.call(event);
         // P0：返回值 = 插件是否取消；调用方据此**不进入**放块路径（Paper useItemOn 语义）。
-        return event.isCancelled();
+        return event.isCancelled() || event.useItemInHand() == org.bukkit.event.Event.Result.DENY;
     }
 
     /**
      * Restore an ordinary block only while the cancelled write remains visible.
      */
-    private static void rollbackBlockState(final int x, final int y, final int z,
+    private static void rollbackBlockState(final McWorld world, final int x, final int y, final int z,
                                            final int expected, final int prior) {
-        if (StoreView.isAttached()) {
+        if (world.dimensionId() != 0) {
+            NativeBridge.worldRollbackInDimension(world.dimensionId(), x, y, z, expected, prior);
+        } else if (StoreView.isAttached()) {
             NativeBridge.storeRollback(x, y, z, expected, prior);
         } else if (WorldView.getState(x, y, z) == expected) {
             WorldView.setState(x, y, z, prior);
@@ -1864,14 +1863,15 @@ public final class Bootstrap {
      * <p>计数：{@code dispatched} 会照常 +1（契约 §2「不发新的计数」指不新增计数行，
      * 但每次派发仍计入既有 {@code [bukkit.json] dispatched}），取消则同时计 {@code cancelled}。
      */
-    private static void dispatchBukkit2(final int x, final int y, final int z,
+    private static void dispatchBukkit2(final McWorld world, final int x, final int y, final int z,
                                         final int writtenState, final int prevState, final boolean networkOrigin,
                                         final int actorEntityId) {
         final SimplePluginManager pm = bukkitPluginManager;
         if (pm == null) {
             return;
         }
-        final Block block = BukkitBridge.createBlock(x, y, z);
+        final BlockPreview preview = networkOrigin ? new BlockPreview(world, x, y, z, prevState) : null;
+        final Block block = preview != null ? preview : world.getBlockAt(x, y, z);
         // 事件生产者修复：携带真实玩家网络实体 id 时把真实 McPlayer 贴到事件上
         // （{@code getPlayer()} 不再是 null）；0=未知 → 旧行为（null，回退启发式）。
         final Player eventPlayer = breakEventPlayer(actorEntityId);
@@ -1879,27 +1879,31 @@ public final class Bootstrap {
         // 一处派发 → 两个订阅者：同一次真实破块先 post 到 Forge 游戏总线
         // （Forge 侧取消与 Bukkit 取消合并到同一个 A-7 回滚路径）。
         final boolean forgeCancelled = com.mcchajian.rt.mod.forge.ForgeGameEvents.postBlockBreak(
-                bukkitWorld, x, y, z, prevState, eventPlayer,
+                world, x, y, z, prevState, eventPlayer,
                 (eventPlayer != null) ? eventPlayer.getName() : null);
         // Fabric：PlayerBlockBreakEvents.BEFORE（同一个真实破块派发点；无模组时返回 true）。
         final boolean fabricCancelled = !com.mcchajian.rt.mod.FabricEventHooks.allowBlockBreak(
-                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(bukkitWorld),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(world),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventPlayer(eventPlayer),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(x, y, z),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(prevState), null);
         bukkitDispatched++;
-        pm.call(event);
+        try {
+            pm.call(event);
+        } finally {
+            if (preview != null) preview.active = false;
+        }
         if (event.isCancelled() || forgeCancelled || fabricCancelled) {
             if (event.isCancelled()) {
                 bukkitCancelled++;
             }
             // A-7：回滚必须经 C++（写段 + 刷槽、不发事件），不得 Java 直写权威段
-            rollbackBlockState(x, y, z, writtenState, prevState);
+            rollbackBlockState(world, x, y, z, writtenState, prevState);
             return;
         }
         // Fabric：PlayerBlockBreakEvents.AFTER（破坏真的发生后才派发）。
         com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(
-                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(bukkitWorld),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(world),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventPlayer(eventPlayer),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(x, y, z),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(prevState), null);
@@ -1908,7 +1912,7 @@ public final class Bootstrap {
         // store 写入/覆盖层 commit 没有掉落路径，若也下发抑制会误伤同坐标后续网络破块，
         // 故用事件 a[61] 的来源标记门控（abi.h MC_BLOCK_POS_FLAG_NETWORK）。
         if (networkOrigin && !event.isDropItems()) {
-            NativeBridge.cmdRingPublishDropGuard(x, y, z);
+            NativeBridge.cmdRingPublishDropGuard(world.dimensionId(), x, y, z);
         }
     }
 
@@ -1927,8 +1931,8 @@ public final class Bootstrap {
      * （见 {@code combat.h} 的简化说明）。
      *
      * <p><b>诚实边界</b>：受害者 entity id 已离线/未知 → 不派发（计
-     * {@code entityDamageOrphan}），绝不把伤害事件伪造到别的玩家身上。死亡且未取消 →
-     * 再派发 {@link EntityDeathEvent}。
+     * {@code entityDamageOrphan}），绝不把伤害事件伪造到别的玩家身上。死亡且未取消时由宿主在回滚后调用
+     * {@link #networkPlayerDeath}，所有致死来源共用一处派发。
      */
     private static void dispatchEntityDamage(final int victimEntityId,
                                              final int attackerEntityId,
@@ -1989,11 +1993,236 @@ public final class Bootstrap {
             // Fabric：ServerLivingEntityEvents.AFTER_DAMAGE（只观察，不可取消）——
             // 真实扣血已结算后才派发。
             com.mcchajian.rt.mod.FabricEventHooks.fireAfterDamage();
+            victim.setLastDamageCause(event);
+            victim.exhaust(0.1f, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason.DAMAGED);
+            if (attacker != null) {
+                attacker.exhaust(0.1f, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason.ATTACK);
+            }
         }
-        if (!cancelled && killed) {
-            entityDeathDispatched++;
-            pm.call(new EntityDeathEvent(victim));
+    }
+
+    private static boolean meleeTargetable(com.mcchajian.rt.bukkit.McPlayer player) {
+        return player.getGameMode() != org.bukkit.GameMode.CREATIVE &&
+                player.getGameMode() != org.bukkit.GameMode.SPECTATOR && !player.isInvulnerable();
+    }
+
+    /** Prepare a PvP hit on the host tick. Null vetoes all damage and physical feedback. */
+    public static EntityDamageByEntityEvent networkPlayerAttack(int victimId, int attackerId,
+                                                                 double damage) {
+        final var victim = com.mcchajian.rt.player.PlayerRegistry.get(victimId);
+        final var attacker = com.mcchajian.rt.player.PlayerRegistry.get(attackerId);
+        if (victim == null || attacker == null || victim == attacker || !meleeTargetable(victim)
+                || attacker.getGameMode() == org.bukkit.GameMode.SPECTATOR) return null;
+        final var source = org.bukkit.damage.DamageSource.builder(org.bukkit.damage.DamageType.PLAYER_ATTACK)
+                .withCausingEntity(attacker).withDirectEntity(attacker).build();
+        final var event = new EntityDamageByEntityEvent(attacker, victim,
+                EntityDamageEvent.DamageCause.ENTITY_ATTACK, source, damage);
+        return dispatchPlayerAttack(event, null) ? event : null;
+    }
+
+    public static com.mcchajian.rt.bukkit.PlayerMelee networkPlayerMelee(
+            int victimId, int attackerId, int flags, int attackBonus, int resistance) {
+        final var victim = com.mcchajian.rt.player.PlayerRegistry.get(victimId);
+        final var attacker = com.mcchajian.rt.player.PlayerRegistry.get(attackerId);
+        if (victim == null || attacker == null || victim == attacker || !meleeTargetable(victim)
+                || attacker.getGameMode() == org.bukkit.GameMode.SPECTATOR) return null;
+        var hit = new com.mcchajian.rt.bukkit.PlayerMelee(victim, attacker, flags, attackBonus, resistance);
+        return dispatchPlayerAttack(hit.event(), hit) ? hit : null;
+    }
+
+    public static com.mcchajian.rt.bukkit.PlayerMelee networkPlayerMeleeMob(
+            int attackerId, int flags, int attackBonus, int mobId, int mobSlot, String name, double maxHealth) {
+        final var attacker = com.mcchajian.rt.player.PlayerRegistry.get(attackerId);
+        if (attacker == null || attacker.getGameMode() == org.bukkit.GameMode.SPECTATOR) return null;
+        final var victim = com.mcchajian.rt.entity.CombatMob.view(
+                attacker.getWorld(), mobId, mobSlot, name, maxHealth);
+        if (victim == null) return null;
+        var hit = new com.mcchajian.rt.bukkit.PlayerMelee(victim, attacker, flags, attackBonus, 0);
+        return dispatchPlayerAttack(hit.event(), hit) ? hit : null;
+    }
+
+    public static byte[] networkMobDeath(com.mcchajian.rt.bukkit.PlayerMelee hit, int dimension,
+                                         int lootContext, boolean loot, boolean hostile,
+                                         boolean xpCapacity, int[] fallback) {
+        return hit.mobDeath(dimension, lootContext, loot, hostile, xpCapacity, fallback);
+    }
+
+    public static long networkPlayerMeleeResolution(com.mcchajian.rt.bukkit.PlayerMelee hit) {
+        return hit.resolution();
+    }
+
+    public static int networkPlayerMeleeApplied(com.mcchajian.rt.bukkit.PlayerMelee hit,
+                                                 double healthBefore, double healthAfter) {
+        if (healthAfter <= 0 && hit.publishMobDeath()) entityDeathDispatched++;
+        int result = hit.applied();
+        networkPlayerAttackApplied(hit.event(), healthBefore, healthAfter);
+        return result;
+    }
+
+    private static boolean dispatchPlayerAttack(EntityDamageByEntityEvent event,
+                                                com.mcchajian.rt.bukkit.PlayerMelee hit) {
+        final var victim = (org.bukkit.entity.LivingEntity) event.getEntity();
+        final var attacker = (com.mcchajian.rt.bukkit.McPlayer) event.getDamager();
+        final boolean allowed = com.mcchajian.rt.mod.FabricEventHooks.allowDamage();
+        if (!allowed) event.setCancelled(true);
+        entityDamageDispatched++;
+        final var manager = bukkitPluginManager;
+        if (manager != null) manager.call(event);
+        final double adjusted = event.getFinalDamage();
+        if (!allowed || event.isCancelled() || (hit != null ? !hit.accept()
+                : !(adjusted > 0) || !Float.isFinite((float) adjusted))) {
+            entityDamageCancelled++;
+            final double health = victim.getHealth();
+            logDamage(victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
+                    event.getOriginalDamage(EntityDamageEvent.DamageModifier.BASE),
+                    health, health, true, false, true);
+            return false;
         }
+        // A listener can change modes while resolving this very hit.
+        return attacker.getGameMode() != org.bukkit.GameMode.SPECTATOR &&
+                (victim instanceof com.mcchajian.rt.bukkit.McPlayer player
+                    ? meleeTargetable(player) : victim.isValid());
+    }
+
+    /** Only called after native combat accepted the exact event returned by networkPlayerAttack. */
+    public static void networkPlayerAttackApplied(EntityDamageByEntityEvent event, double healthBefore,
+                                                   double healthAfter) {
+        final var victim = (org.bukkit.entity.LivingEntity) event.getEntity();
+        final var attacker = (com.mcchajian.rt.bukkit.McPlayer) event.getDamager();
+        if (victim instanceof com.mcchajian.rt.bukkit.McPlayer player) player.setLastDamageCause(event);
+        final double damage = event.getFinalDamage();
+        logDamage(victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
+                damage, healthBefore, healthAfter, false, healthAfter <= 0, false);
+        com.mcchajian.rt.mod.forge.ForgeGameEvents.postLivingDamage(
+                victim, victim.getName(), (float) damage, attacker, attacker.getName());
+        com.mcchajian.rt.mod.FabricEventHooks.fireAfterDamage();
+        if (healthAfter < healthBefore && victim instanceof com.mcchajian.rt.bukkit.McPlayer player) {
+            player.exhaust(0.1f, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason.DAMAGED);
+        }
+        attacker.exhaust(0.1f, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason.ATTACK);
+    }
+
+    /** Called once per lethal transition on the host tick, after damage rollback. */
+    public static byte[] networkPlayerDeath(final int entityId, final int attackerId,
+                                             final int damageType, final double damage,
+                                             final String defaultMessage, final boolean xpCapacity) {
+        return playerDeath(entityId, attackerId, damageType, damage, defaultMessage, xpCapacity, false);
+    }
+
+    /** A newer host can pass the responsible player's UUID through to XP orb callbacks. */
+    public static byte[] networkPlayerDeathWithTrigger(int entityId, int attackerId, int damageType,
+                                                       double damage, String message, boolean xpCapacity) {
+        return playerDeath(entityId, attackerId, damageType, damage, message, xpCapacity, true);
+    }
+
+    private static byte[] playerDeath(int entityId, int attackerId, int damageType, double damage,
+                                      String defaultMessage, boolean xpCapacity, boolean includeTrigger) {
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (player == null || player.getHealth() > 0) return null;
+        final var killer = damageType == 34
+                ? com.mcchajian.rt.player.PlayerRegistry.get(attackerId) : null;
+        final byte[] result = com.mcchajian.rt.player.PlayerDeathHandler.handleDeath(
+                player, killer, damageType, damage, defaultMessage, tickCount, bukkitPluginManager,
+                xpCapacity, includeTrigger);
+        entityDeathDispatched++;
+        return result;
+    }
+
+    /** Host-tick food accounting and the authoritative game mode in one JNI call. */
+    public static int networkPlayerSurvivalTick(int entityId, int difficulty, int hunger, int flags,
+                                                float distance, double health) {
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        return player == null ? -1 : player.tickFood(difficulty, hunger, flags, distance, health);
+    }
+
+    /** Read live attributes only on landing, before the normal damage event. */
+    public static com.mcchajian.rt.bukkit.PlayerProtection networkIncomingLanding(
+            int victimId, double distance, int resistance, int jumpBonus, double blockMultiplier) {
+        final var victim = com.mcchajian.rt.player.PlayerRegistry.get(victimId);
+        if (victim == null || !Double.isFinite(distance) || !(distance > 0.0)) return null;
+        final var safe = victim.getAttribute(org.bukkit.attribute.Attribute.SAFE_FALL_DISTANCE);
+        final var scale = victim.getAttribute(org.bukkit.attribute.Attribute.FALL_DAMAGE_MULTIPLIER);
+        double height = distance + 1.0e-6 - ((safe == null ? 3.0 : safe.getValue()) + jumpBonus);
+        double damage = Math.floor(height * blockMultiplier * (scale == null ? 1.0 : scale.getValue()));
+        if (!(damage > 0) || !Double.isFinite(damage)) return null;
+        return networkIncomingDamage(victimId, 10, Math.min(Integer.MAX_VALUE, damage),
+                resistance, 0, -1, null, 0);
+    }
+
+    /** Shared pre-commit hook for environmental hazards and AI attacks. */
+    public static com.mcchajian.rt.bukkit.PlayerProtection networkIncomingDamage(
+            int victimId, int type, double amount, int resistance,
+            int actorId, int actorSlot, String mobName, double maxHealth) {
+        final var victim = com.mcchajian.rt.player.PlayerRegistry.get(victimId);
+        if (victim == null || victim.getGameMode() == org.bukkit.GameMode.CREATIVE
+                || victim.getGameMode() == org.bukkit.GameMode.SPECTATOR || victim.isInvulnerable()) return null;
+        final boolean byMob = actorId > 0;
+        final var attacker = byMob ? com.mcchajian.rt.entity.CombatMob.view(
+                victim.getWorld(), actorId, actorSlot, mobName, maxHealth) : null;
+        if (byMob && attacker == null) return null;
+        final var hit = com.mcchajian.rt.player.PlayerDamage.fromHost(victim, type, amount, resistance, attacker);
+        if (hit == null) return null;
+        var event = hit.event();
+        final boolean allowed = !byMob || com.mcchajian.rt.mod.FabricEventHooks.allowDamage();
+        if (!allowed) event.setCancelled(true);
+        entityDamageDispatched++;
+        final var manager = bukkitPluginManager;
+        if (manager != null) manager.call(event);
+        if (!allowed || !hit.accept()) {
+            entityDamageCancelled++;
+            return null;
+        }
+        if (victim.isInvulnerable() || victim.getGameMode() == org.bukkit.GameMode.CREATIVE
+                || victim.getGameMode() == org.bukkit.GameMode.SPECTATOR) return null;
+        return hit;
+    }
+
+    public static long networkIncomingResolution(com.mcchajian.rt.bukkit.PlayerProtection hit) {
+        return hit.resolution();
+    }
+
+    public static int networkIncomingApplied(com.mcchajian.rt.bukkit.PlayerProtection hit,
+                                              double healthBefore, double healthAfter) {
+        boolean syncInventory = hit.applied();
+        if (hit.event() instanceof EntityDamageByEntityEvent event) {
+            final var victim = (com.mcchajian.rt.bukkit.McPlayer) event.getEntity();
+            final var attacker = event.getDamager();
+            logDamage(victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
+                    event.getFinalDamage(), healthBefore, healthAfter, false, healthAfter <= 0, false);
+            com.mcchajian.rt.mod.forge.ForgeGameEvents.postLivingDamage(victim, victim.getName(),
+                    (float) event.getFinalDamage(), attacker, attacker.getName());
+            com.mcchajian.rt.mod.FabricEventHooks.fireAfterDamage();
+            if (healthAfter < healthBefore) {
+                victim.exhaust(0.1f, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason.DAMAGED);
+            }
+        }
+        return hit.shieldFeedback() | (syncInventory ? 1 : 0);
+    }
+
+    public static double networkPlayerEnvironmentalDamage(int entityId, int type, double amount) {
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        return player == null ? 0.0 :
+                com.mcchajian.rt.player.PlayerDamage.environment(player, type, amount);
+    }
+
+    public static long networkPlayerPickupExperience(int entityId, int orbId, int amount, int count,
+                                                      double x, double y, double z, long most, long least) {
+        return networkPlayerPickupExperience(entityId, orbId, amount, count, x, y, z, most, least, 0, 0);
+    }
+
+    public static long networkPlayerPickupExperience(int entityId, int orbId, int amount, int count,
+                                                      double x, double y, double z, long most, long least,
+                                                      long triggerMost, long triggerLeast) {
+        return networkPlayerPickupExperience(entityId, orbId, amount, count, x, y, z,
+                most, least, triggerMost, triggerLeast, 0);
+    }
+
+    public static long networkPlayerPickupExperience(int entityId, int orbId, int amount, int count,
+                                                      double x, double y, double z, long most, long least,
+                                                      long triggerMost, long triggerLeast, int source) {
+        return com.mcchajian.rt.player.PlayerExperience.collect(
+                com.mcchajian.rt.player.PlayerRegistry.get(entityId), orbId, amount, count,
+                x, y, z, most, least, triggerMost, triggerLeast, source);
     }
 
     /**
@@ -2032,7 +2261,7 @@ public final class Bootstrap {
      *   <li>{@code itemId} = {@code b} 位 16..31（主手物品网络 registry id）；</li>
      *   <li>{@code face} = {@code b} 位 32..34（放置面），用于反推 {@code getBlockAgainst()}
      *       命中的方块（placed - 面法向）；</li>
-     *   <li>{@code itemInHand} 数量 = {@code b} 位 35..46（扣 1 后剩余）+ 1（放置前数量）。</li>
+     *   <li>{@code itemInHand} 数量为位 35..46 的剩余量加上实际消耗，创造模式不额外加一。</li>
      * </ul>
      *
      * <p><b>取消语义（P1-15）</b>：插件 {@code setCancelled(true)} →
@@ -2059,14 +2288,14 @@ public final class Bootstrap {
                                                           final int entityId, final int itemId,
                                                           final int face, final int remaining) {
         return buildBlockPlaceEvent(x, y, z, newState, oldState, entityId, itemId, face,
-                remaining, false);
+                remaining, null, bukkitWorld);
     }
 
-    private static final class PlacementPreview extends com.mcchajian.rt.bukkit.McBlock {
+    private static final class BlockPreview extends com.mcchajian.rt.bukkit.McBlock {
         private final int proposedState;
         private boolean active = true;
 
-        PlacementPreview(final McWorld world, final int x, final int y, final int z,
+        BlockPreview(final McWorld world, final int x, final int y, final int z,
                          final int proposedState) {
             super(world, x, y, z);
             this.proposedState = proposedState;
@@ -2080,12 +2309,12 @@ public final class Bootstrap {
 
     private static McBlockPlaceEvent buildBlockPlaceEvent(final int x, final int y,
             final int z, final int newState, final int oldState, final int entityId,
-            final int itemId, final int face, final int remaining, final boolean preview) {
+            final int itemId, final int face, final int remaining, final ItemStack preview, final McWorld world) {
         // 命中方块 = 放置位置 - 面法向（C++ 放块恒为 hit + normal，见 acceptor 说明）。
         int againstX = x;
         int againstY = y;
         int againstZ = z;
-        switch (face) {
+        switch (placementFace(face)) {
             case 0:  // DOWN  normal (0,-1,0)
                 againstY = y + 1;
                 break;
@@ -2108,35 +2337,36 @@ public final class Bootstrap {
                 // 未知面：不伪造方向，against 退回 placed 自身（日志字段 face=-1 可辨）。
                 break;
         }
-        final Block placed = preview
-                ? new PlacementPreview(bukkitWorld, x, y, z, newState)
-                : BukkitBridge.createBlock(x, y, z);
-        final Block against = BukkitBridge.createBlock(againstX, againstY, againstZ);
+        final Block placed = preview != null
+                ? new BlockPreview(world, x, y, z, newState)
+                : world.getBlockAt(x, y, z);
+        final Block against = world.getBlockAt(againstX, againstY, againstZ);
         // L-P2-04：事件身份按记录里的真实 entity_id 解析到该玩家自己的 McPlayer；
         // 未知 entityId（-1 / 该玩家已断线）才回退到合成句柄（诚实回退，不伪造身份）。
         final com.mcchajian.rt.bukkit.McPlayer eventPlayer =
                 com.mcchajian.rt.player.PlayerRegistry.get(entityId);
         final Player player = (eventPlayer != null) ? eventPlayer : BukkitBridge.player();
-        final Material material = BukkitBridge.materialOfState(newState);
         final ItemStack itemInHand;
-        if (material == null || material == Material.AIR) {
-            itemInHand = null;  // 注册表解不出 Material：不伪造物品
+        if (preview != null) {
+            itemInHand = preview.clone();
         } else {
-            final int amount = Math.max(1, Math.min(64, remaining + 1));
-            itemInHand = new ItemStack(material, amount);
+            final Material held = com.mcchajian.rt.inventory.InventoryBridge.placementMaterial(itemId);
+            final Material material = held != null ? held : BukkitBridge.materialOfState(newState);
+            boolean consumed = eventPlayer == null || eventPlayer.getGameMode() != org.bukkit.GameMode.CREATIVE;
+            final int amount = Math.max(1, Math.min(64, remaining + (consumed ? 1 : 0)));
+            itemInHand = material == null || material == Material.AIR ? null : new ItemStack(material, amount);
         }
         final BlockState replacedSnapshot;
-        final McWorld world = BukkitBridge.world();
         if (world != null && oldState >= 0) {
             replacedSnapshot = new McBlockState(world, x, y, z, oldState);
         } else {
             replacedSnapshot = null;  // 无世界句柄/前值：不伪造快照
         }
         return new McBlockPlaceEvent(placed, against, player, itemInHand, replacedSnapshot,
-                entityId, itemId, face, newState, oldState);
+                entityId, itemId, face >= 8 ? face & 7 : face, newState, oldState, placementHand(face));
     }
 
-    private static void dispatchBukkitPlace(final int x, final int y, final int z,
+    private static void dispatchBukkitPlace(final McWorld world, final int x, final int y, final int z,
                                             final int newState, final int oldState,
                                             final int entityId, final int itemId,
                                             final int face, final int remaining) {
@@ -2146,12 +2376,12 @@ public final class Bootstrap {
         }
         final long t0 = System.nanoTime();
         final McBlockPlaceEvent event = buildBlockPlaceEvent(x, y, z, newState, oldState,
-                entityId, itemId, face, remaining);
+                entityId, itemId, face, remaining, null, world);
         // 一处派发 → 两个订阅者：同一次真实放置先 post 到 Forge 游戏总线
         // （BlockEvent.EntityPlaceEvent 可取消；无订阅者时零事件对象构造）。
         final Player forgePlacePlayer = event.getPlayer();
         final boolean forgeCancelled = com.mcchajian.rt.mod.forge.ForgeGameEvents.postBlockPlace(
-                bukkitWorld, x, y, z, newState, oldState, forgePlacePlayer,
+                world, x, y, z, newState, oldState, forgePlacePlayer,
                 (forgePlacePlayer != null) ? forgePlacePlayer.getName() : null);
         bukkitDispatched++;
         pm.call(event);
@@ -2195,7 +2425,7 @@ public final class Bootstrap {
                 bukkitCancelled++;
             }
             final long r0 = System.nanoTime();
-            rollbackBlockState(x, y, z, newState, oldState);
+            rollbackBlockState(world, x, y, z, newState, oldState);
             final long rollbackNs = System.nanoTime() - r0;
             placeRollbackSamples++;
             if (placeRollbackFirstNs < 0L) {
@@ -2229,19 +2459,20 @@ public final class Bootstrap {
         final org.bukkit.GameMode expected = creative ? org.bukkit.GameMode.CREATIVE
                                                        : org.bukkit.GameMode.SURVIVAL;
         if (player == null || player.getGameMode() != expected) return 0;
-        if (dispatchInteractBreak(x, y, z, entityId)) {
+        if (!(player.getWorld() instanceof McWorld world)) return 0;
+        if (dispatchInteractBreak(world, x, y, z, entityId, oldState)) {
             interactCancelledBreaks++;
             return 0;
         }
         final boolean forgeCancelled = com.mcchajian.rt.mod.forge.ForgeGameEvents.postBlockBreak(
-                bukkitWorld, x, y, z, oldState, player, player.getName());
+                world, x, y, z, oldState, player, player.getName());
         final boolean fabricAllowed = com.mcchajian.rt.mod.FabricEventHooks.allowBlockBreak(
-                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(bukkitWorld),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(world),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventPlayer(player),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(x, y, z),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(oldState), null);
         final SimplePluginManager pm = bukkitPluginManager;
-        final BlockBreakEvent event = new BlockBreakEvent(BukkitBridge.createBlock(x, y, z), player);
+        final BlockBreakEvent event = new BlockBreakEvent(world.getBlockAt(x, y, z), player);
         if (pm != null) {
             bukkitDispatched++;
             pm.call(event);
@@ -2250,7 +2481,13 @@ public final class Bootstrap {
         if (event.isCancelled() || forgeCancelled || !fabricAllowed || player.getGameMode() != expected) {
             return 0;
         }
-        return event.isDropItems() ? 2 : 1;
+        if (!event.isDropItems()) return 1;
+        final Material previous = BlockRegistry.materialOfState(oldState);
+        if (previous.name().endsWith("_DOOR") && !com.mcchajian.rt.inventory.BlockHarvest.isCorrectTool(
+                previous, com.mcchajian.rt.inventory.BlockHarvest.heldOf(player.getInventory().getItemInMainHand()))) {
+            return 1;
+        }
+        return 2;
     }
 
     private static void afterManagedBreak() {
@@ -2267,6 +2504,24 @@ public final class Bootstrap {
     }
 
     // Called on the host tick thread while the proposed block is still uncommitted.
+    // Paired block actions place the clicked position first in the snapshot list. Take
+    // both values before any listener can mutate a neighbor, in the actor's dimension.
+    private static BlockState pairedSnapshot(final McWorld world, final int x, final int y,
+                                             final int z, final int newState) {
+        final Material material = BlockRegistry.materialOfState(newState);
+        if (material.name().endsWith("_BED")) {
+            var proposed = new McBlockState(world, x, y, z, newState).getBlockData();
+            if (proposed instanceof org.bukkit.block.data.Directional direction) {
+                return world.getBlockAt(x, y, z).getRelative(direction.getFacing()).getState();
+            }
+        }
+        if (material.name().endsWith("_DOOR") || switch (material) {
+            case PITCHER_PLANT, SUNFLOWER, LILAC, ROSE_BUSH, PEONY -> true;
+            default -> false;
+        }) return world.getBlockAt(x, y + 1, z).getState();
+        return null;
+    }
+
     private static boolean allowManagedPlacement(final int x, final int y, final int z,
             final int oldState, final int newState, final int entityId,
             final int itemId, final int face, final int amount) {
@@ -2277,20 +2532,34 @@ public final class Bootstrap {
                     player == null ? "-" : String.valueOf(player.getGameMode()), entityId);
             return false;
         }
-        if (dispatchInteractPlace(entityId, x, y, z, newState, itemId, face)) {
+        if (!(player.getWorld() instanceof McWorld world)) return false;
+        final var inventory = com.mcchajian.rt.inventory.InventoryBridge.inventoryOf(entityId);
+        final var hand = inventory == null ? null : inventory.handSlot(placementHand(face));
+        if (hand == null || hand.before() == null || hand.before().getAmount() != amount
+                || com.mcchajian.rt.inventory.ItemRegistryIds.idOf(hand.before().getType()) != itemId) {
+            return false;
+        }
+        final BlockState other = pairedSnapshot(world, x, y, z, newState);
+        if (dispatchInteractPlace(world, entityId, x, y, z, itemId, face, hand.before())) {
             interactCancelledPlaces++;
             System.out.printf("[managed] allow rejected: interact-event-cancelled entity=%d "
                     + "pos=(%d,%d,%d) newState=%d item=%d%n", entityId, x, y, z, newState, itemId);
             return false;
         }
+        if (!inventory.currentHandSlot(hand)
+                || !com.mcchajian.rt.bukkit.BlockPlacementSupport.mayPlace(newState, world, x, y, z)) return false;
         final SimplePluginManager pm = bukkitPluginManager;
         if (pm == null) return true;
-        final McBlockPlaceEvent event = buildBlockPlaceEvent(x, y, z, newState, oldState,
-                entityId, itemId, face, amount - 1, true);
-        final PlacementPreview preview = (PlacementPreview) event.getBlockPlaced();
+        final McBlockPlaceEvent single = buildBlockPlaceEvent(x, y, z, newState, oldState,
+                entityId, itemId, face, amount - 1, hand.before(), world);
+        final BlockPreview preview = (BlockPreview) single.getBlockPlaced();
+        final org.bukkit.event.block.BlockPlaceEvent event = other == null ? single
+                : new org.bukkit.event.block.BlockMultiPlaceEvent(preview,
+                    java.util.List.of(single.getBlockReplacedState(), other), single.getBlockAgainst(),
+                    single.getItemInHand(), player, true, single.getHand());
         try {
             final boolean forgeCancelled = com.mcchajian.rt.mod.forge.ForgeGameEvents.postBlockPlace(
-                    bukkitWorld, x, y, z, newState, oldState, player, player.getName());
+                    world, x, y, z, newState, oldState, player, player.getName());
             eventPlaces++;
             bukkitDispatched++;
             pm.call(event);
@@ -2302,7 +2571,7 @@ public final class Bootstrap {
                         event.isCancelled(), event.canBuild(), forgeCancelled, entityId, x, y, z);
                 return false;
             }
-            return true;
+            return inventory.currentHandSlot(hand);
         } finally {
             preview.active = false;
         }
@@ -2404,6 +2673,14 @@ public final class Bootstrap {
      *         （native 侧不伪造血量/经验，明确记日志并在后续 tick 重试一次）
      */
     public static String networkPlayerStats(final int entityId) {
+        return networkPlayerStats(entityId, false);
+    }
+
+    public static String networkPlayerSaveStats(final int entityId) {
+        return networkPlayerStats(entityId, true);
+    }
+
+    private static String networkPlayerStats(final int entityId, final boolean saving) {
         try {
             final com.mcchajian.rt.bukkit.McPlayer player =
                     com.mcchajian.rt.player.PlayerRegistry.get(entityId);
@@ -2427,6 +2704,10 @@ public final class Bootstrap {
                     .append(progress).append(NETWORK_PLAYER_STATS_SEPARATOR)
                     .append(level).append(NETWORK_PLAYER_STATS_SEPARATOR)
                     .append(total);
+            if (saving) {
+                out.append(NETWORK_PLAYER_STATS_SEPARATOR).append(player.getExhaustion())
+                        .append(NETWORK_PLAYER_STATS_SEPARATOR).append(player.foodTickTimer());
+            }
             return out.toString();
         } catch (final Throwable failure) {
             // 进服路径不能因 Java 异常中断；返回 null 让 native 明确记录"未取到"。
@@ -2442,193 +2723,193 @@ public final class Bootstrap {
 
     /** {@link #networkPlayerRespawn} 的返回前缀：重置成功，后接 networkPlayerStats 串。 */
     private static final String NETWORK_RESPAWN_OK = "RESPAWN_OK:";
-    /** {@link #networkPlayerUseItem} 的返回前缀：食物真实生效，后接 networkPlayerStats 串。 */
-    private static final String NETWORK_EAT_OK = "EAT_OK:";
 
-    /**
-     * 死亡重生：把该玩家重置到"刚出生"状态（真实字段，不伪造）。
-     *
-     * <p>对应 Paper {@code PlayerList.respawn(...)} 的语义子集：
-     * <ul>
-     *   <li>血量回到最大生命（{@link org.bukkit.entity.Player#setHealth(double)} →
-     *       C++ 实体池真实槽，死亡位一起清掉）；</li>
-     *   <li>饥饿值 20 / 饱和度 5（vanilla 重生后的初始值）；</li>
-     *   <li>位置/朝向写回实体池（{@link com.mcchajian.rt.bukkit.McPlayer#applyNetworkPosition}，
-     *       0 JNI；native 负责发 0x46 Synchronize Player Position 让客户端就位）；</li>
-     *   <li>经验不重置（本运行时没有死亡掉落/经验惩罚模型，保留原值是诚实行为）。</li>
-     * </ul>
-     *
-     * <p><b>事件（审计 C-1）</b>：重置前派发真实 {@code PlayerRespawnEvent}
-     * （真实构造器 / 真实 HandlerList），同一处派发同时 post Forge
-     * {@code PlayerEvent$PlayerRespawnEvent}。v1 只支持"观察/读取"；插件
-     * {@code setRespawnLocation} 的落点改写需要 native 发包点配合（native 不在本任务写域），
-     * 未生效时会打印 {@code [respawn] ... rewrite NOT applied} 日志，不静默吞掉。</p>
-     *
-     * @return 前缀 {@code "RESPAWN_OK:"} + 重置后的 networkPlayerStats 串；
-     *         玩家未注册/池不可用 → {@code null}（native 明确记录，不伪造重生）
-     */
+    private static final java.util.concurrent.ConcurrentLinkedQueue<java.util.concurrent.FutureTask<String>>
+            PLAYER_ACTIONS = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    public static int networkPlayerUseRespawnBlock(int entityId, int dimension, int x, int y, int z,
+                                                   int hand, int expectedState, boolean sneaking) {
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (player == null) return 1;
+        final var task = new java.util.concurrent.FutureTask<>(() -> {
+            if (com.mcchajian.rt.player.PlayerRegistry.get(entityId) != player) return "1";
+            return Integer.toString(com.mcchajian.rt.bukkit.PlayerRespawnPoints.use(
+                    player, dimension, x, y, z, hand, expectedState, sneaking));
+        });
+        final String result = runPlayerAction(task, entityId, "RESPAWN_BLOCK");
+        return "2".equals(result) ? 2 : "0".equals(result) ? 0 : 1;
+    }
+
+    /** The socket reader waits without holding a player lock. Plugins run on the host tick. */
     public static String networkPlayerRespawn(final int entityId, final double x,
             final double y, final double z, final float yaw, final float pitch) {
-        try {
-            final com.mcchajian.rt.bukkit.McPlayer player =
-                    com.mcchajian.rt.player.PlayerRegistry.get(entityId);
-            if (player == null) {
-                return null;
-            }
-            // 事件系统（审计 C-1）：真实重生事件源 = native perform_respawn(0x0B) → 本 JNI
-            // 入口。先按 Paper 语义派发 PlayerRespawnEvent（真实事件、真实 HandlerList），
-            // 同一处派发同时 post 到 Forge 游戏总线（PlayerEvent.PlayerRespawnEvent）。
-            // 诚实边界（v1）：native 在调用本 JNI 前就把 Respawn(0x50)/Sync Position(0x46)
-            // 的目标坐标定好了，本方法返回串也只有 stats，无法回传"插件改写后的落点"；
-            // 故插件 setRespawnLocation 的**生效改写**需要 native 侧配合（native 不在本任务
-            // 写域）。这里如实打印 ignored 日志并仍按 native 传入坐标写回实体池，
-            // 绝不出现"事件改了 1.5、客户端却收到 0.5"的静默不一致。
-            final org.bukkit.Location requestedLocation =
-                    new org.bukkit.Location(bukkitWorld, x, y, z, yaw, pitch);
-            final org.bukkit.event.player.PlayerRespawnEvent bukkitRespawn =
-                    new org.bukkit.event.player.PlayerRespawnEvent(player, requestedLocation, false);
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (player == null) return null;
+        final var task = new java.util.concurrent.FutureTask<>(() -> {
+            if (com.mcchajian.rt.player.PlayerRegistry.get(entityId) != player) return null;
+            final var worldSpawn = new org.bukkit.Location(bukkitWorld, x, y, z, yaw, pitch);
+            final var selected = com.mcchajian.rt.bukkit.PlayerRespawnPoints.select(player, worldSpawn);
+            final boolean valid = validRespawn(selected.location());
+            final var initial = valid ? selected.location() : worldSpawn;
+            final var event = new org.bukkit.event.player.PlayerRespawnEvent(
+                    player, initial.clone(), valid && selected.bed(), valid && selected.anchor() != null,
+                    !valid || selected.missing(),
+                    org.bukkit.event.player.PlayerRespawnEvent.RespawnReason.DEATH);
             if (bukkitPluginManager != null) {
                 bukkitDispatched++;
-                bukkitPluginManager.call(bukkitRespawn);
+                bukkitPluginManager.call(event);
             }
-            com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerRespawn(
-                    player, player.getName(), false);
-            final org.bukkit.Location wantedLocation = bukkitRespawn.getRespawnLocation();
-            if (wantedLocation != null && (wantedLocation.getX() != x
-                    || wantedLocation.getY() != y || wantedLocation.getZ() != z)) {
-                System.out.printf("[respawn] PlayerRespawnEvent location rewrite NOT applied "
-                                + "(native packet source is fixed in v1): requested=(%.2f,%.2f,%.2f) "
-                                + "wanted=(%.2f,%.2f,%.2f)%n",
-                        x, y, z,
-                        wantedLocation.getX(), wantedLocation.getY(), wantedLocation.getZ());
+            com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerRespawn(player, player.getName(), false);
+            final var candidate = event.getRespawnLocation();
+            final var proposed = validRespawn(candidate) ? candidate : initial;
+            if (proposed != candidate) {
+                System.err.printf("[respawn] invalid plugin location for %s, using original target%n",
+                        player.getName());
             }
-            player.setHealth(20.0d);
-            player.setFoodLevel(20);
-            player.setSaturation(5.0f);
-            player.applyNetworkPosition(x, y, z, yaw, pitch);
-            // round 142：真实重生成功 → 清除本命死亡处理标记，下一次死亡重新触发。
-            com.mcchajian.rt.player.PlayerDeathHandler.onRespawn(entityId);
+            // A listener or another user may have removed the last charge.
+            // Never publish an anchor destination if the strict CAS failed.
+            final boolean committed = !valid || selected.commit(proposed);
+            final var target = committed ? proposed : worldSpawn;
+            final int dimension = target.getWorld() instanceof com.mcchajian.rt.bukkit.McWorld world
+                    ? world.dimensionId() : 0;
+            player.clearActiveItem();
+            player.clearActivePotionEffects();
+            player.setAbsorptionAmount(0);
+            player.setHealth(player.getMaxHealth());
+            player.resetFood();
+            player.applyNetworkPosition(target.getX(), target.getY(), target.getZ(),
+                    target.getYaw(), target.getPitch());
+            player.setKiller(null);
+            player.setLastDamageCause(null);
             final String stats = networkPlayerStats(entityId);
-            if (stats == null) {
-                return null;
+            return stats == null ? null : NETWORK_RESPAWN_OK + stats + ";" +
+                    target.getX() + "|" + target.getY() + "|" + target.getZ() + "|" +
+                    target.getYaw() + "|" + target.getPitch() + (dimension == 0 ? "" : "|" + dimension);
+        });
+        return runPlayerAction(task, entityId, "RESPAWN");
+    }
+
+    private static String runPlayerAction(java.util.concurrent.FutureTask<String> task,
+                                          int entityId, String action) {
+        if (bukkitServer == null || bukkitServer.isPrimaryThread()) task.run();
+        else PLAYER_ACTIONS.add(task);
+        try {
+            return task.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException timedOut) {
+            if (PLAYER_ACTIONS.remove(task)) return action + "_RETRY";
+            // Once a listener has started, never execute the same transaction twice.
+            try {
+                return task.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception failure) {
+                System.err.println("[" + action + "] listener did not finish: " + failure);
+                return action + "_ABORT";
             }
-            return NETWORK_RESPAWN_OK + stats;
-        } catch (final Throwable failure) {
-            System.err.println("[play] networkPlayerRespawn(" + entityId + ") failed: "
-                    + failure);
+        } catch (InterruptedException interrupted) {
+            PLAYER_ACTIONS.remove(task);
+            Thread.currentThread().interrupt();
+            return action + "_ABORT";
+        } catch (java.util.concurrent.ExecutionException failure) {
+            System.err.println("[" + action + "] callback failed for " + entityId + ": " + failure.getCause());
             return null;
         }
     }
 
+    private static boolean validRespawn(org.bukkit.Location location) {
+        return location != null && location.getWorld() instanceof com.mcchajian.rt.bukkit.McWorld world
+                && world == com.mcchajian.rt.bukkit.BukkitBridge.world(world.dimensionId())
+                && Math.abs(location.getX()) <= 30000000 && Math.abs(location.getZ()) <= 30000000
+                && location.getY() >= -100 && location.getY() <= 400
+                && Float.isFinite(location.getYaw()) && Float.isFinite(location.getPitch());
+    }
+
     /**
-     * 使用物品（0x40）：真实食物组件数据来自 {@code ItemComponentDefaults}（44 个
-     * 食物物品带 food 组件），因此吃食物可以真实生效：
-     * 扣 1 个物品 + 饥饿值/饱和度按 vanilla {@code FoodData.eat} 公式增长。
-     *
-     * <p>其它物品行为（桶/投掷物/弓/珍珠/药水）本运行时**没有行为数据模型**，
-     * 明确返回 {@code "UNSUPPORTED:<Material>"}（native 记日志 + 回执，绝不静默丢弃）。
-     *
-     * @return {@code "EAT_OK:"+stats} / {@code "UNSUPPORTED:<material>"} /
-     *         {@code "EMPTY"}（主手无物品）/ {@code "NO_PLAYER"}；异常 → {@code null}
+     * -1 reads the immutable snapshot for a respawn or world switch. 0/1 are
+     * flight requests, 2..5 the four modes of the permission-gated switcher.
+     * Return a mode byte followed by the 9-byte player abilities payload.
      */
+    public static byte[] networkPlayerAbilities(int entityId, int action) {
+        if (action < -1 || action > 5) return null;
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (player == null) return null;
+        if (action >= 0) {
+            final long expires = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            runPlayerAction(new java.util.concurrent.FutureTask<>(() -> {
+                player.requestAbilities(action, expires);
+                return "ABILITIES";
+            }), entityId, "ABILITIES");
+            if (com.mcchajian.rt.player.PlayerRegistry.get(entityId) != player) return null;
+        }
+        return player.abilitySnapshot();
+    }
+
+    /** 0..127 carry the input bitset, 128/129 stop/start sprinting, 130 glide, 131 wake up. */
+    public static void networkPlayerInput(int entityId, int action) {
+        if (action < 0 || action > 131) return;
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (player == null) return;
+        if (!player.needsInputEvent(action)) {
+            player.applyInput(action, false, 0);
+            return;
+        }
+        final long expires = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        runPlayerAction(new java.util.concurrent.FutureTask<>(() -> {
+            player.applyInput(action, true, expires);
+            return "INPUT";
+        }), entityId, "INPUT");
+    }
+
+    /** 0..8 select hotbar, 9 swap, 10/11 drop, 12/13 main/offhand swing. */
+    public static String networkPlayerHandAction(int entityId, int action) {
+        if (action < 0 || action > 13) return "INVALID";
+        var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (player == null) return "NO_PLAYER";
+        long expires = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        if (action >= 12) {
+            // An ordinary swing does not need to wait for the next server tick
+            // when neither Bukkit nor Paper registered an animation listener.
+            if (org.bukkit.event.player.PlayerAnimationEvent.getHandlerList()
+                    .getRegisteredListeners().length == 0) return "SWING";
+            return runPlayerAction(new java.util.concurrent.FutureTask<>(() -> {
+                if (com.mcchajian.rt.player.PlayerRegistry.get(entityId) != player ||
+                        System.nanoTime() - expires >= 0) return "SWING_ABORT";
+                final var manager = com.mcchajian.rt.bukkit.BukkitBridge.pluginManager();
+                if (manager == null) return "SWING";
+                final var world = player.getWorld();
+                final var hand = action == 12 ? org.bukkit.inventory.EquipmentSlot.HAND
+                        : org.bukkit.inventory.EquipmentSlot.OFF_HAND;
+                final var event = new io.papermc.paper.event.player.PlayerArmSwingEvent(player, hand);
+                manager.call(event);
+                if (event.isCancelled()) return "CANCELLED";
+                return System.nanoTime() - expires < 0 && player.getWorld() == world &&
+                        com.mcchajian.rt.player.PlayerRegistry.get(entityId) == player ? "SWING" : "SWING_ABORT";
+            }), entityId, "SWING");
+        }
+        return runPlayerAction(new java.util.concurrent.FutureTask<>(() ->
+                player.applyHandAction(action, expires)), entityId, "HAND_ACTION");
+    }
+
+    /** Begin use on the primary thread. Timed items finish in networkPlayerSurvivalTick. */
     public static String networkPlayerUseItem(final int entityId) {
+        return networkPlayerUseItem(entityId, 0);
+    }
+
+    /** 0 = main hand, 1 = offhand, -1 = release the active item. */
+    public static String networkPlayerUseItem(final int entityId, final int hand) {
+        if (hand < -1 || hand > 1) return "INVALID_HAND";
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (player == null) return "NO_PLAYER";
+        return runPlayerAction(new java.util.concurrent.FutureTask<>(() ->
+                useItemOnTick(entityId, player, hand)), entityId, "USE_ITEM");
+    }
+
+    private static String useItemOnTick(int entityId, com.mcchajian.rt.bukkit.McPlayer player, int hand) {
         try {
-            final com.mcchajian.rt.bukkit.McPlayer player =
-                    com.mcchajian.rt.player.PlayerRegistry.get(entityId);
-            if (player == null) {
-                return "NO_PLAYER";
+            if (com.mcchajian.rt.player.PlayerRegistry.get(entityId) != player) return "NO_PLAYER";
+            if (hand == -1) {
+                player.releaseUsingItem();
+                return "RELEASED";
             }
-            final org.bukkit.inventory.PlayerInventory inv = player.getInventory();
-            final org.bukkit.inventory.ItemStack held = inv.getItemInMainHand();
-            if (held == null || held.getType() == org.bukkit.Material.AIR || held.getAmount() <= 0) {
-                return "EMPTY";
-            }
-            final String material = held.getType().name();
-            final boolean creative = player.getGameMode() == org.bukkit.GameMode.CREATIVE;
-            // ---- B1c：药水 / 牛奶桶（饮用） ----
-            if (held.getType() == org.bukkit.Material.POTION) {
-                final java.util.List<org.bukkit.potion.PotionEffect> effects =
-                        com.mcchajian.rt.inventory.InventoryBridge.potionEffects(held);
-                for (final org.bukkit.potion.PotionEffect eff : effects) {
-                    applyDrinkEffect(player, eff);
-                }
-                replaceDrinkHeld(inv, player, creative,
-                        new org.bukkit.inventory.ItemStack(org.bukkit.Material.GLASS_BOTTLE, 1));
-                final String stats = networkPlayerStats(entityId);
-                return stats == null ? "SUPPORTED_NO_STATS:" + material : "DRINK_OK:" + stats;
-            }
-            if (held.getType() == org.bukkit.Material.MILK_BUCKET) {
-                final java.util.ArrayList<org.bukkit.potion.PotionEffect> active =
-                        new java.util.ArrayList<>(player.getActivePotionEffects());
-                for (final org.bukkit.potion.PotionEffect eff : active) {
-                    player.removePotionEffect(eff.getType());
-                }
-                replaceDrinkHeld(inv, player, creative,
-                        new org.bukkit.inventory.ItemStack(org.bukkit.Material.BUCKET, 1));
-                final String stats = networkPlayerStats(entityId);
-                return stats == null ? "SUPPORTED_NO_STATS:" + material : "DRINK_OK:" + stats;
-            }
-            final int itemIndex = com.mcchajian.rt.inventory.ItemComponentDefaults
-                    .indexOf(held.getType());
-            if (itemIndex < 0 || !com.mcchajian.rt.inventory.ItemComponentDefaults
-                    .has(itemIndex, 23 /* DataComponentTypes.FOOD id */)) {
-                return "UNSUPPORTED:" + material;
-            }
-            final Object value = com.mcchajian.rt.inventory.ItemComponentDefaults
-                    .value(itemIndex, 23);
-            if (!(value instanceof io.papermc.paper.datacomponent.item.FoodProperties food)) {
-                return "UNSUPPORTED:" + material;
-            }
-            final int nutrition = food.nutrition();
-            final float saturationModifier = food.saturation();
-            // 原子扣减主手 1 个（读+改在同一把玩家背包锁内，避免并发丢更新）。
-            final org.bukkit.inventory.PlayerInventory invRef = player.getInventory();
-            final int left;
-            if (invRef instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl impl) {
-                left = impl.consumeMainHand(1);
-            } else {
-                final org.bukkit.inventory.ItemStack next = held.clone();
-                next.setAmount(held.getAmount() - 1);
-                invRef.setItemInMainHand(next.getAmount() <= 0 ? null : next);
-                left = Math.max(0, next.getAmount());
-            }
-            if (left < 0) {
-                return "EMPTY";  // 并发下主手已被消耗
-            }
-            // vanilla FoodData.eat：food = min(20, food+nutrition)；
-            // saturation = min(food, saturation + nutrition * saturationModifier * 2.0)
-            final int beforeFood = player.getFoodLevel();
-            final float beforeSaturation = player.getSaturation();
-            final int newFood = Math.max(0, Math.min(20, beforeFood + nutrition));
-            final float newSaturation = (float) Math.min((double) newFood,
-                    (double) beforeSaturation + (double) nutrition
-                            * (double) saturationModifier * 2.0d);
-            player.setFoodLevel(newFood);
-            player.setSaturation(newSaturation);
-            // B1c：蜂蜜瓶 = 食物 + 清除中毒 + 留下玻璃瓶（vanilla honey bottle 语义）。
-            if (held.getType() == org.bukkit.Material.HONEY_BOTTLE) {
-                player.removePotionEffect(org.bukkit.potion.PotionEffectType.POISON);
-                if (!creative) {
-                    final org.bukkit.inventory.PlayerInventory invH = player.getInventory();
-                    if (invH instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl implH) {
-                        final int heldSlot = invH.getHeldItemSlot();
-                        if (left == 0) {
-                            implH.setVerifiedItem(heldSlot,
-                                    new org.bukkit.inventory.ItemStack(
-                                            org.bukkit.Material.GLASS_BOTTLE, 1));
-                        } else {
-                            invH.addItem(new org.bukkit.inventory.ItemStack[] {
-                                    new org.bukkit.inventory.ItemStack(
-                                            org.bukkit.Material.GLASS_BOTTLE, 1) });
-                        }
-                    }
-                }
-            }
-            final String stats = networkPlayerStats(entityId);
-            if (stats == null) {
-                return "SUPPORTED_NO_STATS:" + material;
-            }
-            return NETWORK_EAT_OK + stats;
+            return player.beginUsingHand(hand == 1);
         } catch (final Throwable failure) {
             System.err.println("[play] networkPlayerUseItem(" + entityId + ") failed: "
                     + failure);
@@ -2636,48 +2917,4 @@ public final class Bootstrap {
         }
     }
 
-    /** B1c：应用一条饮用效果：瞬时效果立刻结算；持续效果写入效果模型（ext 侧车 → 0x82）。 */
-    private static void applyDrinkEffect(final com.mcchajian.rt.bukkit.McPlayer player,
-                                         final org.bukkit.potion.PotionEffect eff) {
-        final org.bukkit.potion.PotionEffectType type = eff.getType();
-        final int amplifier = eff.getAmplifier();
-        if (org.bukkit.potion.PotionEffectType.INSTANT_HEALTH.equals(type)) {
-            final double heal = 4.0d * (double) (1 << Math.max(0, Math.min(20, amplifier)));
-            final double max = player.getMaxHealth() > 0.0d ? player.getMaxHealth() : 20.0d;
-            player.setHealth(Math.min(max, player.getHealth() + heal));
-            return;
-        }
-        if (org.bukkit.potion.PotionEffectType.INSTANT_DAMAGE.equals(type)) {
-            final double dmg = 6.0d * (double) (1 << Math.max(0, Math.min(20, amplifier)));
-            player.damage(Math.max(1.0d, dmg));
-            return;
-        }
-        player.addPotionEffect(eff, true);
-    }
-
-    /** B1c：饮用后消耗主手 1 个并替换为容器（玻璃瓶/桶）；创造模式保留原物品。 */
-    private static void replaceDrinkHeld(final org.bukkit.inventory.PlayerInventory inv,
-                                         final com.mcchajian.rt.bukkit.McPlayer player,
-                                         final boolean creative,
-                                         final org.bukkit.inventory.ItemStack remainder) {
-        if (creative) {
-            return;
-        }
-        final org.bukkit.inventory.ItemStack stack = inv.getItemInMainHand();
-        if (stack == null || stack.getAmount() <= 0) {
-            return;
-        }
-        if (!(inv instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl impl)) {
-            return;
-        }
-        final int heldSlot = inv.getHeldItemSlot();
-        if (stack.getAmount() <= 1) {
-            impl.setVerifiedItem(heldSlot, remainder);
-        } else {
-            final org.bukkit.inventory.ItemStack reduced = stack.clone();
-            reduced.setAmount(stack.getAmount() - 1);
-            impl.setVerifiedItem(heldSlot, reduced);
-            inv.addItem(new org.bukkit.inventory.ItemStack[] { remainder });
-        }
-    }
 }

@@ -247,7 +247,7 @@ int mc_itemdrop_spawn(struct mc_chunk_store* s, double x, double y, double z, in
 
 /* 推进 dt 秒（换算成 tick，1 tick = 50 ms；dt 非法/<=0 → 1 tick；上限 24000 tick）。
  * 每 tick：重力/阻尼/碰撞（store 判实心）、pickup_delay/age 递减、超时/虚空消失；
- * 每 merge_interval tick：同 item_id + 距离 <= 0.5 合并（合计 <= 64）。
+ * 每 merge_interval tick 按物品、组件及世界检查 0.5 格内可合并的物品。
  * 返回本次调用后仍存活的掉落物实体数。 */
 int mc_itemdrop_tick(struct mc_chunk_store* s, double dt);
 
@@ -357,6 +357,7 @@ public:
     int reserve(double x, double y, double z, const mc_itemdrop_batch_entry* entries,
                 uint32_t size) noexcept;
     void publish() noexcept;
+    void publish(int dimension) noexcept;
     void cancel() noexcept;
 
 private:
@@ -412,8 +413,10 @@ static_assert(MC_ITEMDROP_BYTES ==
 #include <cstdint>
 #include <cstring>
 #include <atomic>
+#include <mutex>
 #include <bit>
 #include <cmath>
+#include "itemdrop_lifecycle.h"
 
 #include "entitypool.h"              /* mc_entity_type_item（类型分类常量） */
 #include "mcchajian/registry/api.h" /* solid 判定（MC_REG_FLAG_SOLID） */
@@ -422,6 +425,42 @@ static_assert(MC_ITEMDROP_BYTES ==
 namespace mcchajian::bridge::hot {
 
 constexpr std::uint32_t kItemDropCapacity = MC_ITEMDROP_CAPACITY;
+// Private to the native bridge. The high word identifies this exact generation
+// of the slot, so reused slots and untagged Java drops default to overworld.
+inline std::array<std::atomic<std::uint64_t>, kItemDropCapacity> itemdrop_dimensions{};
+inline void itemdrop_tag_dimension(int slot, std::uint32_t id, int dimension) noexcept {
+    const auto value = (static_cast<std::uint64_t>(id) << 32) | static_cast<unsigned>(dimension);
+    itemdrop_dimensions[slot].store(value, std::memory_order_relaxed);
+}
+inline int itemdrop_dimension(int slot, std::uint32_t id) noexcept {
+    const auto value = itemdrop_dimensions[slot].load(std::memory_order_relaxed);
+    return (value >> 32) == id ? static_cast<int>(value & 3u) : 0;
+}
+// UUID pickup targets are separate from thrower IDs. Unowned drops (the common
+// case) only pay one atomic comparison. The mutex protects the two halves of a
+// UUID, and is never held across an inventory, plugin or network operation.
+struct ItemDropOwner {
+    std::array<std::uint8_t, 16> uuid{};
+    bool assigned = false;
+    bool operator==(const ItemDropOwner&) const = default;
+};
+inline std::mutex itemdrop_owner_mu;
+inline std::array<std::atomic<std::uint32_t>, kItemDropCapacity> itemdrop_owner_ids{};
+inline std::array<ItemDropOwner, kItemDropCapacity> itemdrop_owners{};
+
+inline void itemdrop_record_owner(int slot, std::uint32_t id, const ItemDropOwner& owner) noexcept {
+    std::lock_guard lock(itemdrop_owner_mu);
+    itemdrop_owners[slot] = owner;
+    itemdrop_owner_ids[slot].store(owner.assigned ? id : 0, std::memory_order_release);
+}
+
+inline ItemDropOwner itemdrop_owner(int slot, std::uint32_t id) noexcept {
+    if (itemdrop_owner_ids[slot].load(std::memory_order_acquire) != id) return {};
+    std::lock_guard lock(itemdrop_owner_mu);
+    if (itemdrop_owner_ids[slot].load(std::memory_order_relaxed) != id) return {};
+    return itemdrop_owners[slot];
+}
+
 /** 正在分配的哨兵 id（既不等于 0=空槽，也绝不被分配器发出）。 */
 constexpr std::uint32_t kItemDropClaimId = 0xFFFFFFFFu;
 
@@ -498,18 +537,16 @@ __forceinline int itemdrop_ifloor(double v) noexcept {
 /* ---------------------------------------------------------------- 实体 id 分配
  * 与实体池**共用同一个计数器**（header.next_entity_id 的低 32 位；原子 CAS）：
  * 同一客户端看到的 entity_id 全局唯一，池实体与掉落物混发 Add Entity 不会撞 id。
- * 跳过 0（空槽）与 0xFFFFFFFF（分配哨兵）。 */
+ * Reserve ID 1 for the first PLAY session, including when world entities are
+ * restored before login. Keep id+1 representable for Damage Event packets.
+ * The Java McItem allocator must apply the same limits to its CAS loop. */
 __forceinline std::uint32_t itemdrop_alloc_entity_id() noexcept {
     std::atomic_ref<std::uint32_t> low(
         *reinterpret_cast<std::uint32_t*>(&g_itemdrop_block.header.next_entity_id));
     for (;;) {
         std::uint32_t cur = low.load(std::memory_order_relaxed);
         std::uint32_t next = cur + 1u;
-        if (next == 0u) {
-            next = 1u;
-        } else if (next == kItemDropClaimId) {
-            next = 2u;
-        }
+        if (next < 2u || next > 0x7ffffffeU) next = 2u;
         if (low.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
             return next;
         }
@@ -518,7 +555,9 @@ __forceinline std::uint32_t itemdrop_alloc_entity_id() noexcept {
 
 /* 计数器当前值上限（回绕/自测断言用；不含已发出的最后一个 id）。 */
 __forceinline std::uint32_t itemdrop_entity_id_counter() noexcept {
-    return *reinterpret_cast<std::uint32_t*>(&g_itemdrop_block.header.next_entity_id);
+    return std::atomic_ref<std::uint32_t>(
+        *reinterpret_cast<std::uint32_t*>(&g_itemdrop_block.header.next_entity_id))
+        .load(std::memory_order_relaxed);
 }
 
 /* CAS 认领一个空槽：0 → 哨兵。返回槽号，-1 = 表满。
@@ -538,8 +577,8 @@ __forceinline int itemdrop_claim_slot() noexcept {
                 word.fetch_or(std::uint64_t{1} << bit, std::memory_order_release);
                 return static_cast<int>(i);
             }
-            // 位图漏标（例如旧 Java 版本直写槽）：补位后继续，绝不重复认领。
-            word.fetch_or(std::uint64_t{1} << bit, std::memory_order_relaxed);
+            // A release may already have cleared the bit while still owning the id.
+            // Update only this scan. The successful producer sets the shared bit.
             occupied |= std::uint64_t{1} << bit;
         }
     }
@@ -559,10 +598,11 @@ __forceinline void itemdrop_release_slot(int slot) noexcept {
     c.dead = 1u;
     c.reserved = 0u;
     g_itemdrop_block.nbt[slot][0] = 0u;
-    std::atomic_ref<std::uint32_t>(c.id).store(0u, std::memory_order_release);
-    // id 已归 0 后再清位图；此时其它线程即便看到旧位只能多做一次失败的 CAS。
+    // Java and native producers both claim by id. Make the bitmap available
+    // first, so no late bit clear can hide a newly published generation.
     std::atomic_ref<std::uint64_t>(g_itemdrop_block.active[slot >> 6])
         .fetch_and(~(std::uint64_t{1} << (slot & 63)), std::memory_order_release);
+    std::atomic_ref<std::uint32_t>(c.id).store(0u, std::memory_order_release);
 }
 
 /* ---------------------------------------------------------------- spawn 热路径
@@ -613,6 +653,8 @@ __forceinline int itemdrop_spawn_impl(mc_chunk_store* s, double x, double y, dou
         e.fire_ticks = 0u;
         e.thrower_entity_id = 0u; /* 破块掉落无投掷者；玩家 Q 丢由网络层后续 set_thrower */
         b.nbt[slot][0] = 0u;
+        const int dimension = mc_store_dimension(s);
+        if (dimension > 0) itemdrop_tag_dimension(slot, entity_id, dimension);
         std::atomic_ref<std::uint64_t>(b.header.spawned_total)
             .fetch_add(1u, std::memory_order_relaxed);
         /* 发布：id 最后写（release）→ 读者看到非 0 id 时其余字段必已就绪。 */
@@ -636,15 +678,27 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noe
     }
     mc_itemdrop_extra& e = b.extra[slot];
 
-    if (e.pickup_delay > 0u) {
+    if (e.pickup_delay > 0u && e.pickup_delay != 32767u) {
         --e.pickup_delay;
     }
     if (e.fire_ticks > 0u) {
         --e.fire_ticks;
     }
-    ++e.age_ticks;
+    if ((e.flags & MC_ITEMDROP_FLAG_NO_AGE) == 0u) ++e.age_ticks;
     if ((e.flags & (MC_ITEMDROP_FLAG_UNLIMITED_LIFETIME | MC_ITEMDROP_FLAG_NO_AGE)) == 0u &&
         e.age_ticks >= b.header.timeout_ticks) { /* 5 分钟超时消失 */
+        if (itemdrop_events) {
+            const auto id = c->id;
+            const bool expire = itemdrop_events->expire(static_cast<int>(slot), static_cast<int>(id),
+                                                        itemdrop_dimension(slot, id));
+            if (std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_acquire) != id) return;
+            if (!expire) {
+                e.age_ticks = 0;
+                return;
+            }
+            if (e.age_ticks < b.header.timeout_ticks ||
+                (e.flags & (MC_ITEMDROP_FLAG_UNLIMITED_LIFETIME | MC_ITEMDROP_FLAG_NO_AGE))) return;
+        }
         itemdrop_release_slot(static_cast<int>(slot));
         std::atomic_ref<std::uint64_t>(b.header.despawned_total)
             .fetch_add(1u, std::memory_order_relaxed);
@@ -730,7 +784,7 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noe
 }
 
 /** 合并扫描：同 item_id + **同 DataComponentPatch 字节** + 距离 <= 0.5 格 +
- *  合计 <= 64 → 并入较小槽，另一槽消失。
+ *  总数不超过物品上限时，小堆并入大堆，每个目标最多合并到 64。
  *  （B2：不同组件补丁的物品不能合并，否则自定义名/附魔会被并成白板物品。）
  *  复杂度：首轮线性合并；其后按分组/坐标位图筛选候选，O(k + 候选对 * 组冲突)，每 merge_interval tick 扫一次。 */
 __forceinline bool itemdrop_same_components(std::uint32_t i, std::uint32_t j) noexcept {
@@ -746,42 +800,79 @@ __forceinline bool itemdrop_same_components(std::uint32_t i, std::uint32_t j) no
     return std::memcmp(b.nbt[i], b.nbt[j], len_i) == 0;
 }
 
-__forceinline void itemdrop_merge_pass() noexcept {
+using ItemDropMask = std::array<std::uint64_t, MC_ITEMDROP_ACTIVE_WORDS>;
+
+__forceinline void itemdrop_merge_pass(const ItemDropMask& paused = {}) noexcept {
     ItemDropBlock& b = g_itemdrop_block;
     const double max_d2 = MC_ITEMDROP_MERGE_RADIUS * MC_ITEMDROP_MERGE_RADIUS;
-    const auto merge = [&](unsigned i, unsigned j) noexcept {
-        auto& ei = b.extra[i];
+    const bool events = itemdrop_events && itemdrop_events->merge_listeners();
+    constexpr int max_count = static_cast<int>(MC_ITEMDROP_MAX_STACK);
+    std::array<std::uint8_t, kItemDropCapacity> limits{};
+    const auto limit = [&](unsigned i) noexcept {
+        const auto& row = b.extra[i];
+        if (!row.nbt_len) return mc::item_limits::by_id(row.item_id);
+        if (!limits[i]) {
+            const auto value = row.nbt_len <= MC_ITEMDROP_NBT_STRIDE
+                ? itemdrop_limit(row.item_id, b.nbt[i], row.nbt_len, static_cast<int>(i),
+                                 static_cast<int>(b.core[i].id)) : 1;
+            limits[i] = static_cast<std::uint8_t>(value);
+        }
+        return static_cast<int>(limits[i]);
+    };
+    const auto eligible = [&](unsigned i) noexcept {
+        const auto& row = b.extra[i];
+        return row.count > 0 && row.count < max_count && row.pickup_delay != 32767u &&
+               !(row.flags & MC_ITEMDROP_FLAG_NO_AGE) && row.age_ticks < b.header.timeout_ticks &&
+               row.count < limit(i);
+    };
+    const auto compatible = [&](unsigned i, unsigned j) noexcept {
+        const auto& ei = b.extra[i];
         const auto& ej = b.extra[j];
-        if (ej.item_id != ei.item_id || static_cast<std::int64_t>(ei.count) + ej.count >
-                MC_ITEMDROP_MAX_STACK) return false;
+        if (ei.item_id != ej.item_id || !eligible(i) || !eligible(j) ||
+                ei.count + ej.count > limit(i)) return false;
         const auto& ci = b.core[i];
         const auto& cj = b.core[j];
+        if (itemdrop_dimension(i, ci.id) != itemdrop_dimension(j, cj.id)) return false;
         const double dx = cj.x - ci.x, dy = cj.y - ci.y, dz = cj.z - ci.z;
         if (dx * dx + dy * dy + dz * dz > max_d2 || !itemdrop_same_components(i, j)) return false;
-        ei.count += ej.count;
-        itemdrop_release_slot(static_cast<int>(j));
-        std::atomic_ref<std::uint64_t>(b.header.merged_total).fetch_add(1u, std::memory_order_relaxed);
-        return true;
+        return ((ei.flags ^ ej.flags) & ~MC_ITEMDROP_FLAG_ON_GROUND) == 0u &&
+               itemdrop_owner(i, ci.id) == itemdrop_owner(j, cj.id);
     };
-    // 连续可堆叠的前缀直接合并；首次不匹配即停止，不能越过较小槽提前消费后面的物品。
-    constexpr int max_count = static_cast<int>(MC_ITEMDROP_MAX_STACK);
-    unsigned first = kItemDropCapacity;
-    bool prefix_done = true;
+    const auto absorb = [&](unsigned target, unsigned source) noexcept {
+        auto& into = b.extra[target];
+        auto& from = b.extra[source];
+        into.pickup_delay = into.pickup_delay > from.pickup_delay ? into.pickup_delay : from.pickup_delay;
+        into.age_ticks = into.age_ticks < from.age_ticks ? into.age_ticks : from.age_ticks;
+        const auto space = max_count - into.count;
+        const auto moved = space < from.count ? space : from.count;
+        into.count += moved;
+        from.count -= moved;
+        if (from.count == 0) {
+            itemdrop_release_slot(static_cast<int>(source));
+            std::atomic_ref<std::uint64_t>(b.header.merged_total).fetch_add(1u, std::memory_order_relaxed);
+        }
+    };
+    // Do not try the same source twice when a listener vetoes the prefix.
+    // The indexed pass below owns all callbacks and generation checks.
+    unsigned first = events ? 0u : kItemDropCapacity;
+    bool prefix_done = !events;
     for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS && prefix_done; ++w) {
         std::uint64_t bits =
-            std::atomic_ref<std::uint64_t>(b.active[w]).load(std::memory_order_acquire);
+            std::atomic_ref<std::uint64_t>(b.active[w]).load(std::memory_order_acquire) & ~paused[w];
         while (bits != 0u) {
             const unsigned i0 = w * 64u + std::countr_zero(bits);
             bits &= bits - 1u;
             if (!itemdrop_live_core(static_cast<int>(i0)) ||
-                b.extra[i0].count >= max_count) continue;
+                !eligible(i0)) continue;
             if (first == kItemDropCapacity) {
                 first = i0;
-            } else if (!merge(first, i0)) {
+            } else if (b.extra[first].count < b.extra[i0].count ||
+                    b.extra[first].count + b.extra[i0].count > max_count || !compatible(first, i0)) {
                 prefix_done = false;
                 break;
-            } else if (b.extra[first].count == max_count) {
-                first = kItemDropCapacity;
+            } else {
+                absorb(first, i0);
+                if (!eligible(first)) first = kItemDropCapacity;
             }
         }
     }
@@ -794,12 +885,13 @@ __forceinline void itemdrop_merge_pass() noexcept {
     struct Workspace {
         Mask groups[64], xs[32], ys[32], zs[32], live;
         std::array<Key, kItemDropCapacity> keys;
+        std::array<std::uint32_t, kItemDropCapacity> ids;
     };
     static thread_local Workspace ws{};
     std::memset(&ws, 0, sizeof(ws));
     for (std::uint32_t ww = first >> 6; ww < MC_ITEMDROP_ACTIVE_WORDS; ++ww) {
       std::uint64_t active =
-          std::atomic_ref<std::uint64_t>(b.active[ww]).load(std::memory_order_acquire);
+          std::atomic_ref<std::uint64_t>(b.active[ww]).load(std::memory_order_acquire) & ~paused[ww];
       if (ww == (first >> 6)) active &= ~((std::uint64_t{1} << (first & 63)) - 1u);
       while (active != 0u) {
         const std::uint32_t i = ww * 64u + std::countr_zero(active);
@@ -807,7 +899,8 @@ __forceinline void itemdrop_merge_pass() noexcept {
         const auto* c = itemdrop_live_core(static_cast<int>(i));
         if (!c) continue;
         const auto& e = b.extra[i];
-        if (e.count >= max_count) continue;
+        if (!eligible(i)) continue;
+        if (events) ws.ids[i] = c->id;
         const auto len = e.nbt_len;
         const auto tail = len && len <= MC_ITEMDROP_NBT_STRIDE ? b.nbt[i][len - 1] : 0u;
         const auto group = (static_cast<std::uint32_t>(e.item_id) ^ len ^ tail) & 63u;
@@ -832,7 +925,8 @@ __forceinline void itemdrop_merge_pass() noexcept {
             const auto i = block * 64u + std::countr_zero(ws.live.bits[block]);
             ws.live.bits[block] &= ws.live.bits[block] - 1u;
             const auto k = ws.keys[i];
-            const auto& ei = b.extra[i];
+            if (events && ws.ids[i] != b.core[i].id) continue;
+            bool done = false;
             for (std::uint32_t w = block; w < kWords; ++w) {
                 const auto nearby = [&](const Mask* masks, unsigned cell) {
                     return masks[(cell - 1) & 31].bits[w] | masks[cell].bits[w] |
@@ -845,11 +939,34 @@ __forceinline void itemdrop_merge_pass() noexcept {
                 while (candidates) {
                     const auto j = w * 64u + std::countr_zero(candidates);
                     candidates &= candidates - 1;
-                    if (!merge(i, j)) continue;
-                    ws.live.bits[w] &= ~(std::uint64_t{1} << (j & 63u));
-                    if (ei.count == max_count) break;
+                    if (events && ws.ids[j] != b.core[j].id) continue;
+                    if (!compatible(i, j)) continue;
+                    const bool into_i = b.extra[i].count >= b.extra[j].count;
+                    const unsigned src = into_i ? j : i, dst = into_i ? i : j;
+                    const auto j_bit = std::uint64_t{1} << (j & 63u);
+                    if (events) {
+                        const bool allowed = itemdrop_events->merge(
+                                static_cast<int>(src), static_cast<int>(ws.ids[src]),
+                                static_cast<int>(dst), static_cast<int>(ws.ids[dst]),
+                                itemdrop_dimension(src, ws.ids[src]));
+                        // Callbacks may change components, move either entity,
+                        // assign an owner or remove and immediately reuse a slot.
+                        limits[i] = limits[j] = 0;
+                        if (ws.ids[i] != b.core[i].id) { done = true; break; }
+                        if (ws.ids[j] != b.core[j].id) continue;
+                        if (!allowed || !compatible(i, j)) {
+                            // Defer the rejected source until the next merge pass.
+                            // This bounds callback cost when a dense pile is vetoed.
+                            if (src == i) { done = true; break; }
+                            ws.live.bits[w] &= ~j_bit;
+                            continue;
+                        }
+                    }
+                    absorb(dst, src);
+                    if (!eligible(j)) ws.live.bits[w] &= ~j_bit;
+                    if (!eligible(i)) { done = true; break; }
                 }
-                if (ei.count == max_count) break;
+                if (done) break;
             }
         }
     }
@@ -858,13 +975,31 @@ __forceinline void itemdrop_merge_pass() noexcept {
 /** 推进一个逻辑 tick。 */
 __forceinline void itemdrop_tick_once(mc_chunk_store* s) noexcept {
     ItemDropBlock& b = g_itemdrop_block;
+    // Unloaded terrain is not air. Freeze age, motion, pickup delay and merging
+    // until the correct dimension has this chunk. Cache consecutive lookups
+    // for the common case where many item entities occupy a single chunk.
+    ItemDropMask paused{};
+    int last_dim = -1, last_x = 0, last_z = 0;
+    mc_chunk_store* store = nullptr;
+    bool loaded = false;
     for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
         std::uint64_t bits =
             std::atomic_ref<std::uint64_t>(b.active[w]).load(std::memory_order_acquire);
         while (bits != 0u) {
             const std::uint32_t i = w * 64u + std::countr_zero(bits);
             bits &= bits - 1u;
-            itemdrop_step_slot(s, i);
+            const auto id = std::atomic_ref<std::uint32_t>(b.core[i].id).load(std::memory_order_acquire);
+            if (id == 0 || id == kItemDropClaimId) continue;
+            const int dim = itemdrop_dimension(i, id);
+            const int cx = itemdrop_ifloor(b.core[i].x) >> 4;
+            const int cz = itemdrop_ifloor(b.core[i].z) >> 4;
+            if (last_dim != dim || last_x != cx || last_z != cz) {
+                last_dim = dim; last_x = cx; last_z = cz;
+                store = dim == 0 ? s : mc_store_dimension_store(dim);
+                loaded = store ? mc_store_chunk_is_loaded(store, cx, cz) != 0 : dim == 0;
+            }
+            if (loaded) itemdrop_step_slot(store, i);
+            else paused[w] |= std::uint64_t{1} << (i & 63u);
         }
     }
     const std::uint64_t now = std::atomic_ref<std::uint64_t>(b.header.tick_total)
@@ -873,7 +1008,7 @@ __forceinline void itemdrop_tick_once(mc_chunk_store* s) noexcept {
     const std::uint32_t interval =
         (b.header.merge_interval == 0u) ? 1u : b.header.merge_interval;
     if (now % interval == 0u) {
-        itemdrop_merge_pass();
+        itemdrop_merge_pass(paused);
     }
 }
 

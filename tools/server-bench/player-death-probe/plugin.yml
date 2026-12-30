@@ -1,0 +1,12 @@
+name: PlayerDeathProbe
+version: '1.0.0'
+main: probe.PlayerDeathProbe
+api-version: '1.21'
+commands:
+  deathprobe:
+    description: Configure and inspect the isolated player death test.
+    usage: /deathprobe <mode|state|counters|experience|food>
+    permission: deathprobe.admin
+permissions:
+  deathprobe.admin:
+    default: op

@@ -103,6 +103,11 @@ void mc_worldtime_reset(mc_worldtime* wt);
 // ------------------------------------------------------------------ 推进
 // 推进 1 tick / n tick（n<=0 安全无操作）。
 void mc_worldtime_tick(mc_worldtime* wt);
+// The host can veto a natural change before it is visible. The callback runs only
+// when rain/thunder flags would change, on the thread that advances the clock.
+// Return nonzero to accept. A weather edit by the callback takes precedence.
+typedef int (*mc_weather_approval)(void* context, int32_t proposed_flags);
+void mc_worldtime_tick_guarded(mc_worldtime* wt, mc_weather_approval approve, void* context);
 void mc_worldtime_tick_n(mc_worldtime* wt, int64_t n);
 
 // ------------------------------------------------------------------ 查询
@@ -147,6 +152,11 @@ typedef enum mc_worldtime_weather_mode {
     MC_WORLD_TIME_WEATHER_RAIN = 1,
     MC_WORLD_TIME_WEATHER_THUNDER = 2,
 } mc_worldtime_weather_mode;
+
+// Publish a validated Bukkit transition after both cancellable events have run.
+// Flags: bit 0 rain, bit 1 thunder. Clear weather and active rain are exclusive.
+int mc_worldtime_apply_weather(mc_worldtime* wt, int32_t flags, int64_t clear_time,
+                               int64_t rain_time, int64_t thunder_time);
 
 // Set the command's weather flags and duration together. Invalid mode or duration is a no-op.
 void mc_worldtime_command_weather(mc_worldtime* wt, int32_t mode, int32_t duration);

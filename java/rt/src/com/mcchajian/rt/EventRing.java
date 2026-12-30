@@ -144,6 +144,12 @@ public final class EventRing {
         return (int) ((reserved >>> 16) & DMG_VICTIM_MASK);
     }
 
+    /** Network EV_BLOCK2_WIDE / EV_BLOCK_PLACE_WIDE, reserved[48..49].
+     * Read the source world even when the actor has moved since publication. */
+    public static int blockDimension(final long reserved) {
+        return (int) ((reserved >>> 48) & 3L);
+    }
+
     /** EV_ENTITY_DAMAGE: 受害者网络实体 id（{@code a} 低 32 位）。 */
     public static int damageVictimEntityId(final long a) {
         return (int) (a & DMG_VICTIM_MASK);

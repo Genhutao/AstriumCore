@@ -371,11 +371,11 @@ public abstract class Enchantment implements org.bukkit.Keyed, org.bukkit.Transl
     }
 
     public boolean conflictsWith(final Enchantment other) {
-        throw nie("conflictsWith", "需要 exclusive_set 附魔数据（datapack 字段未接入运行期）");
+        return !com.mcchajian.rt.inventory.EnchantmentRules.compatible(networkId, other.networkId());
     }
 
     public boolean canEnchantItem(final org.bukkit.inventory.ItemStack stack) {
-        throw nie("canEnchantItem", "需要 supported_items 的 ItemType 集合判定（ItemType 注册表未实现）");
+        return com.mcchajian.rt.inventory.EnchantmentRules.supported(networkId, stack);
     }
 
     public boolean isTradeable() {

@@ -49,6 +49,7 @@ def snapshot(root):
 
 class Wire:
     """Keep buffered frame bytes across short read deadlines used by silence assertions."""
+    protocol = 778
 
     def __init__(self, sock):
         self.sock = sock
@@ -91,6 +92,10 @@ class Wire:
     def recv(self, deadline, play):
         while True:
             pid, payload, raw = self.raw(deadline)
+            # Dispatch the optional 26.3 terrain view through this probe's
+            # 26.4 PLAY handlers. Raw bytes and recorded IDs remain untouched.
+            if play and self.protocol == 777 and pid >= 2:
+                pid += 1
             if not play or pid != KEEPALIVE:
                 return pid, payload, raw
             require(len(payload) == 8, 'malformed KeepAlive')
@@ -155,6 +160,8 @@ def cache_center(wire, expected):
 
 
 class Probe:
+    game_mode = 3
+
     def __init__(self, wire, port, events, chunks, captures, name, silence):
         self.wire, self.port, self.events = wire, port, events
         self.chunks, self.captures = chunks, captures
@@ -193,7 +200,7 @@ class Probe:
         return {'start_frame': start.hex(), 'chunks': list(received.values()), 'finish_frame': finish.hex()}
 
     def send_login_start(self):
-        self.wire.send(b'\x00' + varint(778) + string('127.0.0.1') + struct.pack('>HB', self.port, 2),
+        self.wire.send(b'\x00' + varint(self.wire.protocol) + string('127.0.0.1') + struct.pack('>HB', self.port, 2),
                        b'\x00' + string(self.name) + bytes(16))
 
     def check_login_success(self, login, raw):
@@ -201,9 +208,10 @@ class Probe:
         self.profile = uuid.UUID(bytes=hashlib.md5(f'OfflinePlayer:{self.name}'.encode('ascii'),
                                                    usedforsecurity=False).digest(), version=3)
         prefix = self.profile.bytes + string(self.name) + b'\x00'
-        require(login.startswith(prefix) and len(login) == len(prefix) + 17 and login[-1] == 0,
+        options = b'\0' if self.wire.protocol == 778 else b''
+        require(login.startswith(prefix) and len(login) == len(prefix) + 16 + len(options) and login.endswith(options),
                 'invalid Login Success')
-        self.session_id = uuid.UUID(bytes=login[len(prefix):-1])
+        self.session_id = uuid.UUID(bytes=login[len(prefix):len(prefix) + 16])
         require(self.session_id.version == 4, 'invalid login session UUID')
         return self.session_id
 
@@ -211,12 +219,15 @@ class Probe:
         self.send_login_start()
         return self.check_login_success(*self.wire.expect(2))
 
+    def core_pack(self):
+        return CORE_PACK if self.wire.protocol == 778 else string('minecraft') + string('core') + string('26.3')
+
     def begin_config(self):
         self.wire.send(b'\x03')
         flags, flags_frame = self.wire.expect(0x0D)
         offer, offer_frame = self.wire.expect(0x0F)
         require(flags == b'\x01' + string('minecraft:vanilla'), 'bad feature flags')
-        require(offer == b'\x01' + CORE_PACK, 'bad known-pack offer')
+        require(offer == b'\x01' + self.core_pack(), 'bad known-pack offer')
         return flags_frame, offer_frame
 
     def finish_config_offer(self, pack, bundle):
@@ -233,9 +244,10 @@ class Probe:
         self.wire.send(b'\x03')
         play_login, self.play_login_frame = self.wire.expect(0x33, play=True)
         require(struct.unpack_from('>i', play_login)[0] == 1, 'bad PLAY Login entity ID')
-        require(self.wire.expect(0x42, play=True)[0] == struct.pack('>Bff', 7, .05, .1), 'bad spectator abilities')
-        expected_info = b'\x05\x01' + self.profile.bytes + string(self.name) + b'\x00\x03'
-        require(self.wire.expect(0x48, play=True)[0] == expected_info, 'bad local spectator Player Info')
+        flags = 15 if self.game_mode == 1 else 7
+        require(self.wire.expect(0x42, play=True)[0] == struct.pack('>Bff', flags, .05, .1), 'bad preview abilities')
+        expected_info = b'\x05\x01' + self.profile.bytes + string(self.name) + bytes((0, self.game_mode))
+        require(self.wire.expect(0x48, play=True)[0] == expected_info, 'bad local preview Player Info')
         self.teleport_id, self.spawn, position_frame = teleport(self.wire)
         require(self.teleport_id == 1, f'expected initial teleport ID 1, got {self.teleport_id}')
         self.pose = self.spawn
@@ -245,6 +257,8 @@ class Probe:
         require(self.wire.expect(0x28, play=True)[0] == b'\x0d\x00\x00\x00\x00', 'bad start loading event')
         center = cache_center(self.wire, self.center)
         require(self.wire.expect(0x62, play=True)[0] == b'\x02', 'bad cache radius')
+        if self.game_mode == 1:
+            self.enter_creative(play_login)
         self.view = window(self.center)
         batch = self.receive_batch(self.center, self.view)
         require(batch['chunks'][0]['file'] == f'chunk.{self.center[0]}.{self.center[1]}.bin', 'spawn not sent first')
@@ -283,14 +297,14 @@ class Probe:
         self.batch_open = False
         self.record('batch_ack', label=label, visible_center=self.center)
 
-    def update(self, pose, label):
+    def update(self, pose, label, *, navigation=False):
         target = pose.center
         require(not self.batch_open and target != self.center, f'probe error: invalid update at {target}')
         dx, dz = abs(target[0] - self.center[0]), abs(target[1] - self.center[1])
-        require(max(dx, dz) == 1, 'probe error: crossing must be adjacent')
+        require(navigation or max(dx, dz) == 1, 'probe error: crossing must be adjacent')
         new = window(target)
         departed, entered = self.view - new, new - self.view
-        count = 9 if dx and dz else 5
+        count = 25 - max(5 - dx, 0) * max(5 - dz, 0) if navigation else (9 if dx and dz else 5)
         require(len(departed) == len(entered) == count, 'incorrect test-side delta calculation')
         center_frame = cache_center(self.wire, target)
         forgotten = {}

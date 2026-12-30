@@ -55,6 +55,12 @@ public final class ItemMetaSelfTest {
     }
 
     /** 按 opt-in 开关运行。 */
+    public static void main(final String[] args) {
+        System.setProperty(PROPERTY, "true");
+        runIfRequested();
+        if (failed != 0 || passed == 0) throw new AssertionError("Item metadata self-test failed");
+    }
+
     public static void runIfRequested() {
         if (!enabled(PROPERTY, ENVIRONMENT) && !enabled(BENCH_PROPERTY, BENCH_ENVIRONMENT)) {
             return;

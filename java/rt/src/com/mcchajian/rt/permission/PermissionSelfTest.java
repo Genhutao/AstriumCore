@@ -133,6 +133,7 @@ public final class PermissionSelfTest {
         testPermissionsYml(permFile);
         testPermissionAttachment(pm);
         testGetPermissions(pm);
+        testPublishedPermissions(pm);
         testPerformance();
 
         final double ms = (System.nanoTime() - started) / 1e6;
@@ -618,6 +619,51 @@ public final class PermissionSelfTest {
     // ------------------------------------------------------------------
     // 09 性能：hasPermission ns/op + 裸 HashMap 理论下限
     // ------------------------------------------------------------------
+
+    private static void testPublishedPermissions(final PluginManager pm) throws Exception {
+        final PermissibleBase player = new PermissibleBase(new OpsOperator("unknown", UUID.randomUUID()));
+        Permission enabled = new Permission("Test.Live", PermissionDefault.TRUE);
+        pm.addPermission(enabled);
+        check("registered-default", player.isPermissionSet("test.LIVE") && player.hasPermission("Test.Live"),
+                "new defaults visible");
+        final var attachment = player.addAttachment(fakePlugin("publish"), "TEST.Live", false);
+        final var done = new java.util.concurrent.atomic.AtomicBoolean();
+        final var started = new java.util.concurrent.CountDownLatch(1);
+        final var errors = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        var reader = Thread.ofPlatform().start(() -> {
+            started.countDown();
+            try {
+                while (!done.get()) {
+                    if (player.hasPermission("test.live") || player.hasPermission("TeSt.Live")
+                            || !player.isPermissionSet("test.live")) {
+                        throw new AssertionError("Observed incomplete permissions");
+                    }
+                }
+            } catch (Throwable failure) {
+                errors.set(failure);
+            }
+        });
+        try {
+            started.await();
+            for (int i = 0; i < 512; i++) player.recalculatePermissions();
+        } finally {
+            done.set(true);
+            reader.join();
+        }
+        check("publish-complete", errors.get() == null, "error=" + errors.get());
+        player.removeAttachment(attachment);
+        pm.removePermission("TEST.LIVE");
+        check("remove-default", !player.isPermissionSet("test.live") && !player.hasPermission("Test.Live"),
+                "no stale grants");
+        var replaced = new Permission("test.live", PermissionDefault.FALSE);
+        pm.addPermission(replaced);
+        enabled.setDefault(PermissionDefault.TRUE);
+        check("ignore-removed-instance", !player.hasPermission("TEST.LIVE"), "new registration kept");
+        pm.removePermission(replaced);
+        final var named = new OpsOperator("aLiCe", null);
+        check("case-folded-operator", named.isOp() && named.getName().equals("aLiCe"),
+                "lookup name independent of display");
+    }
 
     private static void testPerformance() {
         final int warmup = 2_000_000;

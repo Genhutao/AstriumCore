@@ -49,14 +49,13 @@ void mc_worldplay_shutdown(void);
 // 返回 0 = 全部通过；非 0 = 有失败项（或场景无法搭建）。
 int mc_worldplay_probe_run(struct mc_chunk_store* store);
 
-// doFireTick 门控（round 131）：1 = 火方块刻正常执行（默认）；0 = 关闭火方块刻：
-//   - schedule_fire_tick 不再排新火刻（放置/蔓延/转火/邻接更新均不排）；
-//   - 已排程的 kind=106 到点时消费 pending marker 但不执行 fire_tick_at、不续排；
-//   - 水/重力/随机刻/树叶/作物等其它模拟不受影响；已有火方块保留不删除。
-// 恢复为 1 后，由邻接更新/重新放置触发 ensure_fire_ticks_near 重新排程（vanilla 语义）。
-// 仅允许在 worldplay 所属 tick 线程调用。
-void mc_worldplay_set_do_fire_tick(int enable);
-int  mc_worldplay_do_fire_tick(void);   // 当前值 1/0
+// 1.21.11 fire_spread_radius_around_player (tick thread). -1 = always, 0 =
+// paused, positive = strict 3D proximity to a non-spectator in this dimension.
+// Pending checks continue while paused so existing fire can resume in place.
+int  mc_worldplay_set_fire_spread_radius(int blocks); // 0 success, -1 invalid
+int  mc_worldplay_fire_spread_radius(void);
+void mc_worldplay_set_do_fire_tick(int enable); // legacy projection: true -> 128
+int  mc_worldplay_do_fire_tick(void);
 
 // randomTickSpeed 门控（round 132）：随机刻每段每 tick 均匀采样数，范围 0..4096，
 // 默认 3（与生产默认 sample_per_section=3 及 vanilla 默认一致）。

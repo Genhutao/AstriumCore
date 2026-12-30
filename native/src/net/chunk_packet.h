@@ -224,4 +224,13 @@ void mc_net_chunk_encode_profile_reset(void);
 // 本函数导出给 **0x06 tile_entity_data** 复用同一张表：该包的 action 字段就是
 // BlockEntityType 的 VarInt 注册 id，绝不能在第二个地方再硬编码一份 id。
 uint32_t mc_block_entity_type_wire_id(const char* id) noexcept;
+
+// Immutable 65,536-entry registry table used by live heightmaps and snapshots.
+// Bits 1 = non-air, 2 = motion or fluid, 4 = leaves, 8 = motion only.
+const uint8_t* mc_chunk_height_flags() noexcept;
+
+// Block-only update for 0..255 dimensions. Bit 0 is the lower border, bit 1
+// is Y=0..15, bit 16 is Y=240..255 and bit 17 is the upper border.
+int mc_net_encode_side_light_update(struct mc_light_chunk* light, int cx, int cz,
+                                    uint32_t sections, uint8_t* out, size_t cap, size_t* out_len);
 #endif

@@ -9,6 +9,11 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
+import com.mcchajian.rt.bukkit.BukkitBridge;
+import com.mcchajian.rt.bukkit.McPlayer;
+import com.mcchajian.rt.bukkit.McWorld;
+import com.mcchajian.rt.command.CapturingCommandSender;
+
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Server;
@@ -67,6 +72,30 @@ public final class CommandSupport {
         return (sender instanceof Player) ? (Player) sender : null;
     }
 
+    /** Peel only runtime-owned wrappers. Never look a player up by name for packet delivery. */
+    public static Player targetPlayer(Player target) {
+        while (true) {
+            final Player unwrapped = CapturingCommandSender.unwrapPlayer(ExecuteCommand.actualPlayer(target));
+            if (unwrapped == target) return target;
+            target = unwrapped;
+        }
+    }
+
+    static boolean samePlayer(final Player first, final Player second) {
+        if (first == null || second == null) return false;
+        return first == second || targetPlayer(first) == targetPlayer(second)
+                || first.getUniqueId().equals(second.getUniqueId());
+    }
+
+    static McPlayer networkPlayer(final Player target) {
+        return targetPlayer(target) instanceof McPlayer live ? live : null;
+    }
+
+    static int networkId(final Player target) {
+        final McPlayer player = networkPlayer(target);
+        return player == null ? 0 : player.getNetworkEntityId();
+    }
+
     /** 宿主服务器（{@code sender.getServer()} 优先，回退 {@link Bukkit#getServer()}）。 */
     static Server server(final CommandSender sender) {
         final Server fromSender = (sender != null) ? sender.getServer() : null;
@@ -79,6 +108,17 @@ public final class CommandSupport {
      * @return 世界；运行时没有世界时返回 null（调用方明确报错，不编造坐标）
      */
     static World world(final CommandSender sender) {
+        final World world = sourceWorld(sender);
+        return ExecuteCommand.commandWorld(sender, world);
+    }
+
+    /** An explicit native dimension must never borrow the original world's block accessors. */
+    static World inDimension(final World source, final int dimension) {
+        if (!(source instanceof McWorld live) || live.dimensionId() == dimension) return source;
+        return BukkitBridge.world(dimension);
+    }
+
+    private static World sourceWorld(final CommandSender sender) {
         final Player player = senderPlayer(sender);
         if (player != null) {
             final World w = player.getWorld();
@@ -92,6 +132,19 @@ public final class CommandSupport {
         }
         final List<World> worlds = s.getWorlds();
         return (worlds == null || worlds.isEmpty()) ? null : worlds.get(0);
+    }
+
+    /** Read an execution limit once per command tree, never once per target or function line. */
+    public static int commandLimit(final CommandSender sender, final String rule, final int fallback) {
+        try {
+            final World world = world(sender);
+            if (world == null) return fallback;
+            final String value = world.getGameRuleValue(rule);
+            if (value != null) return Math.max(0, Integer.parseInt(value.trim()));
+        } catch (final UnsupportedOperationException | NumberFormatException unavailable) {
+            // Standalone tests can run without a loaded level.dat.
+        }
+        return fallback;
     }
 
     // ---------------------------------------------------------------- 目标解析
@@ -120,7 +173,7 @@ public final class CommandSupport {
 
     private static final List<String> PLAYER_SELECTORS = List.of("@a", "@p", "@r", "@s");
 
-    /** Resolve online names, UUIDs, or the runtime's supported unfiltered player selectors. */
+    /** Resolve online names, UUIDs and bare or filtered player selectors. */
     static List<Player> playerTargets(final CommandSender sender, final String target) {
         if (!target.startsWith("@")) {
             final Player named = onlinePlayer(sender, target);
@@ -143,10 +196,7 @@ public final class CommandSupport {
         if (!canUseSelectors(sender)) {
             throw new IllegalArgumentException("You do not have permission to use entity selectors.");
         }
-        if (!PLAYER_SELECTORS.contains(target)) {
-            throw new IllegalArgumentException("Unsupported player selector " + target
-                    + ". Supported selectors are @a, @p, @r and @s without options.");
-        }
+        if (!PLAYER_SELECTORS.contains(target)) return PlayerSelector.parse(target).select(sender);
         final Player player = senderPlayer(sender);
         if ("@s".equals(target)) {
             return player == null ? List.of() : List.of(player);
@@ -159,9 +209,9 @@ public final class CommandSupport {
         if ("@r".equals(target)) {
             return List.of(List.copyOf(online).get(ThreadLocalRandom.current().nextInt(online.size())));
         }
-        final World world = world(sender);
-        final Location origin = player == null ? (world == null ? null : world.getSpawnLocation())
-                : player.getLocation();
+        final Location source = ExecuteCommand.commandOrigin(sender);
+        final World world = source == null ? world(sender) : null;
+        final Location origin = world == null ? source : world.getSpawnLocation();
         if (origin == null) {
             throw new IllegalArgumentException("Cannot resolve @p without a command source position.");
         }
@@ -173,8 +223,15 @@ public final class CommandSupport {
     }
 
     static boolean isPlayerTargetSyntax(final CommandSender sender, final String target) {
-        return !target.isEmpty() && (!target.startsWith("@")
-                || (canUseSelectors(sender) && PLAYER_SELECTORS.contains(target)));
+        if (!target.startsWith("@")) return !target.isEmpty();
+        if (!canUseSelectors(sender)) return false;
+        if (PLAYER_SELECTORS.contains(target)) return true;
+        try {
+            PlayerSelector.parse(target);
+            return true;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
     }
 
     static List<String> tabPlayerTargets(final CommandSender sender) {

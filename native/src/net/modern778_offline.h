@@ -10,11 +10,12 @@
 
 namespace mc::net::modern778 {
 
-// A non-owning view of the pinned 26.4 Registry Data + Update Tags bundles.
+// A non-owning view of the release-specific Registry Data + Update Tags bundles.
 // Caller must verify both bundle digests and retain immutable storage for the session.
 struct RegistryFrames {
     std::span<const std::uint8_t> matching_core;
     std::span<const std::uint8_t> full_nbt;
+    Release release = Release::v264;
 };
 
 // Login and configuration for the explicit loopback offline preview only.

@@ -8,7 +8,6 @@ import java.util.regex.Pattern;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 
-import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.McWorld;
 
 /** Changes the live weather of the world hosted by the native runtime. */
@@ -71,11 +70,13 @@ public final class WeatherCommand implements BuiltinCommand {
         if (world == null) {
             return CommandSupport.error(sender, "No world is available.");
         }
-        if (!(world instanceof McWorld)) {
+        if (!(world instanceof McWorld live)) {
             return CommandSupport.error(sender, "World weather is unavailable for this world.");
         }
         try {
-            NativeBridge.worldtimeCommandWeather(nativeMode, duration);
+            if (!live.commandWeather(nativeMode, duration)) {
+                return CommandSupport.error(sender, "Weather change cancelled.");
+            }
         } catch (UnsatisfiedLinkError | IllegalStateException ex) {
             return CommandSupport.error(sender, "World weather is unavailable: " + ex.getMessage());
         }

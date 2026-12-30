@@ -1612,6 +1612,87 @@ def parse_join_game(body: bytes):
 # ---------------------------------------------------------------------------
 # One slug
 # ---------------------------------------------------------------------------
+def prior_item_pickups(bot, start):
+    """Identify items already spawned before combat by their wire entity ids."""
+    known = {}
+    for pid, body, _ in bot.packets[:start]:
+        if pid == 0x61:
+            meta = parse_item_entity_data(body)
+            if meta:
+                known[meta['id']] = meta
+        elif pid == 0x4B:
+            for entity in decode_remove_entities(body):
+                known.pop(entity, None)
+    result = []
+    for pid, body, _ in bot.packets[start:]:
+        if pid == 0x01:
+            spawn = parse_add_entity(body)
+            if spawn:
+                known.pop(spawn['id'], None)
+        elif pid == 0x7A:
+            entity, off = fp.read_vi(body)
+            collector, off = fp.read_vi(body, off)
+            count, end = fp.read_vi(body, off)
+            if entity in known and collector == bot.entity_id and 0 < count <= known[entity]['count'] and end == len(body):
+                result.append({**known.pop(entity), 'taken': count})
+    return result
+
+
+def strike_visible_mob(bot, start: int, entity: int | None, position: list) -> dict:
+    """Track the actual moving target. Count accepted hurts, not swing attempts."""
+    result = {'net_id': entity, 'removed': False, 'hits': 0, 'attempts': 0, 'moves': []}
+    if entity is None:
+        return result
+    cursor = start
+    target = None
+    entity_bytes = struct.pack('>i', entity)
+    for attempt in range(16):
+        # Targets may swim away or be knocked back between hits. The initial
+        # observation window is over before we move (preserve AI checks).
+        batch = bot.packets[cursor:]
+        cursor += len(batch)
+        for pid, body, _ in batch:
+            if pid == 0x01:
+                spawn = parse_add_entity(body)
+                if spawn and spawn['id'] == entity:
+                    target = (spawn['x'], spawn['y'], spawn['z'])
+            elif pid == 0x23:
+                eid, off = fp.read_vi(body)
+                if eid == entity:
+                    target = struct.unpack_from('>ddd', body, off)
+            elif pid == 0x4B and entity in decode_remove_entities(body):
+                result['removed'] = True
+        if result['removed'] or target is None:
+            break
+        x, y, z = target
+        if not all(math.isfinite(value) for value in target) or abs(y + 59) > 8:
+            break
+        distance = math.dist(position, target)
+        if distance > 1.65:
+            # Walk to one block from the target on the flat test floor.
+            # Use bounded steps even when switching between independent fish.
+            ratio = max(0, 1 - 1.0 / distance)
+            destination = [position[i] + (target[i] - position[i]) * ratio for i in range(3)]
+            steps = max(1, math.ceil(math.dist(position, destination) / 2.0))
+            if steps > 32:
+                break
+            for left in range(steps, 0, -1):
+                for i in range(3):
+                    position[i] += (destination[i] - position[i]) / left
+                bot.send(0x1D, struct.pack('>dddB', *position, 1))
+                time.sleep(.06)
+            result['moves'].append([round(v, 2) for v in position])
+        bot.send(0x19, fp.vi(entity) + fp.vi(1) + b'\x00')
+        result['attempts'] = attempt + 1
+        time.sleep(.72)
+        if any(p[0] == 0x4B and entity in decode_remove_entities(p[1]) for p in bot.packets[cursor:]):
+            result['removed'] = True
+            break
+    result['hits'] = sum(1 for pid, body, _ in bot.packets[start:] if pid == 0x22
+                         and body[:4] == entity_bytes and body[4:] in (b'\x02', b'\x03'))
+    return result
+
+
 def run_slug(slug: str, args) -> dict:
     CUSTOM_PAYLOAD_EVIDENCE.clear()  # 每根独立：--all 同进程运行时证据不串根
     t_start = time.monotonic()
@@ -1676,7 +1757,11 @@ def run_slug(slug: str, args) -> dict:
     inter = Path(args.intermediary_shadow or args.shadow).resolve()
     named = Path(args.named_shadow).resolve()
     host = Path(args.host).resolve()
-    classes = str(ROOT / 'java/rt/build/classes') + ';' + str(ROOT / 'java/demo/build/classes')
+    runtime = Path(args.classes).resolve()
+    demo = Path(args.demo).resolve()
+    if not runtime.is_dir() or not demo.is_dir():
+        raise SystemExit('Missing Java runtime or demo classes')
+    classes = os.pathsep.join(map(str, (runtime, demo)))
     if not host.is_file():
         raise SystemExit('host not found: ' + str(host))
     if not shadow.is_dir():
@@ -1730,7 +1815,7 @@ def run_slug(slug: str, args) -> dict:
                  'snapshot': {
                      'host_mtime': _mtime(host),
                      'shadow_mtime': _mtime(shadow),
-                     'java_classes_mtime': _mtime(ROOT / 'java/rt/build/classes'),
+                     'java_classes_mtime': _mtime(runtime),
                  }},
         'mods': {'dir': str(mods), 'jars': jars,
                  'closure_mods': sorted(rows[k]['mod'] for k in keys),
@@ -2948,7 +3033,7 @@ def run_slug(slug: str, args) -> dict:
             'usage': 'Usage: /fillbiome' in r_fb_usage['reply'],
             'unknown_biome': 'Unknown biome: minecraft:nope' in r_fb_unk['reply'],
             'unknown_tag': 'Unknown biome: #minecraft:nope' in r_fb_tag_unk['reply'],
-            'replace_unsupported': 'Biome filter replacement' in r_fb_rep['reply'],
+            'replace_missing_target': 'Biome filter replacement' in r_fb_rep['reply'],
             'out_of_world': 'That position is out of this world!' in r_fb_oow['reply'],
             'too_big': ('Too many blocks in the specified volume (maximum 32768, but specified '
                         in r_fb_big['reply']),
@@ -3070,7 +3155,10 @@ def run_slug(slug: str, args) -> dict:
         r_da_rmmiss = run_cmd(bot, '/data remove storage probe:test nope')
         r_da_mismatch = run_cmd(bot, '/data modify storage probe:test c append value "str"')
         r_da_badnbt = run_cmd(bot, '/data merge storage probe:test [1,2]')
-        r_da_string = run_cmd(bot, '/data modify storage probe:test a set string abc')
+        r_da_string = run_cmd(bot, '/data modify storage probe:test text set string storage probe:test b 0 -2',
+                              'Modified storage probe:test', timeout=5.0)
+        r_da_text = run_cmd(bot, '/data get storage probe:test text',
+                            'Storage probe:test has the following contents: x', timeout=5.0)
         r_da_seta = run_cmd(bot, '/data modify storage probe:test a set value 5',
                             'Modified storage probe:test', timeout=5.0)
         r_da_a5 = run_cmd(bot, '/data get storage probe:test a',
@@ -3127,7 +3215,8 @@ def run_slug(slug: str, args) -> dict:
             'remove': r_da_remove['reply'][:120], 'c5': r_da_c5['reply'][:160],
             'remove_missing': r_da_rmmiss['reply'][:160],
             'mismatch': r_da_mismatch['reply'][:160], 'bad_nbt': r_da_badnbt['reply'][:160],
-            'string_source': r_da_string['reply'][:160], 'set_a': r_da_seta['reply'][:120],
+            'string_source': r_da_string['reply'][:160], 'substring': r_da_text['reply'][:160],
+            'set_a': r_da_seta['reply'][:120],
             'a5': r_da_a5['reply'][:160],
             'e_health': r_da_ehealth['reply'][:160], 'e_pos': r_da_epos['reply'][:160],
             'e_pos0': r_da_epos0['reply'][:160], 'e_pos0_scale': r_da_epos0s['reply'][:200],
@@ -3195,8 +3284,8 @@ def run_slug(slug: str, args) -> dict:
             'remove_missing': "Can't get nope; tag doesn't exist" in r_da_rmmiss['reply'],
             'list_type_mismatch': 'List element type mismatch' in r_da_mismatch['reply'],
             'invalid_nbt': 'Invalid NBT: Expected a compound tag, got list' in r_da_badnbt['reply'],
-            'string_source_unsupported': "The 'string' source of /data modify is not implemented"
-                                         in r_da_string['reply'],
+            'string_source': ('Modified storage probe:test' in r_da_string['reply']
+                              and 'Storage probe:test has the following contents: x' in r_da_text['reply']),
             'set_scalar': 'Storage probe:test has the following contents: 5' in r_da_a5['reply'],
             'entity_health': 'HeavyProbe has the following entity data: 10.0f' in r_da_ehealth['reply'],
             'entity_pos': ('HeavyProbe has the following entity data: ' + pos_expected)
@@ -3349,7 +3438,12 @@ def run_slug(slug: str, args) -> dict:
 
         r_pu = run_cmd(bot, '/place', 'Usage: /place', timeout=6.0)
         r_pb = run_cmd(bot, '/place bogus', timeout=6.0)
-        r_pf = run_cmd(bot, '/place feature minecraft:oak', timeout=6.0)
+        # Isolated above all template/jigsaw fixtures, clear the whole tree before continuing.
+        run_cmd(bot, '/setblock 39 174 29 dirt', 'Changed the block at 39, 174, 29', timeout=6.0)
+        r_pf = run_cmd(bot, '/place feature minecraft:oak 39 175 29',
+                       'Generated feature "minecraft:oak" at 39, 175, 29', timeout=6.0)
+        pf_readback = ifblock(39, 175, 29, 'minecraft:oak_log[axis=y]', 'feature-oak-ok')
+        run_cmd(bot, '/fill 37 174 27 41 182 31 air', timeout=6.0)
         r_pj = run_cmd(bot, '/place jigsaw r19place:nope minecraft:empty 1 2 100 2',
                        'There is no template pool', timeout=6.0)
         r_ps = run_cmd(bot, '/place structure r19place:nope 2 100 2',
@@ -3564,7 +3658,8 @@ def run_slug(slug: str, args) -> dict:
         pl['checks'] = {
             'usage': 'Usage: /place' in r_pu['reply'],
             'unknown_action': 'Unknown place action: bogus' in r_pb['reply'],
-            'feature_not_implemented': 'Feature placement is not implemented' in r_pf['reply'],
+            'feature_oak_generated': 'Generated feature "minecraft:oak" at 39, 175, 29' in r_pf['reply'],
+            'feature_oak_readback': pf_readback,
             'jigsaw_unknown_pool': ('There is no template pool with type "r19place:nope"'
                                     in r_pj['reply']),
             'structure_unknown': ('There is no structure with type "r19place:nope"'
@@ -3700,37 +3795,45 @@ def run_slug(slug: str, args) -> dict:
             try:
                 bot.send(0x34, struct.pack('>h', hotbar_slot))
                 time.sleep(0.15)
-                leave_pos = None
-                for attempt, (tx, ty, tz, seq) in enumerate(
-                        [(2, -60, 1, 105), (0, -60, 0, 106)]):
-                    want_pos = (tx, ty + 1, tz)  # face UP: placed into the cell above target
+                # Spawn-area commands and random ticks may already occupy the
+                # target. A rejected placement sends a non-air correction too.
+                # Pick a verified empty pair, then require both the authoritative
+                # block and a second item consumption before testing persistence.
+                mb['leave_attempts'] = []
+                mb['left_placed'] = {'pos': None, 'observed': False}
+                for tx, ty, tz, seq in [(2, -60, 1, 105), (2, -60, -2, 106), (0, -60, 0, 107)]:
+                    want_pos = (tx, ty + 1, tz)
+                    pre = run_cmd(
+                        bot, '/execute if block %d %d %d minecraft:air if block %d %d %d minecraft:air run say r18-space'
+                        % (*want_pos, tx, ty + 2, tz), 'r18-space', timeout=3.0)
+                    attempt = {'pos': list(want_pos), 'space': 'r18-space' in pre['reply']}
+                    mb['leave_attempts'].append(attempt)
+                    if not attempt['space']:
+                        continue
                     st_leave = len(bot.packets)
                     bot.use_item_on(tx, ty, tz, 1, seq)
-                    time.sleep(0.6)
-                    for pkt in bot.packets[st_leave:]:
-                        # Round 49: door placement writes lower+upper in the same section;
-                        # the flush may aggregate them into 0x52 SectionBlocksUpdate, so
-                        # decode both 0x08 and 0x52 instead of raw 0x08 only.
-                        for upd in decode_block_updates([pkt]):
-                            bx, by, bz = upd['pos']
-                            bstate = upd['state']
-                            # Only the expected placement cell (unrelated world block updates can
-                            # arrive in the same window, e.g. random/block ticks on heavy mods).
-                            if bstate > 0 and (bx, by, bz) == want_pos:
-                                leave_pos = (bx, by, bz)
-                    if leave_pos is not None:
-                        break
-                if leave_pos is not None:
-                    placed_leave_pos = leave_pos
+                    deadline = time.monotonic() + 2.5
+                    consumed = updated = False
+                    while time.monotonic() < deadline and not (updated and consumed):
+                        time.sleep(0.08)
+                        batch = bot.packets[st_leave:]
+                        st_leave += len(batch)
+                        updated |= any(tuple(u['pos']) == want_pos and u['state'] > 0
+                                       for u in decode_block_updates(batch))
+                        consumed |= any(w['item_id'] == block_item_id and w['count'] == give_count - 1
+                                        for w in decode_inventory_sync(batch))
                     obs_leave = run_cmd(
                         bot, '/execute if block %d %d %d %s run say r18-left-placed'
-                        % (leave_pos[0], leave_pos[1], leave_pos[2], block_id),
-                        'r18-left-placed', timeout=5.0)
-                    mb['left_placed'] = {'pos': list(leave_pos),
-                                          'observed': 'r18-left-placed' in obs_leave['reply'],
-                                          'reply': obs_leave['reply'][:180]}
-                else:
-                    mb['left_placed'] = {'pos': None, 'observed': False}
+                        % (*want_pos, block_id), 'r18-left-placed', timeout=4.0)
+                    attempt.update({'observed': 'r18-left-placed' in obs_leave['reply'],
+                                    'updated': updated, 'consumed': consumed,
+                                    'reply': obs_leave['reply'][:180]})
+                    mb['left_placed'] = attempt
+                    if attempt['observed']:
+                        placed_leave_pos = want_pos
+                        break
+                    if consumed:
+                        break  # A missing block after consumption must fail this run.
             except Exception as leave_exc:  # noqa: BLE001
                 mb['left_placed'] = {'pos': None, 'observed': False,
                                       'error': repr(leave_exc)}
@@ -3743,6 +3846,10 @@ def run_slug(slug: str, args) -> dict:
               {k: mb.get(k) for k in ('hotbar_slot', 'block_item_id', 'placed',
                                       'consumed_sync', 'observe_placed', 'give',
                                       'hotbar_slot', 'give_wire')})
+        leave_evidence = mb.get('left_placed', {})
+        check('server.mod_block_before_save',
+              all(leave_evidence.get(k) for k in ('observed', 'consumed', 'updated')) if hand_blocks else True,
+              mb.get('leave_attempts', [leave_evidence]))
         check('server.mod_block_break_drop_pickup',
               break_ok if hand_blocks else True,
               {k: mb.get(k) for k in ('broken', 'broken_observe', 'dropped_entities',
@@ -5314,22 +5421,8 @@ def run_slug(slug: str, args) -> dict:
                   'attack_damages': sorted(set(attack_dmgs)),
                   'attack_damages_summoned': sorted(set(attack_dmgs_summoned))}
             st_kill = len(bot.packets)
-            kills = []
-            for g in mobs:
-                nid = g['net_id']
-                removed = False
-                hits_used = 0
-                if nid is not None:
-                    for hit in range(12):
-                        bot.send(0x19, fp.vi(nid) + fp.vi(1) + b'\x00')
-                        hits_used = hit + 1
-                        time.sleep(0.62)
-                        for p in bot.packets[st_kill:]:
-                            if p[0] == 0x4B and nid in decode_remove_entities(p[1]):
-                                removed = True
-                        if removed:
-                            break
-                kills.append({'net_id': nid, 'removed': removed, 'hits': hits_used})
+            attack_position = [.5, -59., .5]
+            kills = [strike_visible_mob(bot, st_ai, g['net_id'], attack_position) for g in mobs]
             time.sleep(1.8)
             k_drops = []
             k_meta = []
@@ -5368,15 +5461,7 @@ def run_slug(slug: str, args) -> dict:
                         time.sleep(0.2)
                     time.sleep(1.2)
                     for g in rs:
-                        nid = g['net_id']
-                        if nid is None:
-                            continue
-                        for _hit in range(12):
-                            bot.send(0x19, fp.vi(nid) + fp.vi(1) + b'\x00')
-                            time.sleep(0.62)
-                            if any(p[0] == 0x4B and nid in decode_remove_entities(p[1])
-                                   for p in bot.packets[st_r:]):
-                                break
+                        g.update(strike_visible_mob(bot, st_r, g['net_id'], attack_position))
                     time.sleep(1.8)
                     for pkt in bot.packets[st_r:]:
                         if pkt[0] == 0x01:
@@ -5398,7 +5483,13 @@ def run_slug(slug: str, args) -> dict:
             dropped_ids = sorted({m['item_id'] for m in k_meta})
             picked = sorted({w['item_id'] for w in k_sync
                              if w['item_id'] in allowed and w['count'] > 0})
+            # Following a wandering mob can cross a drop left by a previous
+            # command. Exclude only a pre-existing item entity with matching
+            # TakeItemEntity directed at this player. Every new drop and every
+            # unexplained inventory id is still checked against the table.
+            previous = prior_item_pickups(bot, st_kill)
             ignore = {sword_id} if sword_id else set()
+            ignore.update(pickup['item_id'] for pickup in previous)
             unexpected = sorted({w['item_id'] for w in k_sync
                                  if w['item_id'] > 0 and w['item_id'] not in allowed
                                  and w['item_id'] not in ignore})
@@ -5406,7 +5497,9 @@ def run_slug(slug: str, args) -> dict:
                        'hostile_ai': hostile_ai, 'passive_ai': passive_ai,
                        'drop_entities': k_drops[:10], 'drop_item_meta': k_meta[:10],
                        'dropped_item_ids': dropped_ids, 'picked_ids': picked,
+                       'prior_item_pickups': previous,
                        'unexpected_picked_ids': unexpected,
+                       'unexpected_sync': [w for w in k_sync if w['item_id'] in unexpected][:10],
                        'pickup_sync': [w for w in k_sync if w['item_id'] in allowed][:10]})
             # Round 51: real DefaultAttributes HP in-world. graveyard:ghouling has 50 HP
             # (Fabric DefaultAttributes); a diamond sword deals 7 -> 7 hits (49) are not
@@ -5420,38 +5513,27 @@ def run_slug(slug: str, args) -> dict:
                 nid_a = int(mma.group(1)) if mma else None
                 ae_a = wait_summon_add_entity(bot, st_attr, nid_a, timeout=2.5)
                 time.sleep(1.0)
-                removed_a = False
-                hits_a = 0
-                if nid_a is not None:
-                    for hit in range(12):
-                        bot.send(0x19, fp.vi(nid_a) + fp.vi(1) + b'\x00')
-                        hits_a = hit + 1
-                        time.sleep(0.62)
-                        for p in bot.packets[st_attr:]:
-                            if p[0] == 0x4B and nid_a in decode_remove_entities(p[1]):
-                                removed_a = True
-                        if removed_a:
-                            break
+                result_a = strike_visible_mob(bot, st_attr, nid_a, attack_position)
                 attr_hp = {'mob': 'graveyard:ghouling', 'responses': r_ga['reply'][:120],
-                           'add_entity': ae_a is not None, 'removed': removed_a,
-                           'hits': hits_a, 'expected_hp': 50}
+                           'add_entity': ae_a is not None, **result_a, 'expected_hp': 50}
                 kk['attr_hp_probe'] = attr_hp
             kk['checks'] = {
                 'summoned_all': all(g['add'] for g in mobs),
-                'killed_all': all(k['removed'] for k in kills),
+                'killed_all': all(k['removed'] and k['hits'] > 0 for k in kills),
                 # Round 51: real DefaultAttributes HP/melee. Ghoul: 20 HP -> 3 sword hits
                 # (and melee event dmg=4.0, was hard-coded 3.0); ghouling: 50 HP -> >=7 hits
                 # (7*7=49 < 50 <= 56=8*7), proving the native mob type no longer uses the
                 # old hard-coded 20 HP.
                 'entity_real_hp_from_hits': (
-                    bool(attr_hp) and attr_hp['removed'] and attr_hp['hits'] >= 7
+                    bool(attr_hp) and attr_hp['removed'] and attr_hp['hits'] >= 8
                     if slug == 'the-graveyard-fabric' else True),
                 'entity_real_attack_damage': (
                     bool(ai['attack_damages_summoned'])
                     and all(abs(v - 4.0) < 0.01 for v in ai['attack_damages_summoned'])
                     if mob_type == 'graveyard:ghoul' else True),
                 'item_entity_dropped': len(k_drops) >= 1,
-                'item_meta_decoded': len(k_meta) >= 1,
+                'item_meta_decoded': bool(k_meta) and {ae['id'] for ae in k_drops}.issubset(
+                    {md['id'] for md in k_meta}),
                 'allowed_ids_known': bool(allowed),
                 'drops_from_table': (len(dropped_ids) >= 1
                                      and all(i in allowed for i in dropped_ids)),
@@ -5478,6 +5560,15 @@ def run_slug(slug: str, args) -> dict:
                 kk['checks']['passive_ai_no_chase'] = stayed
                 kk['checks']['pondie_dropped'] = (pondie_id is not None
                                                   and pondie_id in dropped_ids)
+            if attack_position != [.5, -59., .5]:
+                # Restore the pre-combat viewpoint for subsequent tracking checks.
+                home = [.5, -59., .5]
+                steps = max(1, math.ceil(math.dist(attack_position, home) / 2.0))
+                for left in range(steps, 0, -1):
+                    for i in range(3):
+                        attack_position[i] += (home[i] - attack_position[i]) / left
+                    bot.send(0x1D, struct.pack('>dddB', *attack_position, 1))
+                    time.sleep(.06)
             kk['hostile_ai'] = hostile_ai
             kk['passive_ai'] = passive_ai
         else:
@@ -6080,6 +6171,9 @@ def main() -> int:
                     help='target slug (repeatable; default: the 3 required roots)')
     ap.add_argument('--all', action='store_true', help='run all listed targets')
     ap.add_argument('--host', default='build/lite-host/heavy-r5/final/mcchajian_host.exe')
+    ap.add_argument('--classes', default=ROOT / 'java/rt/build/classes')
+    ap.add_argument('--demo', default=ROOT / 'java/demo/build/classes')
+    ap.add_argument('--strict', action='store_true', help='also fail on any failed gameplay check')
     ap.add_argument('--shadow', default='build/fabric-intermediary/classes-real-intermediary')
     ap.add_argument('--intermediary-shadow', default=None)
     ap.add_argument('--named-shadow',
@@ -6136,7 +6230,8 @@ def main() -> int:
         else:
             print('%-24s ERROR %s' % (r.get('slug'), r.get('error')))
     return 0 if all('verdict' in r and r['verdict']['join_ok']
-                    and r['verdict']['root_initialized'] for r in results) else 1
+                    and r['verdict']['root_initialized']
+                    and (not args.strict or not r['verdict']['failed_checks']) for r in results) else 1
 
 
 if __name__ == '__main__':

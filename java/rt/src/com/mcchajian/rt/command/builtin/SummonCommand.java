@@ -83,14 +83,14 @@ public final class SummonCommand implements BuiltinCommand {
         final double x;
         final double y;
         final double z;
+        final Player player = CommandSupport.senderPlayer(sender);
         if (args.length == 1) {
-            final Player player = CommandSupport.senderPlayer(sender);
-            if (player == null) {
+            final Location location = ExecuteCommand.commandOrigin(sender);
+            if (location == null && player == null) {
                 return CommandSupport.error(sender,
                         "You must specify coordinates when running /" + name()
                                 + " from the console.");
             }
-            final Location location = player.getLocation();
             if (location == null) {
                 return CommandSupport.error(sender,
                         "Player " + player.getName() + " has no valid location.");
@@ -98,6 +98,17 @@ public final class SummonCommand implements BuiltinCommand {
             x = location.getX();
             y = location.getY();
             z = location.getZ();
+        } else if (args[1].startsWith("~") || args[2].startsWith("~") || args[3].startsWith("~")
+                || args[1].startsWith("^") || args[2].startsWith("^") || args[3].startsWith("^")) {
+            try {
+                final Location resolved = ExecuteCommand.commandPosition(player,
+                        ExecuteCommand.commandOrigin(sender), args, 1);
+                x = resolved.getX();
+                y = resolved.getY();
+                z = resolved.getZ();
+            } catch (IllegalArgumentException invalid) {
+                return CommandSupport.error(sender, "Invalid coordinate: " + invalid.getMessage());
+            }
         } else {
             final Double px = CommandSupport.parseDouble(args[1]);
             final Double py = CommandSupport.parseDouble(args[2]);
@@ -110,9 +121,14 @@ public final class SummonCommand implements BuiltinCommand {
             y = py.doubleValue();
             z = pz.doubleValue();
         }
+        final int dimension = ExecuteCommand.commandDimension(sender);
+        if (dimension < 0 || dimension > 2) {
+            return CommandSupport.error(sender, "No active world for this command source.");
+        }
         final int networkId;
         try {
-            networkId = NativeBridge.worldSummon(entityName, x, y, z);
+            networkId = dimension == 0 ? NativeBridge.worldSummon(entityName, x, y, z)
+                    : NativeBridge.worldSummonInDimension(entityName, x, y, z, dimension);
         } catch (LinkageError | RuntimeException ex) {
             return CommandSupport.error(sender, "Summon data source unavailable:"
                     + " NativeBridge.worldSummon is not bound (" + ex + "); not faking success.");

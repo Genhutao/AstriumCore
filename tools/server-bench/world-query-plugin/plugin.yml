@@ -1,0 +1,7 @@
+name: WorldQueryProbe
+main: probe.WorldQueryProbe
+version: 1.0
+api-version: '1.21'
+commands:
+  wqprobe:
+    description: Verify public Paper world queries

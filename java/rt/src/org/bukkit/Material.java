@@ -18,7 +18,7 @@ public enum Material implements org.bukkit.Keyed, org.bukkit.Translatable, net.k
     private static final java.util.Map<java.lang.String, org.bukkit.Material> BY_NAME = buildByName();
     public final java.lang.Class<?> data = null;
     private final boolean legacy = false;
-    private final org.bukkit.NamespacedKey key = null;
+    private volatile org.bukkit.NamespacedKey key;
     private final java.util.function.Supplier<org.bukkit.inventory.ItemType> itemType = null;
     private final java.util.function.Supplier<org.bukkit.block.BlockType> blockType = null;
     /**
@@ -310,13 +310,16 @@ public enum Material implements org.bukkit.Keyed, org.bukkit.Translatable, net.k
         return name().startsWith(LEGACY_PREFIX);
     }
     public org.bukkit.NamespacedKey getKey() {
-        // Bukkit 语义：非 legacy 的 key = minecraft:<小写名>；legacy 不支持 key
+        org.bukkit.NamespacedKey cached = key;
+        if (cached != null) return cached;
         if (isLegacy()) {
             throw new java.lang.IllegalArgumentException(
                     "Legacy Material does not support getKey");
         }
-        return new org.bukkit.NamespacedKey("minecraft",
-                name().toLowerCase(java.util.Locale.ROOT));
+        // NamespacedKey is immutable. Racing first reads may compute the same value.
+        cached = new org.bukkit.NamespacedKey("minecraft", name().toLowerCase(java.util.Locale.ROOT));
+        key = cached;
+        return cached;
     }
     public int getMaxStackSize() {
         // 真实数据：reference/mcdata/items.json 的 stackSize（经 ItemStack 例外表）
@@ -334,9 +337,15 @@ public enum Material implements org.bukkit.Keyed, org.bukkit.Translatable, net.k
         final int value = com.mcchajian.rt.inventory.ItemComponentDefaults.maxDamage(this);
         return (short) (value < 0 ? 0 : value);
     }
-    public org.bukkit.block.data.BlockData createBlockData() { throw new UnsupportedOperationException("not implemented: Material.createBlockData（缺 BlockData 构造/Builder 实现（运行期 BlockData 壳仅镜像 Material））"); }
-    public org.bukkit.block.data.BlockData createBlockData(java.util.function.Consumer<? super org.bukkit.block.data.BlockData> p0) { throw new UnsupportedOperationException("not implemented: Material.createBlockData（缺 BlockData 构造/Builder 实现（运行期 BlockData 壳仅镜像 Material））"); }
-    public org.bukkit.block.data.BlockData createBlockData(java.lang.String p0) throws java.lang.IllegalArgumentException { throw new UnsupportedOperationException("not implemented: Material.createBlockData（缺 BlockData 构造/Builder 实现（运行期 BlockData 壳仅镜像 Material））"); }
+    public org.bukkit.block.data.BlockData createBlockData() {
+        return Bukkit.createBlockData(this);
+    }
+    public org.bukkit.block.data.BlockData createBlockData(java.util.function.Consumer<? super org.bukkit.block.data.BlockData> p0) {
+        return Bukkit.createBlockData(this, p0);
+    }
+    public org.bukkit.block.data.BlockData createBlockData(java.lang.String p0) throws java.lang.IllegalArgumentException {
+        return Bukkit.createBlockData(this, p0);
+    }
     public java.lang.Class<? extends org.bukkit.material.MaterialData> getData() { throw new UnsupportedOperationException("not implemented: Material.getData（缺 legacy MaterialData 体系（1.13 前 byte data））"); }
     public org.bukkit.material.MaterialData getNewData(byte p0) { throw new UnsupportedOperationException("not implemented: Material.getNewData（缺该属性的运行期数据源：native 注册表/数据表未提供（不编造值））"); }
     public boolean isBlock() {
@@ -377,7 +386,9 @@ public enum Material implements org.bukkit.Keyed, org.bukkit.Translatable, net.k
         name = name.replaceAll("\\s+", "_").replaceAll("\\W", "");
         return getMaterial(name, p1);
     }
-    public boolean isRecord() { throw new UnsupportedOperationException("not implemented: Material.isRecord（缺该分类/行为数据：native 注册表未提供（不编造值））"); }
+    public boolean isRecord() {
+        return name().startsWith("MUSIC_DISC_") && com.mcchajian.rt.inventory.ItemRegistryIds.idOf(this) > 0;
+    }
     public boolean isSolid() {
         // 真实数据：C++ 方块注册表 kAttrs.flags 的 SOLID 位（blocks.json boundingBox != empty）
         final int f = com.mcchajian.rt.RegAttrs.flags(this);
@@ -416,9 +427,7 @@ public enum Material implements org.bukkit.Keyed, org.bukkit.Translatable, net.k
     }
     public boolean isFuel() { throw new UnsupportedOperationException("not implemented: Material.isFuel（缺该分类/行为数据：native 注册表未提供（不编造值））"); }
     public boolean isOccluding() {
-        // 真实数据：SOLID 且非 TRANSPARENT（完整不透明方块）
-        final int f = com.mcchajian.rt.RegAttrs.flags(this);
-        return f >= 0 && (f & 2) != 0 && (f & 1) == 0;
+        return com.mcchajian.rt.bukkit.BlockDataFlags.isOccluding(this);
     }
     public boolean hasGravity() { throw new UnsupportedOperationException("not implemented: Material.hasGravity（缺该分类/行为数据：native 注册表未提供（不编造值））"); }
     public boolean isItem() {

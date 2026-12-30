@@ -207,7 +207,9 @@ def main():
                 blockset = 'java.util.Set.of(' + ', '.join('"%s"' % b for b in bl) + ')'
             else:
                 blockset = 'java.util.Set.of()'
-            sp = f'{speed:.6g}f' if speed is not None else '0f'
+            # Nine significant digits round-trip every binary32 speed, including the
+            # maximum finite value used by swords on bamboo.
+            sp = f'{speed:.9g}f' if speed is not None else '0f'
             cp = 'true' if correct is True else 'false'
             A(f'            new Rule({blockset}, {sp}, {"true" if speed is not None else "false"}, '
               f'{cp}, {"true" if correct is not None else "false"}),')

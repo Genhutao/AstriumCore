@@ -1,0 +1,11 @@
+name: EffectDeliveryProbe
+version: "1.0"
+main: org.astrium.probe.EffectDeliveryProbe
+api-version: "1.21"
+commands:
+  effectbench:
+    description: Exercise dimension-checked delivery in an isolated test host
+    permission: effectbench.admin
+permissions:
+  effectbench.admin:
+    default: op

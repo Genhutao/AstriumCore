@@ -8,7 +8,6 @@ import org.bukkit.entity.Player;
 import org.bukkit.scoreboard.Scoreboard;
 import org.bukkit.scoreboard.Team;
 
-import com.mcchajian.rt.bukkit.McPlayer;
 import com.mcchajian.rt.chat.MessageBridge;
 import com.mcchajian.rt.chat.MessageWire;
 
@@ -74,7 +73,7 @@ public final class TeamMsgCommand implements BuiltinCommand {
         self.sendMessage("You whisper to your team: " + message);
         int delivered = 0;
         for (final Player player : server.getOnlinePlayers()) {
-            if (player == null || player == self) {
+            if (player == null || CommandSupport.samePlayer(player, self)) {
                 continue;
             }
             final Team memberTeam = board.getEntryTeam(player.getName());
@@ -100,8 +99,7 @@ public final class TeamMsgCommand implements BuiltinCommand {
         if (target == null || text == null) {
             return;
         }
-        final McPlayer networkPlayer = (target instanceof McPlayer) ? (McPlayer) target : null;
-        final int entityId = (networkPlayer != null) ? networkPlayer.getNetworkEntityId() : 0;
+        final int entityId = CommandSupport.networkId(target);
         if (entityId > 0) {
             MessageBridge.sendTo(entityId, MessageWire.PACKET_SYSTEM_CHAT,
                     MessageWire.systemChatPlain(text, false));

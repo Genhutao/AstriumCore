@@ -1,0 +1,276 @@
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
+import io.netty.buffer.Unpooled;
+
+import java.io.DataInputStream;
+import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Stream;
+import java.util.zip.GZIPInputStream;
+
+// The two pinned 1.21.9 and 1.21.10 server bundles use the same public
+// obfuscated symbols here. Use their own codecs and load the exact dynamic
+// registries from the observed connection. No running Mojang server is needed.
+final class Protocol773Mojang {
+    private static final PrintStream OUTPUT = System.out;
+    private jy registries;
+    private int frames, sessions, chunks, joins, full, known, recipeBooks, inventories, semantic, movements;
+
+    private static void check(boolean ok, String why) {
+        if (!ok) throw new AssertionError(why);
+    }
+
+    private static Map<Integer, List<Long>> heights(ByteBuf data) {
+        data.skipBytes(8); // chunk x,z were checked by the caller
+        int size = xo.a(data);
+        check(size >= 0 && size < 16, "invalid height-map count");
+        Map<Integer, List<Long>> result = new LinkedHashMap<>();
+        for (int i = 0; i < size; i++) {
+            int type = xo.a(data);
+            int length = xo.a(data);
+            check(length >= 0 && length < 1024, "invalid height-map size");
+            var array = new ArrayList<Long>();
+            for (int j = 0; j < length; j++) array.add(data.readLong());
+            check(result.putIfAbsent(type, array) == null, "duplicate height-map key");
+        }
+        return result;
+    }
+
+    private static void compareChunks(ByteBuf wire, ByteBuf encoded) {
+        check(xo.a(wire) == 0x2c && xo.a(encoded) == 0x2c, "wrong chunk id");
+        check(wire.getLong(wire.readerIndex()) == encoded.getLong(encoded.readerIndex()), "changed chunk position");
+        check(heights(wire).equals(heights(encoded)), "changed height-map data");
+        check(ByteBufUtil.equals(wire, encoded), "changed sections, block entities or light");
+    }
+
+    private static Map<String, Set<Integer>> recipeProperties(ByteBuf buf) {
+        check(xo.a(buf) == 0x83, "wrong recipe update id");
+        Map<String, Set<Integer>> result = new LinkedHashMap<>();
+        int size = xo.a(buf);
+        check(size > 0 && size <= 128, "wrong recipe property table size");
+        for (int i = 0; i < size; i++) {
+            int length = xo.a(buf);
+            check(length > 0 && length <= 512, "invalid recipe key length");
+            String key = ByteBufUtil.hexDump(buf.readSlice(length));
+            int count = xo.a(buf);
+            check(count >= 0 && count < 1488, "invalid recipe property set size");
+            Set<Integer> ids = new HashSet<>();
+            for (int j = 0; j < count; j++) {
+                int id = xo.a(buf);
+                check(id > 0 && id < 1488 && ids.add(id), "duplicate or unknown recipe item");
+            }
+            check(result.putIfAbsent(key, ids) == null, "duplicate recipe property");
+        }
+        return result;
+    }
+
+    private static String rawKey(ByteBuf data) {
+        int size = xo.a(data);
+        check(size >= 0 && size < 131072, "invalid identifier length");
+        return ByteBufUtil.hexDump(data.readSlice(size));
+    }
+
+    private record AdvancementState(String definitions, Set<String> removed,
+                                    Map<String, Map<String, String>> progress, boolean show) {}
+
+    private AdvancementState advancementState(ByteBuf data) {
+        check(xo.a(data) == 0x80, "wrong advancement id");
+        data.skipBytes(1); // reset flag, included in the exact prefix comparison
+        aj.b.decode(new xg(data, registries)); // official list of advancement definitions
+        String definitions = ByteBufUtil.hexDump(data, 0, data.readerIndex());
+        int size = xo.a(data);
+        check(size >= 0 && size <= 8192, "invalid removed advancements");
+        Set<String> removed = new HashSet<>();
+        for (int i = 0; i < size; i++) check(removed.add(rawKey(data)), "duplicate removed advancement");
+        size = xo.a(data);
+        check(size >= 0 && size <= 8192, "invalid progress count");
+        Map<String, Map<String, String>> progress = new LinkedHashMap<>();
+        for (int i = 0; i < size; i++) {
+            String name = rawKey(data);
+            int count = xo.a(data);
+            check(count >= 0 && count <= 8192, "invalid criteria count");
+            Map<String, String> criteria = new LinkedHashMap<>();
+            for (int j = 0; j < count; j++) {
+                String criterion = rawKey(data);
+                String date = data.readBoolean() ? ByteBufUtil.hexDump(data.readSlice(8)) : "";
+                check(criteria.putIfAbsent(criterion, date) == null, "duplicate criterion");
+            }
+            check(progress.putIfAbsent(name, criteria) == null, "duplicate progress");
+        }
+        boolean show = data.readBoolean();
+        check(!data.isReadable(), "trailing advancement data");
+        return new AdvancementState(definitions, removed, progress, show);
+    }
+
+    private static void compareTags(abj first, abj second) throws Exception {
+        check(first.b().keySet().equals(second.b().keySet()), "different tag registry keys");
+        var tags = bdl.a.class.getDeclaredField("b");
+        tags.setAccessible(true);
+        for (var entry : first.b().entrySet()) {
+            check(tags.get(entry.getValue()).equals(tags.get(second.b().get(entry.getKey()))),
+                  "different tag entries: " + entry.getKey());
+        }
+    }
+
+    private <T extends xa> aao<?> roundTrip(xd<T> protocol, int id, byte[] body, int phase,
+                                             boolean client) throws Exception {
+        var wire = Unpooled.buffer();
+        var encoded = Unpooled.buffer();
+        try {
+            xo.a(wire, id);
+            wire.writeBytes(body);
+            var codec = protocol.c();
+            var packet = codec.decode(wire);
+            check(!wire.isReadable(), "extra stock payload bytes=" + wire.readableBytes());
+            wire.readerIndex(0);
+            codec.encode(encoded, packet);
+            if (!ByteBufUtil.equals(wire, encoded)) {
+                // Both versions may reorder map entries. Decode the encoded
+                // packet in full, then compare the complete map values.
+                var again = codec.decode(encoded);
+                check(!encoded.isReadable(), "trailing re-encoded bytes");
+                encoded.readerIndex(0);
+                if (phase == 3 && client && id == 0x2c) {
+                    compareChunks(wire, encoded);
+                } else if (phase == 3 && client && id == 0x83) {
+                    check(recipeProperties(wire).equals(recipeProperties(encoded)), "changed recipe properties");
+                    check(ByteBufUtil.equals(wire, encoded), "changed stonecutter recipes");
+                } else if (phase == 3 && client && id == 0x80) {
+                    check(advancementState(wire).equals(advancementState(encoded)), "changed advancement data");
+                } else if (packet instanceof abj tags && again instanceof abj other) {
+                    compareTags(tags, other);
+                } else {
+                    // ClientboundLoginPacket stores the dimension keys in a
+                    // Set. The record's equality still checks every other field.
+                    check((packet instanceof aca || (phase == 3 && client && id == 0x30))
+                            && packet.equals(again),
+                          "unexplained stock byte change original=" +
+                          ByteBufUtil.hexDump(wire, 0, Math.min(110, wire.writerIndex())) +
+                          " actual=" + ByteBufUtil.hexDump(encoded, 0, Math.min(110, encoded.writerIndex())));
+                }
+                semantic++;
+            }
+            frames++;
+            return packet;
+        } finally {
+            wire.release();
+            encoded.release();
+        }
+    }
+
+    private jy configure(List<aca> registry, abj tags, jy.b builtins, bas resources) {
+        check(registry.size() == 21 && tags != null && tags.b().size() == 13, "missing CONFIG registries or tags");
+        Map<ami<? extends jx<?>>, ame.c> input = new LinkedHashMap<>();
+        int withData = 0, entries = 0;
+        for (var packet : registry) {
+            for (var entry : packet.e()) {
+                if (entry.b().isPresent()) withData++;
+            }
+            entries += packet.e().size();
+            var data = new ame.c(packet.e(), tags.b().getOrDefault(packet.b(), bdl.a.a));
+            check(input.putIfAbsent(packet.b(), data) == null, "duplicate dynamic registry");
+        }
+        check(entries == 363 && (withData == 363 || withData == 0), "partial registry data");
+        if (withData == 0) known++; else full++;
+        var loaded = ame.a(input, withData == 0 ? resources : bas.b, builtins.c().toList(), ame.c);
+        check(loaded.a().count() == 21, "network registry load failed");
+        return new jy.c(Stream.concat(builtins.a(), loaded.a()));
+    }
+
+    private void trace(Path path, jy.b builtins, bas resources) throws Exception {
+        var entries = new ArrayList<aca>();
+        abj tags = null;
+        xd<acr> clientbound = null;
+        xd<ahr> serverbound = null;
+        int phase = 0, seen = 0, beforeJoins = joins, beforeChunks = chunks;
+        try (var stream = new DataInputStream(new GZIPInputStream(Files.newInputStream(path)))) {
+            for (int direction; (direction = stream.read()) != -1; ) {
+                int id = stream.readInt();
+                int size = stream.readInt();
+                check(++seen <= 16384 && (direction == 'S' || direction == 'C') &&
+                      id >= 0 && size >= 0 && size <= (2 << 20), "invalid recorded frame");
+                byte[] body = stream.readNBytes(size);
+                check(body.length == size, "truncated recorded frame");
+                boolean client = direction == 'C';
+                try {
+                    switch (phase) {
+                        case 0 -> {
+                            check(!client && id == 0, "expected handshake");
+                            roundTrip(akb.b, id, body, phase, false);
+                            phase++;
+                        }
+                        case 1 -> {
+                            if (client) roundTrip(akl.d, id, body, phase, true);
+                            else roundTrip(akl.b, id, body, phase, false);
+                            if (!client && id == 3) phase++;
+                        }
+                        case 2 -> {
+                            if (client) {
+                                var packet = roundTrip(acf.d, id, body, phase, true);
+                                if (packet instanceof aca registry) entries.add(registry);
+                                if (packet instanceof abj received) {
+                                    check(tags == null, "duplicate tag packet");
+                                    tags = received;
+                                }
+                            } else {
+                                roundTrip(acf.b, id, body, phase, false);
+                                if (id == 3) {
+                                    registries = configure(entries, tags, builtins, resources);
+                                    var buffers = xg.a(registries);
+                                    clientbound = ahq.c.a(buffers);
+                                    serverbound = ahq.b.a(buffers, () -> true); // creative fixture
+                                    phase++;
+                                }
+                            }
+                        }
+                        case 3 -> {
+                            if (client) {
+                                roundTrip(clientbound, id, body, phase, true);
+                                if (id == 0x30) joins++;
+                                if (id == 0x2c) chunks++;
+                                if (id == 0x48) recipeBooks++;
+                                if (id == 0x12) inventories++;
+                            } else {
+                                roundTrip(serverbound, id, body, phase, false);
+                                if (id == 0x1e) movements++;
+                            }
+                        }
+                        default -> throw new AssertionError("invalid phase");
+                    }
+                } catch (Throwable problem) {
+                    throw new AssertionError(path + " #" + seen + " phase=" + phase + " " +
+                            (char) direction + " id=0x" + Integer.toHexString(id) + " bytes=" + size, problem);
+                }
+            }
+        }
+        check(phase == 3 && joins == beforeJoins + 1 && chunks - beforeChunks >= 9, "incomplete trace " + path);
+        sessions++;
+    }
+
+    public static void main(String[] args) throws Exception {
+        ac.a();
+        aml.a();
+        check(Runtime.version().feature() == 21 && ac.c() == 773 && ac.b().c().equals(args[0]),
+              "unexpected JDK or official version, got " + ac.b().c() + " protocol=" + ac.c());
+        var replay = new Protocol773Mojang();
+        var pack = new anh.d(bad.c(), dso.d, false, false);
+        try (var resources = pack.a().getSecond()) {
+            var builtIns = ams.a().a(ams.a);
+            var pending = bdk.a(resources, builtIns);
+            pending.forEach(binding -> binding.d());
+            for (int i = 1; i < args.length; i++) replay.trace(Path.of(args[i]), builtIns, resources);
+        }
+        check(replay.sessions > 0, "no PLAY evidence");
+        OUTPUT.printf("PASS stock %s sessions=%d frames=%d joins=%d chunks=%d full=%d known=%d " +
+                      "recipes=%d inventories=%d movements=%d semantic=%d%n",
+                      args[0], replay.sessions, replay.frames, replay.joins, replay.chunks, replay.full,
+                      replay.known, replay.recipeBooks, replay.inventories, replay.movements, replay.semantic);
+    }
+}

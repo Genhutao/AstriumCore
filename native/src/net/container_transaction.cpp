@@ -18,7 +18,7 @@ static_assert(static_cast<int>(Equipment::none) == 0 && static_cast<int>(Equipme
 constexpr SlotAddress kCursorAddress{Owner::cursor, 0};
 constexpr std::int32_t kEquipmentMask = 0xff;
 constexpr std::int32_t kKnownFlags = kEquipmentMask | kStackable | kEmptyBucket |
-                                     kCustomPickup | kBindingCurse | kUnreliableSlot | kHasRawPatch;
+                                     kCustomPickup | kBindingCurse | kUnreliableSlot | kHasRawPatch | kGrindable;
 
 // Native and Java equivalence IDs are snapshot-local and need not agree across owners.
 // Keep the Java 32-bit patterns as-is, and temporarily map native IDs above that range.
@@ -94,10 +94,11 @@ bool read_player(std::span<const std::int32_t> descriptors, Snapshot& snapshot,
         stack.stackable = (flags & kStackable) != 0;
         stack.empty_bucket = (flags & kEmptyBucket) != 0;
         stack.custom_pickup = (flags & kCustomPickup) != 0;
+        stack.grindable = (flags & kGrindable) != 0;
         // 只放行能够在锁内往返的显式组件。Java 与 native 的非零身份区间互斥，
         // 跨端不能靠合并绕过编码；规范化后看似原型的原始补丁仍由 crosses_raw_patch 拦截。
         if ((snapshot.menu == MenuKind::smithing || snapshot.menu == MenuKind::enchanting ||
-             snapshot.menu == MenuKind::anvil) &&
+             snapshot.menu == MenuKind::anvil || snapshot.menu == MenuKind::grindstone) &&
             policy.options.smithing_payloads && stack.components == Components::known) {
             policy.player_flags[local] &= ~kHasRawPatch;
         }
@@ -216,9 +217,11 @@ bool prepare_click(const container_slots::Snapshot& native_snapshot, container_s
     snapshot.menu = native_snapshot.menu;
     snapshot.top_count = native_snapshot.top_count;
     snapshot.selected_hotbar = selected_hotbar;
+    snapshot.repair_consume_right = native_snapshot.repair_consume_right;
     snapshot.cursor = native_snapshot.cursor;
     if ((options.smithing_payloads && snapshot.menu != MenuKind::smithing &&
-         snapshot.menu != MenuKind::enchanting && snapshot.menu != MenuKind::anvil) ||
+         snapshot.menu != MenuKind::enchanting && snapshot.menu != MenuKind::anvil &&
+         snapshot.menu != MenuKind::grindstone) ||
         (snapshot.menu == MenuKind::brewing && !options.brewing_slot) ||
         descriptors.size() != kDescriptorInts || snapshot.top_count < 0 ||
         snapshot.top_count > kMaxTopSlots || selected_hotbar < 0 || selected_hotbar >= 9 ||

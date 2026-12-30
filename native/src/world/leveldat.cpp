@@ -235,6 +235,11 @@ bool legacy_game_rule_str(mc_nbt_tag* data, const char* key, const char** out) {
 
 bool read_bool_rule(mc_nbt_tag* data, const char* legacy_key, const char* new_key,
                     int32_t* out) {
+    std::int64_t v = 0;
+    if (new_game_rule_num(data, new_key, &v) && v >= INT32_MIN && v <= INT32_MAX) {
+        *out = (v != 0) ? 1 : 0;
+        return true;
+    }
     const char* s = nullptr;
     if (legacy_game_rule_str(data, legacy_key, &s)) {
         if (std::strcmp(s, "true") == 0) {
@@ -246,29 +251,24 @@ bool read_bool_rule(mc_nbt_tag* data, const char* legacy_key, const char* new_ke
             return true;
         }
     }
-    std::int64_t v = 0;
-    if (new_game_rule_num(data, new_key, &v)) {
-        *out = (v != 0) ? 1 : 0;
-        return true;
-    }
     return false;
 }
 
 bool read_int_rule(mc_nbt_tag* data, const char* legacy_key, const char* new_key,
                    int32_t* out) {
+    std::int64_t v = 0;
+    if (new_game_rule_num(data, new_key, &v) && v >= INT32_MIN && v <= INT32_MAX) {
+        *out = static_cast<int32_t>(v);
+        return true;
+    }
     const char* s = nullptr;
     if (legacy_game_rule_str(data, legacy_key, &s)) {
         char* end = nullptr;
-        const long v = std::strtol(s, &end, 10);
-        if (end != s && end != nullptr && *end == '\0') {
-            *out = static_cast<int32_t>(v);
+        const long long old = std::strtoll(s, &end, 10);
+        if (end != s && end != nullptr && *end == '\0' && old >= INT32_MIN && old <= INT32_MAX) {
+            *out = static_cast<int32_t>(old);
             return true;
         }
-    }
-    std::int64_t v = 0;
-    if (new_game_rule_num(data, new_key, &v)) {
-        *out = static_cast<int32_t>(v);
-        return true;
     }
     return false;
 }
@@ -460,6 +460,13 @@ int mc_leveldat_load(const char* path, mc_leveldat* out) {
 }
 
 int mc_leveldat_load_with_pitch(const char* path, mc_leveldat* out, double* pitch) {
+    return mc_leveldat_load_gameplay(path, out, pitch, nullptr, nullptr);
+}
+
+int mc_leveldat_load_gameplay(const char* path, mc_leveldat* out, double* pitch,
+                              int* fire_radius, mc_gameplay_values* gameplay) {
+    if (gameplay) *gameplay = {};
+    if (fire_radius) *fire_radius = 128;
     if (pitch) *pitch = 0.0;
     if (path == nullptr || out == nullptr) {
         return fail(out, MC_LEVELDAT_ERR_ARG, "path/out 为空");
@@ -527,6 +534,16 @@ int mc_leveldat_load_with_pitch(const char* path, mc_leveldat* out, double* pitc
     }
     out->has_difficulty_locked = bool_field(data, "DifficultyLocked", &out->difficulty_locked) ? 1 : 0;
 
+    if (gameplay) {
+        for (unsigned i = 0; i < mc::rules::specs.size(); ++i) {
+            const auto& spec = mc::rules::specs[i];
+            int32_t value = 0;
+            const bool found = spec.integer
+                    ? read_int_rule(data, spec.legacy, spec.path, &value)
+                    : read_bool_rule(data, spec.legacy, spec.path, &value);
+            if (found && spec.valid(value)) mc::rules::put(*gameplay, i, value);
+        }
+    }
     // ---- 运行期 gamerules（round 145）----
     out->has_pvp = read_bool_rule(data, nullptr, "pvp", &out->pvp) ? 1 : 0;
     out->has_do_tile_drops =
@@ -540,19 +557,28 @@ int mc_leveldat_load_with_pitch(const char* path, mc_leveldat* out, double* pitc
     out->has_do_weather_cycle =
         read_bool_rule(data, "doWeatherCycle", "advance_weather", &out->do_weather_cycle) ? 1 : 0;
     {
-        const char* legacy_fire = nullptr;
-        if (legacy_game_rule_str(data, "doFireTick", &legacy_fire)) {
-            if (std::strcmp(legacy_fire, "true") == 0 || std::strcmp(legacy_fire, "false") == 0) {
+        int radius = 128;
+        std::int64_t modern = 0;
+        if (new_game_rule_num(data, "fire_spread_radius_around_player", &modern) &&
+            modern >= -1 && modern <= INT32_MAX) {
+            radius = static_cast<int>(modern);
+            out->has_do_fire_tick = 1;
+        } else {
+            const char* fire = nullptr;
+            const char* away = nullptr;
+            if (legacy_game_rule_str(data, "doFireTick", &fire) &&
+                (std::strcmp(fire, "true") == 0 || std::strcmp(fire, "false") == 0)) {
+                radius = std::strcmp(fire, "true") == 0 ? 128 : 0;
                 out->has_do_fire_tick = 1;
-                out->do_fire_tick = (std::strcmp(legacy_fire, "true") == 0) ? 1 : 0;
+            }
+            if (radius != 0 && legacy_game_rule_str(data, "allowFireTicksAwayFromPlayer", &away)
+                && std::strcmp(away, "true") == 0) {
+                radius = -1;
+                out->has_do_fire_tick = 1;
             }
         }
-        std::int64_t radius = 0;
-        if (out->has_do_fire_tick == 0 &&
-            new_game_rule_num(data, "fire_spread_radius_around_player", &radius)) {
-            out->has_do_fire_tick = 1;
-            out->do_fire_tick = (radius > 0) ? 1 : 0;
-        }
+        if (out->has_do_fire_tick) out->do_fire_tick = radius != 0 ? 1 : 0;
+        if (fire_radius) *fire_radius = radius;
     }
     out->has_keep_inventory =
         read_bool_rule(data, "keepInventory", "keep_inventory", &out->keep_inventory) ? 1 : 0;

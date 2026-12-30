@@ -8,7 +8,7 @@ package org.bukkit.block;
  * 方块六/八/次方位——<b>真实实现</b>（生成壳 6 个方法全部 UOE）。
  *
  * <p>偏移 (modX,modY,modZ) 是 Bukkit 冻结的常量表（对角/次方位 = 两基向量相加），
- * 由 paper-api {@code BlockFace} 反汇编逐项核对；{@link #getDirection()} 返回同值向量。
+ * 由 paper-api {@code BlockFace} 反汇编逐项核对；{@link #getDirection()} 返回单位方向，SELF 为零向量。
  */
 public enum BlockFace {
 
@@ -55,7 +55,8 @@ public enum BlockFace {
     }
 
     public org.bukkit.util.Vector getDirection() {
-        return new org.bukkit.util.Vector(modX, modY, modZ);
+        org.bukkit.util.Vector direction = new org.bukkit.util.Vector(modX, modY, modZ);
+        return this == SELF ? direction : direction.normalize();
     }
 
     /** 是否为正交基方向（NORTH/EAST/SOUTH/WEST/UP/DOWN）。 */

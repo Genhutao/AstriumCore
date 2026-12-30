@@ -41,6 +41,8 @@ public final class RecipeBookDisplays {
     public static final int FLAG_NOTIFICATION = 1;
     public static final int FLAG_HIGHLIGHT = 2;
 
+    private static final java.util.regex.Pattern ID =
+            java.util.regex.Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
     private static final Map<String, Entry> BY_ID;
     private static final Map<Integer, String> BY_DISPLAY;
     private static final List<String> ALL_IDS;
@@ -136,19 +138,21 @@ public final class RecipeBookDisplays {
         if (s.indexOf(':') < 0) {
             s = "minecraft:" + s;
         }
-        return s.matches("[a-z0-9_.-]+:[a-z0-9_./-]+") ? s : null;
+        return ID.matcher(s).matches() ? s : null;
     }
 
     /** 按配方 id 查记录（接受裸 id / 完整 id）；未知返回 null。 */
     public static Entry entry(final String rawId) {
+        if (rawId == null) return null;
+        final Entry direct = BY_ID.get(rawId);
+        if (direct != null) return direct;
         final String id = normalizeId(rawId);
         return id == null ? null : BY_ID.get(id);
     }
 
     /** 是否为已捕获的原版配方（含无显示的 12 个特殊配方）。 */
     public static boolean isKnownRecipe(final String rawId) {
-        final String id = normalizeId(rawId);
-        return id != null && BY_ID.containsKey(id);
+        return entry(rawId) != null;
     }
 
     /** 按 display id 反查配方 id；未知返回 null。 */

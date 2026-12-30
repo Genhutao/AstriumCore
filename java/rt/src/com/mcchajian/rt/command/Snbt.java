@@ -1,6 +1,7 @@
 package com.mcchajian.rt.command;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -12,9 +13,9 @@ import com.mcchajian.rt.inventory.Nbt;
  * <p><b>支持</b>：Compound {@code {k:v,...}}、List {@code [v,...]}、类型数组 {@code [B;...]} /
  * {@code [I;...]} / {@code [L;...]}、字符串（双引号/单引号 + 常见转义、无引号安全串）、数值后缀
  * {@code b/s/l/f/d}、布尔 {@code true/false}（byte 1/0）；NBT 路径：键（{@code a.b}）、列表下标
- * （{@code a[0]}）、列表全元素（{@code a[]}，仅 get/from 读取用；写入/删除明确拒绝）。
+ * （含负数）、列表全元素、列表复合过滤 {@code [{k:v}]}、引号键。
  *
- * <p><b>不支持（明确报错）</b>：路径复合过滤 {@code [{k:v}]}、引号键（路径里）、十六进制/特殊
+ * <p><b>不支持（明确报错）</b>：十六进制/特殊
  * 浮点字面量；SNBT 字符串内的空格在命令层会先被空白分词拆开（命令分词器不做引号处理，见
  * {@code /data} 审计边界），因此含空格的字符串值无法经命令参数传入。
  *
@@ -92,6 +93,7 @@ public final class Snbt {
     private static final class Parser {
         final String s;
         int pos;
+        int depth;
 
         Parser(final String text) {
             this.s = text;
@@ -123,6 +125,15 @@ public final class Snbt {
         }
 
         Nbt.Tag value() {
+            if (++depth > 256) throw err("SNBT nesting exceeds 256 levels");
+            try {
+                return readValue();
+            } finally {
+                depth--;
+            }
+        }
+
+        private Nbt.Tag readValue() {
             ws();
             final char c = peek();
             if (c == '{') {
@@ -450,12 +461,23 @@ public final class Snbt {
     // ==================================================================
 
     public static String stringify(final Nbt.Tag tag) {
+        return stringify(tag, Integer.MAX_VALUE);
+    }
+
+    static String stringify(final Nbt.Tag tag, final int limit) {
         final StringBuilder sb = new StringBuilder();
-        write(sb, tag);
+        write(sb, tag, limit, 0);
+        checkLength(sb, limit);
         return sb.toString();
     }
 
-    private static void write(final StringBuilder sb, final Nbt.Tag tag) {
+    private static void checkLength(final StringBuilder sb, final int limit) {
+        if (sb.length() > limit) throw new IllegalArgumentException("SNBT length limit exceeded");
+    }
+
+    private static void write(final StringBuilder sb, final Nbt.Tag tag, final int limit, final int depth) {
+        checkLength(sb, limit);
+        if (depth > 512) throw new IllegalArgumentException("SNBT nesting limit exceeded");
         if (tag == null) {
             sb.append("null");
             return;
@@ -480,12 +502,13 @@ public final class Snbt {
                 sb.append(Double.toString(((Nbt.DoubleTag) tag).value())).append('d');
                 break;
             case Nbt.TAG_STRING:
-                writeString(sb, ((Nbt.StringTag) tag).value());
+                writeString(sb, ((Nbt.StringTag) tag).value(), limit);
                 break;
             case Nbt.TAG_BYTE_ARRAY: {
                 final byte[] arr = ((Nbt.ByteArrayTag) tag).value();
                 sb.append("[B;");
                 for (int i = 0; i < arr.length; i++) {
+                    checkLength(sb, limit);
                     if (i > 0) {
                         sb.append(',');
                     }
@@ -498,6 +521,7 @@ public final class Snbt {
                 final int[] arr = ((Nbt.IntArrayTag) tag).value();
                 sb.append("[I;");
                 for (int i = 0; i < arr.length; i++) {
+                    checkLength(sb, limit);
                     if (i > 0) {
                         sb.append(',');
                     }
@@ -510,6 +534,7 @@ public final class Snbt {
                 final long[] arr = ((Nbt.LongArrayTag) tag).value();
                 sb.append("[L;");
                 for (int i = 0; i < arr.length; i++) {
+                    checkLength(sb, limit);
                     if (i > 0) {
                         sb.append(',');
                     }
@@ -525,7 +550,7 @@ public final class Snbt {
                     if (i > 0) {
                         sb.append(',');
                     }
-                    write(sb, list.values().get(i));
+                    write(sb, list.values().get(i), limit, depth + 1);
                 }
                 sb.append(']');
                 break;
@@ -539,9 +564,9 @@ public final class Snbt {
                         sb.append(',');
                     }
                     first = false;
-                    writeString(sb, e.getKey());
+                    writeString(sb, e.getKey(), limit);
                     sb.append(':');
-                    write(sb, e.getValue());
+                    write(sb, e.getValue(), limit, depth + 1);
                 }
                 sb.append('}');
                 break;
@@ -551,7 +576,8 @@ public final class Snbt {
         }
     }
 
-    private static void writeString(final StringBuilder sb, final String value) {
+    private static void writeString(final StringBuilder sb, final String value, final int limit) {
+        if (value.length() > limit - sb.length()) throw new IllegalArgumentException("SNBT length limit exceeded");
         final boolean safe = value.matches(SAFE_STRING)
                 && !"true".equals(value) && !"false".equals(value)
                 && !value.matches(NUMERIC_RE);
@@ -561,6 +587,7 @@ public final class Snbt {
         }
         sb.append('"');
         for (int i = 0; i < value.length(); i++) {
+            checkLength(sb, limit);
             final char c = value.charAt(i);
             switch (c) {
                 case '"':
@@ -603,83 +630,134 @@ public final class Snbt {
         public final String key;
         public final Integer index;
         public final boolean all;
+        private final Nbt.CompoundTag filter;
 
-        PathNode(final String key, final Integer index, final boolean all) {
+        private PathNode(final String key, final Integer index, final Nbt.CompoundTag filter) {
             this.key = key;
             this.index = index;
-            this.all = all;
+            this.all = key == null && index == null;
+            this.filter = filter;
+        }
+
+        public int resolveIndex(final int size) {
+            return index < 0 ? size + index : index;
+        }
+
+        public boolean accepts(final Nbt.Tag value) {
+            return filter == null || matches(filter, value);
         }
     }
 
-    /** 解析 NBT 路径；不支持复合过滤 {@code [{...}]} 与引号键。 */
+    /** Typed SNBT equality. Compound keys are unordered, while list order and length must match. */
+    public static boolean equal(final Nbt.Tag expected, final Nbt.Tag actual) {
+        if (actual == null || expected == null) return actual == expected;
+        if (expected.id() != actual.id()) return false;
+        if (expected instanceof Nbt.CompoundTag compound) {
+            final var other = (Nbt.CompoundTag) actual;
+            if (compound.entries().size() != other.entries().size()) return false;
+            for (final var entry : compound.entries().entrySet()) {
+                if (!equal(entry.getValue(), other.get(entry.getKey()))) return false;
+            }
+            return true;
+        }
+        if (expected instanceof Nbt.ListTag list) {
+            final var other = ((Nbt.ListTag) actual).values();
+            if (list.values().size() != other.size()) return false;
+            for (int i = 0; i < other.size(); ++i) {
+                if (!equal(list.values().get(i), other.get(i))) return false;
+            }
+            return true;
+        }
+        return matches(expected, actual);
+    }
+
+    // Compound predicates require a typed subset. List predicates require each element
+    // to have a match, independent of order. Numeric 2b and 2 are distinct NBT values.
+    public static boolean matches(final Nbt.Tag expected, final Nbt.Tag actual) {
+        if (actual == null || expected.id() != actual.id()) return false;
+        if (expected instanceof Nbt.CompoundTag compound) {
+            final Nbt.CompoundTag candidate = (Nbt.CompoundTag) actual;
+            for (final var entry : compound.entries().entrySet()) {
+                if (!matches(entry.getValue(), candidate.get(entry.getKey()))) return false;
+            }
+            return true;
+        }
+        if (expected instanceof Nbt.ListTag list) {
+            final List<Nbt.Tag> values = ((Nbt.ListTag) actual).values();
+            if (list.values().isEmpty()) return values.isEmpty();
+            for (final Nbt.Tag test : list.values()) {
+                boolean found = false;
+                for (final Nbt.Tag value : values) {
+                    if (matches(test, value)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
+        }
+        if (expected instanceof Nbt.StringTag text) {
+            return text.value().equals(((Nbt.StringTag) actual).value());
+        }
+        if (expected instanceof Nbt.LongTag value) {
+            return value.value() == ((Nbt.LongTag) actual).value();
+        }
+        if (expected instanceof Nbt.ByteArrayTag bytes) {
+            return Arrays.equals(bytes.value(), ((Nbt.ByteArrayTag) actual).value());
+        }
+        if (expected instanceof Nbt.IntArrayTag ints) {
+            return Arrays.equals(ints.value(), ((Nbt.IntArrayTag) actual).value());
+        }
+        if (expected instanceof Nbt.LongArrayTag longs) {
+            return Arrays.equals(longs.value(), ((Nbt.LongArrayTag) actual).value());
+        }
+        return numericValue(expected).equals(numericValue(actual));
+    }
+
+    /** Parse a compound-root path, including quoted keys, [-1], [] and [{Slot:2b}]. */
     public static List<PathNode> parsePath(final String raw) {
-        if (raw == null || raw.isEmpty()) {
-            throw new IllegalArgumentException("NBT 路径为空");
-        }
-        final List<PathNode> nodes = new ArrayList<PathNode>();
-        int pos = 0;
-        final int n = raw.length();
-        if (raw.charAt(0) == '[') {
-            // 根为列表（data 根恒为 compound，明确报错比误解析好）。
-            throw new IllegalArgumentException("NBT 路径不能以 '[' 开头（data 根是 compound）: " + raw);
-        }
-        while (pos < n) {
-            final char c = raw.charAt(pos);
-            if (c == '.') {
-                pos++;
-                if (pos >= n) {
-                    throw new IllegalArgumentException("NBT 路径以 '.' 结尾: " + raw);
-                }
-                continue;
-            }
-            if (c == '[') {
-                final int end = raw.indexOf(']', pos);
-                if (end < 0) {
-                    throw new IllegalArgumentException("NBT 路径 '[' 未闭合: " + raw);
-                }
-                final String inside = raw.substring(pos + 1, end).trim();
-                if (inside.isEmpty()) {
-                    nodes.add(new PathNode(null, null, true));
+        if (raw == null || raw.isEmpty()) throw new IllegalArgumentException("NBT 路径为空");
+        final Parser p = new Parser(raw);
+        final List<PathNode> nodes = new ArrayList<>();
+        while (!p.eof()) {
+            if (nodes.size() >= 256) throw p.err("NBT path exceeds 256 levels");
+            if (p.peek() == '[') {
+                if (nodes.isEmpty()) throw p.err("NBT 路径不能以 '[' 开头");
+                p.pos++;
+                p.ws();
+                if (p.peek() == '{') {
+                    nodes.add(new PathNode(null, null, (Nbt.CompoundTag) p.value()));
+                    p.ws();
+                } else if (p.peek() == ']') {
+                    nodes.add(new PathNode(null, null, null));
                 } else {
-                    if (inside.indexOf('{') >= 0 || inside.indexOf('"') >= 0
-                            || inside.indexOf('\'') >= 0) {
-                        throw new IllegalArgumentException("不支持复合过滤/引号列表路径: [" + inside
-                                + "]（仅支持 [n] 与 []）");
-                    }
-                    final int idx;
+                    final int start = p.pos;
+                    while (!p.eof() && p.peek() != ']') p.pos++;
+                    final String digits = raw.substring(start, p.pos).trim();
                     try {
-                        idx = Integer.parseInt(inside);
-                    } catch (final NumberFormatException ex) {
-                        throw new IllegalArgumentException("非法列表下标: [" + inside + "]");
+                        nodes.add(new PathNode(null, Integer.valueOf(digits), null));
+                    } catch (NumberFormatException ex) {
+                        throw p.err("非法列表下标: [" + digits + "]");
                     }
-                    if (idx < 0) {
-                        throw new IllegalArgumentException("列表下标不能为负: [" + inside + "]");
+                }
+                p.expect(']');
+            } else {
+                if (!nodes.isEmpty()) p.expect('.');
+                final String key;
+                if (p.peek() == '"' || p.peek() == '\'') {
+                    key = p.quoted(p.peek());
+                } else {
+                    final int start = p.pos;
+                    while (!p.eof() && p.peek() != '.' && p.peek() != '[') {
+                        if ("{}]\"'".indexOf(p.peek()) >= 0) throw p.err("非法 NBT 路径字符");
+                        p.pos++;
                     }
-                    nodes.add(new PathNode(null, Integer.valueOf(idx), false));
+                    if (start == p.pos) throw p.err("NBT 路径有空键");
+                    key = raw.substring(start, p.pos);
                 }
-                pos = end + 1;
-                continue;
+                nodes.add(new PathNode(key, null, null));
             }
-            final int start = pos;
-            while (pos < n) {
-                final char k = raw.charAt(pos);
-                if (k == '.' || k == '[') {
-                    break;
-                }
-                if (k == '{' || k == '}' || k == '"' || k == '\'' || k == ']') {
-                    throw new IllegalArgumentException("NBT 路径含不支持的字符 '" + k + "'（复合过滤/"
-                            + "引号键不支持）: " + raw);
-                }
-                pos++;
-            }
-            final String key = raw.substring(start, pos);
-            if (key.isEmpty()) {
-                throw new IllegalArgumentException("NBT 路径有空键: " + raw);
-            }
-            nodes.add(new PathNode(key, null, false));
-        }
-        if (nodes.isEmpty()) {
-            throw new IllegalArgumentException("NBT 路径为空: " + raw);
         }
         return nodes;
     }
@@ -701,9 +779,25 @@ public final class Snbt {
                 } else if (tag instanceof Nbt.ListTag) {
                     final List<Nbt.Tag> values = ((Nbt.ListTag) tag).values();
                     if (node.all) {
-                        next.addAll(values);
-                    } else if (node.index.intValue() < values.size()) {
-                        next.add(values.get(node.index.intValue()));
+                        if (node.filter == null) next.addAll(values);
+                        else for (final Nbt.Tag value : values) {
+                            if (node.accepts(value)) next.add(value);
+                        }
+                    } else {
+                        final int index = node.resolveIndex(values.size());
+                        if (index >= 0 && index < values.size()) next.add(values.get(index));
+                    }
+                } else if (node.filter == null) {
+                    final int size = tag instanceof Nbt.ByteArrayTag bytes ? bytes.value().length
+                            : tag instanceof Nbt.IntArrayTag ints ? ints.value().length
+                            : tag instanceof Nbt.LongArrayTag longs ? longs.value().length : 0;
+                    final int start = node.all ? 0 : node.resolveIndex(size);
+                    final int end = node.all ? size : start + 1;
+                    if (start < 0 || start >= size) continue;
+                    for (int i = start; i < end; i++) {
+                        if (tag instanceof Nbt.ByteArrayTag bytes) next.add(new Nbt.ByteTag(bytes.value()[i]));
+                        if (tag instanceof Nbt.IntArrayTag ints) next.add(new Nbt.IntTag(ints.value()[i]));
+                        if (tag instanceof Nbt.LongArrayTag longs) next.add(new Nbt.LongTag(longs.value()[i]));
                     }
                 }
             }
@@ -716,7 +810,7 @@ public final class Snbt {
     }
 
     /**
-     * 删除路径上的 tag（仅最后节点为键或下标；{@code []} 明确报错）。
+     * 删除键、指定下标、全列表或过滤命中的列表元素，返回实际删除数量。
      *
      * @return 删除数量
      */
@@ -725,9 +819,6 @@ public final class Snbt {
             return 0;
         }
         final PathNode last = nodes.get(nodes.size() - 1);
-        if (last.all) {
-            throw new IllegalArgumentException("删除操作不支持 []（需指定键或下标）");
-        }
         final List<PathNode> parents = nodes.subList(0, nodes.size() - 1);
         final List<Nbt.Tag> targets = get(root, parents);
         int removed = 0;
@@ -739,9 +830,16 @@ public final class Snbt {
                 }
             } else if (parent instanceof Nbt.ListTag) {
                 final List<Nbt.Tag> values = ((Nbt.ListTag) parent).values();
-                if (last.index.intValue() < values.size()) {
-                    values.remove(last.index.intValue());
-                    removed++;
+                if (last.all) {
+                    final int size = values.size();
+                    values.removeIf(last::accepts);
+                    removed += size - values.size();
+                } else {
+                    final int index = last.resolveIndex(values.size());
+                    if (index >= 0 && index < values.size()) {
+                        values.remove(index);
+                        removed++;
+                    }
                 }
             }
         }

@@ -252,11 +252,8 @@ ReadResult decode_chunk(std::span<const std::uint8_t> nbt, std::int32_t x,
     return decode(nbt, x, z, dimension);
 }
 
-ReadResult read_region_chunk(const std::filesystem::path& region_dir, std::int32_t x,
-                             std::int32_t z, Dimension dimension) {
-    if (region_dir.empty() || !valid_dimension(dimension)) {
-        return fail(ReadStatus::invalid_argument, "empty region directory or invalid dimension");
-    }
+RegionRead open_region(const std::filesystem::path& region_dir, std::int32_t x, std::int32_t z) {
+    if (region_dir.empty()) return {ReadStatus::invalid_argument, {}, "empty region directory"};
     const auto rx = floor_div(x, 32);
     const auto rz = floor_div(z, 32);
     const auto path = region_dir / ("r." + std::to_string(rx) + "." + std::to_string(rz) + ".mca");
@@ -265,36 +262,46 @@ ReadResult read_region_chunk(const std::filesystem::path& region_dir, std::int32
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
     if (ec == std::errc::no_such_file_or_directory) {
-        return fail(ReadStatus::missing, "region file not found");
+        return {ReadStatus::missing, {}, "region file not found"};
     }
-    if (ec) return fail(ReadStatus::io_error, "cannot stat region file: " + ec.message());
+    if (ec) return {ReadStatus::io_error, {}, "cannot stat region file: " + ec.message()};
     if (size < kHeaderSize || size > kMaxRegionBytes || size % kSectorSize != 0) {
-        return corrupt("invalid classic region file size");
+        return {ReadStatus::corrupt, {}, "invalid classic region file size"};
     }
-    const auto file = anvil::lease_region_file(path.string().c_str());
+    auto file = anvil::lease_region_file(path.string().c_str());
     if (!file || file->size() != size) {
-        return fail(ReadStatus::io_error, "region file unreadable or changed during read");
+        return {ReadStatus::io_error, {}, "region file unreadable or changed during read"};
     }
+    return {ReadStatus::ok, std::move(file), {}};
+}
+
+ReadResult decode_region_chunk(std::span<const std::uint8_t> file, std::int32_t x, std::int32_t z,
+                               Dimension dimension) {
+    if (!valid_dimension(dimension)) return fail(ReadStatus::invalid_argument, "invalid dimension");
+    if (file.size() < kHeaderSize || file.size() > kMaxRegionBytes || file.size() % kSectorSize != 0)
+        return corrupt("invalid classic region file size");
+    const auto rx = floor_div(x, 32);
+    const auto rz = floor_div(z, 32);
     const auto lx = static_cast<std::size_t>(x - rx * 32);
     const auto lz = static_cast<std::size_t>(z - rz * 32);
     const std::size_t index = lz * 32 + lx;
-    const auto entry = be32(file->data() + index * 4);
+    const auto entry = be32(file.data() + index * 4);
     if (entry == 0) return fail(ReadStatus::missing, "region slot not allocated");
     const auto offset = entry >> 8;
     const auto count = entry & 255U;
-    if (offset < 2 || count == 0 || (std::uint64_t{offset} + count) * kSectorSize > file->size()) {
+    if (offset < 2 || count == 0 || (std::uint64_t{offset} + count) * kSectorSize > file.size()) {
         return corrupt("invalid classic region sector allocation");
     }
     for (std::size_t i = 0; i < 1024; ++i) {
         if (i == index) continue;
-        const auto neighbor = be32(file->data() + i * 4);
+        const auto neighbor = be32(file.data() + i * 4);
         const auto start = neighbor >> 8;
         const auto sectors = neighbor & 255U;
         if (sectors != 0 && start >= 2 && start < offset + count && offset < start + sectors) {
             return corrupt("overlapping classic region sector allocations");
         }
     }
-    const auto* record = file->data() + static_cast<std::size_t>(offset) * kSectorSize;
+    const auto* record = file.data() + static_cast<std::size_t>(offset) * kSectorSize;
     const auto length = be32(record); // Includes compression byte, excludes length field.
     if (length <= 1 || length > static_cast<std::size_t>(count) * kSectorSize - 4) {
         return corrupt("invalid classic region payload length");
@@ -305,6 +312,16 @@ ReadResult read_region_chunk(const std::filesystem::path& region_dir, std::int32
         return corrupt(std::move(error));
     }
     return decode(nbt, x, z, dimension);
+}
+
+ReadResult read_region_chunk(const std::filesystem::path& region_dir, std::int32_t x,
+                             std::int32_t z, Dimension dimension) {
+    if (region_dir.empty() || !valid_dimension(dimension)) {
+        return fail(ReadStatus::invalid_argument, "empty region directory or invalid dimension");
+    }
+    auto region = open_region(region_dir, x, z);
+    if (!region.bytes) return fail(region.status, std::move(region.detail));
+    return decode_region_chunk(*region.bytes, x, z, dimension);
 }
 
 ReadResult read_world_chunk(const std::filesystem::path& world_dir, std::int32_t x,

@@ -144,7 +144,7 @@ def run(host, region, out, args, ck):
     ops.write_text('[{"uuid": "%s", "name": "ProbeA", "level": 4, '
                    '"bypassesPlayerLimit": false}]'
                    % uuid.UUID(bytes=offline_uuid('ProbeA')), encoding='utf8')
-    classes = f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
+    classes = f'{args.classes.resolve()};{args.demo.resolve()}'
     result = {'checks': {}}
     port = free_port()
     log_path = out / 'host.log'
@@ -161,18 +161,26 @@ def run(host, region, out, args, ck):
         time.sleep(0.1)
         bot.creative_slot(41, 1, HONEY_BOTTLE)
         time.sleep(0.5)
+        # Isolate potion healing and poison from the independent 10-tick food
+        # regeneration cycle. The food probe covers the default enabled rule.
+        start = len(bot.packets)
+        bot.command('gamerule naturalRegeneration false')
+        ck.check('survival.isolate_potion_healing',
+                 bool(bot.wait_text('naturalRegeneration is now set to: false', start=start)),
+                 'naturalRegeneration=false')
         bot.command('gamemode survival')
         time.sleep(0.5)
         bot.command('effect clear ProbeA')
         time.sleep(0.3)
 
+        # A timed use takes 32 ticks (40 for honey), plus scheduling on slow builders.
         # ---- T1: healing potion (instant health 4) -> health 10 -> 14, glass bottle ----
         bot.command('damage ProbeA 10')
         time.sleep(0.5)
         hold(bot, 0)
         st1 = len(bot.packets)
         use_item(bot)
-        h14 = wait_health(bot, st1, lambda h: abs(h[0] - 14.0) < 0.01, 2.5)
+        h14 = wait_health(bot, st1, lambda h: abs(h[0] - 14.0) < 0.01, 8.0)
         ev = wait_for(lambda: next((p for p in bot.packets[st1:]
                                     if p[0] == 0x22 and len(p[1]) >= 5 and p[1][4] == 9), None), 1.0)
         time.sleep(0.4)
@@ -191,7 +199,7 @@ def run(host, region, out, args, ck):
         hold(bot, 1)
         st3 = len(bot.packets)
         use_item(bot)
-        eff9 = wait_for(lambda: next((e for e in effects_added(bot, st3) if e[1] == 9), None), 2.5)
+        eff9 = wait_for(lambda: next((e for e in effects_added(bot, st3) if e[1] == 9), None), 8.0)
         time.sleep(2.9)
         hs = healths(bot, st3)
         healed = hs[-1][0] if hs else None
@@ -211,7 +219,7 @@ def run(host, region, out, args, ck):
         hold(bot, 2)
         st5 = len(bot.packets)
         use_item(bot)
-        eff18 = wait_for(lambda: next((e for e in effects_added(bot, st5) if e[1] == 18), None), 2.5)
+        eff18 = wait_for(lambda: next((e for e in effects_added(bot, st5) if e[1] == 18), None), 8.0)
         time.sleep(3.1)
         h_poison = healths(bot, st5)
         hp = h_poison[-1][0] if h_poison else None
@@ -224,7 +232,7 @@ def run(host, region, out, args, ck):
         hold(bot, 4)  # milk bucket
         st6 = len(bot.packets)
         use_item(bot)
-        rm18 = wait_for(lambda: next((e for e in effects_removed(bot, st6) if e[1] == 18), None), 2.5)
+        rm18 = wait_for(lambda: next((e for e in effects_removed(bot, st6) if e[1] == 18), None), 8.0)
         hs_after_milk = healths(bot, st6)
         hp2 = hs_after_milk[-1][0] if hs_after_milk else None
         time.sleep(1.6)
@@ -240,7 +248,7 @@ def run(host, region, out, args, ck):
         hold(bot, 5)
         st7 = len(bot.packets)
         use_item(bot)
-        rm18b = wait_for(lambda: next((e for e in effects_removed(bot, st7) if e[1] == 18), None), 2.5)
+        rm18b = wait_for(lambda: next((e for e in effects_removed(bot, st7) if e[1] == 18), None), 8.0)
         ev_honey = wait_for(lambda: next((p for p in bot.packets[st7:]
                                           if p[0] == 0x22 and len(p[1]) >= 5 and p[1][4] == 9), None), 1.0)
         ck.check('survival.honey_clears_poison_and_eats',
@@ -252,7 +260,7 @@ def run(host, region, out, args, ck):
         hold(bot, 3)  # fire resistance potion
         st8 = len(bot.packets)
         use_item(bot)
-        eff11 = wait_for(lambda: next((e for e in effects_added(bot, st8) if e[1] == 11), None), 2.5)
+        eff11 = wait_for(lambda: next((e for e in effects_added(bot, st8) if e[1] == 11), None), 8.0)
         bot.command('setblock 4 -59 4 lava')
         time.sleep(0.3)
         bot.command('tp ProbeA 4.5 -59 4.5')
@@ -343,6 +351,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', type=Path,
                     default=ROOT / 'build' / 'native' / 'msvc-x64-rel' / 'mcchajian_host.exe')
+    ap.add_argument('--classes', type=Path, default=ROOT / 'java/rt/build/classes')
+    ap.add_argument('--demo', type=Path, default=ROOT / 'java/demo/build/classes')
     ap.add_argument('--region', type=Path, default=None)
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'survival-probe')
     ap.add_argument('--seconds', type=int, default=58)

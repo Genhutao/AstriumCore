@@ -48,6 +48,8 @@ import net.minecraft.world.level.levelgen.Heightmap;
 
 /** Offline comparison of ordinary uncompressed native 778 frames with the closed stock 26.4 save. */
 final class Modern778NaturalMojang {
+    private static final java.io.PrintStream OUTPUT = System.out;
+    private static final int SOURCE_DATA_VERSION = 5136; // The closed, pinned 26.4 fixture.
     private static final int MIN_SECTION = -4;
     private static final int SECTION_COUNT = 24;
     private static final int MIN_LIGHT_SECTION = MIN_SECTION - 1;
@@ -57,14 +59,14 @@ final class Modern778NaturalMojang {
     private static final Set<String> SPAWNER_DATA = Set.of("SpawnData", "Delay", "MinSpawnDelay", "MaxSpawnDelay",
             "SpawnCount", "MaxNearbyEntities", "RequiredPlayerRange", "SpawnRange");
 
-    private record Loaded(CloseableResourceManager resources, LayeredRegistryAccess<RegistryLayer> registries)
+    record Loaded(CloseableResourceManager resources, LayeredRegistryAccess<RegistryLayer> registries)
             implements AutoCloseable {
         public void close() { resources.close(); }
     }
 
     private record EntityInfo(BlockEntityType<?> type, CompoundTag tag) {}
 
-    private static final class Counts {
+    static final class Counts {
         int frames, sections, mixedBiomeSections, states, biomes, nonempty, fluids, heightValues;
         int storedSky, omittedSky, storedBlock, omittedBlock, chests, spawners;
         long bytes;
@@ -88,12 +90,17 @@ final class Modern778NaturalMojang {
         }
 
         void report(String label) {
+            report(label, System.out);
+        }
+
+        void report(String label, java.io.PrintStream output) {
             int lightValues = (storedSky + omittedSky + storedBlock + omittedBlock) * 4096;
-            System.out.printf("%s frames=%d bytes=%d sections=%d block_states=%d per_block_biomes=%d "
+            var biomeLabel = projected() ? "sampled_quart_biomes" : "per_block_biomes";
+            output.printf("%s frames=%d bytes=%d sections=%d block_states=%d %s=%d "
                             + "mixed_biome_sections=%d nonempty_blocks=%d fluids=%d height_values=%d "
                             + "sky_stored=%d sky_omitted=%d block_stored=%d block_omitted=%d light_values=%d "
                             + "chests=%d spawners=%d%n",
-                    label, frames, bytes, sections, states, biomes, mixedBiomeSections, nonempty, fluids,
+                    label, frames, bytes, sections, states, biomeLabel, biomes, mixedBiomeSections, nonempty, fluids,
                     heightValues, storedSky, omittedSky, storedBlock, omittedBlock, lightValues, chests, spawners);
         }
     }
@@ -102,8 +109,12 @@ final class Modern778NaturalMojang {
         if (!valid) throw new AssertionError(message);
     }
 
+    private static boolean projected() {
+        return SharedConstants.getProtocolVersion() == 777;
+    }
+
     // Load the same trusted vanilla packs as the existing stock configuration registry probe.
-    private static Loaded loadVanilla() {
+    static Loaded loadVanilla() {
         var defaults = new DedicatedServerProperties(new Properties());
         var config = new WorldDataConfiguration(defaults.initialDataPackConfiguration, FeatureFlags.DEFAULT_FLAGS);
         var packs = new WorldLoader.PackConfig(ServerPacksSource.createVanillaTrustedRepository(), config, false, true);
@@ -144,10 +155,12 @@ final class Modern778NaturalMojang {
         try (var decoded = new DataInputStream(compression.wrap(new ByteArrayInputStream(payload)))) {
             var nbt = NbtIo.read(decoded, NbtAccounter.create(32L * 1024 * 1024));
             check(decoded.read() == -1, "trailing saved chunk NBT bytes");
-            check(nbt.getInt("DataVersion").orElseThrow() == SharedConstants.getCurrentVersion().dataVersion().version()
+            int version = projected() ? SOURCE_DATA_VERSION : SharedConstants.getCurrentVersion().dataVersion().version();
+            check(nbt.getInt("DataVersion").orElseThrow() == version
                     && nbt.getInt("xPos").orElseThrow() == cx && nbt.getInt("zPos").orElseThrow() == cz
                     && nbt.getInt("yPos").orElseThrow() == MIN_SECTION
-                    && SerializableChunkData.getChunkStatusFromTag(nbt) == ChunkStatus.FULL
+                    && (projected() ? nbt.getString("status").orElseThrow().equals("minecraft:full")
+                                    : SerializableChunkData.getChunkStatusFromTag(nbt) == ChunkStatus.FULL)
                     && nbt.getBooleanOr("isLightOn", false), "saved record is not a matching lit full 26.4 chunk");
             return nbt;
         }
@@ -170,10 +183,34 @@ final class Modern778NaturalMojang {
         var states = tag.contains("block_states")
                 ? factory.blockStatesContainerCodec().parse(NbtOps.INSTANCE, tag.get("block_states")).getOrThrow()
                 : factory.createForBlockStates();
-        var biomes = tag.contains("biomes")
+        // The 26.3 disk codec cannot read 26.4's full-resolution biome array.
+        // Check it directly below against the client-decoded quart samples.
+        var biomes = !projected() && tag.contains("biomes")
                 ? factory.biomeContainerCodec().parse(NbtOps.INSTANCE, tag.get("biomes")).getOrThrow()
                 : factory.createForBiomes();
         return new LevelChunkSection(states, biomes);
+    }
+
+    private static boolean verifySampledBiomes(CompoundTag section, LevelChunkSection received) {
+        var nbt = section.getCompound("biomes").orElseThrow();
+        var palette = nbt.getList("palette").orElseThrow();
+        check(palette.size() > 0 && palette.size() <= 68, "invalid 26.4 biome palette");
+        int bits = Integer.SIZE - Integer.numberOfLeadingZeros(palette.size() - 1);
+        var data = bits == 0 ? null : new SimpleBitStorage(bits, 4096, nbt.getLongArray("data").orElseThrow());
+        String first = null;
+        boolean mixed = false;
+        for (int y = 0; y < 4; y++) for (int z = 0; z < 4; z++) for (int x = 0; x < 4; x++) {
+            int center = ((y * 4 + 2) * 16 + z * 4 + 2) * 16 + x * 4 + 2;
+            var want = palette.getString(data == null ? 0 : data.get(center)).orElseThrow();
+            var got = received.getBiomes().get(x, y, z).unwrapKey().orElseThrow().identifier().toString();
+            if (!want.equals(got)) {
+                throw new AssertionError("wrong projected biome at quart (%d,%d,%d): %s vs %s"
+                        .formatted(x, y, z, got, want));
+            }
+            if (first == null) first = want;
+            mixed |= !first.equals(want);
+        }
+        return mixed;
     }
 
     private static LevelChunkSection[] verifySections(Map<Integer, CompoundTag> saved, ClientboundLevelChunkPacketData wire,
@@ -191,20 +228,27 @@ final class Modern778NaturalMojang {
                 var got = new LevelChunkSection(factory);
                 got.read(data);
                 int nonempty = 0, fluids = 0;
-                var firstBiome = want.getBiome(0, 0, 0);
-                boolean mixedBiomes = false;
+                var firstBiome = want.getBiomes().get(0, 0, 0);
+                boolean sample = projected();
+                boolean mixedBiomes = sample && verifySampledBiomes(saved.get(sy), got);
                 for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
                     var state = want.getBlockState(x, y, z);
                     var actual = got.getBlockState(x, y, z);
-                    var biome = want.getBiome(x, y, z);
-                    var actualBiome = got.getBiome(x, y, z);
-                    if (state != actual || !biome.equals(actualBiome)) {
-                        throw new AssertionError("block/biome mismatch at local (%d,%d,%d): %s / %s, expected %s / %s"
-                                .formatted(x, sy * 16 + y, z, actual, actualBiome, state, biome));
+                    if (state != actual) {
+                        throw new AssertionError("block mismatch at local (%d,%d,%d): %s, expected %s"
+                                .formatted(x, sy * 16 + y, z, actual, state));
+                    }
+                    if (!sample) {
+                        var biome = want.getBiomes().get(x, y, z);
+                        var actualBiome = got.getBiomes().get(x, y, z);
+                        if (!biome.equals(actualBiome)) {
+                            throw new AssertionError("biome mismatch at local (%d,%d,%d): %s, expected %s"
+                                    .formatted(x, sy * 16 + y, z, actualBiome, biome));
+                        }
+                        mixedBiomes |= !biome.equals(firstBiome);
                     }
                     if (!state.isAir()) nonempty++;
                     if (!state.getFluidState().isEmpty()) fluids++;
-                    mixedBiomes |= !biome.equals(firstBiome);
                 }
                 check(wireNonempty == nonempty && wireFluids == fluids && got.hasOnlyAir() == (nonempty == 0)
                                 && got.hasFluid() == (fluids != 0),
@@ -212,7 +256,7 @@ final class Modern778NaturalMojang {
                                 sy, wireNonempty, wireFluids, nonempty, fluids));
                 counts.sections++;
                 counts.states += 4096;
-                counts.biomes += 4096;
+                counts.biomes += sample ? 64 : 4096;
                 counts.nonempty += nonempty;
                 counts.fluids += fluids;
                 if (mixedBiomes) counts.mixedBiomeSections++;
@@ -334,7 +378,7 @@ final class Modern778NaturalMojang {
         return true;
     }
 
-    private static void verifyRoundTrip(ClientboundLevelChunkWithLightPacket a, ClientboundLevelChunkWithLightPacket b) {
+    static void verifyRoundTrip(ClientboundLevelChunkWithLightPacket a, ClientboundLevelChunkWithLightPacket b) {
         check(a.x() == b.x() && a.z() == b.z(), "stock re-encode changed chunk coordinates");
         var am = a.chunkData().getHeightmaps();
         var bm = b.chunkData().getHeightmaps();
@@ -357,7 +401,7 @@ final class Modern778NaturalMojang {
                 "stock re-encode changed light data");
     }
 
-    private static Counts verifyFrame(Path file, Path region, int cx, int cz, RegistryAccess registries,
+    static Counts verifyFrame(Path file, Path region, int cx, int cz, RegistryAccess registries,
                                       PalettedContainerFactory factory) throws Exception {
         long size = Files.size(file);
         check(size > 0 && size <= MAX_FRAME_BYTES, "invalid frame file size " + size);
@@ -392,34 +436,50 @@ final class Modern778NaturalMojang {
     }
 
     public static void main(String[] args) throws Exception {
-        check(args.length == 2, "usage: Modern778NaturalMojang <region-directory> <frame-directory>");
+        try {
+            verify(args);
+        } catch (Exception | AssertionError failure) {
+            // Bootstrap may have redirected System.err through the game logger.
+            failure.printStackTrace(OUTPUT);
+            throw failure;
+        }
+    }
+
+    private static void verify(String[] args) throws Exception {
+        boolean sampled = args.length == 3 && args[2].equals("--projected-26-3");
+        boolean source = args.length == 3 && args[2].equals("--source-26-4");
+        check(args.length == 2 || sampled || source,
+                "usage: Modern778NaturalMojang <region-directory> <frame-directory> [--projected-26-3|--source-26-4]");
         check(Runtime.version().feature() == 25, "Java 25 required");
         var region = Path.of(args[0]);
         var frames = Path.of(args[1]);
         SharedConstants.tryDetectVersion();
-        check(SharedConstants.getProtocolVersion() == 778, "expected stock protocol 778");
+        check(SharedConstants.getProtocolVersion() == (sampled ? 777 : 778), "wrong stock protocol");
         Bootstrap.bootStrap();
         try (var loaded = loadVanilla()) {
             var registries = loaded.registries().compositeAccess();
             var factory = PalettedContainerFactory.create(registries);
-            check(factory.blockStatesStrategy().entryCount() == 4096 && factory.biomeStrategy().entryCount() == 4096,
-                    "expected full-resolution block and biome containers");
+            check(factory.blockStatesStrategy().entryCount() == 4096
+                    && factory.biomeStrategy().entryCount() == (sampled ? 64 : 4096), "wrong section layout");
             var total = new Counts();
-            for (int cx = -2; cx <= 2; cx++) for (int cz = -2; cz <= 2; cz++) {
+            int radius = sampled || source ? 7 : 2;
+            for (int cx = -radius; cx <= radius; cx++) for (int cz = -radius; cz <= radius; cz++) {
                 String name = "chunk.%d.%d.bin".formatted(cx, cz);
+                if ((sampled || source) && !Files.isRegularFile(frames.resolve(name))) continue;
                 try {
                     var counts = verifyFrame(frames.resolve(name), region, cx, cz, registries, factory);
-                    counts.report(name);
+                    if (!sampled && !source) counts.report(name);
                     total.add(counts);
                 } catch (Exception | AssertionError error) {
                     throw new AssertionError(name + ": " + error.getMessage(), error);
                 }
             }
-            check(total.frames == 25 && total.chests > 0 && total.spawners > 0 && total.fluids > 0
+            check((sampled || source ? total.frames >= 25 : total.frames == 25)
+                    && total.chests > 0 && total.spawners > 0 && total.fluids > 0
                     && total.mixedBiomeSections > 0 && total.storedSky > 0 && total.omittedSky > 0
                     && total.storedBlock > 0 && total.omittedBlock > 0,
                     "fixture did not exercise expected natural-world coverage");
-            total.report("PASS stock Mojang 26.4 PLAY/NBT");
+            total.report(sampled ? "PASS stock Mojang 26.3 PLAY/26.4 NBT" : "PASS stock Mojang 26.4 PLAY/NBT", OUTPUT);
         }
     }
 }

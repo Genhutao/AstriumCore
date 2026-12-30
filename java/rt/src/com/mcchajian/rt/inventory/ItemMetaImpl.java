@@ -44,7 +44,7 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
  * legacy CustomItemTagContainer、本地化名、附魔冲突判定（exclusive_set 数据未接入）、
  * custom_model_data 的 flags/strings/colors 列表（只支持 legacy int）。
  */
-public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
+public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments {
 
     /** {@code custom_name}（显示名）。 */
     Component customName;
@@ -54,10 +54,13 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
     List<Component> lore;
     /** {@code enchantments}（按真实线缆 id 排序，保证序列化确定性）。 */
     TreeMap<Enchantment, Integer> enchantments;
+    TreeMap<Enchantment, Integer> storedEnchantments;
     /** {@code damage}（耐久损耗值）。 */
     Integer damage;
     /** {@code unbreakable}（存在即不可破坏）。 */
     boolean unbreakable;
+    // Unit patch. null inherits the material, true adds, false removes.
+    Boolean glider;
     /** {@code custom_model_data}（legacy int 语义 = floats[0]）。 */
     Integer customModelData;
     /** {@code max_stack_size}。 */
@@ -69,11 +72,13 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
     BasePotionContents potionContents;
     /** {@code trim}（盔甲纹饰；null = 无）。 */
     ArmorTrimValue trim;
-    /** {@code custom_data}（= PDC 根 compound；空 compound 也视为无组件）。 */
+    private static final String PUBLIC_VALUES = "PublicBukkitValues";
+
+    /** The full custom_data component can contain non-Bukkit fields alongside plugin data. */
     Nbt.CompoundTag customData;
     /** 数据版本（legacy CraftMetaItem 语义；只保存，不参与编码）。 */
     int version;
-    /** PDC 视图缓存（活引用 customData）。 */
+    /** Plugin data view for the current component. */
     private transient McPersistentDataContainer persistentDataContainer;
 
     public ItemMetaImpl() {
@@ -81,35 +86,44 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
 
     /** 深拷贝（{@code getItemMeta()}/{@code clone()} 都用它，保证副本语义）。 */
     public ItemMetaImpl copy() {
-        final ItemMetaImpl copy = new ItemMetaImpl();
+        return copyInto(this instanceof BookEnchantments ? new BookEnchantments() : new ItemMetaImpl());
+    }
+
+    public static ItemMetaImpl forType(final org.bukkit.Material type) {
+        return type == org.bukkit.Material.ENCHANTED_BOOK ? new BookEnchantments() : new ItemMetaImpl();
+    }
+
+    public ItemMetaImpl copyFor(final org.bukkit.Material type) {
+        return copyInto(forType(type));
+    }
+
+    private ItemMetaImpl copyInto(final ItemMetaImpl copy) {
         copy.customName = customName;
         copy.itemName = itemName;
         copy.lore = (lore == null) ? null : new ArrayList<>(lore);
         copy.enchantments = (enchantments == null)
                 ? null : new TreeMap<>(enchantments);
+        copy.storedEnchantments = storedEnchantments == null ? null : new TreeMap<>(storedEnchantments);
         copy.damage = damage;
         copy.unbreakable = unbreakable;
+        copy.glider = glider;
         copy.customModelData = customModelData;
         copy.maxStackSize = maxStackSize;
         copy.repairCost = repairCost;
         copy.glintOverride = glintOverride;
         copy.potionContents = potionContents;
         copy.trim = trim;
-        copy.customData = (customData == null) ? null : copyCompound(customData);
+        copy.customData = (customData == null) ? null : Nbt.copyCompound(customData);
         copy.version = version;
-        return copy;
-    }
-
-    private static Nbt.CompoundTag copyCompound(final Nbt.CompoundTag source) {
-        final Nbt.CompoundTag copy = new Nbt.CompoundTag();
-        copy.entries().putAll(source.entries());
         return copy;
     }
 
     /** 是否没有任何组件（{@code ItemStack.hasItemMeta()} 语义）。 */
     public boolean isEmpty() {
         return customName == null && itemName == null && lore == null && enchantments == null
-                && damage == null && !unbreakable && customModelData == null && maxStackSize == null
+                && storedEnchantments == null
+                && damage == null && !unbreakable && glider == null
+                && customModelData == null && maxStackSize == null
                 && repairCost == null && glintOverride == null && potionContents == null
                 && trim == null
                 && (customData == null || customData.isEmpty());
@@ -406,8 +420,9 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
 
     @Override
     public boolean hasConflictingEnchant(final Enchantment enchantment) {
-        throw nie("hasConflictingEnchant",
-                "缺 exclusive_set 附魔数据（datapack 的 exclusive_set 字段未接入运行期，不能编造冲突关系）");
+        java.util.Objects.requireNonNull(enchantment, "enchantment");
+        return hasEnchants() && enchantments.keySet().stream()
+                .anyMatch(other -> other.conflictsWith(enchantment));
     }
 
     @Override
@@ -522,12 +537,15 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
 
     @Override
     public boolean isGlider() {
-        throw nie("isGlider", "缺 glider 组件（1.21.11 的 minecraft:glider 未实现）");
+        return Boolean.TRUE.equals(glider);
     }
 
     @Override
     public void setGlider(final boolean value) {
-        throw nie("setGlider", "缺 glider 组件（1.21.11 的 minecraft:glider 未实现）");
+        // Bukkit edits the addition. Paper's unsetData(GLIDER) can also
+        // remove a prototype component. Keep that explicit removal intact.
+        if (value) glider = Boolean.TRUE;
+        else if (!Boolean.FALSE.equals(glider)) glider = null;
     }
 
     @Override
@@ -575,6 +593,9 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
 
     @Override
     public void setMaxStackSize(final Integer value) {
+        if (value != null && (value < 1 || value > 99)) {
+            throw new IllegalArgumentException("max_stack_size must be in [1, 99]");
+        }
         this.maxStackSize = value;
     }
 
@@ -890,9 +911,18 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
 
     @Override
     public PersistentDataContainer getPersistentDataContainer() {
-        final Nbt.CompoundTag root = customDataRoot(true);
-        if (persistentDataContainer == null || persistentDataContainer.root() != root) {
-            persistentDataContainer = new McPersistentDataContainer(root);
+        if (persistentDataContainer == null) {
+            final Nbt.CompoundTag data = customDataRoot(true);
+            final Nbt.Tag previous = data.get(PUBLIC_VALUES);
+            if (previous != null && !(previous instanceof Nbt.CompoundTag)) {
+                throw new IllegalStateException("PublicBukkitValues is not a compound");
+            }
+            final Nbt.CompoundTag values = previous == null
+                    ? new Nbt.CompoundTag() : (Nbt.CompoundTag) previous;
+            persistentDataContainer = new McPersistentDataContainer(values, next -> {
+                if (next.isEmpty()) data.entries().remove(PUBLIC_VALUES);
+                else data.put(PUBLIC_VALUES, next);
+            });
         }
         return persistentDataContainer;
     }
@@ -924,12 +954,18 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
             }
             result.put("enchantments", serialized);
         }
+        if (storedEnchantments != null) {
+            final Map<String, Integer> stored = new LinkedHashMap<>();
+            storedEnchantments.forEach((key, value) -> stored.put(key.getKey().toString(), value));
+            result.put("stored-enchants", stored);
+        }
         if (damage != null) {
             result.put("damage", damage);
         }
         if (unbreakable) {
             result.put("unbreakable", Boolean.TRUE);
         }
+        if (glider != null) result.put("glider", glider);
         if (customModelData != null) {
             result.put("custom-model-data", customModelData);
         }
@@ -944,6 +980,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         }
         if (customData != null && !customData.isEmpty()) {
             result.put("custom-data", Nbt.toBytes(customData));
+            result.put("custom-data-version", 1);
         }
         return result;
     }
@@ -960,12 +997,14 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                 && componentsEqual(itemName, other.itemName)
                 && componentsEqual(loreComponentList(), other.loreComponentList())
                 && enchantmentsEqual(other)
-                && damage == other.damage
+                && java.util.Objects.equals(storedEnchantments, other.storedEnchantments)
+                && java.util.Objects.equals(damage, other.damage)
                 && unbreakable == other.unbreakable
-                && customModelData == other.customModelData
-                && maxStackSize == other.maxStackSize
-                && repairCost == other.repairCost
-                && glintOverride == other.glintOverride
+                && java.util.Objects.equals(glider, other.glider)
+                && java.util.Objects.equals(customModelData, other.customModelData)
+                && java.util.Objects.equals(maxStackSize, other.maxStackSize)
+                && java.util.Objects.equals(repairCost, other.repairCost)
+                && java.util.Objects.equals(glintOverride, other.glintOverride)
                 && java.util.Objects.equals(potionContents, other.potionContents)
                 && java.util.Objects.equals(trim, other.trim)
                 && compoundEqual(customData, other.customData);
@@ -1015,8 +1054,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         if (a == null || b == null) {
             return false;
         }
-        return Nbt.toBytes(a).length == Nbt.toBytes(b).length
-                && java.util.Arrays.equals(Nbt.toBytes(a), Nbt.toBytes(b));
+        return java.util.Arrays.equals(Nbt.toBytes(a), Nbt.toBytes(b));
     }
 
     /** 相等（不含 PDC 以外未比较字段的假值，见 {@link #deepEquals}）。 */
@@ -1037,10 +1075,12 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         hash = 31 * hash + (customName == null ? 0 : GsonComponentSerializer.gson().serialize(customName).hashCode());
         hash = 31 * hash + (lore == null ? 0 : lore.hashCode());
         hash = 31 * hash + (enchantments == null ? 0 : enchantments.hashCode());
+        hash = 31 * hash + java.util.Objects.hashCode(storedEnchantments);
         hash = 31 * hash + java.util.Objects.hashCode(potionContents);
         hash = 31 * hash + java.util.Objects.hashCode(trim);
         hash = 31 * hash + (damage == null ? 0 : damage);
         hash = 31 * hash + (unbreakable ? 1 : 0);
+        hash = 31 * hash + java.util.Objects.hashCode(glider);
         hash = 31 * hash + (customModelData == null ? 0 : customModelData);
         return hash;
     }
@@ -1103,12 +1143,16 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                 return damage;
             case 4:
                 return unbreakable ? Boolean.TRUE : null;
+            case ItemComponentCodec.GLIDER:
+                return glider;
             case 6:
                 return customName;
             case 9:
                 return itemName;
             case 11:
                 return lore;
+            case ItemComponentCodec.STORED_ENCHANTMENTS:
+                return storedEnchantments;
             case 13:
                 return enchantments;
             case 17:
@@ -1124,10 +1168,9 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         }
     }
 
-    /** 组件是否存在（非空/非 false）。 */
+    /** Does the patch mention this component (including a glider removal)? */
     public boolean runtimeHasComponent(final int id) {
-        final Object value = runtimeDataComponent(id);
-        return value != null && (!(value instanceof Boolean) || ((Boolean) value).booleanValue());
+        return runtimeDataComponent(id) != null;
     }
 
     /**
@@ -1141,16 +1184,21 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                 if (value != null && !(value instanceof Nbt.CompoundTag)) {
                     throw new IllegalArgumentException("custom_data 需要 Nbt.CompoundTag: " + value.getClass());
                 }
+                persistentDataContainer = null;
                 customData = (Nbt.CompoundTag) value;
                 break;
             case 1:
-                maxStackSize = castInt(id, value);
+                setMaxStackSize(castInt(id, value));
                 break;
             case 3:
                 damage = castInt(id, value);
                 break;
             case 4:
                 unbreakable = Boolean.TRUE.equals(value);
+                break;
+            case ItemComponentCodec.GLIDER:
+                if (value != null && !(value instanceof Boolean)) throw new IllegalArgumentException("glider requires Boolean");
+                glider = (Boolean) value;
                 break;
             case 6:
                 customName = castComponent(id, value);
@@ -1160,6 +1208,15 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                 break;
             case 11:
                 lore = (value == null) ? null : new ArrayList<>(castComponentList(id, value));
+                break;
+            case ItemComponentCodec.STORED_ENCHANTMENTS:
+                if (value == null) {
+                    storedEnchantments = null;
+                } else {
+                    final var stored = new TreeMap<Enchantment, Integer>(EnchantmentOrder.INSTANCE);
+                    stored.putAll(castEnchantMap(id, value));
+                    storedEnchantments = stored.isEmpty() ? null : stored;
+                }
                 break;
             case 13:
                 enchantments = (value == null) ? null : new TreeMap<>(EnchantmentOrder.INSTANCE);
@@ -1237,16 +1294,50 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         return lines;
     }
 
-    @SuppressWarnings("unchecked")
+    public io.papermc.paper.datacomponent.item.ItemEnchantments runtimeEnchantments(final int id) {
+        final var values = id == ItemComponentCodec.STORED_ENCHANTMENTS ? storedEnchantments : enchantments;
+        return io.papermc.paper.datacomponent.item.ItemEnchantments.itemEnchantments(
+                values == null ? Map.of() : values);
+    }
+
     private static Map<Enchantment, Integer> castEnchantMap(final int id, final Object value) {
         final Map<Enchantment, Integer> map = new java.util.LinkedHashMap<>();
-        for (final Map.Entry<Object, Object> entry : ((Map<Object, Object>) value).entrySet()) {
+        final Object raw = value instanceof io.papermc.paper.datacomponent.item.ItemEnchantments view
+                ? view.enchantments() : value;
+        if (!(raw instanceof Map<?, ?> values)) throw new IllegalArgumentException("Expected enchantment map");
+        for (final Map.Entry<?, ?> entry : values.entrySet()) {
             if (!(entry.getKey() instanceof Enchantment) || !(entry.getValue() instanceof Integer)) {
                 throw new IllegalArgumentException("组件 id=" + id + " 需要 Map<Enchantment,Integer>");
             }
-            map.put((Enchantment) entry.getKey(), (Integer) entry.getValue());
+            final int level = (Integer) entry.getValue();
+            if (level < 1 || level > 255) throw new IllegalArgumentException("Invalid enchantment level " + level);
+            map.put((Enchantment) entry.getKey(), level);
         }
         return map;
+    }
+
+    /** Old runtime maps serialized a flat compound of namespaced PDC keys.
+     * Only migrate those maps. Arbitrary native custom_data fields must stay untouched. */
+    public void restoreSerializedCustomData(final byte[] bytes, final boolean legacyMap) {
+        final Nbt.Tag decoded = Nbt.fromBoundedBytes(bytes, false, 2 * 1024 * 1024, 64, 131072);
+        if (!(decoded instanceof Nbt.CompoundTag component)) {
+            throw new IllegalArgumentException("Expected a compound custom_data component");
+        }
+        if (legacyMap && !component.isEmpty()
+                && component.entries().keySet().stream().allMatch(ItemMetaImpl::isDataKey)) {
+            runtimeSetDataComponent(0, new Nbt.CompoundTag().put(PUBLIC_VALUES, component));
+        } else {
+            runtimeSetDataComponent(0, component);
+        }
+    }
+
+    private static boolean isDataKey(final String key) {
+        try {
+            final var parsed = org.bukkit.NamespacedKey.fromString(key);
+            return parsed != null && parsed.toString().equals(key);
+        } catch (final IllegalArgumentException ignored) {
+            return false;
+        }
     }
 
     /** custom_data 根 compound（网络同步/诊断解码用）。 */

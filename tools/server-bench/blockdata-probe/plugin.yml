@@ -1,0 +1,11 @@
+name: BlockDataProbe
+version: "1.0"
+main: org.astrium.probe.BlockDataProbe
+api-version: "1.21"
+commands:
+  blockapi:
+    description: Check registered block states inside a disposable host
+    permission: blockapi.admin
+permissions:
+  blockapi.admin:
+    default: op

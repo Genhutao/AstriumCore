@@ -30,6 +30,7 @@ int      mc_attrs_has_biomes(const struct mc_chunk_store* s, int cx, int cz);
 // （0 / 超出装载表）返回 nullptr —— 调用方不得把 nullptr 当 "minecraft:plains" 用。
 // 线程约束：与 mc_attrs_biome 相同（side 表只在装载时重建，tick 线程只读）。
 const char* mc_attrs_biome_name(uint32_t biome_id);
+uint32_t mc_attrs_local_id_for_wire(const struct mc_chunk_store* s, int wire_id);
 int      mc_attrs_height(const struct mc_chunk_store* s, int x, int z);
 uint32_t mc_attrs_light_block(const struct mc_chunk_store* s, int x, int y, int z);
 uint32_t mc_attrs_light_sky(const struct mc_chunk_store* s, int x, int y, int z);

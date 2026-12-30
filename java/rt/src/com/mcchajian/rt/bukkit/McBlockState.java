@@ -46,7 +46,7 @@ import org.bukkit.block.data.BlockData;
  * </ul>
  *
  * <p><b>诚实边界（UOE 逐条写明缺什么，绝不返回假值）</b>：
- * 光照等级、掉落物、Chunk 句柄、legacy MaterialData/rawData、逐状态 suffocating
+ * 光照等级、掉落物、legacy MaterialData/rawData、逐状态 suffocating
  * 均无数据源 → 明确 {@link UnsupportedOperationException}。
  */
 public final class McBlockState implements BlockState {
@@ -179,16 +179,14 @@ public final class McBlockState implements BlockState {
     @Override
     public org.bukkit.Chunk getChunk() {
         requirePlaced("getChunk");
-        // 与 McBlock.getChunk / McWorld.getChunkAt 同一条诚实边界：本运行时无 Chunk 实现类
-        throw nie("getChunk", "缺 Chunk 子系统：生成壳 Chunk 无实现类，"
-                + "native 只导出方块 state，无区块句柄");
+        return world.getChunkAt(x >> 4, z >> 4);
     }
 
     @Override
     public void setBlockData(final BlockData data) {
         Objects.requireNonNull(data, "data");
         // 与 CraftBlockState 一致：只改快照（update() 才写世界）
-        this.stateId = BukkitBridge.stateOfMaterial(BukkitBridge.materialOfData(data));
+        this.stateId = BukkitBridge.stateOfData(data);
     }
 
     @Override
@@ -213,6 +211,12 @@ public final class McBlockState implements BlockState {
         if (!isPlaced()) {
             // paper-api：未放置 → 无副作用、返回 true
             return true;
+        }
+        if (world instanceof McWorld target && target.dimensionId() != 0) {
+            final long[] row = McBlock.prepareChange(target, x, y, z, stateId);
+            if (row == null || (!force && BukkitBridge.materialOfState((int) row[1])
+                    != BukkitBridge.materialOfState(originalStateId))) return false;
+            return McBlock.commitChange(target, row);
         }
         final boolean attached = StoreView.isAttached();
         final int previous = attached ? StoreView.getState(x, y, z)
@@ -301,7 +305,7 @@ public final class McBlockState implements BlockState {
     /**
      * 统一的"明确未实现"出口（与 {@code ItemStack.nie(...)} 同风格）。
      *
-     * <p>本类有 8 条<b>数据缺口</b>（光照/掉落/Chunk/legacy MaterialData/legacy rawData/
+     * <p>本类有 7 条<b>数据缺口</b>（光照/掉落/legacy MaterialData/legacy rawData/
      * 逐状态 suffocating）：每条都用<b>不同文案点名缺什么</b>，绝不返回假值；这里只把
      * "构造 UnsupportedOperationException" 收敛成 1 个站点（减少重复样板），
      * 缺口本身一条都没被隐藏（{@code uoe_distinct} 仍是 8）。

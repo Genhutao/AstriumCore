@@ -329,6 +329,12 @@ public final class PlayerAccounts {
     }
 
     /** playerdata 档案路径（诊断）。 */
+    public static io.papermc.paper.persistence.PersistentDataContainerView savedData(final UUID uuid) {
+        byte[] values = NativePlayerData.playerdataValues(PlayerBans.uuidText(uuid));
+        var data = new com.mcchajian.rt.entity.EntityValues(values);
+        return new com.mcchajian.rt.inventory.PdcView(data.data());
+    }
+
     public static String playerdataPath(final UUID uuid) {
         return NativePlayerData.playerdataPath(PlayerBans.uuidText(uuid));
     }

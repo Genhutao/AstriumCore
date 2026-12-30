@@ -10,8 +10,7 @@ package org.bukkit;
  *
  * <p>常量顺序 / {@code getDataType()} / {@code getKey()} 全部来自 paper-api jar 反射导出
  * （{@code build/tmp/bukkit-uoe3/tools/DumpParticle.java}，115 个类型）。
- * {@link #builder()} 返回的 {@code com.destroystokyo.paper.ParticleBuilder} 仍为生成壳
- * （不在本批写域），保留诚实 UOE。
+ * {@link #builder()} creates a detached builder with the same type.
  */
 public enum Particle implements org.bukkit.Keyed {
     POOF("minecraft:poof", java.lang.Void.class),
@@ -148,16 +147,8 @@ public enum Particle implements org.bukkit.Keyed {
         return key;
     }
 
-    /**
-     * 粒子构造器。
-     *
-     * @throws UnsupportedOperationException 缺 {@code com.destroystokyo.paper.ParticleBuilder}
-     *         真实实现（该类不在本批写域，构造器仍为生成壳 athrow 桩）
-     */
     public com.destroystokyo.paper.ParticleBuilder builder() {
-        throw new UnsupportedOperationException(
-                "not implemented: Particle.builder（缺 com.destroystokyo.paper.ParticleBuilder "
-                + "真实实现：该类仍为生成壳、构造器为 athrow 桩，不在本批写域）");
+        return new com.destroystokyo.paper.ParticleBuilder(this);
     }
 
     /** 附魔/药水粒子颜色（paper-api 公开值类）。 */

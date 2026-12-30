@@ -433,10 +433,14 @@ public final class PluginLoader {
         }
         final int removed;
         try {
+            for (final var world : com.mcchajian.rt.bukkit.BukkitBridge.worlds()) {
+                world.removePluginChunkTickets(plugin);
+            }
             com.mcchajian.rt.scheduler.McScheduler.cancelPluginTasks(plugin);
         } finally {
             try {
                 removed = unregisterListeners(manager, plugin);
+                com.mcchajian.rt.bukkit.McPlayer.releaseVisibility(plugin);
             } finally {
                 com.mcchajian.rt.messaging.PlayPluginMessaging.unregisterPlugin(plugin);
             }

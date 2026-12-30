@@ -13,6 +13,9 @@ import subprocess
 import sys
 import time
 
+from play393 import verify_viaproxy_jar
+from viaproxy import local_proxy_command, loopback_java_hosts
+
 HERE = Path(__file__).resolve().parent
 PROBE = HERE / 'play393.py'
 
@@ -137,16 +140,6 @@ def stop_process(process, label, graceful_line=None):
             'stopped': process.poll() is not None}
 
 
-def proxy_argv(java, via_jar, frontend_port, backend_port):
-    return [java, '-Djava.awt.headless=true', '-DskipUpdateCheck=true', '-Xmx512M',
-            '-jar', via_jar, 'cli', '--bind-address', f'127.0.0.1:{frontend_port}',
-            '--backend-address', f'127.0.0.1:{backend_port}', '--backend-version', '1.21.11',
-            '--frontend-online-mode', 'false', '--auth-method', 'none',
-            '--wildcard-domain-handling', 'none', '--rewrite-transfer-packets', 'false',
-            '--bungeecord-player-info-passthrough', 'false', '--frontend-haproxy', 'false',
-            '--backend-haproxy', 'false']
-
-
 def write_json(path, data):
     path = Path(path)
     with path.open('x', encoding='utf-8', newline='\n') as stream:
@@ -190,7 +183,10 @@ def main():
     ports = [args.mojang_backend_port, args.mojang_frontend_port,
              args.astrium_backend_port, args.astrium_frontend_port]
     validate_ports(host, ports)
+    verify_viaproxy_jar(assets['via_proxy'])
     output_dir = args.output_dir.resolve()
+    if any(output_dir.is_relative_to(source) for source in sources.values()):
+        raise ValueError('output inside a source backend directory')
     output_dir.mkdir(parents=True, exist_ok=False)
     stage = output_dir / 'stage'
     logs = output_dir / 'logs'
@@ -242,7 +238,8 @@ def main():
 
         mojang_env = os.environ.copy()
         astrium_env = os.environ.copy()
-        mojang_argv = [str(assets['java']), '-XX:+UseG1GC', '-Xms256M', '-Xmx768M',
+        mojang_argv = [str(assets['java']), loopback_java_hosts(stage / 'mojang'),
+                       '-XX:+UseG1GC', '-Xms256M', '-Xmx768M',
                        '-jar', str(assets['mojang_server_1_21_11']), 'nogui']
         mojang = start_process(mojang_argv, mojang_dir, mojang_env,
                                logs / 'mojang-backend.log', 'Mojang 1.21.11 backend', True)
@@ -273,13 +270,15 @@ def main():
         astrium_proxy_env = os.environ.copy()
         astrium_proxy_env['VP_RUN_DIR'] = str(astrium_proxy_dir)
         mojang_proxy = start_process(
-            proxy_argv(assets['java'], assets['via_proxy'], args.mojang_frontend_port,
-                       args.mojang_backend_port), mojang_proxy_dir, mojang_proxy_env,
+            local_proxy_command(mojang_proxy_dir, assets['java'], assets['via_proxy'],
+                                args.mojang_frontend_port, args.mojang_backend_port),
+            mojang_proxy_dir, mojang_proxy_env,
             logs / 'mojang-viaproxy.log', 'Mojang ViaProxy')
         processes.append(('Mojang ViaProxy', mojang_proxy, None))
         astrium_proxy = start_process(
-            proxy_argv(assets['java'], assets['via_proxy'], args.astrium_frontend_port,
-                       args.astrium_backend_port), astrium_proxy_dir, astrium_proxy_env,
+            local_proxy_command(astrium_proxy_dir, assets['java'], assets['via_proxy'],
+                                args.astrium_frontend_port, args.astrium_backend_port),
+            astrium_proxy_dir, astrium_proxy_env,
             logs / 'astrium-viaproxy.log', 'Astrium ViaProxy')
         processes.append(('Astrium ViaProxy', astrium_proxy, None))
         wait_for_port(host, args.mojang_frontend_port, mojang_proxy, args.startup_timeout,

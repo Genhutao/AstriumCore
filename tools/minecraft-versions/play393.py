@@ -25,7 +25,7 @@ from viaproxy import (LOOPBACK, MAX_FRAME, SHA256, SIZE, Wire, check_java,
 
 PROTOCOL_393 = 393
 # 1.13 / protocol 393 packet IDs (clientbound PLAY, serverbound PLAY).
-CB_DISCONNECT = 0x1A
+CB_DISCONNECT = 0x1B
 CB_CHUNK_DATA = 0x22
 CB_KEEP_ALIVE = 0x21
 CB_JOIN_GAME = 0x25

@@ -1,0 +1,7 @@
+name: DataProbe
+version: '1.0'
+main: probe.DataProbe
+api-version: '1.21.11'
+commands:
+  dataprobe:
+    description: Check persistent data through the public API

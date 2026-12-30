@@ -63,7 +63,18 @@ public final class McBlockPlaceEvent extends BlockPlaceEvent {
                              final BlockState replacedSnapshot, final int entityId,
                              final int itemRegistryId, final int placedFaceOrdinal,
                              final int placedStateId, final int replacedStateId) {
-        super(placedBlock, against, player, itemInHand);
+        this(placedBlock, against, player, itemInHand, replacedSnapshot, entityId, itemRegistryId,
+                placedFaceOrdinal, placedStateId, replacedStateId, org.bukkit.inventory.EquipmentSlot.HAND);
+    }
+
+    public McBlockPlaceEvent(final Block placedBlock, final Block against,
+                             final Player player, final ItemStack itemInHand,
+                             final BlockState replacedSnapshot, final int entityId,
+                             final int itemRegistryId, final int placedFaceOrdinal,
+                             final int placedStateId, final int replacedStateId,
+                             final org.bukkit.inventory.EquipmentSlot hand) {
+        super(placedBlock, replacedSnapshot == null && placedBlock != null ? placedBlock.getState() : replacedSnapshot,
+                against, itemInHand, player, true, hand);
         this.replacedSnapshot = replacedSnapshot;
         this.entityId = entityId;
         this.itemRegistryId = itemRegistryId;

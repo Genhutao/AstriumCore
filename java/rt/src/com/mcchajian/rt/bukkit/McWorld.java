@@ -1,5 +1,15 @@
 package com.mcchajian.rt.bukkit;
 
+import com.mcchajian.rt.NativeBridge;
+import com.mcchajian.rt.inventory.McPersistentDataContainer;
+import com.mcchajian.rt.inventory.Nbt;
+import com.mcchajian.rt.player.PlayerDeathHandler;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
+import org.bukkit.Chunk;
+import org.bukkit.GameRule;
+import org.bukkit.FeatureFlag;
+
 /**
  * P6d：{@link org.bukkit.World} 的<b>真实类</b>实现（取代返回 {@code null} 的代理）。
  *
@@ -30,6 +40,33 @@ package com.mcchajian.rt.bukkit;
  * （5 个 Adventure 默认方法改为继承库默认实现，不再用 {@code null} 覆盖真实的默认语义）。
  */
 public final class McWorld implements org.bukkit.World {
+    private static final String[] WORLD_NAMES = {"world", "world_nether", "world_the_end"};
+    private static final String[] DIMENSION_KEYS = {"overworld", "the_nether", "the_end"};
+    private final int dimension;
+    private final java.util.UUID uid;
+    private final org.bukkit.NamespacedKey key;
+    private final ChunkTickets tickets = new ChunkTickets(this);
+    private final WorldStructures structures = new WorldStructures(this);
+    private final java.util.Map<Long, McPersistentDataContainer> chunkData = new java.util.HashMap<>();
+
+    public McWorld() { this(0); }
+
+    McWorld(int dimension) {
+        if (dimension < 0 || dimension >= WORLD_NAMES.length) {
+            throw new IllegalArgumentException("Invalid dimension " + dimension);
+        }
+        this.dimension = dimension;
+        this.uid = new java.util.UUID(0L, 0xd1L + dimension);
+        // Retain the historical primary key. Lookup also accepts minecraft:overworld.
+        this.key = org.bukkit.NamespacedKey.minecraft(dimension == 0 ? "world" : DIMENSION_KEYS[dimension]);
+    }
+
+    public int dimensionId() { return dimension; }
+
+    boolean matchesKey(net.kyori.adventure.key.Key other) {
+        return "minecraft".equals(other.namespace()) &&
+                (key.getKey().equals(other.value()) || DIMENSION_KEYS[dimension].equals(other.value()));
+    }
 
     /**
      * 世界级元数据表（{@link org.bukkit.metadata.Metadatable} 的真实实现）。
@@ -49,6 +86,7 @@ public final class McWorld implements org.bukkit.World {
      * 也是每世界单一边界对象）。状态/发包实现见 {@link McWorldBorder}。
      */
     private volatile McWorldBorder worldBorder;
+    private volatile McPersistentDataContainer worldData;
 
     // ================================================================
     //  P17：世界时间（宿主 mc_worldtime 状态机的 JNI 直连）
@@ -207,10 +245,8 @@ public final class McWorld implements org.bukkit.World {
         throw new UnsupportedOperationException(
                 "not implemented: addEntity（缺实体生成网络下发：C++ 实体池可分配槽，但 Add Entity(0x01) 未实现（L-P0-01），spawn 出的实体客户端不可见；且无逐类型工厂/尺寸表）");
     }
-    @Override public boolean addPluginChunkTicket(int p0, int p1, org.bukkit.plugin.Plugin p2) {
-        // 合理 false：本运行时无 plugin chunk-ticket 子系统，ticket 必然注册不上；
-        // false = 如实失败（未伪装成功）。需要 force-load 的插件应视为本运行时不支持该能力。
-        return false;
+    @Override public boolean addPluginChunkTicket(int x, int z, org.bukkit.plugin.Plugin plugin) {
+        return tickets.add(x, z, plugin);
     }
     @Override public java.lang.Iterable<? extends net.kyori.adventure.audience.Audience> audiences() {
         // Task-121 真实实现：世界的 audience 即世界内在线玩家（McPlayer 实现 Audience）
@@ -353,6 +389,39 @@ public final class McWorld implements org.bukkit.World {
         }
         return dropped;
     }
+    /** Resolve the effective sender before publishing the item. */
+    public static org.bukkit.entity.Item dropForSender(org.bukkit.World world, org.bukkit.Location location,
+            org.bukkit.inventory.ItemStack stack, org.bukkit.command.CommandSender sender) {
+        final int dim = sender instanceof org.bukkit.entity.Player player
+                ? com.mcchajian.rt.NativeBridge.playerDimension(player.getEntityId()) : 0;
+        return dropForDimension(world, location, stack, dim);
+    }
+
+    /** A command cursor can target another dimension while its player remains in place. */
+    public static org.bukkit.entity.Item dropForDimension(org.bukkit.World world, org.bukkit.Location location,
+            org.bukkit.inventory.ItemStack stack, int dimension) {
+        if (dimension == 0 && !(world instanceof McWorld)) return world.dropItemNaturally(location, stack);
+        if (dimension < 0 || dimension > 2 || !(world instanceof McWorld runtime)) {
+            throw new IllegalArgumentException("No item drop store for the command dimension");
+        }
+        return com.mcchajian.rt.entity.McItem.spawnInDimension(
+                stack, spreadLocation(location), runtime, 10, dimension);
+    }
+
+    /** Publish overflow directly with its pickup target, before any player can collect it. */
+    public static org.bukkit.entity.Item dropForPlayer(org.bukkit.World world, org.bukkit.Location location,
+            org.bukkit.inventory.ItemStack stack, org.bukkit.entity.Player owner) {
+        if (!(world instanceof McWorld runtime) || owner == null || owner.getUniqueId() == null) {
+            throw new IllegalArgumentException("A live world and player are required for an owned drop");
+        }
+        final int dimension = com.mcchajian.rt.NativeBridge.playerDimension(owner.getEntityId());
+        if (dimension < 0 || dimension > 2) {
+            throw new IllegalStateException("Player is not in a live dimension");
+        }
+        return com.mcchajian.rt.entity.McItem.spawnInDimension(stack, spreadLocation(location),
+                runtime, 10, dimension, owner.getUniqueId());
+    }
+
     /** 自然掉落的确定性散布（±0.15 格，水平面；y 不变——tas 与 vanilla 同量级）。 */
     private static org.bukkit.Location spreadLocation(final org.bukkit.Location location) {
         if (location == null) {
@@ -433,8 +502,17 @@ public final class McWorld implements org.bukkit.World {
     /** 群系数值 id -> Biome 实例缓存（native id 从 1 连续分配；懒增长）。 */
     private static volatile org.bukkit.block.Biome[] biomeByIdCache = new org.bukkit.block.Biome[16];
 
-    /** 进程内单例 provider（无状态：每次查询都走 native 真实数据）。 */
-    private static final org.bukkit.generator.BiomeProvider BIOME_PROVIDER = new NativeBiomeProvider();
+    private volatile GeneratorBiomes generatorBiomes;
+    private volatile BiomeZoom biomeZoom;
+
+    private GeneratorBiomes generatorBiomes() {
+        GeneratorBiomes provider = generatorBiomes;
+        if (provider == null) {
+            if (!worldDataNative()) throw worldDataUnavailable("vanillaBiomeProvider()");
+            generatorBiomes = provider = new GeneratorBiomes(this);
+        }
+        return provider;
+    }
 
     /**
      * native 群系数值 id → {@link org.bukkit.block.Biome}（每个 id 只查一次 key，之后
@@ -471,18 +549,19 @@ public final class McWorld implements org.bukkit.World {
         }
     }
 
-    /** 群系读取：native id → Biome；0 = 无数据 -> 明确 UOE（绝不编造群系）。 */
-    private static org.bukkit.block.Biome requireBiomeAt(final int x, final int y, final int z) {
-        if (!worldDataNative()) {
-            throw worldDataUnavailable("getBiome(" + x + "," + y + "," + z + ")");
+    /** Loaded chunks include edits. A cold read samples the generator without loading terrain. */
+    private org.bukkit.block.Biome requireBiomeAt(int x, int y, int z) {
+        if (!worldDataNative()) throw worldDataUnavailable("getBiome(" + x + "," + y + "," + z + ")");
+        final int height = Math.clamp(y, getMinHeight(), getMaxHeight() - 1);
+        if (dimension == 0) {
+            final int id = NativeBridge.worldBiomeAt(x, height, z);
+            if (id > 0) return biomeOfNativeId(id);
+        } else {
+            final int wire = NativeBridge.worldBiomeWireAt(dimension, x, height, z);
+            if (wire >= 0) return McBiome.byKey(NativeBridge.worldBiomeWireKey(wire));
         }
-        final int id = com.mcchajian.rt.NativeBridge.worldBiomeAt(x, y, z);
-        if (id <= 0) {
-            throw new UnsupportedOperationException(
-                    "not implemented: getBiome(" + x + "," + y + "," + z + ")"
-                    + "（native 无该坐标的群系数据：区块未装载 / y 越界 / attrs 装载表无该列）");
-        }
-        return biomeOfNativeId(id);
+        if (!isChunkLoaded(x >> 4, z >> 4)) return generatorBiomes().getBiome(this, x, height, z);
+        throw new UnsupportedOperationException("No biome data in " + getName() + " at " + x + "," + y + "," + z);
     }
 
     /** 光照错误码 → 明确异常（绝不把错误码当 0 返回）。 */
@@ -525,47 +604,18 @@ public final class McWorld implements org.bukkit.World {
         return requireBiomeAt(p0, p1, p2);
     }
 
-    /**
-     * 生成器视角的群系（{@link org.bukkit.RegionAccessor#getComputedBiome(int,int,int)}）。
-     *
-     * <p>与 {@link #getBiome(int,int,int)} <b>同源</b>：本运行时没有独立的「生成器群系
-     * 层 / 后处理群系层」——存档里的 biome 就是生成结果，两者返回同一真实值，
-     * 不编造第二层数据。
-     */
-    @Override public org.bukkit.block.Biome getComputedBiome(final int p0, final int p1,
-            final int p2) {
-        return requireBiomeAt(p0, p1, p2);
+    @Override public org.bukkit.block.Biome getComputedBiome(int x, int y, int z) {
+        BiomeZoom zoom = biomeZoom;
+        if (zoom == null) biomeZoom = zoom = new BiomeZoom(getSeed());
+        return zoom.at(this, x, y, z);
     }
 
-    /** 本世界的真实群系 provider（读 native 存档数据；见 {@link NativeBiomeProvider}）。 */
     @Override public org.bukkit.generator.BiomeProvider getBiomeProvider() {
-        return BIOME_PROVIDER;
+        return generatorBiomes();
     }
 
-    /** vanilla 生成器视角 = 同一真实 provider（没有第二套生成器群系来源）。 */
     @Override public org.bukkit.generator.BiomeProvider vanillaBiomeProvider() {
-        return BIOME_PROVIDER;
-    }
-
-    /**
-     * 真实 {@link org.bukkit.generator.BiomeProvider}：读 native 存档群系数据
-     * （与 {@link McWorld#getBiome(int,int,int)} 同一数据源；JNI 线程约束相同）。
-     */
-    private static final class NativeBiomeProvider extends org.bukkit.generator.BiomeProvider {
-        NativeBiomeProvider() {
-        }
-
-        @Override
-        public org.bukkit.block.Biome getBiome(final org.bukkit.generator.WorldInfo worldInfo,
-                final int x, final int y, final int z) {
-            return requireBiomeAt(x, y, z);
-        }
-
-        @Override
-        public java.util.List<org.bukkit.block.Biome> getBiomes(
-                final org.bukkit.generator.WorldInfo worldInfo) {
-            return java.util.Arrays.asList(McBiome.values());
-        }
+        return generatorBiomes();
     }
 
     // ---- 光照：运行期真实读取 API（Bukkit World 接口没有这三个方法） ----
@@ -579,7 +629,12 @@ public final class McWorld implements org.bukkit.World {
         if (!worldDataNative()) {
             throw worldDataUnavailable("getSkyLightAt(" + x + "," + y + "," + z + ")");
         }
-        final int v = com.mcchajian.rt.NativeBridge.worldSkyLightAt(x, y, z);
+        if (dimension != 0) {
+            final int value = NativeBridge.worldLightInDimension(dimension, x, y, z);
+            if (value < 0) throw lightError("getSkyLightAt", x, y, z, value);
+            return value & 15;
+        }
+        final int v = NativeBridge.worldSkyLightAt(x, y, z);
         if (v < 0) {
             throw lightError("getSkyLightAt", x, y, z, v);
         }
@@ -591,7 +646,12 @@ public final class McWorld implements org.bukkit.World {
         if (!worldDataNative()) {
             throw worldDataUnavailable("getBlockLightAt(" + x + "," + y + "," + z + ")");
         }
-        final int v = com.mcchajian.rt.NativeBridge.worldBlockLightAt(x, y, z);
+        if (dimension != 0) {
+            final int value = NativeBridge.worldLightInDimension(dimension, x, y, z);
+            if (value < 0) throw lightError("getBlockLightAt", x, y, z, value);
+            return (value >> 4) & 15;
+        }
+        final int v = NativeBridge.worldBlockLightAt(x, y, z);
         if (v < 0) {
             throw lightError("getBlockLightAt", x, y, z, v);
         }
@@ -606,7 +666,8 @@ public final class McWorld implements org.bukkit.World {
         if (!worldDataNative()) {
             throw worldDataUnavailable("getLightLevelAt(" + x + "," + y + "," + z + ")");
         }
-        final int packed = com.mcchajian.rt.NativeBridge.worldLightAt(x, y, z);
+        final int packed = dimension == 0 ? NativeBridge.worldLightAt(x, y, z)
+                : NativeBridge.worldLightInDimension(dimension, x, y, z);
         if (packed < 0) {
             throw lightError("getLightLevelAt", x, y, z, packed);
         }
@@ -949,19 +1010,16 @@ public final class McWorld implements org.bukkit.World {
         // implemented: 世界直读句柄（读 type 走 StoreView/WorldView 0-JNI；坐标即入参）
         return new com.mcchajian.rt.bukkit.McBlock(this, p0, p1, p2);
     }
-    @Override public org.bukkit.block.Block getBlockAtKey(long p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getBlockAtKey（缺 Paper block-key 打包格式的反解语义：生成壳无 io.papermc.paper.math.BlockPosition，仓内也没有该编号约定；不猜格式（猜错会返回相邻方块））");
+    @Override public org.bukkit.block.Block getBlockAtKey(long key) {
+        return getBlockAt(org.bukkit.block.Block.getBlockKeyX(key), org.bukkit.block.Block.getBlockKeyY(key),
+                org.bukkit.block.Block.getBlockKeyZ(key));
     }
     @Override public org.bukkit.block.data.BlockData getBlockData(org.bukkit.Location p0) {
         // implemented: 位置 → 坐标 → 同一 0-JNI state 直读 + 最小只读 BlockData 壳
         return p0 == null ? null : getBlockData(p0.getBlockX(), p0.getBlockY(), p0.getBlockZ());
     }
     @Override public org.bukkit.block.data.BlockData getBlockData(int p0, int p1, int p2) {
-        final int state = com.mcchajian.rt.store.StoreView.isAttached()
-                ? com.mcchajian.rt.store.StoreView.getState(p0, p1, p2)
-                : com.mcchajian.rt.WorldView.rawState(p0, p1, p2);
-        return BukkitBridge.blockDataOf(state);
+        return BukkitBridge.blockDataOf(stateAt(p0, p1, p2));
     }
     @Override public org.bukkit.block.BlockState getBlockState(org.bukkit.Location p0) {
         // 真实实现：与 getBlockAt 同一句柄 → McBlock.getState()（McBlockState 承载真实 stateId）
@@ -971,135 +1029,131 @@ public final class McWorld implements org.bukkit.World {
         // 真实实现：同上（快照对象持有 world/xyz/stateId，见 McBlockState）
         return getBlockAt(p0, p1, p2).getState();
     }
-    @Override public org.bukkit.Chunk getChunkAt(org.bukkit.Location p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAt（缺 Chunk 句柄子系统：native 只导出方块 state，无区块句柄/生命周期（生成壳 org.bukkit.Chunk 无实现类））");
+    // Handles are cheap world + coordinate values. Looking up a handle for a
+    // sent chunk, a box or generate=false must not fill the resident store.
+    // The native store owns the durable document. All handles in one world share
+    // one mutable plugin view per loaded chunk. Access is confined to the tick thread.
+    McPersistentDataContainer chunkData(int x, int z) {
+        if (!org.bukkit.Bukkit.isPrimaryThread()) {
+            throw new IllegalStateException("Chunk data requires the primary thread");
+        }
+        return chunkData.computeIfAbsent(Chunk.getChunkKey(x, z), ignored -> {
+            final byte[] bytes = NativeBridge.worldChunkData(dimension, x, z);
+            if (bytes == null) throw new IllegalStateException("Unavailable ChunkBukkitValues at " + x + "," + z);
+            final Nbt.CompoundTag root = bytes.length == 0 ? new Nbt.CompoundTag()
+                    : McPersistentDataContainer.decode(bytes);
+            return new McPersistentDataContainer(root, next -> {
+                final byte[] document = next.isEmpty() ? new byte[0]
+                        : McPersistentDataContainer.encodeStored(next, "ChunkBukkitValues");
+                if (!NativeBridge.worldSetChunkData(dimension, x, z, document)) {
+                    throw new IllegalStateException("Failed to update ChunkBukkitValues at " + x + "," + z);
+                }
+            });
+        });
     }
-    @Override public org.bukkit.Chunk getChunkAt(org.bukkit.block.Block p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAt（缺 Chunk 句柄子系统：native 只导出方块 state，无区块句柄/生命周期（生成壳 org.bukkit.Chunk 无实现类））");
+
+    McChunk chunkHandle(int x, int z) {
+        return new McChunk(this, x, z);
     }
-    @Override public org.bukkit.Chunk getChunkAt(long p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAt（缺 Chunk 句柄子系统：native 只导出方块 state，无区块句柄/生命周期（生成壳 org.bukkit.Chunk 无实现类））");
+
+    @Override public Chunk getChunkAt(org.bukkit.Location location) {
+        return getChunkAt(location.getBlockX() >> 4, location.getBlockZ() >> 4);
     }
-    @Override public org.bukkit.Chunk getChunkAt(int p0, int p1) {
-        // 诚实 UOE：本运行时无 Chunk 子系统（生成壳 org.bukkit.Chunk 无实现类，native 只导出方块 state）
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAt（缺 Chunk 子系统：生成壳 Chunk 无实现类，native 只导出方块 state，无区块句柄）");
+    @Override public Chunk getChunkAt(org.bukkit.block.Block block) {
+        return getChunkAt(block.getX() >> 4, block.getZ() >> 4);
     }
-    @Override public org.bukkit.Chunk getChunkAt(long p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAt（缺 Chunk 句柄子系统：native 只导出方块 state，无区块句柄/生命周期（生成壳 org.bukkit.Chunk 无实现类））");
+    @Override public Chunk getChunkAt(long key) { return getChunkAt(key, true); }
+    @Override public Chunk getChunkAt(int x, int z) { return getChunkAt(x, z, true); }
+    @Override public Chunk getChunkAt(long key, boolean generate) {
+        return getChunkAt((int) key, (int) (key >>> 32), generate);
     }
-    @Override public org.bukkit.Chunk getChunkAt(int p0, int p1, boolean p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAt（缺 Chunk 子系统：生成壳 Chunk 无实现类，native 只导出方块 state，无区块句柄）");
+    @Override public Chunk getChunkAt(int x, int z, boolean generate) {
+        if (generate) loadChunk(x, z);
+        return chunkHandle(x, z);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(org.bukkit.Location p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+
+    @Override public CompletableFuture<Chunk> getChunkAtAsync(org.bukkit.Location location) {
+        return getChunkAtAsync(location, true);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(org.bukkit.block.Block p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsync(org.bukkit.block.Block block) {
+        return getChunkAtAsync(block, true);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(org.bukkit.Location p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsync(org.bukkit.Location location, boolean generate) {
+        return getChunkAtAsync(location.getBlockX() >> 4, location.getBlockZ() >> 4, generate);
     }
-    @Override public void getChunkAtAsync(org.bukkit.Location p0, java.util.function.Consumer<? super org.bukkit.Chunk> p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsync(org.bukkit.block.Block block, boolean generate) {
+        return getChunkAtAsync(block.getX() >> 4, block.getZ() >> 4, generate);
     }
-    @Override public void getChunkAtAsync(org.bukkit.Location p0, org.bukkit.World.ChunkLoadCallback p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsync(int x, int z) {
+        return getChunkAtAsync(x, z, true);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(int p0, int p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsync(int x, int z, boolean generate) {
+        return getChunkAtAsync(x, z, generate, false);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(org.bukkit.block.Block p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsync(int x, int z, boolean generate, boolean urgent) {
+        return ChunkRequests.submit(this, x, z, generate, urgent);
     }
-    @Override public void getChunkAtAsync(org.bukkit.block.Block p0, java.util.function.Consumer<? super org.bukkit.Chunk> p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunkAtAsync(org.bukkit.Location location, Consumer<? super Chunk> callback) {
+        getChunkAtAsync(location, true, callback);
     }
-    @Override public void getChunkAtAsync(org.bukkit.block.Block p0, org.bukkit.World.ChunkLoadCallback p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunkAtAsync(org.bukkit.block.Block block, Consumer<? super Chunk> callback) {
+        getChunkAtAsync(block, true, callback);
     }
-    @Override public void getChunkAtAsync(org.bukkit.Location p0, boolean p1, java.util.function.Consumer<? super org.bukkit.Chunk> p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunkAtAsync(org.bukkit.Location location, boolean generate, Consumer<? super Chunk> callback) {
+        getChunkAtAsync(location.getBlockX() >> 4, location.getBlockZ() >> 4, generate, callback);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(int p0, int p1, boolean p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public void getChunkAtAsync(org.bukkit.block.Block block, boolean generate, Consumer<? super Chunk> callback) {
+        getChunkAtAsync(block.getX() >> 4, block.getZ() >> 4, generate, callback);
     }
-    @Override public void getChunkAtAsync(int p0, int p1, java.util.function.Consumer<? super org.bukkit.Chunk> p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunkAtAsync(int x, int z, Consumer<? super Chunk> callback) {
+        getChunkAtAsync(x, z, true, callback);
     }
-    @Override public void getChunkAtAsync(int p0, int p1, org.bukkit.World.ChunkLoadCallback p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunkAtAsync(int x, int z, boolean generate, Consumer<? super Chunk> callback) {
+        getChunkAtAsync(x, z, generate, false, callback);
     }
-    @Override public void getChunkAtAsync(org.bukkit.block.Block p0, boolean p1, java.util.function.Consumer<? super org.bukkit.Chunk> p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunkAtAsync(int x, int z, boolean generate, boolean urgent,
+                                         Consumer<? super Chunk> callback) {
+        java.util.Objects.requireNonNull(callback, "callback");
+        ChunkRequests.deliver(getChunkAtAsync(x, z, generate, urgent), callback);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(int p0, int p1, boolean p2, boolean p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public void getChunkAtAsync(org.bukkit.Location location, ChunkLoadCallback callback) {
+        getChunkAtAsync(location, true, callback::onLoad);
     }
-    @Override public void getChunkAtAsync(int p0, int p1, boolean p2, java.util.function.Consumer<? super org.bukkit.Chunk> p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunkAtAsync(org.bukkit.block.Block block, ChunkLoadCallback callback) {
+        getChunkAtAsync(block, true, callback::onLoad);
     }
-    @Override public void getChunkAtAsync(int p0, int p1, boolean p2, boolean p3, java.util.function.Consumer<? super org.bukkit.Chunk> p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunkAtAsync(int x, int z, ChunkLoadCallback callback) {
+        getChunkAtAsync(x, z, true, callback::onLoad);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsyncUrgently(org.bukkit.Location p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsyncUrgently（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsyncUrgently(org.bukkit.Location location) {
+        return getChunkAtAsyncUrgently(location, true);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsyncUrgently(org.bukkit.block.Block p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsyncUrgently（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsyncUrgently(org.bukkit.block.Block block) {
+        return getChunkAtAsyncUrgently(block, true);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsyncUrgently(org.bukkit.Location p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsyncUrgently（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsyncUrgently(int x, int z) {
+        return getChunkAtAsync(x, z, true, true);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsyncUrgently(int p0, int p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsyncUrgently（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsyncUrgently(org.bukkit.Location location, boolean generate) {
+        return getChunkAtAsync(location.getBlockX() >> 4, location.getBlockZ() >> 4, generate, true);
     }
-    @Override public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsyncUrgently(org.bukkit.block.Block p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunkAtAsyncUrgently（缺 Chunk 句柄子系统：返回 null 会让 CompletableFuture 调用方 NPE，而不是明确失败）");
+    @Override public CompletableFuture<Chunk> getChunkAtAsyncUrgently(org.bukkit.block.Block block, boolean generate) {
+        return getChunkAtAsync(block.getX() >> 4, block.getZ() >> 4, generate, true);
     }
     @Override public int getChunkCount() {
-        // Task-121 真实实现：挂载模式 = store 已装载区块数（C++ 头字段，0 JNI）；
-        // 非挂载模式的 64³ 原型世界没有区块概念，0 是真实值而不是编造值。
-        return com.mcchajian.rt.store.StoreView.isAttached()
-                ? (int) com.mcchajian.rt.store.StoreView.chunks() : 0;
+        return dimension != 0 || com.mcchajian.rt.store.StoreView.isAttached()
+                ? NativeBridge.worldChunkCount(dimension) : 0;
     }
-    @Override public void getChunksAtAsync(int p0, int p1, int p2, int p3, boolean p4, java.lang.Runnable p5) {
-        throw new UnsupportedOperationException(
-                "not implemented: getChunksAtAsync（缺 Chunk 句柄子系统：静默不回调会伪装「异步加载成功」）");
+    @Override public void getChunksAtAsync(int minX, int minZ, int maxX, int maxZ,
+                                           boolean urgent, Runnable callback) {
+        ChunkRequests.area(this, minX, minZ, maxX, maxZ, urgent, callback);
     }
     @Override public int getClearWeatherDuration() {
-        // 真实数据源：level.dat 的 Data.clearWeatherTime —— 强制晴天的剩余 tick 数。
+        if (worldtimeNative()) return Math.clamp(NativeBridge.worldtimeWeatherDuration(0), 0, Integer.MAX_VALUE);
         return LevelDat.require("getClearWeatherDuration").clearWeatherTime;
     }
     @Override public double getCoordinateScale() {
-        throw new UnsupportedOperationException("not implemented: getCoordinateScale（缺维度类型：坐标缩放由维度决定（主世界 1.0 / 下界 8.0），本实现无维度数据）");
+        return dimension == 1 ? 8.0 : 1.0;
     }
     @Override public org.bukkit.Difficulty getDifficulty() {
         // 真实数据源：level.dat 的 Data.Difficulty（0..3，顺序与 vanilla 枚举一致）。
@@ -1117,25 +1171,29 @@ public final class McWorld implements org.bukkit.World {
         }
         return d;
     }
-    @Override public org.bukkit.ChunkSnapshot getEmptyChunkSnapshot(int p0, int p1, boolean p2, boolean p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: getEmptyChunkSnapshot（缺 ChunkSnapshot 子系统：生成壳无真实实现类）");
+    @Override public org.bukkit.ChunkSnapshot getEmptyChunkSnapshot(int x, int z, boolean biomes, boolean climate) {
+        return McChunkSnapshot.empty(this, x, z, biomes || climate);
     }
     @Override public org.bukkit.boss.DragonBattle getEnderDragonBattle() {
         throw new UnsupportedOperationException(
                 "not implemented: getEnderDragonBattle（缺末影龙战斗子系统：native/Java 均无 DragonBattle 状态）");
     }
-    @Override public java.util.List<org.bukkit.entity.Entity> getEntities() {
-        // implemented: 活实体句柄快照（C++ 实体池 valid 槽 + Java 句柄登记表，0 JNI）；无实体时为空列表
-        final java.util.List<com.mcchajian.rt.entity.McEntity> snap =
-                com.mcchajian.rt.entity.McEntity.snapshotInWorld(this);
-        final java.util.List<org.bukkit.entity.Entity> out =
-                new java.util.ArrayList<>(snap.size());
-        for (final com.mcchajian.rt.entity.McEntity e : snap) {
-            out.add(e);
+    static void requireEntityThread() {
+        if (BukkitBridge.pluginManager() != null && !org.bukkit.Bukkit.isPrimaryThread()) {
+            throw new IllegalStateException("World entity queries require the primary thread");
         }
-        return out;
     }
+
+    @Override public java.util.List<org.bukkit.entity.Entity> getEntities() {
+        requireEntityThread();
+        var base = com.mcchajian.rt.entity.McEntity.snapshotInWorld(this);
+        var drops = com.mcchajian.rt.entity.McItem.snapshotInWorld(this);
+        var result = new java.util.ArrayList<org.bukkit.entity.Entity>(base.size() + drops.size());
+        result.addAll(base);
+        result.addAll(drops);
+        return result;
+    }
+
     @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(java.lang.Class<T>[] p0) {
         // Task-121 真实实现：多类型过滤（null / 空数组 ⇒ 空集合，符合 Bukkit 契约）
         final java.util.List<T> out = new java.util.ArrayList<>();
@@ -1181,28 +1239,31 @@ public final class McWorld implements org.bukkit.World {
         }
         return out;
     }
-    @Override public org.bukkit.entity.Entity getEntity(java.util.UUID p0) {
-        // Task-121 真实实现：按 UUID 查本世界活实体句柄（C++ 实体池坐标 + Java 句柄表，0 JNI）
-        if (p0 == null) {
-            return null;
-        }
-        for (final com.mcchajian.rt.entity.McEntity e
-                : com.mcchajian.rt.entity.McEntity.snapshotInWorld(this)) {
-            if (p0.equals(e.getUniqueId())) {
-                return e;
-            }
+    @Override public org.bukkit.entity.Entity getEntity(java.util.UUID id) {
+        if (id == null) return null;
+        requireEntityThread();
+        var drop = com.mcchajian.rt.entity.McItem.byUuid(this, id);
+        if (drop != null) return drop;
+        for (var entity : com.mcchajian.rt.entity.McEntity.snapshotInWorld(this)) {
+            if (id.equals(entity.getUniqueId())) return entity;
         }
         return null;
     }
+
     @Override public int getEntityCount() {
         // implemented: 与 getEntities() 同源的活实体计数（避免"列表非空而计数 0"的自相矛盾）
         return getEntities().size();
     }
     @Override public org.bukkit.World.Environment getEnvironment() {
-        throw new UnsupportedOperationException("not implemented: getEnvironment（缺维度类型信息：native 未解析 level.dat，store 视图只有方块数据）");
+        return switch (dimension) {
+            case 1 -> org.bukkit.World.Environment.NETHER;
+            case 2 -> org.bukkit.World.Environment.THE_END;
+            default -> org.bukkit.World.Environment.NORMAL;
+        };
     }
     @Override public java.util.Set<org.bukkit.FeatureFlag> getFeatureFlags() {
-        throw new UnsupportedOperationException("not implemented: getFeatureFlags（缺数据包 feature flag 表：datapack 扫描未解析 feature flag）");
+        var snapshot = LevelDat.snapshot();
+        return snapshot == null ? java.util.Set.of(FeatureFlag.VANILLA) : snapshot.flags;
     }
     @Override public io.papermc.paper.block.fluid.FluidData getFluidData(org.bukkit.Location p0) {
         throw new UnsupportedOperationException(
@@ -1217,9 +1278,7 @@ public final class McWorld implements org.bukkit.World {
                 "not implemented: getFluidData（缺 FluidData 实现：生成壳 FluidData 无真实实现类，native 无 waterlogged/流体态数据）");
     }
     @Override public java.util.Collection<org.bukkit.Chunk> getForceLoadedChunks() {
-        // 合理空集合：force-load 由 plugin chunk-ticket 表达，本运行时无该子系统 →
-        // 没有任何区块被 force-load，空集是正确语义。
-        return java.util.Collections.emptyList();
+        return tickets.forced();
     }
     @Override public long getFullTime() {
         // Bukkit 语义：World#getFullTime() 返回 CraftWorld.getFullTime() =
@@ -1232,111 +1291,13 @@ public final class McWorld implements org.bukkit.World {
         final long fallback = fallbackFullTime;
         return (fallback != FALLBACK_UNSET) ? fallback : LevelDat.require("getFullTime").dayTimeRaw;
     }
-    @Override public <T> T getGameRuleDefault(org.bukkit.GameRule<T> p0) {
-        throw new UnsupportedOperationException("not implemented: getGameRuleDefault（缺 gamerule 表：native 无 gamerule 默认值表，未解析 level.dat）");
-    }
-    private static boolean isAdvanceTimeRule(String name) {
-        return "doDaylightCycle".equals(name) || "advance_time".equals(name)
-                || "minecraft:advance_time".equals(name)
-                || "minecraft:doDaylightCycle".equals(name);
+    @Override public <T> T getGameRuleDefault(GameRule<T> rule) {
+        return McGameRule.require(rule).defaultValue();
     }
 
-    /** doMobSpawning 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
-    private static boolean isMobSpawningRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "domobspawning".equals(lower);
-    }
+    private static volatile boolean naturalRegeneration = true;
 
-    /** doMobLoot 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
-    private static boolean isMobLootRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "domobloot".equals(lower);
-    }
-
-    /** doFireTick 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
-    private static boolean isFireTickRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "dofiretick".equals(lower);
-    }
-
-    /** randomTickSpeed 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
-    private static boolean isRandomTickSpeedRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "randomtickspeed".equals(lower);
-    }
-
-    /** pvp 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
-    private static boolean isPvpRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "pvp".equals(lower);
-    }
-
-    /** doTileDrops 规则名（1.21.11 规则 ID：旧名 doTileDrops / 新名 block_drops；兼容前缀与大小写）。 */
-    private static boolean isTileDropsRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "dotiledrops".equals(lower) || "block_drops".equals(lower);
-    }
-
-    /** keepInventory 规则名（1.21.11 规则 ID：旧名 keepInventory / 新名 keep_inventory；兼容前缀与大小写）。 */
-    private static boolean isKeepInventoryRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "keepinventory".equals(lower) || "keep_inventory".equals(lower);
-    }
-
-    /** doImmediateRespawn 规则名（1.21.11 规则 ID：旧名 doImmediateRespawn / 新名 immediate_respawn；兼容前缀与大小写）。 */
-    private static boolean isImmediateRespawnRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "doimmediaterespawn".equals(lower) || "immediate_respawn".equals(lower)
-                || "immediaterespawn".equals(lower);
-    }
+    static boolean naturalRegeneration() { return naturalRegeneration; }
 
     private static volatile int acceptorNativeState;
 
@@ -1392,38 +1353,6 @@ public final class McWorld implements org.bukkit.World {
         }
     }
 
-    /** doWeatherCycle 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
-    private static boolean isWeatherCycleRule(String name) {
-        if (name == null) {
-            return false;
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        return "doweathercycle".equals(lower);
-    }
-
-    /**
-     * 规则名 → 规范规则 ID（小写；1.21.11 的 snake_case 别名归一，如
-     * {@code doDaylightCycle → advance_time}、{@code commandModificationBlockLimit →
-     * max_block_modifications}）。无法归一的名字按其小写原名返回。
-     */
-    private static String canonicalGameRuleId(final String name) {
-        if (name == null) {
-            return "";
-        }
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("minecraft:")) {
-            lower = lower.substring("minecraft:".length());
-        }
-        if ("dodaylightcycle".equals(lower)) {
-            return "advance_time";
-        }
-        final String alias = LevelDat.gameRuleAlias(lower);
-        return (alias == null) ? lower : alias;
-    }
-
     /**
      * 把运行期 {@code max_block_modifications} 镜像到 native（关停写 level.dat；round 146）。
      * 纯 JVM/无 native 库时忽略异常：覆盖值仍在本进程生效（仅不持久化）。
@@ -1462,109 +1391,71 @@ public final class McWorld implements org.bukkit.World {
         }
     }
 
-    @Override public java.lang.String getGameRuleValue(java.lang.String p0) {
-        if (isAdvanceTimeRule(p0) && worldtimeNative()) {
-            return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeAdvanceTime());
-        }
-        if (isWeatherCycleRule(p0) && worldtimeNative()) {
-            return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeWeatherCycle());
-        }
-        if (isMobSpawningRule(p0) && mobsNative()) {
-            return Boolean.toString(com.mcchajian.rt.NativeBridge.mobsNaturalSpawning());
-        }
-        if (isMobLootRule(p0) && mobsNative()) {
-            return Boolean.toString(com.mcchajian.rt.NativeBridge.mobsLootEnabled());
-        }
-        if (isFireTickRule(p0) && worldplayNative()) {
-            return Boolean.toString(com.mcchajian.rt.NativeBridge.worldplayDoFireTick());
-        }
-        if (isRandomTickSpeedRule(p0) && worldplayNative()) {
-            return Integer.toString(com.mcchajian.rt.NativeBridge.worldplayRandomTickSpeed());
-        }
-        if (isPvpRule(p0) && acceptorNative()) {
-            return Boolean.toString(com.mcchajian.rt.NativeBridge.worldPvpEnabled());
-        }
-        if (isTileDropsRule(p0) && acceptorNative()) {
-            return Boolean.toString(com.mcchajian.rt.NativeBridge.worldDoTileDrops());
-        }
-        if (isKeepInventoryRule(p0)) {
-            return Boolean.toString(com.mcchajian.rt.player.PlayerDeathHandler.keepInventory());
-        }
-        if (isImmediateRespawnRule(p0)) {
-            return Boolean.toString(
-                    com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn());
-        }
-        if (p0 != null) {
-            final String canonical = canonicalGameRuleId(p0);
-            final String override = liveGameRuleOverrides.get(canonical);
-            if (override != null) {
-                return override;
-            }
-            if ("advance_time".equals(canonical) && worldtimeNative()) {
-                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeAdvanceTime());
-            }
-            if ("doweathercycle".equals(canonical) && worldtimeNative()) {
-                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeWeatherCycle());
-            }
-            if ("domobspawning".equals(canonical) && mobsNative()) {
-                return Boolean.toString(com.mcchajian.rt.NativeBridge.mobsNaturalSpawning());
-            }
-            if ("domobloot".equals(canonical) && mobsNative()) {
-                return Boolean.toString(com.mcchajian.rt.NativeBridge.mobsLootEnabled());
-            }
-            if ("dofiretick".equals(canonical) && worldplayNative()) {
-                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldplayDoFireTick());
-            }
-            if ("randomtickspeed".equals(canonical) && worldplayNative()) {
-                return Integer.toString(com.mcchajian.rt.NativeBridge.worldplayRandomTickSpeed());
-            }
-            if ("pvp".equals(canonical) && acceptorNative()) {
-                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldPvpEnabled());
-            }
-            if (("dotiledrops".equals(canonical) || "block_drops".equals(canonical))
-                    && acceptorNative()) {
-                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldDoTileDrops());
-            }
-            if ("keepinventory".equals(canonical) || "keep_inventory".equals(canonical)) {
-                return Boolean.toString(
-                        com.mcchajian.rt.player.PlayerDeathHandler.keepInventory());
-            }
-            if ("doimmediaterespawn".equals(canonical)
-                    || "immediate_respawn".equals(canonical)
-                    || "immediaterespawn".equals(canonical)) {
-                return Boolean.toString(
-                        com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn());
-            }
-        }
-        // 真实数据源：level.dat 的 game_rules（布尔规则存 TAG_Byte → "true"/"false"，
-        // 整数规则存 TAG_Int → 十进制）。未知规则返回 null —— 这是 Bukkit 契约，
-        // 不是编造值（CraftWorld 对未知 gamerule 同样返回 null）。
-        final LevelDat.Snapshot s = LevelDat.require("getGameRuleValue");
-        LevelDat.GameRuleVal v = s.gameRules.get(LevelDat.gameRuleKey(p0));
-        if (v == null) {
-            // 1.21.2 起 vanilla 重命名了规则 ID：旧 Bukkit 名按别名表回退（见 GAME_RULE_ALIASES）
-            final java.lang.String nbtName = LevelDat.gameRuleAlias(p0);
-            if (nbtName != null) {
-                v = s.gameRules.get(LevelDat.gameRuleKey(nbtName));
-            }
-        }
-        return v == null ? null : java.lang.String.valueOf(v.value);
+    @Override public String getGameRuleValue(String name) {
+        GameRule<?> rule = GameRuleBindings.find(name);
+        if (rule != null) return getGameRuleValue(rule).toString();
+        return savedGameRuleValue(name);
     }
-    @Override public <T> T getGameRuleValue(org.bukkit.GameRule<T> p0) {
-        throw new UnsupportedOperationException("not implemented: getGameRuleValue（缺 gamerule 表：native 无 gamerule 存储与求值，未解析 server.properties / level.dat）");
+
+    private static String savedGameRuleValue(String name) {
+        LevelDat.Snapshot snapshot = LevelDat.snapshot();
+        if (snapshot == null) return null;
+        LevelDat.GameRuleVal value = snapshot.gameRules.get(LevelDat.gameRuleKey(name));
+        return value == null ? null : String.valueOf(value.value);
     }
-    @Override public java.lang.String[] getGameRules() {
-        // 真实数据源：level.dat 的 game_rules / GameRules（实测存档含全部 58 条 vanilla 规则）。
-        // 名转回 Bukkit camelCase（新式存档是 snake_case），排序保证输出确定性。
-        final LevelDat.Snapshot s = LevelDat.require("getGameRules");
-        final java.util.List<java.lang.String> names =
-                new java.util.ArrayList<>(s.gameRules.size());
-        for (final LevelDat.GameRuleVal v : s.gameRules.values()) {
-            names.add(v.bukkitName);
+
+    // Live sources take precedence over the snapshot taken at world load.
+    private String gameRuleStorage(String id) {
+        String live = switch (id) {
+            case "advance_time" -> worldtimeNative()
+                    ? Boolean.toString(NativeBridge.worldtimeAdvanceTime()) : null;
+            case "advance_weather" -> worldtimeNative()
+                    ? Boolean.toString(NativeBridge.worldtimeWeatherCycle()) : null;
+            case "spawn_mobs" -> mobsNative()
+                    ? Boolean.toString(NativeBridge.mobsNaturalSpawning()) : null;
+            case "mob_drops" -> mobsNative()
+                    ? Boolean.toString(NativeBridge.mobsLootEnabled()) : null;
+            case "fire_spread_radius_around_player" -> worldplayNative()
+                    ? Integer.toString(NativeBridge.worldplayFireSpreadRadius()) : null;
+            case "random_tick_speed" -> worldplayNative()
+                    ? Integer.toString(NativeBridge.worldplayRandomTickSpeed()) : null;
+            case "pvp" -> acceptorNative()
+                    ? Boolean.toString(NativeBridge.worldPvpEnabled()) : null;
+            case "block_drops" -> acceptorNative()
+                    ? Boolean.toString(NativeBridge.worldDoTileDrops()) : null;
+            case "natural_health_regeneration" -> Boolean.toString(naturalRegeneration);
+            case "keep_inventory" -> Boolean.toString(PlayerDeathHandler.keepInventory());
+            case "immediate_respawn" -> Boolean.toString(PlayerDeathHandler.immediateRespawn());
+            default -> liveGameRuleOverrides.get(id);
+        };
+        return live != null ? live : savedGameRuleValue(id);
+    }
+
+    @Override public <T> T getGameRuleValue(GameRule<T> rule) {
+        var binding = McGameRule.require(rule);
+        String path = binding.getKey().getKey();
+        if (GameRuleBindings.isSimulationRule(path)) {
+            int live = GameRuleBindings.liveValue(path);
+            if (live >= 0) {
+                return binding.fromStorage(binding.getType() == Boolean.class
+                        ? Boolean.toString(live != 0) : Integer.toString(live));
+            }
         }
-        java.util.Collections.sort(names);
-        return names.toArray(new java.lang.String[0]);
+        return binding.fromStorage(gameRuleStorage(path));
     }
+
+    @Override public String[] getGameRules() {
+        var names = new java.util.TreeSet<String>();
+        for (GameRule<?> rule : GameRule.values()) {
+            if (isEnabled(rule)) names.add(LevelDat.bukkitGameRuleName(rule.getName()));
+        }
+        var snapshot = LevelDat.snapshot();
+        if (snapshot != null) {
+            for (var value : snapshot.gameRules.values()) names.add(value.bukkitName);
+        }
+        return names.toArray(String[]::new);
+    }
+
     @Override public long getGameTime() {
         // Bukkit 语义：World#getGameTime() = CraftWorld.getGameTime() =
         // ServerLevel.getGameTime() = level.dat 的 NBT `Time`（**不是**总 dayTime）。
@@ -1631,22 +1522,19 @@ public final class McWorld implements org.bukkit.World {
      * OCEAN_FLOOR / MOTION_BLOCKING 需要流体/碰撞逐状态数据，当前不可得 → 明确 UOE。
      */
     private int highestBlockYAt(final int x, final int z, final org.bukkit.HeightMap map) {
-        if (map != null && map != org.bukkit.HeightMap.WORLD_SURFACE) {
-            throw new UnsupportedOperationException(
-                    "not implemented: getHighestBlockYAt(HeightMap." + map
-                    + ")（缺该高度图数据：native 只解析区块 NBT 的 Heightmaps.WORLD_SURFACE，"
-                    + "OCEAN_FLOOR/MOTION_BLOCKING 需要流体/碰撞逐状态数据，未提供；"
-                    + "不返回编造高度）");
-        }
-        if (com.mcchajian.rt.store.StoreView.isAttached()) {
-            for (int y = getMaxHeight() - 1; y >= getMinHeight(); y--) {
-                final int state = com.mcchajian.rt.store.StoreView.getState(x, y, z);
-                if (state != 0 && !BukkitBridge.materialOfState(state).isAir()) {
-                    return y;
-                }
+        if (dimension != 0 || com.mcchajian.rt.store.StoreView.isAttached()) {
+            if (map == null || map == org.bukkit.HeightMap.WORLD_SURFACE || map == org.bukkit.HeightMap.WORLD_SURFACE_WG) {
+                return NativeBridge.worldColumnHeight(dimension, x, z);
             }
-            return getMinHeight();
+            int mask = switch (map) {
+                case MOTION_BLOCKING -> 2;
+                case MOTION_BLOCKING_NO_LEAVES -> 6;
+                case OCEAN_FLOOR, OCEAN_FLOOR_WG -> 8;
+                default -> throw new IllegalArgumentException("Unknown height map " + map);
+            };
+            return NativeBridge.worldColumnHeightFor(dimension, x, z, mask);
         }
+        if (map != null && map != org.bukkit.HeightMap.WORLD_SURFACE) throw worldDataUnavailable("heightmap " + map);
         if (com.mcchajian.rt.WorldView.isReady()) {
             for (int y = com.mcchajian.rt.WorldView.DIM - 1; y >= 0; y--) {
                 final int state = com.mcchajian.rt.WorldView.rawState(x, y, z);
@@ -1659,25 +1547,35 @@ public final class McWorld implements org.bukkit.World {
         throw new UnsupportedOperationException(
                 "not implemented: getHighestBlockYAt（缺世界方块数据源：store 未挂载且 64³ 视图未就绪）");
     }
-    @Override public double getHumidity(int p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: getHumidity（缺 Java 侧数据通道：湿度是 biome 属性，C++ 有 mc_attrs_biome() 但 Java 读不到；且需要 biome id → humidity 的 vanilla 属性表（仓内无该表））");
+    @Override public double getHumidity(int x, int z) {
+        return getHumidity(x, 0, z);
     }
-    @Override public double getHumidity(int p0, int p1, int p2) {
-        throw new UnsupportedOperationException("not implemented: getHumidity（缺 Java 侧数据通道：湿度是 biome 属性，C++ 有 mc_attrs_biome() 但 Java 读不到；且需要 biome id → humidity 的 vanilla 属性表（仓内无该表））");
+    @Override public double getHumidity(int x, int y, int z) {
+        return BiomeClimate.humidity(getBiome(x, y, z));
     }
     @Override public java.util.Collection<org.bukkit.Material> getInfiniburn() {
         throw new UnsupportedOperationException("not implemented: getInfiniburn（缺 gamerule 的 infiniburn 标签：native 无 gamerule，datapack tag 未解析）");
     }
-    @Override public java.util.Collection<org.bukkit.Chunk> getIntersectingChunks(org.bukkit.util.BoundingBox p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getIntersectingChunks（缺 Chunk 句柄子系统：返回空集会让调用者以为该范围没有已加载区块）");
+    @Override public java.util.Collection<Chunk> getIntersectingChunks(org.bukkit.util.BoundingBox box) {
+        final int x1 = (int) Math.floor(box.getMinX()) >> 4;
+        final int z1 = (int) Math.floor(box.getMinZ()) >> 4;
+        final int x2 = (int) Math.floor(box.getMaxX()) >> 4;
+        final int z2 = (int) Math.floor(box.getMaxZ()) >> 4;
+        final int depth = z2 - z1 + 1;
+        final int count = Math.toIntExact((long) (x2 - x1 + 1) * depth);
+        return new java.util.AbstractList<>() {
+            @Override public int size() { return count; }
+            @Override public Chunk get(int i) {
+                java.util.Objects.checkIndex(i, count);
+                return chunkHandle(x1 + i / depth, z1 + i % depth);
+            }
+        };
     }
     @Override public boolean getKeepSpawnInMemory() {
         throw new UnsupportedOperationException("not implemented: getKeepSpawnInMemory（缺服务器配置源：全仓无 server.properties 解析（且 1.21.9 起原版已无 spawn chunk 概念））");
     }
     @Override public org.bukkit.NamespacedKey getKey() {
-        // Task-121 真实实现：世界名在契约中固定为 "world"（handle-unify-v1），key = minecraft:world
-        return org.bukkit.NamespacedKey.minecraft("world");
+        return key;
     }
     @Override public java.util.Set<java.lang.String> getListeningPluginChannels() {
         // 合理空集合：World 不是插件消息通道载体（与 CraftBukkit 一致：
@@ -1694,19 +1592,23 @@ public final class McWorld implements org.bukkit.World {
         }
         return out;
     }
-    @Override public org.bukkit.Chunk[] getLoadedChunks() {
-        throw new UnsupportedOperationException(
-                "not implemented: getLoadedChunks（缺 Chunk 句柄子系统：store 里确实装着区块数据，但没有 Chunk 对象；返回空数组会让调用者以为没有已加载区块）");
+    @Override public Chunk[] getLoadedChunks() {
+        if (dimension == 0 && !com.mcchajian.rt.store.StoreView.isAttached()) return new Chunk[0];
+        final long[] keys = NativeBridge.worldLoadedChunks(dimension);
+        final Chunk[] chunks = new Chunk[keys.length];
+        for (int i = 0; i < keys.length; ++i) {
+            chunks[i] = chunkHandle((int) keys[i], (int) (keys[i] >>> 32));
+        }
+        return chunks;
     }
     @Override public org.bukkit.Location getLocationAtKey(long p0) {
         throw new UnsupportedOperationException(
                 "not implemented: getLocationAtKey（缺位置反解语义：该 key 为 Paper 内部打包格式，本运行时无对应实现）");
     }
     @Override public int getLogicalHeight() {
-        // Task-121 真实实现：契约冻结 min=-64 / max=320，逻辑高度 = max - min = 384
-        return getMaxHeight() - getMinHeight();
+        return dimension == 1 ? 128 : getMaxHeight() - getMinHeight();
     }
-    @Override public int getMaxHeight() { return 320; }
+    @Override public int getMaxHeight() { return dimension == 0 ? 320 : 256; }
     @Override public java.util.List<org.bukkit.metadata.MetadataValue> getMetadata(java.lang.String p0) {
         // 真实实现：世界级元数据表（纯 Java 状态，与 McEntity 同实现口径）。
         // 无该 key 时返回空列表 = Bukkit Metadatable 的正确语义，不是静默假值。
@@ -1717,7 +1619,7 @@ public final class McWorld implements org.bukkit.World {
             : new java.util.ArrayList<>(values);
         }
     }
-    @Override public int getMinHeight() { return -64; }
+    @Override public int getMinHeight() { return dimension == 0 ? -64 : 0; }
     @Override public int getMonsterSpawnLimit() {
         throw new UnsupportedOperationException("not implemented: getMonsterSpawnLimit（缺刷怪配置源：server.properties 未解析，native 无刷怪限流子系统）");
     }
@@ -1729,9 +1631,9 @@ public final class McWorld implements org.bukkit.World {
         final int index = (int) java.lang.Math.floorMod(day, 8L);
         return io.papermc.paper.world.MoonPhase.values()[index];
     }
-    @Override public java.lang.String getName() { return "world"; }
+    @Override public java.lang.String getName() { return WORLD_NAMES[dimension]; }
     @Override public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(org.bukkit.util.BoundingBox p0) {
-        // Task-121 真实实现：BoundingBox 范围过滤（真实 C++ 池坐标，中心点判定）
+        // Query against entity bounds, including partially overlapping bodies.
         return nearbyBounds(p0, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(org.bukkit.util.BoundingBox p0, java.util.function.Predicate<? super org.bukkit.entity.Entity> p1) {
@@ -1831,13 +1733,37 @@ public final class McWorld implements org.bukkit.World {
                 nearbyBox(p0, p1, p2, p3, null), p4);
     }
     @Override public int getNoTickViewDistance() {
-        throw new UnsupportedOperationException("not implemented: getNoTickViewDistance（缺服务器配置源：全仓无 Paper 配置解析）");
+        return org.bukkit.Bukkit.getServer().getViewDistance();
     }
     @Override public boolean getPVP() {
         throw new UnsupportedOperationException("not implemented: getPVP（缺服务器配置源：全仓无 server.properties 解析，native 无 PVP 状态）");
     }
     @Override public org.bukkit.persistence.PersistentDataContainer getPersistentDataContainer() {
-        throw new UnsupportedOperationException("not implemented: getPersistentDataContainer（缺 PersistentDataContainer 实现：Java 侧无 PDC 壳，native 无对应存储）");
+        McPersistentDataContainer cached = worldData;
+        if (cached != null) return cached;
+        if (!org.bukkit.Bukkit.isPrimaryThread()) {
+            throw new IllegalStateException("Load world data on the primary thread");
+        }
+        String key = switch (dimension) {
+            case 0 -> "BukkitValues";
+            case 1 -> "AstriumNetherBukkitValues";
+            case 2 -> "AstriumEndBukkitValues";
+            default -> throw new IllegalStateException("Unsupported dimension " + dimension);
+        };
+        byte[] bytes = NativeBridge.worldPersistentData(dimension);
+        if (bytes == null) throw new IllegalStateException("Unavailable " + key + " in level.dat");
+        Nbt.CompoundTag initial = bytes.length == 0
+                ? new Nbt.CompoundTag() : McPersistentDataContainer.decode(bytes);
+        worldData = cached = new McPersistentDataContainer(initial, next -> {
+            if (!org.bukkit.Bukkit.isPrimaryThread()) {
+                throw new IllegalStateException("Change world data on the primary thread");
+            }
+            byte[] document = next.isEmpty() ? new byte[0] : McPersistentDataContainer.encodeStored(next, key);
+            if (!NativeBridge.worldSetPersistentData(dimension, document)) {
+                throw new IllegalStateException("Failed to update " + key);
+            }
+        });
+        return cached;
     }
     @Override public int getPlayerCount() {
         // implemented: 与 getPlayers() 同源的在线玩家计数
@@ -1867,21 +1793,22 @@ public final class McWorld implements org.bukkit.World {
         }
         return out;
     }
-    @Override public java.util.Collection<org.bukkit.entity.Player> getPlayersSeeingChunk(org.bukkit.Chunk p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: getPlayersSeeingChunk（缺 Chunk 句柄子系统：无法从 Chunk 反查跟踪者（native 无区块跟踪表））");
+    @Override public java.util.Collection<org.bukkit.entity.Player> getPlayersSeeingChunk(Chunk chunk) {
+        return chunk != null && chunk.getWorld() == this
+                ? getPlayersSeeingChunk(chunk.getX(), chunk.getZ()) : java.util.List.of();
     }
-    @Override public java.util.Collection<org.bukkit.entity.Player> getPlayersSeeingChunk(int p0, int p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: getPlayersSeeingChunk（缺 Chunk 句柄子系统：无法从 Chunk 反查跟踪者（native 无区块跟踪表））");
+    @Override public java.util.Collection<org.bukkit.entity.Player> getPlayersSeeingChunk(int x, int z) {
+        final var viewers = new java.util.ArrayList<org.bukkit.entity.Player>();
+        for (McPlayer player : com.mcchajian.rt.player.PlayerRegistry.online()) {
+            if (player.seesChunk(this, x, z)) viewers.add(player);
+        }
+        return java.util.List.copyOf(viewers);
     }
     @Override public java.util.Map<org.bukkit.plugin.Plugin, java.util.Collection<org.bukkit.Chunk>> getPluginChunkTickets() {
-        // 合理空集合：本运行时无 plugin chunk-ticket 子系统 → 没有任何 ticket 记录，空集正确。
-        return java.util.Collections.emptyMap();
+        return tickets.snapshot();
     }
-    @Override public java.util.Collection<org.bukkit.plugin.Plugin> getPluginChunkTickets(int p0, int p1) {
-        // 合理空集合：无 plugin chunk-ticket 子系统 → 该区块没有任何 ticket，空集正确。
-        return java.util.Collections.emptyList();
+    @Override public java.util.Collection<org.bukkit.plugin.Plugin> getPluginChunkTickets(int x, int z) {
+        return tickets.owners(x, z);
     }
     // 合理空集合：本轮普查确认：本实现没有自定义 ChunkGenerator（getGenerator 抛 UOE），因此确实没有任何 BlockPopulator。
     @Override public java.util.List<org.bukkit.generator.BlockPopulator> getPopulators() {
@@ -1899,7 +1826,7 @@ public final class McWorld implements org.bukkit.World {
         // 合理空集合：无 Raid 子系统 → 世界里没有 Raid 对象，空集正确。
         return java.util.Collections.emptyList();
     }
-    @Override public int getSeaLevel() { return 63; }
+    @Override public int getSeaLevel() { return dimension == 1 ? 32 : dimension == 2 ? 0 : 63; }
     @Override public long getSeed() {
         final LevelDat.Snapshot s = LevelDat.require("getSeed");
         if (!s.seedKnown) {
@@ -1910,10 +1837,10 @@ public final class McWorld implements org.bukkit.World {
         return s.seed;
     }
     @Override public int getSendViewDistance() {
-        throw new UnsupportedOperationException("not implemented: getSendViewDistance（缺服务器配置源：全仓无 Paper 配置解析）");
+        return org.bukkit.Bukkit.getServer().getViewDistance();
     }
     @Override public int getSimulationDistance() {
-        throw new UnsupportedOperationException("not implemented: getSimulationDistance（缺服务器配置源：全仓无 server.properties / Paper 配置解析）");
+        return org.bukkit.Bukkit.getServer().getSimulationDistance();
     }
     @Override public int getSpawnLimit(org.bukkit.entity.SpawnCategory p0) {
         throw new UnsupportedOperationException("not implemented: getSpawnLimit（缺刷怪配置源：server.properties 未解析，native 无刷怪限流子系统）");
@@ -1933,28 +1860,23 @@ public final class McWorld implements org.bukkit.World {
         return new org.bukkit.Location(this, (double) s.spawnX, (double) s.spawnY,
                 (double) s.spawnZ, s.spawnYaw, 0.0f);
     }
-    // 合理空集合：本轮普查确认：本实现没有结构（Structure）子系统，store 视图只有方块数据，确实没有 GeneratedStructure 对象。
-    @Override public java.util.Collection<org.bukkit.generator.structure.GeneratedStructure> getStructures(int p0, int p1) {
-        // 合理空集合：无结构（GeneratedStructure）子系统 → 世界对象图里没有结构对象
-        // （原生结构在存档里只表现为方块，本 API 不建模）。空集反映的是「没有结构对象」，
-        // 不是「世界没有村庄/要塞」—— 需要后者请用 hasStructureAt（明确 UOE）。
-        return java.util.Collections.emptyList();
+    @Override public java.util.Collection<org.bukkit.generator.structure.GeneratedStructure> getStructures(
+            int chunkX, int chunkZ) {
+        return structures.query(chunkX, chunkZ, null);
     }
-    // 合理空集合：本轮普查确认：本实现没有结构（Structure）子系统，store 视图只有方块数据，确实没有 GeneratedStructure 对象。
-    @Override public java.util.Collection<org.bukkit.generator.structure.GeneratedStructure> getStructures(int p0, int p1, org.bukkit.generator.structure.Structure p2) {
-        // 合理空集合：无结构（GeneratedStructure）子系统 → 世界对象图里没有结构对象
-        // （原生结构在存档里只表现为方块，本 API 不建模）。空集反映的是「没有结构对象」，
-        // 不是「世界没有村庄/要塞」—— 需要后者请用 hasStructureAt（明确 UOE）。
-        return java.util.Collections.emptyList();
+    @Override public java.util.Collection<org.bukkit.generator.structure.GeneratedStructure> getStructures(
+            int chunkX, int chunkZ, org.bukkit.generator.structure.Structure structure) {
+        if (structure == null) throw new IllegalArgumentException("Structure cannot be null");
+        return structures.query(chunkX, chunkZ, structure);
     }
-    @Override public double getTemperature(int p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: getTemperature（缺 Java 侧数据通道：温度是 biome 属性，C++ 有 mc_attrs_biome() 但 Java 读不到；且需要 biome id → temperature 的 vanilla 属性表（仓内无该表））");
+    @Override public double getTemperature(int x, int z) {
+        return getTemperature(x, 0, z);
     }
-    @Override public double getTemperature(int p0, int p1, int p2) {
-        throw new UnsupportedOperationException("not implemented: getTemperature（缺 Java 侧数据通道：温度是 biome 属性，C++ 有 mc_attrs_biome() 但 Java 读不到；且需要 biome id → temperature 的 vanilla 属性表（仓内无该表））");
+    @Override public double getTemperature(int x, int y, int z) {
+        return BiomeClimate.temperature(getBiome(x, y, z), x, y, z, getSeaLevel());
     }
     @Override public int getThunderDuration() {
-        // 真实数据源：level.dat 的 Data.thunderTime —— 距下次打雷/停雷的 tick 数。
+        if (worldtimeNative()) return Math.clamp(NativeBridge.worldtimeWeatherDuration(2), 0, Integer.MAX_VALUE);
         return LevelDat.require("getThunderDuration").thunderTime;
     }
     @Override public int getTickableTileEntityCount() {
@@ -2009,9 +1931,9 @@ public final class McWorld implements org.bukkit.World {
         // Task-121 真实实现（0-JNI）：读真实方块 state → Material，不再返回 null
         return BukkitBridge.materialOfState(stateAt(p0, p1, p2));
     }
-    @Override public java.util.UUID getUID() { return java.util.UUID.fromString("00000000-0000-0000-0000-0000000000d1"); }
+    @Override public java.util.UUID getUID() { return uid; }
     @Override public int getViewDistance() {
-        throw new UnsupportedOperationException("not implemented: getViewDistance（缺服务器配置源：全仓无 server.properties（Paper 配置）解析，native 无该配置项）");
+        return org.bukkit.Bukkit.getServer().getViewDistance();
     }
     @Override public float getVoidDamageAmount() {
         throw new UnsupportedOperationException("not implemented: getVoidDamageAmount（缺 Paper 世界配置源：全仓无 PaperWorldConfig / server.properties 解析）");
@@ -2029,7 +1951,7 @@ public final class McWorld implements org.bukkit.World {
         throw new UnsupportedOperationException("not implemented: getWaterUndergroundCreatureSpawnLimit（缺刷怪配置源：server.properties 未解析，native 无刷怪限流子系统）");
     }
     @Override public int getWeatherDuration() {
-        // 真实数据源：level.dat 的 Data.rainTime —— 距下次下雨/放晴的 tick 数。
+        if (worldtimeNative()) return Math.clamp(NativeBridge.worldtimeWeatherDuration(1), 0, Integer.MAX_VALUE);
         return LevelDat.require("getWeatherDuration").rainTime;
     }
     @Override public org.bukkit.WorldBorder getWorldBorder() {
@@ -2067,7 +1989,7 @@ public final class McWorld implements org.bukkit.World {
         return s.bonusChest;
     }
     @Override public boolean hasCeiling() {
-        throw new UnsupportedOperationException("not implemented: hasCeiling（缺维度/世界类型数据：该能力位由 level.dat 的 dimension/world type 决定，native 未解析）");
+        return dimension == 1;
     }
     @Override public boolean hasCollisionsIn(org.bukkit.util.BoundingBox p0) {
         throw new UnsupportedOperationException(
@@ -2085,14 +2007,24 @@ public final class McWorld implements org.bukkit.World {
         return false;
     }
     @Override public boolean hasSkyLight() {
-        throw new UnsupportedOperationException("not implemented: hasSkyLight（缺维度/世界类型数据：该能力位由 level.dat 的 dimension 决定，native 未解析）");
+        return dimension == 0;
     }
+    private static WeatherChanges liveWeather() {
+        if (!worldtimeNative()) throw new IllegalStateException("World weather is unavailable.");
+        return WeatherChanges.current();
+    }
+
+    /** Command transitions use COMMAND causes and report cancellation to /execute store. */
+    public boolean commandWeather(int mode, int duration) {
+        return WeatherChanges.command(this, mode, duration);
+    }
+
     @Override public boolean hasStorm() {
+        if (worldtimeNative()) return (NativeBridge.worldtimeWeatherFlags() & 1) != 0;
         return LevelDat.require("hasStorm").raining;
     }
     @Override public boolean hasStructureAt(io.papermc.paper.math.Position p0, org.bukkit.generator.structure.Structure p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: hasStructureAt（缺结构查询子系统：无 GeneratedStructure 数据，false 会伪装「该位置没有结构」）");
+        return structures.contains(p0, p1);
     }
     @Override public void hideBossBar(net.kyori.adventure.bossbar.BossBar p0) {
         throw new UnsupportedOperationException(
@@ -2102,35 +2034,30 @@ public final class McWorld implements org.bukkit.World {
         throw new UnsupportedOperationException("not implemented: isAutoSave（缺服务器配置源：全仓无 server.properties 解析，native 无自动保存状态）");
     }
     @Override public boolean isBedWorks() {
-        throw new UnsupportedOperationException("not implemented: isBedWorks（缺维度/世界类型数据：该能力位由 level.dat 的 dimension 决定，native 未解析）");
+        return dimension == 0;
     }
-    @Override public boolean isChunkForceLoaded(int p0, int p1) {
-        // 合理 false：无 plugin chunk-ticket 子系统 → 没有任何区块被 force-load。
-        return false;
+    @Override public boolean isChunkForceLoaded(int x, int z) {
+        return tickets.forced(x, z);
     }
-    @Override public boolean isChunkGenerated(long p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: isChunkGenerated（缺区块已生成位图：store 视图不导出逐区块生成状态，false 会伪装「未生成」）");
+    @Override public boolean isChunkGenerated(long key) {
+        return isChunkGenerated((int) key, (int) (key >>> 32));
     }
-    @Override public boolean isChunkGenerated(int p0, int p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: isChunkGenerated（缺区块已生成位图：store 视图不导出逐区块生成状态，false 会伪装「未生成」）");
+    @Override public boolean isChunkGenerated(int x, int z) {
+        return (dimension != 0 || com.mcchajian.rt.store.StoreView.isAttached())
+                && NativeBridge.worldChunkGenerated(dimension, x, z);
     }
-    @Override public boolean isChunkInUse(int p0, int p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: isChunkInUse（缺区块使用计数子系统：native 无区块 ticket/占用表）");
+    @Override public boolean isChunkInUse(int x, int z) {
+        return isChunkLoaded(x, z);
     }
-    @Override public boolean isChunkLoaded(org.bukkit.Chunk p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: isChunkLoaded（缺 Chunk 句柄子系统：store 已装载区块数与「Chunk 对象是否已加载」是两件事，boolean 无法如实表达）");
+    @Override public boolean isChunkLoaded(org.bukkit.Chunk chunk) {
+        return chunk != null && chunk.getWorld() == this && isChunkLoaded(chunk.getX(), chunk.getZ());
     }
-    @Override public boolean isChunkLoaded(int p0, int p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: isChunkLoaded（缺 Chunk 句柄子系统：store 已装载区块数与「Chunk 对象是否已加载」是两件事，boolean 无法如实表达）");
+    @Override public boolean isChunkLoaded(int cx, int cz) {
+        return (dimension != 0 || com.mcchajian.rt.store.StoreView.isAttached())
+                && NativeBridge.worldChunkLoadedInDimension(dimension, cx, cz);
     }
     @Override public boolean isClearWeather() {
-        // 真实数据源：level.dat 的 raining / thundering（CraftWorld.isClearWeather 同语义：
-        // 无雨且无雷即晴天）。
+        if (worldtimeNative()) return NativeBridge.worldtimeWeatherFlags() == 0;
         final LevelDat.Snapshot s = LevelDat.require("isClearWeather");
         return !s.raining && !s.thundering;
     }
@@ -2140,49 +2067,18 @@ public final class McWorld implements org.bukkit.World {
         final long time = getTime();
         return time < 12300L || time > 23850L;
     }
-    @Override public boolean isEnabled(io.papermc.paper.world.flag.FeatureDependant p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: isEnabled（缺 feature flag 解析：datapack 未解析 feature flag 表（getFeatureFlags 亦 UOE），false 会伪装「该功能被禁用」）");
+    @Override public boolean isEnabled(io.papermc.paper.world.flag.FeatureDependant feature) {
+        var required = feature.requiredFeatures();
+        return required.isEmpty() || getFeatureFlags().containsAll(required);
     }
     @Override public boolean isFixedTime() {
         throw new UnsupportedOperationException("not implemented: isFixedTime（缺服务器配置源：time / fixed-time 未维护，未解析 server.properties）");
     }
-    @Override public boolean isGameRule(java.lang.String p0) {
-        if (isWeatherCycleRule(p0) && worldtimeNative()) {
-            return true; // doWeatherCycle：宿主天气状态机在跑即可直接读写（不依赖 level.dat）
-        }
-        if (isMobSpawningRule(p0) && mobsNative()) {
-            return true; // doMobSpawning：宿主 mob 子系统在跑即可直接读写（不依赖 level.dat）
-        }
-        if (isMobLootRule(p0) && mobsNative()) {
-            return true; // doMobLoot：宿主 mob 子系统在跑即可直接读写（不依赖 level.dat）
-        }
-        if (isFireTickRule(p0) && worldplayNative()) {
-            return true; // doFireTick：宿主 worldplay 在跑即可直接读写（不依赖 level.dat）
-        }
-        if (isRandomTickSpeedRule(p0) && worldplayNative()) {
-            return true; // randomTickSpeed：宿主 worldplay 在跑即可直接读写（不依赖 level.dat）
-        }
-        if (isPvpRule(p0) && acceptorNative()) {
-            return true; // pvp：宿主战斗结算在跑即可直接读写（不依赖 level.dat）
-        }
-        if (isTileDropsRule(p0) && acceptorNative()) {
-            return true; // doTileDrops：宿主方块破坏路径在跑即可直接读写（不依赖 level.dat）
-        }
-        if (isKeepInventoryRule(p0)) {
-            return true; // keepInventory：Java 死亡处理运行期标志（不依赖 level.dat）
-        }
-        if (isImmediateRespawnRule(p0)) {
-            return true; // doImmediateRespawn：Java 死亡处理运行期标志（不依赖 level.dat）
-        }
-        // 真实数据源：level.dat 的 game_rules 名单（该名字是否是已知 gamerule）。
-        final LevelDat.Snapshot s = LevelDat.require("isGameRule");
-        if (s.gameRules.containsKey(LevelDat.gameRuleKey(p0))) {
-            return true;
-        }
-        // 旧 Bukkit 名（1.21.2 前的 gamerule ID）按别名表认定
-        return LevelDat.gameRuleAlias(p0) != null;
+    @Override public boolean isGameRule(String name) {
+        var rule = GameRuleBindings.find(name);
+        return rule != null ? isEnabled(rule) : savedGameRuleValue(name) != null;
     }
+
     @Override public boolean isHardcore() {
         // 真实数据源：level.dat 的 Data.hardcore（1.21 起才有该字段）。
         final LevelDat.Snapshot s = LevelDat.require("isHardcore");
@@ -2194,78 +2090,83 @@ public final class McWorld implements org.bukkit.World {
         return s.hardcore;
     }
     @Override public boolean isNatural() {
-        throw new UnsupportedOperationException("not implemented: isNatural（缺维度/世界类型数据：该能力位由 level.dat 的 dimension 决定，native 未解析）");
+        return dimension == 0;
     }
     @Override public boolean isPiglinSafe() {
-        throw new UnsupportedOperationException("not implemented: isPiglinSafe（缺维度/世界类型数据：该能力位由 level.dat 的 dimension 决定，native 未解析）");
+        return dimension == 1;
     }
-    @Override public boolean isPositionLoaded(io.papermc.paper.math.Position p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: isPositionLoaded（缺 Chunk 句柄子系统：无法判定该位置所在区块是否已加载/生成）");
+    @Override public boolean isPositionLoaded(io.papermc.paper.math.Position pos) {
+        return isChunkLoaded(pos.blockX() >> 4, pos.blockZ() >> 4);
     }
     @Override public boolean isRespawnAnchorWorks() {
-        throw new UnsupportedOperationException("not implemented: isRespawnAnchorWorks（缺维度/世界类型数据：该能力位由 level.dat 的 dimension 决定，native 未解析）");
+        return dimension == 1;
     }
     @Override public boolean isThundering() {
+        if (worldtimeNative()) return (NativeBridge.worldtimeWeatherFlags() & 2) != 0;
         return LevelDat.require("isThundering").thundering;
     }
     @Override public boolean isUltraWarm() {
-        throw new UnsupportedOperationException("not implemented: isUltraWarm（缺维度/世界类型数据：该能力位由 level.dat 的 dimension 决定，native 未解析）");
+        return dimension == 1;
     }
     @Override public boolean isVoidDamageEnabled() {
         throw new UnsupportedOperationException("not implemented: isVoidDamageEnabled（缺 Paper 世界配置源：全仓无 PaperWorldConfig 解析）");
     }
     @Override public net.kyori.adventure.key.Key key() {
-        // Task-121 真实实现：与 getKey() 同源（世界名 "world"）的 Adventure Key
-        return net.kyori.adventure.key.Key.key("minecraft", "world");
+        return key;
     }
     @Override public boolean lineOfSightExists(org.bukkit.Location p0, org.bukkit.Location p1) {
         throw new UnsupportedOperationException(
                 "not implemented: lineOfSightExists（缺碰撞/视线子系统：需要逐状态碰撞形状与方块射线（L-P1-03））");
     }
-    @Override public void loadChunk(org.bukkit.Chunk p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: loadChunk（缺 Chunk 生命周期子系统：静默 no-op 会让调用者以为区块已加载）");
+    @Override public void loadChunk(Chunk chunk) {
+        if (chunk.getWorld() != this) throw new IllegalArgumentException("Chunk belongs to another world");
+        loadChunk(chunk.getX(), chunk.getZ());
     }
-    @Override public void loadChunk(int p0, int p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: loadChunk（缺 Chunk 生命周期子系统：静默 no-op 会让调用者以为区块已加载）");
+    @Override public void loadChunk(int x, int z) {
+        if (!loadChunk(x, z, true)) {
+            throw new IllegalStateException("Cannot load " + getName() + " chunk " + x + "," + z);
+        }
     }
-    @Override public boolean loadChunk(int p0, int p1, boolean p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: loadChunk（缺 Chunk 生命周期子系统：静默 no-op 会让调用者以为区块已加载）");
+    @Override public boolean loadChunk(int x, int z, boolean generate) {
+        return (dimension != 0 || com.mcchajian.rt.store.StoreView.isAttached())
+                && NativeBridge.worldLoadChunk(dimension, x, z, generate);
     }
-    @Override public org.bukkit.util.BiomeSearchResult locateNearestBiome(org.bukkit.Location p0, int p1, org.bukkit.block.Biome[] p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: locateNearestBiome（缺 biome 数据通道 + 生成器：C++ 有 mc_attrs_biome() 但 Java 读不到，也没有「按 biome 搜索最近位置」的查询；null 会伪装「找不到」）");
+    @Override public org.bukkit.util.BiomeSearchResult locateNearestBiome(org.bukkit.Location origin,
+            int radius, org.bukkit.block.Biome... biomes) {
+        return locateNearestBiome(origin, radius, 32, 64, biomes);
     }
-    @Override public org.bukkit.Location locateNearestBiome(org.bukkit.Location p0, org.bukkit.block.Biome p1, int p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: locateNearestBiome（缺 biome 数据通道 + 生成器：C++ 有 mc_attrs_biome() 但 Java 读不到，也没有「按 biome 搜索最近位置」的查询；null 会伪装「找不到」）");
+
+    @Override public org.bukkit.Location locateNearestBiome(org.bukkit.Location origin,
+            org.bukkit.block.Biome biome, int radius) {
+        return locateNearestBiome(origin, biome, radius, 8);
     }
-    @Override public org.bukkit.Location locateNearestBiome(org.bukkit.Location p0, org.bukkit.block.Biome p1, int p2, int p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: locateNearestBiome（缺 biome 数据通道 + 生成器：C++ 有 mc_attrs_biome() 但 Java 读不到，也没有「按 biome 搜索最近位置」的查询；null 会伪装「找不到」）");
+
+    @Override public org.bukkit.Location locateNearestBiome(org.bukkit.Location origin,
+            org.bukkit.block.Biome biome, int radius, int interval) {
+        final var hit = locateNearestBiome(origin, radius, interval, interval, biome);
+        return hit == null ? null : hit.getLocation();
     }
-    @Override public org.bukkit.util.BiomeSearchResult locateNearestBiome(org.bukkit.Location p0, int p1, int p2, int p3, org.bukkit.block.Biome[] p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: locateNearestBiome（缺 biome 数据通道 + 生成器：C++ 有 mc_attrs_biome() 但 Java 读不到，也没有「按 biome 搜索最近位置」的查询；null 会伪装「找不到」）");
+
+    @Override public org.bukkit.util.BiomeSearchResult locateNearestBiome(org.bukkit.Location origin,
+            int radius, int horizontal, int vertical, org.bukkit.block.Biome... biomes) {
+        return generatorBiomes().find(origin, radius, horizontal, vertical, biomes);
     }
+
     @Override public org.bukkit.Raid locateNearestRaid(org.bukkit.Location p0, int p1) {
         // 合理 null：无 Raid 子系统 → 世界里不存在任何袭击，「最近袭击」= 无。
         return null;
     }
-    @Override public org.bukkit.Location locateNearestStructure(org.bukkit.Location p0, org.bukkit.StructureType p1, int p2, boolean p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: locateNearestStructure（缺结构定位子系统：无结构起始表/结构生成数据；null 会伪装「找不到」）");
+    @Override public org.bukkit.Location locateNearestStructure(org.bukkit.Location origin,
+            org.bukkit.StructureType type, int radius, boolean unexplored) {
+        return structures.locate(origin, type, radius, unexplored);
     }
-    @Override public org.bukkit.util.StructureSearchResult locateNearestStructure(org.bukkit.Location p0, org.bukkit.generator.structure.Structure p1, int p2, boolean p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: locateNearestStructure（缺结构定位子系统：无结构起始表/结构生成数据；null 会伪装「找不到」）");
+    @Override public org.bukkit.util.StructureSearchResult locateNearestStructure(org.bukkit.Location origin,
+            org.bukkit.generator.structure.Structure structure, int radius, boolean unexplored) {
+        return structures.locate(origin, radius, unexplored, java.util.List.of(structure));
     }
-    @Override public org.bukkit.util.StructureSearchResult locateNearestStructure(org.bukkit.Location p0, org.bukkit.generator.structure.StructureType p1, int p2, boolean p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: locateNearestStructure（缺结构定位子系统：无结构起始表/结构生成数据；null 会伪装「找不到」）");
+    @Override public org.bukkit.util.StructureSearchResult locateNearestStructure(org.bukkit.Location origin,
+            org.bukkit.generator.structure.StructureType type, int radius, boolean unexplored) {
+        return structures.locate(origin, type, radius, unexplored);
     }
     @Override public void openBook(net.kyori.adventure.inventory.Book.Builder p0) {
         throw new UnsupportedOperationException(
@@ -2276,132 +2177,124 @@ public final class McWorld implements org.bukkit.World {
                 "not implemented: openBook（缺客户端界面发包通道：open_book 包未实现）");
     }
     @Override public <T> void playEffect(org.bukkit.Location p0, org.bukkit.Effect p1, T p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: playEffect（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.level(this, null, p0, p1, WorldEffects.levelData(p1, p2), 64);
     }
     @Override public void playEffect(org.bukkit.Location p0, org.bukkit.Effect p1, int p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: playEffect（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.level(this, null, p0, p1, p2, 64);
     }
     @Override public <T> void playEffect(org.bukkit.Location p0, org.bukkit.Effect p1, T p2, int p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: playEffect（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.level(this, null, p0, p1, WorldEffects.levelData(p1, p2), p3);
     }
     @Override public void playEffect(org.bukkit.Location p0, org.bukkit.Effect p1, int p2, int p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: playEffect（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.level(this, null, p0, p1, p2, p3);
     }
-    @Override public void playNote(org.bukkit.Location p0, org.bukkit.Instrument p1, org.bukkit.Note p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: playNote（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+    @Override public void playNote(org.bukkit.Location position, org.bukkit.Instrument instrument, org.bukkit.Note note) {
+        WorldEffects.note(this, null, position, instrument, note);
     }
     @Override public void playSound(net.kyori.adventure.sound.Sound p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.adventure(this, null, p0, null, null);
     }
     @Override public void playSound(net.kyori.adventure.sound.Sound p0, net.kyori.adventure.sound.Sound.Emitter p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.adventure(this, null, p0, null, p1);
     }
     @Override public void playSound(org.bukkit.Location p0, java.lang.String p1, float p2, float p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0, null, p1,
+                org.bukkit.SoundCategory.MASTER, p2, p3, WorldEffects.seed());
     }
     @Override public void playSound(org.bukkit.Location p0, org.bukkit.Sound p1, float p2, float p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0, null, p1.getKey().toString(),
+                org.bukkit.SoundCategory.MASTER, p2, p3, WorldEffects.seed());
     }
     @Override public void playSound(net.kyori.adventure.sound.Sound p0, double p1, double p2, double p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.adventure(this, null, p0, new org.bukkit.Location(this, p1, p2, p3), null);
     }
     @Override public void playSound(org.bukkit.entity.Entity p0, java.lang.String p1, float p2, float p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0.getLocation(), p0, p1,
+                org.bukkit.SoundCategory.MASTER, p2, p3, WorldEffects.seed());
     }
     @Override public void playSound(org.bukkit.entity.Entity p0, org.bukkit.Sound p1, float p2, float p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0.getLocation(), p0, p1.getKey().toString(),
+                org.bukkit.SoundCategory.MASTER, p2, p3, WorldEffects.seed());
     }
     @Override public void playSound(org.bukkit.Location p0, java.lang.String p1, org.bukkit.SoundCategory p2, float p3, float p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0, null, p1,
+                p2, p3, p4, WorldEffects.seed());
     }
     @Override public void playSound(org.bukkit.Location p0, org.bukkit.Sound p1, org.bukkit.SoundCategory p2, float p3, float p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0, null, p1.getKey().toString(),
+                p2, p3, p4, WorldEffects.seed());
     }
     @Override public void playSound(org.bukkit.entity.Entity p0, java.lang.String p1, org.bukkit.SoundCategory p2, float p3, float p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0.getLocation(), p0, p1,
+                p2, p3, p4, WorldEffects.seed());
     }
     @Override public void playSound(org.bukkit.entity.Entity p0, org.bukkit.Sound p1, org.bukkit.SoundCategory p2, float p3, float p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0.getLocation(), p0, p1.getKey().toString(),
+                p2, p3, p4, WorldEffects.seed());
     }
     @Override public void playSound(org.bukkit.Location p0, java.lang.String p1, org.bukkit.SoundCategory p2, float p3, float p4, long p5) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0, null, p1,
+                p2, p3, p4, p5);
     }
     @Override public void playSound(org.bukkit.Location p0, org.bukkit.Sound p1, org.bukkit.SoundCategory p2, float p3, float p4, long p5) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0, null, p1.getKey().toString(),
+                p2, p3, p4, p5);
     }
     @Override public void playSound(org.bukkit.entity.Entity p0, java.lang.String p1, org.bukkit.SoundCategory p2, float p3, float p4, long p5) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0.getLocation(), p0, p1,
+                p2, p3, p4, p5);
     }
     @Override public void playSound(org.bukkit.entity.Entity p0, org.bukkit.Sound p1, org.bukkit.SoundCategory p2, float p3, float p4, long p5) {
-        throw new UnsupportedOperationException(
-                "not implemented: playSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(this, null, p0.getLocation(), p0, p1.getKey().toString(),
+                p2, p3, p4, p5);
     }
     @Override public org.bukkit.util.RayTraceResult rayTrace(java.util.function.Consumer<io.papermc.paper.raytracing.PositionedRayTraceConfigurationBuilder> p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTrace（缺射线追踪承载：org.bukkit.util.RayTraceResult 生成壳只有无参构造（无法表达命中点/实体/方块），且方块射线需要逐状态碰撞形状（L-P1-03））");
+        return WorldRays.configured(this, p0);
     }
     @Override public org.bukkit.util.RayTraceResult rayTrace(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2, org.bukkit.FluidCollisionMode p3, boolean p4, double p5, java.util.function.Predicate<? super org.bukkit.entity.Entity> p6) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTrace（缺射线追踪承载：org.bukkit.util.RayTraceResult 生成壳只有无参构造（无法表达命中点/实体/方块），且方块射线需要逐状态碰撞形状（L-P1-03））");
+        return rayTrace(p0, p1, p2, p3, p4, p5, p6, null);
     }
     @Override public org.bukkit.util.RayTraceResult rayTrace(io.papermc.paper.math.Position p0, org.bukkit.util.Vector p1, double p2, org.bukkit.FluidCollisionMode p3, boolean p4, double p5, java.util.function.Predicate<? super org.bukkit.entity.Entity> p6, java.util.function.Predicate<? super org.bukkit.block.Block> p7) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTrace（缺射线追踪承载：org.bukkit.util.RayTraceResult 生成壳只有无参构造（无法表达命中点/实体/方块），且方块射线需要逐状态碰撞形状（L-P1-03））");
+        return WorldRays.combined(this, p0, p1, p2, p3, WorldRays.mode(p4), p5, p6, p7);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceBlocks(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceBlocks（缺碰撞/射线追踪子系统：需要逐状态碰撞形状与 RayTraceResult 真实实现）");
+        return rayTraceBlocks(p0, p1, p2, org.bukkit.FluidCollisionMode.NEVER);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceBlocks(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2, org.bukkit.FluidCollisionMode p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceBlocks（缺碰撞/射线追踪子系统：需要逐状态碰撞形状与 RayTraceResult 真实实现）");
+        return rayTraceBlocks(p0, p1, p2, p3, false);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceBlocks(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2, org.bukkit.FluidCollisionMode p3, boolean p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceBlocks（缺碰撞/射线追踪子系统：需要逐状态碰撞形状与 RayTraceResult 真实实现）");
+        return rayTraceBlocks(p0, p1, p2, p3, p4, null);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceBlocks(io.papermc.paper.math.Position p0, org.bukkit.util.Vector p1, double p2, org.bukkit.FluidCollisionMode p3, boolean p4, java.util.function.Predicate<? super org.bukkit.block.Block> p5) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceBlocks（缺碰撞/射线追踪子系统：需要逐状态碰撞形状与 RayTraceResult 真实实现）");
+        return WorldRays.blocks(this, p0, p1, p2, p3, WorldRays.mode(p4), p5, null);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceEntities(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceEntities（缺射线追踪承载：org.bukkit.util.RayTraceResult 生成壳只有无参构造（无法表达命中点/实体/方块），且方块射线需要逐状态碰撞形状（L-P1-03））");
+        return rayTraceEntities(p0, p1, p2, 0, null);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceEntities(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2, double p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceEntities（缺射线追踪承载：org.bukkit.util.RayTraceResult 生成壳只有无参构造（无法表达命中点/实体/方块），且方块射线需要逐状态碰撞形状（L-P1-03））");
+        return rayTraceEntities(p0, p1, p2, p3, null);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceEntities(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2, java.util.function.Predicate<? super org.bukkit.entity.Entity> p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceEntities（缺射线追踪承载：org.bukkit.util.RayTraceResult 生成壳只有无参构造（无法表达命中点/实体/方块），且方块射线需要逐状态碰撞形状（L-P1-03））");
+        return rayTraceEntities(p0, p1, p2, 0, p3);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceEntities(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2, double p3, java.util.function.Predicate<? super org.bukkit.entity.Entity> p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceEntities（缺射线追踪承载：org.bukkit.util.RayTraceResult 生成壳只有无参构造（无法表达命中点/实体/方块），且方块射线需要逐状态碰撞形状（L-P1-03））");
+        return WorldRays.entities(this, p0, p1, p2, p3, p4);
     }
     @Override public org.bukkit.util.RayTraceResult rayTraceEntities(io.papermc.paper.math.Position p0, org.bukkit.util.Vector p1, double p2, double p3, java.util.function.Predicate<? super org.bukkit.entity.Entity> p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: rayTraceEntities（缺射线追踪承载：org.bukkit.util.RayTraceResult 生成壳只有无参构造（无法表达命中点/实体/方块），且方块射线需要逐状态碰撞形状（L-P1-03））");
+        return WorldRays.entities(this, p0, p1, p2, p3, p4);
     }
     @Override public boolean refreshChunk(int p0, int p1) {
         throw new UnsupportedOperationException(
@@ -2424,12 +2317,11 @@ public final class McWorld implements org.bukkit.World {
             }
         }
     }
-    @Override public boolean removePluginChunkTicket(int p0, int p1, org.bukkit.plugin.Plugin p2) {
-        // 合理 false：无 plugin chunk-ticket 子系统 → 没有可移除的 ticket，false 是如实结果。
-        return false;
+    @Override public boolean removePluginChunkTicket(int x, int z, org.bukkit.plugin.Plugin plugin) {
+        return tickets.remove(x, z, plugin);
     }
-    @Override public void removePluginChunkTickets(org.bukkit.plugin.Plugin p0) {
-        // 合理空操作：无 plugin chunk-ticket 子系统 → 没有 ticket 可移除，空操作即正确语义。
+    @Override public void removePluginChunkTickets(org.bukkit.plugin.Plugin plugin) {
+        tickets.removeAll(plugin);
     }
     @Override public void removeResourcePacks(java.lang.Iterable<java.util.UUID> p0) {
         throw new UnsupportedOperationException(
@@ -2469,15 +2361,16 @@ public final class McWorld implements org.bukkit.World {
             border.save();
         }
     }
-    // World.save() 调宿主 NativeBridge.worldSave()：先保存改动过的出生点，
+    // World.save() 选择这个世界的存储，主世界也保存改动过的出生点，
     // 再把权威 store 里脏区块（放块/破块/红石/方块刻引擎改过的区块）经
     // worldsave 事务写回落到 .mca（只写脏区块、其余槽位逐字节保留、原子替换）。
     // 与停服清理链用的是同一条 native 路径，不是另一套"写盘"。
     // 失败（MC_WS_ERR_*）抛 IllegalStateException：绝不静默成功让调用者以为已保存。
-    private static void saveRegionDirtyChunks() {
+    private void saveRegionDirtyChunks() {
         final int rc;
         try {
-            rc = com.mcchajian.rt.NativeBridge.worldSave();
+            rc = dimension == 0 && !com.mcchajian.rt.store.StoreView.isAttached()
+                    ? NativeBridge.worldSave() : NativeBridge.worldSaveInDimension(dimension);
         } catch (final UnsatisfiedLinkError e) {
             throw new IllegalStateException(
                     "World.save() 不可用：native worldSave 未绑定（当前 JVM 不是宿主运行时）");
@@ -2615,17 +2508,27 @@ public final class McWorld implements org.bukkit.World {
         throw new UnsupportedOperationException(
                 "not implemented: setAutoSave（缺服务器配置源（server.properties / Paper 配置未解析）+ native 无对应状态；静默成功会伪装「已生效」）");
     }
-    @Override public void setBiome(org.bukkit.Location p0, org.bukkit.block.Biome p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: setBiome（缺 biome 写回通道：native 只提供 mc_attrs_biome() 只读查询（P1-12 已接 JNI），没有「改区块 biome 调色板 + 写回 region」的写入路径；静默成功会伪装「已改动」）");
+    @Override public void setBiome(org.bukkit.Location pos, org.bukkit.block.Biome value) {
+        setBiome(pos.getBlockX(), pos.getBlockY(), pos.getBlockZ(), value);
     }
-    @Override public void setBiome(int p0, int p1, org.bukkit.block.Biome p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: setBiome（缺 biome 写回通道：native 只提供 mc_attrs_biome() 只读查询（P1-12 已接 JNI），没有「改区块 biome 调色板 + 写回 region」的写入路径；静默成功会伪装「已改动」）");
+    @Override public void setBiome(int x, int z, org.bukkit.block.Biome value) {
+        changeBiome(x, getMinHeight(), getMaxHeight() - 1, z, value);
     }
-    @Override public void setBiome(int p0, int p1, int p2, org.bukkit.block.Biome p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: setBiome（缺 biome 写回通道：native 只提供 mc_attrs_biome() 只读查询（P1-12 已接 JNI），没有「改区块 biome 调色板 + 写回 region」的写入路径；静默成功会伪装「已改动」）");
+    @Override public void setBiome(int x, int y, int z, org.bukkit.block.Biome value) {
+        if (y < getMinHeight() || y >= getMaxHeight()) throw new IllegalArgumentException("Biome height " + y);
+        changeBiome(x, y, y, z, value);
+    }
+
+    private void changeBiome(int x, int minY, int maxY, int z, org.bukkit.block.Biome biome) {
+        java.util.Objects.requireNonNull(biome, "biome");
+        final int wire = NativeBridge.worldBiomeWireId(biome.getKey().toString());
+        if (wire < 0) throw new IllegalArgumentException("Unknown biome " + biome.getKey());
+        if (!isChunkLoaded(x >> 4, z >> 4)) loadChunk(x >> 4, z >> 4);
+        // The storage and network biome lattice is 4 x 4 x 4, including
+        // negative coordinates. Use floor alignment on both inclusive ends.
+        final int rc = NativeBridge.worldFillBiomeInDimension(dimension,
+                x & ~3, minY & ~3, z & ~3, x & ~3, maxY & ~3, z & ~3, new int[]{wire}, null, null);
+        if (rc != 0) throw new IllegalStateException("Cannot set biome in " + getName() + ", status " + rc);
     }
     @Override public void setBlockData(org.bukkit.Location p0, org.bukkit.block.data.BlockData p1) {
         // 真实实现：委托 McBlock.setBlockData（state 落到 store/WorldView + BlockPlaceEvent）
@@ -2638,13 +2541,11 @@ public final class McWorld implements org.bukkit.World {
         // 真实实现：委托 McBlock.setBlockData
         getBlockAt(p0, p1, p2).setBlockData(p3);
     }
-    @Override public void setChunkForceLoaded(int p0, int p1, boolean p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: setChunkForceLoaded（缺 plugin chunk-ticket 子系统：静默成功会伪装「已 force-load」，而区块并不会被固定加载）");
+    @Override public void setChunkForceLoaded(int x, int z, boolean forced) {
+        tickets.force(x, z, forced);
     }
     @Override public void setClearWeatherDuration(int p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: setClearWeatherDuration（缺天气写入通路：native 用 mc_worldtime 状态机推进天气，但 setter 未导出到 Java（本文件写域无法新增 JNI）；写 level.dat 不会影响运行时（会伪装成功））");
+        liveWeather().duration(this, 0, p0);
     }
     @Override public void setDifficulty(org.bukkit.Difficulty difficulty) {
         java.util.Objects.requireNonNull(difficulty, "difficulty");
@@ -2654,7 +2555,35 @@ public final class McWorld implements org.bukkit.World {
             throw new UnsupportedOperationException("World difficulty requires a running host", unbound);
         }
     }
-    @Override public void setFullTime(final long p0) {
+    private boolean skippingTime;
+
+    @Override public void setFullTime(final long target) {
+        applyTime(target, org.bukkit.event.world.TimeSkipEvent.SkipReason.CUSTOM);
+    }
+
+    /** Command, plugin, and night-skip writes share one event and one clock. */
+    public boolean applyTime(long target, org.bukkit.event.world.TimeSkipEvent.SkipReason reason) {
+        var manager = BukkitBridge.pluginManager();
+        if (manager != null && org.bukkit.event.world.TimeSkipEvent.getHandlerList()
+                .getRegisteredListeners().length != 0) {
+            if (!org.bukkit.Bukkit.isPrimaryThread()) throw new IllegalStateException("Time changes require the primary thread");
+            if (skippingTime) return false;
+            long old = getFullTime();
+            var event = new org.bukkit.event.world.TimeSkipEvent(this, reason, Math.subtractExact(target, old));
+            skippingTime = true;
+            try {
+                manager.call(event);
+            } finally {
+                skippingTime = false;
+            }
+            if (event.isCancelled() || getFullTime() != old) return false;
+            target = Math.addExact(old, event.getSkipAmount());
+        }
+        storeFullTime(target);
+        return true;
+    }
+
+    private void storeFullTime(final long p0) {
         // Bukkit 语义：World#setFullTime(long) → CraftWorld.setFullTime →
         // ServerLevel.setDayTime：**只写总 dayTime**（= getFullTime 的数据源），
         // 原版 gameTime（NBT `Time`）绝不被改写。
@@ -2666,129 +2595,68 @@ public final class McWorld implements org.bukkit.World {
         this.fallbackFullTime = p0;
         this.fallbackDayTime = java.lang.Math.floorMod(p0, 24000L);
     }
-    @Override public <T> boolean setGameRule(org.bukkit.GameRule<T> p0, T p1) {
-        throw new UnsupportedOperationException("not implemented: setGameRule（缺 gamerule 存储：native 无 gamerule 表，写入无处落地（返回 false 会掩盖未生效））");
+    @Override public <T> boolean setGameRule(GameRule<T> rule, T value) {
+        var entry = McGameRule.require(rule);
+        return writeGameRule(entry, entry.toStorage(value));
     }
+
     @Override public boolean setGameRuleValue(String name, String value) {
-        if (isAdvanceTimeRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            if (!worldtimeNative()) {
-                throw new UnsupportedOperationException("Changing advance_time requires a running host");
-            }
-            com.mcchajian.rt.NativeBridge.worldtimeSetAdvanceTime(Boolean.parseBoolean(value));
-            return true;
-        }
-        if (isWeatherCycleRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            if (!worldtimeNative()) {
-                throw new UnsupportedOperationException("Changing doWeatherCycle requires a running host");
-            }
-            com.mcchajian.rt.NativeBridge.worldtimeSetWeatherCycle(Boolean.parseBoolean(value));
-            return true;
-        }
-        if (isMobSpawningRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            if (!mobsNative()) {
-                throw new UnsupportedOperationException("Changing doMobSpawning requires a running host");
-            }
-            com.mcchajian.rt.NativeBridge.mobsSetNaturalSpawning(Boolean.parseBoolean(value));
-            return true;
-        }
-        if (isMobLootRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            if (!mobsNative()) {
-                throw new UnsupportedOperationException("Changing doMobLoot requires a running host");
-            }
-            com.mcchajian.rt.NativeBridge.mobsSetLootEnabled(Boolean.parseBoolean(value));
-            return true;
-        }
-        if (isFireTickRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            if (!worldplayNative()) {
-                throw new UnsupportedOperationException("Changing doFireTick requires a running host");
-            }
-            com.mcchajian.rt.NativeBridge.worldplaySetDoFireTick(Boolean.parseBoolean(value));
-            return true;
-        }
-        if (isRandomTickSpeedRule(name)) {
-            final int parsed;
-            try {
-                parsed = Integer.parseInt(value == null ? "" : value.trim());
-            } catch (final NumberFormatException notAnInt) {
-                return false;
-            }
-            if (parsed < 0 || parsed > 4096) {
-                return false;
-            }
-            if (!worldplayNative()) {
-                throw new UnsupportedOperationException(
-                        "Changing randomTickSpeed requires a running host");
-            }
-            return com.mcchajian.rt.NativeBridge.worldplaySetRandomTickSpeed(parsed);
-        }
-        if (isPvpRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            if (!acceptorNative()) {
-                throw new UnsupportedOperationException("Changing pvp requires a running host");
-            }
-            com.mcchajian.rt.NativeBridge.worldSetPvp(Boolean.parseBoolean(value));
-            return true;
-        }
-        if (isTileDropsRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            if (!acceptorNative()) {
-                throw new UnsupportedOperationException("Changing doTileDrops requires a running host");
-            }
-            com.mcchajian.rt.NativeBridge.worldSetDoTileDrops(Boolean.parseBoolean(value));
-            return true;
-        }
-        if (isKeepInventoryRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            com.mcchajian.rt.player.PlayerDeathHandler.setKeepInventory(
-                    Boolean.parseBoolean(value));
-            return true;
-        }
-        if (isImmediateRespawnRule(name)) {
-            if (!"true".equals(value) && !"false".equals(value)) {
-                return false;
-            }
-            com.mcchajian.rt.player.PlayerDeathHandler.setImmediateRespawn(
-                    Boolean.parseBoolean(value));
-            return true;
-        }
-        final String canonical = canonicalGameRuleId(name);
-        if ("max_block_modifications".equals(canonical)) {
-            final int parsed;
-            try {
-                parsed = Integer.parseInt(value == null ? "" : value.trim());
-            } catch (final NumberFormatException notAnInt) {
-                return false;
-            }
-            if (parsed < 1) {
-                return false; // vanilla GameRule 下限 = 1
-            }
-            liveGameRuleOverrides.put(canonical, Integer.toString(parsed));
-            mirrorMaxBlockModificationsToNative(parsed);
-            return true;
-        }
-        throw new UnsupportedOperationException("No live executor for game rule " + name);
+        GameRule<?> rule = GameRuleBindings.find(name);
+        return rule != null && writeGameRule(rule, GameRuleBindings.toStorage(rule, value));
     }
+
+    private boolean writeGameRule(GameRule<?> rule, String text) {
+        if (text == null || !GameRuleBindings.writable(rule)) return false;
+        String id = rule.getKey().getKey();
+        if (GameRuleBindings.isSimulationRule(id)) return GameRuleBindings.setLiveValue(id, text);
+        // The legacy fire booleans have already been projected to an integer radius.
+        if (!"true".equals(text) && !"false".equals(text)) {
+            int value = Integer.parseInt(text);
+            if (!GameRuleBindings.valid(id, value)) return false;
+            if ("max_block_modifications".equals(id)) {
+                liveGameRuleOverrides.put(id, text);
+                mirrorMaxBlockModificationsToNative(value);
+                return true;
+            }
+            if (!worldplayNative()) return false;
+            return switch (id) {
+                case "fire_spread_radius_around_player" -> NativeBridge.worldplaySetFireSpreadRadius(value);
+                case "random_tick_speed" -> NativeBridge.worldplaySetRandomTickSpeed(value);
+                default -> false;
+            };
+        }
+        boolean enabled = Boolean.parseBoolean(text);
+        switch (id) {
+            case "advance_time", "advance_weather" -> {
+                if (!worldtimeNative()) return false;
+                if ("advance_time".equals(id)) NativeBridge.worldtimeSetAdvanceTime(enabled);
+                else NativeBridge.worldtimeSetWeatherCycle(enabled);
+            }
+            case "spawn_mobs", "mob_drops" -> {
+                if (!mobsNative()) return false;
+                if ("spawn_mobs".equals(id)) NativeBridge.mobsSetNaturalSpawning(enabled);
+                else NativeBridge.mobsSetLootEnabled(enabled);
+            }
+            case "pvp", "block_drops" -> {
+                if (!acceptorNative()) return false;
+                if ("pvp".equals(id)) NativeBridge.worldSetPvp(enabled);
+                else NativeBridge.worldSetDoTileDrops(enabled);
+            }
+            case "natural_health_regeneration" -> {
+                naturalRegeneration = enabled;
+                try {
+                    NativeBridge.mirrorNaturalRegeneration(enabled);
+                } catch (UnsatisfiedLinkError unbound) {
+                    // The pure Java food simulation still observes the same value.
+                }
+            }
+            case "keep_inventory" -> PlayerDeathHandler.setKeepInventory(enabled);
+            case "immediate_respawn" -> PlayerDeathHandler.setImmediateRespawn(enabled);
+            default -> { return false; }
+        }
+        return true;
+    }
+
     @Override public void setHardcore(boolean p0) {
         throw new UnsupportedOperationException(
                 "not implemented: setHardcore（缺服务器配置源：hardcore 是服务器级配置（server.properties），native 无该状态；静默成功会伪装「已生效」）");
@@ -2838,6 +2706,8 @@ public final class McWorld implements org.bukkit.World {
         if (location == null || location.getWorld() != this) {
             throw new IllegalArgumentException("Spawn location must belong to this world");
         }
+        // The host currently has one persistent server spawn (overworld).
+        if (dimension != 0) return false;
         if (!Double.isFinite(location.getX()) || !Double.isFinite(location.getY())
                 || !Double.isFinite(location.getZ())) return false;
         try {
@@ -2854,16 +2724,13 @@ public final class McWorld implements org.bukkit.World {
         return setSpawnLocation(new org.bukkit.Location(this, x, y, z, yaw, 0.0f));
     }
     @Override public void setStorm(boolean p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: setStorm（缺天气写入通路：native 用 mc_worldtime 状态机推进天气，但 setter 未导出到 Java（本文件写域无法新增 JNI）；写 level.dat 不会影响运行时（会伪装成功））");
+        liveWeather().storm(this, p0);
     }
     @Override public void setThunderDuration(int p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: setThunderDuration（缺天气写入通路：native 用 mc_worldtime 状态机推进天气，但 setter 未导出到 Java（本文件写域无法新增 JNI）；写 level.dat 不会影响运行时（会伪装成功））");
+        liveWeather().duration(this, 2, p0);
     }
     @Override public void setThundering(boolean p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: setThundering（缺天气写入通路：native 用 mc_worldtime 状态机推进天气，但 setter 未导出到 Java（本文件写域无法新增 JNI）；写 level.dat 不会影响运行时（会伪装成功））");
+        liveWeather().thunder(this, p0);
     }
     @Override public void setTicksPerAmbientSpawns(int p0) {
         throw new UnsupportedOperationException(
@@ -2894,22 +2761,10 @@ public final class McWorld implements org.bukkit.World {
                 "not implemented: setTicksPerWaterUndergroundCreatureSpawns（缺刷怪配置源：server.properties 未解析，native 无刷怪限流/调度状态；静默成功会伪装「已生效」）");
     }
     @Override public void setTime(final long p0) {
-        // Bukkit 语义：CraftWorld.setTime(long) = getFullTime() + floorMod(p0 - getFullTime(),
-        // 24000) → setFullTime(...)（javap 反汇编）：把**总 dayTime 前进**到「当日时刻 = p0」，
-        // 日计数不倒退、gameTime 不变。不是"只改一个 0..23999 的视图"。
-        // P17：写进宿主 mc_worldtime 状态机 → 下一 tick 广播 Set Time(0x6F)，
-        // 客户端时钟真实变化（不再是"只改 Java 视图"）。
-        if (worldtimeNative()) {
-            com.mcchajian.rt.NativeBridge.worldtimeSetDayTime(p0);
-            return;
-        }
-        long full = this.fallbackFullTime;
-        if (full == FALLBACK_UNSET) {
-            full = LevelDat.require("setTime").dayTimeRaw;
-        }
-        final long delta = java.lang.Math.floorMod(p0 - full, 24000L);
-        this.fallbackFullTime = full + delta;
-        this.fallbackDayTime = java.lang.Math.floorMod(this.fallbackFullTime, 24000L);
+        // setTime advances to the requested phase without rewinding the day.
+        final long full = getFullTime();
+        final long delta = Math.floorMod(p0 % 24000L - full % 24000L, 24000L);
+        setFullTime(Math.addExact(full, delta));
     }
     @Override public void setType(org.bukkit.Location p0, org.bukkit.Material p1) {
         // 真实实现：委托 McBlock.setType —— 写 store/WorldView 并派发 BlockPlaceEvent，
@@ -2952,8 +2807,7 @@ public final class McWorld implements org.bukkit.World {
                 "not implemented: setWaterUndergroundCreatureSpawnLimit（缺刷怪配置源：server.properties 未解析，native 无刷怪限流/调度状态；静默成功会伪装「已生效」）");
     }
     @Override public void setWeatherDuration(int p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: setWeatherDuration（缺天气写入通路：native 用 mc_worldtime 状态机推进天气，但 setter 未导出到 Java（本文件写域无法新增 JNI）；写 level.dat 不会影响运行时（会伪装成功））");
+        liveWeather().duration(this, 1, p0);
     }
     @Override public void showBossBar(net.kyori.adventure.bossbar.BossBar p0) {
         throw new UnsupportedOperationException(
@@ -3032,68 +2886,68 @@ public final class McWorld implements org.bukkit.World {
                 "not implemented: spawnFallingBlock（缺实体生成网络下发：C++ 实体池可分配槽，但 Add Entity(0x01) 未实现（L-P0-01），spawn 出的实体客户端不可见；且无逐类型工厂/尺寸表）");
     }
     @Override public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, p1,
+                p2, 0.0, 0.0, 0.0, 1.0, null, false);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, T p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, p1,
+                p2, 0.0, 0.0, 0.0, 1.0, p3, false);
     }
     @Override public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, new org.bukkit.Location(this, p1, p2, p3),
+                p4, 0.0, 0.0, 0.0, 1.0, null, false);
     }
     @Override public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, p1,
+                p2, p3, p4, p5, 1.0, null, false);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, T p5) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, new org.bukkit.Location(this, p1, p2, p3),
+                p4, 0.0, 0.0, 0.0, 1.0, p5, false);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5, T p6) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, p1,
+                p2, p3, p4, p5, 1.0, p6, false);
     }
     @Override public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5, double p6) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, p1,
+                p2, p3, p4, p5, p6, null, false);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5, double p6, T p7) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, p1,
+                p2, p3, p4, p5, p6, p7, false);
     }
     @Override public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, new org.bukkit.Location(this, p1, p2, p3),
+                p4, p5, p6, p7, 1.0, null, false);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5, double p6, T p7, boolean p8) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, p1,
+                p2, p3, p4, p5, p6, p7, p8);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7, T p8) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, new org.bukkit.Location(this, p1, p2, p3),
+                p4, p5, p6, p7, 1.0, p8, false);
     }
     @Override public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7, double p8) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, new org.bukkit.Location(this, p1, p2, p3),
+                p4, p5, p6, p7, p8, null, false);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7, double p8, T p9) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, new org.bukkit.Location(this, p1, p2, p3),
+                p4, p5, p6, p7, p8, p9, false);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7, double p8, T p9, boolean p10) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, null, null, p0, new org.bukkit.Location(this, p1, p2, p3),
+                p4, p5, p6, p7, p8, p9, p10);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, java.util.List<org.bukkit.entity.Player> p1, org.bukkit.entity.Player p2, double p3, double p4, double p5, int p6, double p7, double p8, double p9, double p10, T p11) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, p1, p2, p0, new org.bukkit.Location(this, p3, p4, p5),
+                p6, p7, p8, p9, p10, p11, false);
     }
     @Override public <T> void spawnParticle(org.bukkit.Particle p0, java.util.List<org.bukkit.entity.Player> p1, org.bukkit.entity.Player p2, double p3, double p4, double p5, int p6, double p7, double p8, double p9, double p10, T p11, boolean p12) {
-        throw new UnsupportedOperationException(
-                "not implemented: spawnParticle（缺粒子客户端发包通道：Java 无 LevelParticles 包发送路径）");
+        WorldEffects.spawn(this, null, p1, p2, p0, new org.bukkit.Location(this, p3, p4, p5),
+                p6, p7, p8, p9, p10, p11, p12);
     }
     @Override public org.bukkit.World.Spigot spigot() {
         // 合理空视图：生成壳 org.bukkit.World.Spigot 无任何成员（没有配置 getter 可返回错值），
@@ -3101,12 +2955,10 @@ public final class McWorld implements org.bukkit.World {
         return new org.bukkit.World.Spigot();
     }
     @Override public void stopSound(net.kyori.adventure.sound.SoundStop p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: stopSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.stop(this, null, p0);
     }
     @Override public void stopSound(net.kyori.adventure.sound.Sound p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: stopSound（缺音效/特效客户端发包通道：Java 无 sound/particle 包发送路径（McPlayer 同类 API 亦 UOE））");
+        WorldEffects.stop(this, null, p0.asStop());
     }
     @Override public org.bukkit.entity.LightningStrike strikeLightning(org.bukkit.Location p0) {
         throw new UnsupportedOperationException(
@@ -3144,7 +2996,7 @@ public final class McWorld implements org.bukkit.World {
      * {@code --store-attach}/{@code --load-world} 且 {@code <world>/level.dat} 存在时导出）。
      * 未配置或文件不可读时抛 UOE（写明缺什么），绝不返回 {@code null} 让调用方 NPE。
      */
-    private static java.io.File worldFolder(final String method) {
+    private java.io.File worldFolder(final String method) {
         final String path = LevelDat.configuredPath();
         if (path == null || LevelDat.snapshot() == null) {
             throw new UnsupportedOperationException("not implemented: " + method
@@ -3152,7 +3004,8 @@ public final class McWorld implements org.bukkit.World {
                     + "--store-attach/--load-world 且 <world>/level.dat 存在时会导出 "
                     + "MCCHAJIAN_LEVEL_DAT，也可用 -Dmcchajian.levelDat=... 指定）");
         }
-        return new java.io.File(path).getParentFile();
+        final var root = new java.io.File(path).getParentFile();
+        return dimension == 0 ? root : new java.io.File(root, dimension == 1 ? "DIM-1" : "DIM1");
     }
 
     /** 边界持久化设置（{@link McWorldBorder} 构造时读一次；{@code null} = 用 vanilla 默认值）。 */
@@ -3161,42 +3014,25 @@ public final class McWorld implements org.bukkit.World {
     }
 
     /** 读 (x,y,z) 的真实 state：store 挂载优先，否则 64³ WorldView（与 getBlockData 同源）。 */
-    private static int stateAt(final int x, final int y, final int z) {
+    int stateAt(final int x, final int y, final int z) {
+        if (dimension != 0) return Math.max(0, NativeBridge.worldStateInDimension(dimension, x, y, z));
         return com.mcchajian.rt.store.StoreView.isAttached()
                 ? com.mcchajian.rt.store.StoreView.getState(x, y, z)
                 : com.mcchajian.rt.WorldView.rawState(x, y, z);
     }
 
-    /**
-     * 盒式范围查询：以 {@code loc} 为中心、±dx/±dy/±dz 包围盒，按实体<b>中心点</b>判定。
-     *
-     * <p>数据是 C++ 实体池里的真实坐标（{@link #getEntities()}，0 JNI）。本实现没有逐类型
-     * 碰撞箱（hitbox）表，因此用中心点判定——这是"用真实坐标做近似几何"，不是编造值：
-     * 只有刚好压在边界上的实体会与原版的碰撞箱判定不同。
-     */
+    /** Use the same entity bounds for nearby and ray queries. */
     private java.util.List<org.bukkit.entity.Entity> nearbyBox(final org.bukkit.Location loc,
             final double dx, final double dy, final double dz,
             final java.util.function.Predicate<? super org.bukkit.entity.Entity> filter) {
-        final java.util.List<org.bukkit.entity.Entity> out = new java.util.ArrayList<>();
-        if (loc == null) {
-            return out;
+        if (loc == null || (loc.getWorld() != null && loc.getWorld() != this)) {
+            return new java.util.ArrayList<>();
         }
-        for (final org.bukkit.entity.Entity e : getEntities()) {
-            final org.bukkit.Location l = e.getLocation();
-            if (Math.abs(l.getX() - loc.getX()) > dx
-                    || Math.abs(l.getY() - loc.getY()) > dy
-                    || Math.abs(l.getZ() - loc.getZ()) > dz) {
-                continue;
-            }
-            if (filter != null && !filter.test(e)) {
-                continue;
-            }
-            out.add(e);
-        }
-        return out;
+        return nearbyBounds(new org.bukkit.util.BoundingBox(
+                loc.getX() - dx, loc.getY() - dy, loc.getZ() - dz,
+                loc.getX() + dx, loc.getY() + dy, loc.getZ() + dz), filter);
     }
 
-    /** {@link org.bukkit.util.BoundingBox} 范围查询（实体中心点落在盒内；真实 C++ 池坐标）。 */
     private java.util.List<org.bukkit.entity.Entity> nearbyBounds(final org.bukkit.util.BoundingBox box,
             final java.util.function.Predicate<? super org.bukkit.entity.Entity> filter) {
         final java.util.List<org.bukkit.entity.Entity> out = new java.util.ArrayList<>();
@@ -3204,10 +3040,7 @@ public final class McWorld implements org.bukkit.World {
             return out;
         }
         for (final org.bukkit.entity.Entity e : getEntities()) {
-            final org.bukkit.Location l = e.getLocation();
-            if (!box.contains(l.getX(), l.getY(), l.getZ())) {
-                continue;
-            }
+            if (!e.isValid() || !box.overlaps(e.getBoundingBox())) continue;
             if (filter != null && !filter.test(e)) {
                 continue;
             }
@@ -3269,6 +3102,8 @@ public final class McWorld implements org.bukkit.World {
             if (s == null) {
                 return;
             }
+            final Boolean regen = boolGameRule(s, "naturalhealthregeneration", "naturalregeneration");
+            naturalRegeneration = regen == null || regen;
             final Boolean keep = boolGameRule(s, "keepinventory", "keep_inventory");
             if (keep != null) {
                 com.mcchajian.rt.player.PlayerDeathHandler.setKeepInventory(
@@ -3349,55 +3184,6 @@ public final class McWorld implements org.bukkit.World {
             return bukkitGameRuleName(name).toLowerCase(java.util.Locale.ROOT);
         }
 
-        /**
-         * Bukkit 旧 gamerule 名 → 1.21.2 起的 vanilla 规则 ID。
-         *
-         * <p>Mojang 在 1.21.2 重命名了 gamerule 的 ID（{@code doDaylightCycle} →
-         * {@code advance_time} 等），Paper 的 {@code GameRule} 常量名仍保持旧名。本表只收
-         * <b>语义等价</b>的重命名：{@code doFireTick → fire_spread_radius_around_player}
-         * （布尔 → 整数半径）与 {@code disablePlayerMovementCheck/disableElytraMovementCheck}
-         * （与 player_movement_check/elytra_movement_check 语义相反）<b>故意不收</b> ——
-         * 猜一个值比按 Bukkit 契约返回 null 更糟。
-         */
-        private static final java.util.Map<String, String> GAME_RULE_ALIASES =
-                new java.util.HashMap<>();
-
-        static {
-            alias("announceAdvancements", "show_advancement_messages");
-            alias("doDaylightCycle", "advance_time");
-            alias("doWeatherCycle", "advance_weather");
-            alias("doEntityDrops", "entity_drops");
-            alias("doMobLoot", "mob_drops");
-            alias("doTileDrops", "block_drops");
-            alias("doMobSpawning", "spawn_mobs");
-            alias("doPatrolSpawning", "spawn_patrols");
-            alias("doTraderSpawning", "spawn_wandering_traders");
-            alias("doWardenSpawning", "spawn_wardens");
-            alias("doInsomnia", "spawn_phantoms");
-            alias("naturalRegeneration", "natural_health_regeneration");
-            alias("doLimitedCrafting", "limited_crafting");
-            alias("doImmediateRespawn", "immediate_respawn");
-            alias("doVinesSpread", "spread_vines");
-            alias("disableRaids", "raids");
-            alias("commandBlocksEnabled", "command_blocks_work");
-            alias("spawnerBlocksEnabled", "spawner_blocks_work");
-            alias("spawnRadius", "respawn_radius");
-            alias("maxCommandChainLength", "max_command_sequence_length");
-            alias("maxCommandForkCount", "max_command_forks");
-            alias("commandModificationBlockLimit", "max_block_modifications");
-            alias("snowAccumulationHeight", "max_snow_accumulation_height");
-            alias("minecartMaxSpeed", "minecart_max_speed");
-        }
-
-        private static void alias(final String bukkitName, final String nbtName) {
-            GAME_RULE_ALIASES.put(gameRuleKey(bukkitName), nbtName);
-        }
-
-        /** 旧 Bukkit gamerule 名 → level.dat 里的规则名（无映射/非等价重命名 → null）。 */
-        static String gameRuleAlias(final String bukkitName) {
-            return GAME_RULE_ALIASES.get(gameRuleKey(bukkitName));
-        }
-
         /** NBT TAG_Byte 承载：与 TAG_Int 区分（gamerule 的布尔/整数类型靠它判定）。 */
         static final class ByteVal extends Number {
             private static final long serialVersionUID = 1L;
@@ -3461,6 +3247,7 @@ public final class McWorld implements org.bukkit.World {
             boolean bonusChest;
             /** WorldGenSettings.generate_features（= Bukkit canGenerateStructures）。 */
             boolean generateFeatures;
+            java.util.Set<FeatureFlag> flags = java.util.Set.of(FeatureFlag.VANILLA);
             /** gamerule 归一化键 → 单条规则（两代存档布局合并后的真实值）。 */
             java.util.Map<String, GameRuleVal> gameRules = java.util.Collections.emptyMap();
 
@@ -3612,14 +3399,14 @@ public final class McWorld implements org.bukkit.World {
                         }
                         final String name = bukkitGameRuleName(java.lang.String.valueOf(e.getKey()));
                         final Object v = e.getValue();
-                        if (v instanceof java.lang.String) {
-                            final String s = (java.lang.String) v;
-                            if ("true".equals(s) || "false".equals(s)) {
-                                rules.put(gameRuleKey(name),
-                                        new GameRuleVal(name, Boolean.valueOf(s)));
-                            } else {
-                                rules.put(gameRuleKey(name), new GameRuleVal(name, s));
-                            }
+                        if (v instanceof String text) {
+                            var rule = GameRuleBindings.find(name);
+                            String path = rule == null ? name : rule.getKey().getKey();
+                            String value = rule == null ? text : GameRuleBindings.toStorage(rule, text);
+                            if (value == null) continue;
+                            Object parsed = ("true".equals(value) || "false".equals(value))
+                                    ? Boolean.valueOf(value) : value;
+                            rules.put(gameRuleKey(path), new GameRuleVal(bukkitGameRuleName(path), parsed));
                         }
                     }
                 }
@@ -3652,6 +3439,13 @@ public final class McWorld implements org.bukkit.World {
                 snap.bonusChest = bonusChest;
                 snap.generateFeatures = generateFeatures;
                 snap.gameRules = rules;
+                if (data.get("enabled_features") instanceof java.util.List<?> features) {
+                    var active = new java.util.LinkedHashSet<FeatureFlag>();
+                    for (var flag : FeatureFlag.ALL_FLAGS.values()) {
+                        if (features.contains(flag.getKey().toString())) active.add(flag);
+                    }
+                    snap.flags = java.util.Set.copyOf(active);
+                }
                 return snap;
             }
         }

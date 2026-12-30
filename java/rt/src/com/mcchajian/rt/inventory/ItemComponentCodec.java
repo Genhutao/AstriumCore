@@ -36,7 +36,7 @@ import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
  * <p><b>组件 id（真实服务端 Bootstrap 导出，不是猜的）</b>：
  * {@code custom_data=0, max_stack_size=1, max_damage=2, damage=3, unbreakable=4,
  * custom_name=6, item_name=9, lore=11, enchantments=13, custom_model_data=17,
- * repair_cost=19, enchantment_glint_override=21}。
+ * repair_cost=19, enchantment_glint_override=21, glider=34}。
  *
  * <p><b>确定性</b>：added 条目按组件 id 升序写（客户端不关心顺序，但字节稳定便于测试）；
  * 附魔按真实线缆 id 升序（{@code ItemEnchantments} 的真实 map 迭代顺序是 holder id 排序）。
@@ -59,6 +59,8 @@ public final class ItemComponentCodec {
     static final int CUSTOM_MODEL_DATA = 17;
     static final int REPAIR_COST = 19;
     static final int ENCHANTMENT_GLINT_OVERRIDE = 21;
+    static final int GLIDER = 34;
+    static final int STORED_ENCHANTMENTS = 41;
     static final int POTION_CONTENTS = 49;
     static final int TRIM = 54;
 
@@ -183,7 +185,7 @@ public final class ItemComponentCodec {
         }
         final ByteArrayOutputStream out = new ByteArrayOutputStream(64);
         int count = 0;
-        // 先统计 added 数量（removed 恒为 0：本运行时不会"移除默认组件"）
+        // A glider may be added to armor or removed from a prototype elytra.
         if (meta.customData != null && !meta.customData.isEmpty()) {
             ++count;
         }
@@ -217,15 +219,16 @@ public final class ItemComponentCodec {
         if (meta.glintOverride != null) {
             ++count;
         }
+        if (Boolean.TRUE.equals(meta.glider)) ++count;
+        if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) ++count;
         if (meta.potionContents != null) ++count;
         if (meta.trim != null) ++count;
         writeVarInt(out, count);
-        // removed 组件数（恒 0）—— 必须紧跟 added 计数（真实 codec
-        // DataComponentPatch$3.encode 的顺序：added, removed, 然后逐条 added/removed）。
-        // 曾经把 removed 写在条目之后，自洽往返能过，但真实客户端解码直接错位断线。
-        writeVarInt(out, 0);
+        // Both header counts precede the additions. Only the removed ids
+        // themselves follow the last value in the added list.
+        boolean removeGlider = Boolean.FALSE.equals(meta.glider);
+        writeVarInt(out, removeGlider ? 1 : 0);
 
-        // 按组件 id 升序写（确定性）
         if (meta.customData != null && !meta.customData.isEmpty()) {
             writeVarInt(out, CUSTOM_DATA);
             append(out, Nbt.toBytes(meta.customData));
@@ -269,6 +272,11 @@ public final class ItemComponentCodec {
             writeVarInt(out, ENCHANTMENT_GLINT_OVERRIDE);
             append(out, boolValue(meta.glintOverride));
         }
+        if (Boolean.TRUE.equals(meta.glider)) writeVarInt(out, GLIDER);
+        if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) {
+            writeVarInt(out, STORED_ENCHANTMENTS);
+            append(out, enchantmentsValue(meta.storedEnchantments));
+        }
         if (meta.potionContents != null) {
             writeVarInt(out, POTION_CONTENTS);
             append(out, meta.potionContents.wire());
@@ -277,6 +285,7 @@ public final class ItemComponentCodec {
             writeVarInt(out, TRIM);
             append(out, meta.trim.wire());
         }
+        if (removeGlider) writeVarInt(out, GLIDER);
         return out.toByteArray();
     }
 
@@ -291,7 +300,7 @@ public final class ItemComponentCodec {
      * 这里按 {@link #encodePatch(ItemMetaImpl)} 的同一套线缆格式逆解析，保证
      * 「掉落 → 拾取」后 item_name/lore/enchantments/damage/PDC 全部还原。
      *
-     * <p><b>只解析本运行时编码器会产出的形态</b>：新增组件 id / removed 组件 /
+     * <p><b>只解析本运行时编码器会产出的形态</b>：未知组件 id / 未支持的 removed 组件 /
      * custom_model_data 的非零扩展段一律明确 UOE（不猜、不返回半对结果）。
      *
      * @param patch 补丁字节（{@code {0,0}} = 空；null/空数组视为无补丁）
@@ -308,13 +317,18 @@ public final class ItemComponentCodec {
             final int added = readVarInt(in);
             // 真实 codec 顺序：added 计数、removed 计数，然后逐条 added/removed。
             final int removed = readVarInt(in);
-            if (removed != 0) {
-                throw new UnsupportedOperationException(
-                        "not implemented: 掉落物组件补丁的 removed 段（removed=" + removed
-                                + "；本运行时从不生成 removed 组件）");
+            if (added < 0 || added > in.available() || removed < 0 || removed > 1) {
+                throw new IllegalStateException("Invalid or unsupported component counts " + added + "/" + removed);
             }
+            // All supported additions have ids in 0..63. Reject duplicates
+            // instead of letting a later value silently overwrite the first.
+            long seen = 0;
             for (int i = 0; i < added; ++i) {
                 final int id = readVarInt(in);
+                if (id >= 0 && id < 64) {
+                    if ((seen & (1L << id)) != 0) throw new IllegalStateException("Duplicate component " + id);
+                    seen |= 1L << id;
+                }
                 switch (id) {
                     case TRIM:
                         meta.runtimeSetDataComponent(TRIM, ArmorTrimValue.read(in));
@@ -336,8 +350,9 @@ public final class ItemComponentCodec {
                     case REPAIR_COST:
                         meta.runtimeSetDataComponent(id, Integer.valueOf(readVarInt(in)));
                         break;
+                    case GLIDER:
                     case UNBREAKABLE:
-                        meta.runtimeSetDataComponent(UNBREAKABLE, Boolean.TRUE);
+                        meta.runtimeSetDataComponent(id, Boolean.TRUE);
                         break;
                     case CUSTOM_NAME:
                     case ITEM_NAME:
@@ -345,6 +360,7 @@ public final class ItemComponentCodec {
                         break;
                     case LORE: {
                         final int rows = readVarInt(in);
+                        if (rows < 0 || rows > in.available()) throw new IllegalStateException("Invalid lore count " + rows);
                         final java.util.List<Component> lines = new java.util.ArrayList<>(rows);
                         for (int row = 0; row < rows; ++row) {
                             lines.add(componentFromTag(Nbt.readTag(in)));
@@ -352,16 +368,20 @@ public final class ItemComponentCodec {
                         meta.runtimeSetDataComponent(LORE, lines);
                         break;
                     }
-                    case ENCHANTMENTS: {
+                    case ENCHANTMENTS:
+                    case STORED_ENCHANTMENTS: {
                         final int n = readVarInt(in);
+                        if (n < 0 || n > in.available() / 2) throw new IllegalStateException("Invalid enchantment count " + n);
                         final java.util.Map<Enchantment, Integer> map =
                                 new java.util.LinkedHashMap<>();
                         for (int k = 0; k < n; ++k) {
                             final int enchantId = readVarInt(in);
                             final int level = readVarInt(in);
-                            map.put(enchantmentByNetworkId(enchantId), level);
+                            if (map.put(enchantmentByNetworkId(enchantId), level) != null) {
+                                throw new IllegalArgumentException("Duplicate enchantment " + enchantId);
+                            }
                         }
-                        meta.runtimeSetDataComponent(ENCHANTMENTS, map);
+                        meta.runtimeSetDataComponent(id, map);
                         break;
                     }
                     case CUSTOM_MODEL_DATA: {
@@ -380,8 +400,14 @@ public final class ItemComponentCodec {
                                         + "custom_data/max_stack_size/damage/unbreakable/"
                                         + "custom_name/item_name/lore/enchantments/"
                                         + "custom_model_data/repair_cost/"
-                                        + "enchantment_glint_override）");
+                                        + "enchantment_glint_override/glider/stored_enchantments/potion_contents/trim）");
                 }
+            }
+            if (removed != 0) {
+                final int id = readVarInt(in);
+                if (id != GLIDER) throw new UnsupportedOperationException("Unsupported removed component " + id);
+                if (meta.glider != null) throw new IllegalStateException("Added and removed glider in one patch");
+                meta.glider = Boolean.FALSE;
             }
             if (in.available() != 0) {
                 throw new IllegalStateException(
@@ -445,14 +471,12 @@ public final class ItemComponentCodec {
         int shift = 0;
         while (true) {
             final int b = in.readUnsignedByte();
+            if (shift == 28 && (b & 0xf0) != 0) throw new java.io.IOException("Component VarInt overflow");
             value |= (b & 0x7F) << shift;
             if ((b & 0x80) == 0) {
                 return value;
             }
             shift += 7;
-            if (shift > 35) {
-                throw new java.io.IOException("VarInt 过长");
-            }
         }
     }
 
@@ -478,6 +502,9 @@ public final class ItemComponentCodec {
         if (meta.unbreakable) {
             root.put("minecraft:unbreakable", new Nbt.CompoundTag());
         }
+        if (meta.glider != null) {
+            root.put(meta.glider ? "minecraft:glider" : "!minecraft:glider", new Nbt.CompoundTag());
+        }
         if (meta.customName != null) {
             root.put("minecraft:custom_name", componentTag(meta.customName));
         }
@@ -497,6 +524,12 @@ public final class ItemComponentCodec {
                 levels.put(entry.getKey().getKey().toString(), new Nbt.IntTag(entry.getValue()));
             }
             root.put("minecraft:enchantments", new Nbt.CompoundTag().put("levels", levels));
+        }
+        if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) {
+            final Nbt.CompoundTag levels = new Nbt.CompoundTag();
+            meta.storedEnchantments.forEach((enchantment, level) ->
+                    levels.putInt(enchantment.getKey().toString(), level));
+            root.put("minecraft:stored_enchantments", new Nbt.CompoundTag().put("levels", levels));
         }
         if (meta.customModelData != null) {
             final Nbt.CompoundTag value = new Nbt.CompoundTag();

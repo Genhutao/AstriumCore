@@ -1,10 +1,9 @@
 package com.mcchajian.rt.command;
 
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.bukkit.command.CommandSender;
@@ -201,12 +200,8 @@ public final class CommandBridge {
     // ==================================================================
 
     /** 连接线程等待 tick 线程执行命令的上限（毫秒）。 */
-    static final long COMMAND_TIMEOUT_MS = 1000L;
-    /** 超时后"已被消费者取走"时再等一点拿回结果的上限（毫秒）。
-     *  第 158 轮（round 114）：1000→6000。长命令（如 /roguelike dungeon here 实测
-     *  在负载下 ~1.2–2.5s，会跨越 1s 首等+1s 宽限）此前会在已被 tick 线程执行后仍
-     *  返回 null（native 报"未执行"），客户端/探针重试导致同一命令执行两遍；放宽
-     *  宽限，等正在执行的命令完成并返回真实回执。 */
+    static final long COMMAND_TIMEOUT_MS = 3000L;
+    /** Once the tick owns a command, a missing reply is not evidence of cancellation. */
     static final long COMMAND_LATE_GRACE_MS = 6000L;
     /** 未处理命令上限（防止 tick 长时间未运行导致无界堆积）。 */
     static final int COMMAND_MAX_PENDING = 128;
@@ -216,10 +211,11 @@ public final class CommandBridge {
     static final int COMMAND_DETAIL_LOGS = 16;
 
     /** 待执行命令队列（native 连接线程生产，tick 线程消费）。 */
-    private static final ConcurrentLinkedQueue<NetworkCommand> COMMAND_PENDING =
-            new ConcurrentLinkedQueue<NetworkCommand>();
-    /** 队列长度（含正在等待的命令）。 */
-    private static final AtomicInteger COMMAND_PENDING_COUNT = new AtomicInteger();
+    // Capacity and publication must be one operation. Publishing first and
+    // incrementing a separate counter races poll() and can reject an already
+    // executing command, or permanently drift above the true queue depth.
+    private static final ArrayBlockingQueue<NetworkCommand> COMMAND_PENDING =
+            new ArrayBlockingQueue<>(COMMAND_MAX_PENDING);
     /** 已执行命令总数（诊断/汇总）。 */
     private static final AtomicLong COMMAND_EXECUTED = new AtomicLong();
     /** 因超时/队列满而未执行的命令总数（诊断）。 */
@@ -254,16 +250,12 @@ public final class CommandBridge {
      * @return 本 tick 处理（含超时丢弃）的命令数
      */
     public static int processPending(final long tick) {
-        if (COMMAND_PENDING.isEmpty()) {
-            return 0;  // 默认（无网络命令）路径：1 次 volatile 读 + isEmpty，0 输出
-        }
         int processed = 0;
         for (int i = 0; i < COMMAND_TICK_BATCH; i++) {
             final NetworkCommand pending = COMMAND_PENDING.poll();
             if (pending == null) {
                 break;
             }
-            COMMAND_PENDING_COUNT.updateAndGet(v -> (v > 0) ? (v - 1) : 0);
             try {
                 if (pending.expired()) {
                     // 连接线程已超时（C++ 已按"未执行"处理）：不再执行，避免迟到副作用。
@@ -297,14 +289,14 @@ public final class CommandBridge {
 
     /** 当前未处理命令数（诊断/自测）。 */
     static int pendingCommandCount() {
-        return COMMAND_PENDING_COUNT.get();
+        return COMMAND_PENDING.size();
     }
 
     /** 清空未处理命令（自测/关闭用）。 */
     static void clearPendingCommands() {
         NetworkCommand pending;
         while ((pending = COMMAND_PENDING.poll()) != null) {
-            COMMAND_PENDING_COUNT.updateAndGet(v -> (v > 0) ? (v - 1) : 0);
+            COMMAND_NOT_EXECUTED.incrementAndGet();
             pending.reply = null;
             pending.latch.countDown();
         }
@@ -328,7 +320,7 @@ public final class CommandBridge {
         }
 
         boolean expired() {
-            return System.nanoTime() > this.deadlineNanos;
+            return System.nanoTime() - this.deadlineNanos >= 0;
         }
 
         /** tick 线程执行：解析真实发送者 → 捕获输出的 sender → 真实命令分发。 */
@@ -338,7 +330,7 @@ public final class CommandBridge {
                 COMMAND_NOT_EXECUTED.incrementAndGet();
                 return null;
             }
-            final CapturingCommandSender capture = CapturingCommandSender.of(base);
+            final CapturingCommandSender capture = CapturingCommandSender.forNetwork(base);
             final String stateBefore = stateDigest(base);
             final long startNs = System.nanoTime();
             // wait_ns = 连接线程入队 → tick 线程开始执行（等一个 tick 边界 + 调度）。
@@ -377,40 +369,39 @@ public final class CommandBridge {
 
     /** 入队并阻塞等待 tick 线程处理；超时返回 null（调用方按"未执行"处理）。 */
     private static String submit(final NetworkCommand pending) {
-        // 先入队再计数：避免 tick 线程在"计数已加、请求未入队"的窗口里 poll 到空。
-        COMMAND_PENDING.add(pending);
-        if (COMMAND_PENDING_COUNT.incrementAndGet() > COMMAND_MAX_PENDING) {
-            if (COMMAND_PENDING.remove(pending)) {
-                COMMAND_PENDING_COUNT.decrementAndGet();
-            }
+        if (!COMMAND_PENDING.offer(pending)) {
             COMMAND_NOT_EXECUTED.incrementAndGet();
             logOnce("[command] network command queue full (" + COMMAND_MAX_PENDING
                     + ") -> command NOT executed");
             return null;
         }
+        boolean interrupted = false;
         try {
-            if (pending.latch.await(COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                return pending.reply;
+            try {
+                if (pending.latch.await(pending.deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                    return pending.reply;
+                }
+            } catch (InterruptedException ignored) {
+                interrupted = true;
             }
-        } catch (final InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        }
-        // 超时：若还留在队列里 = 没有被 tick 线程取走 → 撤回并按"未执行"返回。
-        if (COMMAND_PENDING.remove(pending)) {
-            COMMAND_PENDING_COUNT.decrementAndGet();
-            COMMAND_NOT_EXECUTED.incrementAndGet();
-            return null;
-        }
-        // 已被取走（正在执行）：再给一点宽限拿结果；拿不到也按"未执行"返回。
-        try {
-            if (pending.latch.await(COMMAND_LATE_GRACE_MS, TimeUnit.MILLISECONDS)) {
-                return pending.reply;
+            // remove and poll are mutually exclusive. Only the successful
+            // remover can report a queued request as definitively cancelled.
+            if (COMMAND_PENDING.remove(pending)) {
+                COMMAND_NOT_EXECUTED.incrementAndGet();
+                return null;
             }
-        } catch (final InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
+            try {
+                if (pending.latch.await(COMMAND_LATE_GRACE_MS, TimeUnit.MILLISECONDS)) {
+                    return pending.reply;
+                }
+            } catch (InterruptedException ignored) {
+                interrupted = true;
+            }
+            return pending.latch.getCount() == 0 ? pending.reply
+                    : "Command result pending. Check its effect before retrying.";
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
-        COMMAND_NOT_EXECUTED.incrementAndGet();
-        return null;
     }
 
     /** 执行明细日志（前 {@value #COMMAND_DETAIL_LOGS} 条；线程名/tick 是"tick 线程执行"的证据）。 */

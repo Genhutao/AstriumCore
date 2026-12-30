@@ -11,6 +11,11 @@
 //    leveldat.h  —— 本模块不调用其解析（写回需要可修改树，见上），仅保留依赖说明
 // ============================================================================
 #include "worldsave.h"
+#include "world_values.h"
+#include "save_file.h"
+#include "worldgen.h"
+#include "biome_palette.h"
+#include "../bridge/biome_overrides.h"
 
 #include <algorithm>
 #include <array>
@@ -51,6 +56,8 @@
 #include "mcchajian/registry/api.h"
 #include "mcchajian/registry/state.h"
 #include "store.h"
+#include "chunk_extras.h"
+#include "structure_starts.h"
 
 namespace {
 
@@ -848,12 +855,16 @@ struct SaveCapture {
     mc::containers::SaveUpdates container_updates;
     // 模组方块侧车条目（第 25 轮）：区块本体把运行时 state 降级为空气，真实方块记到这里。
     std::vector<mc::modblocks::Entry> mod_blocks;
+    std::vector<mc::chunkdata::Snapshot> extras;
+    std::vector<mc::chunkdata::TimeUpdate> time_only{};
 
     void copy_states() {
         block_states.resize(chunks.size());
+        extras.resize(chunks.size());
         mod_blocks.clear();
         for (std::size_t i = 0; i < chunks.size(); ++i) {
             const auto [cx, cz] = chunks[i];
+            mc::chunkdata::read(store, cx, cz, extras[i]);
             for (int sy = 0; sy < kSections; ++sy) {
                 const std::uint16_t* source = mc_store_section_ptr(store, cx, cz, sy);
                 if (source == nullptr) continue;
@@ -898,11 +909,51 @@ bool add_flat_biome(mc_nbt_tag* section) {
            w_add(biomes.t, palette.release()) && w_add(section, biomes.release());
 }
 
-// 生成一个全新的 chunk NBT（我们管理的字段之外不伪造：不写 Heightmaps/光照；
-// 每个 section 都写 block_states + biomes 默认 plains）。
+// Region NBT always stores local palette indices. Generated chunks must keep
+// the same 4x4x4 cells after their first dirty save, even in DIM-1 and DIM1.
+// /fillbiome stays in its own sidecar, separate from this base image.
+bool add_generated_biomes(mc_nbt_tag* section, const std::uint8_t* cells) {
+    TagOwner biomes(mc_nbt_new_compound("biomes"));
+    TagOwner palette(mc_nbt_new_list("palette", MC_NBT_STRING));
+    if (!biomes.t || !palette.t) return false;
+    std::array<std::uint8_t, mc::biomeoverrides::kBiomeCount> indices;
+    indices.fill(0xff);
+    unsigned count = 0;
+    for (std::size_t i = 0; i < mc::biomes::kCells; ++i) {
+        const auto wire = cells[i];
+        if (wire >= indices.size()) return false;
+        if (indices[wire] != 0xff) continue;
+        const auto* key = mc_worldgen_biome_key(wire);
+        if (!key || !w_add(palette.t, mc_nbt_new_string(nullptr, key))) return false;
+        indices[wire] = static_cast<std::uint8_t>(count++);
+    }
+    if (!w_add(biomes.t, palette.release())) return false;
+    if (count > 1) {
+        const auto bits = mc::biomes::palette_bits(count);
+        const auto per_word = 64u / bits;
+        std::array<std::int64_t, 7> words{}; // ceil(64 / floor(64 / 6)) = 7
+        const auto n = (mc::biomes::kCells + per_word - 1) / per_word;
+        for (std::size_t i = 0; i < mc::biomes::kCells; ++i) {
+            auto& word = words[i / per_word];
+            const auto value = static_cast<std::uint64_t>(indices[cells[i]]);
+            word = static_cast<std::int64_t>(static_cast<std::uint64_t>(word) |
+                                             (value << ((i % per_word) * bits)));
+        }
+        if (!w_add(biomes.t, mc_nbt_new_long_array("data", words.data(), n))) return false;
+    }
+    return w_add(section, biomes.release());
+}
+
+// Standalone blank/flat chunks retain their default plains palette.
 int build_new_chunk_node(int cx, int cz, const std::uint16_t* states, std::size_t state_count,
-                         std::int32_t data_version, mc_nbt_tag** root, std::string& err) {
+                         std::int32_t data_version, mc_nbt_tag** root, std::string& err,
+                         const mc_chunk_store* generated = nullptr) {
     *root = nullptr;
+    std::uint8_t base[mc::biomeoverrides::kCellsPerChunk];
+    if (generated && !mc_worldgen_store_chunk_biomes(generated, cx, cz, base)) {
+        err = "missing biome data for generated chunk";
+        return MC_WS_ERR_DATA;
+    }
     if (states != nullptr &&
         state_count != static_cast<std::size_t>(kSections) * kBlocksPerSec) {
         char msg[160];
@@ -991,7 +1042,8 @@ int build_new_chunk_node(int cx, int cz, const std::uint16_t* states, std::size_
             err = "cannot build section Y";
             return MC_WS_ERR_DATA;
         }
-        if (!add_flat_biome(section.t)) {
+        if (!(generated ? add_generated_biomes(section.t, base + sy * mc::biomes::kCells)
+                        : add_flat_biome(section.t))) {
             err = "cannot build biomes palette";
             return MC_WS_ERR_DATA;
         }
@@ -1081,9 +1133,9 @@ bool chunk_slot_empty(const std::vector<std::uint8_t>& file, bool exists, int cx
 }
 
 // Rewrite changed block states on the saved NBT tree and preserve other tags.
-int rewrite_chunk_node(int cx, int cz, const ChunkStates& block_states,
+int rewrite_chunk_node(const mc_chunk_store* store, int cx, int cz, const ChunkStates& block_states,
                        const std::vector<std::uint8_t>& src_file, bool src_exists,
-                       const mc::containers::ChunkUpdates& container_updates,
+                       const mc::containers::ChunkUpdates& container_updates, bool field_changes,
                        mc::flat::Completion completion, const mc::flat::Preset& preset,
                        bool copied_to_output, mc_nbt_tag** root, std::uint64_t* sections_replaced,
                        BlockDiff& diff, std::string& err) {
@@ -1095,7 +1147,10 @@ int rewrite_chunk_node(int cx, int cz, const ChunkStates& block_states,
         err = "source slot changed since flat chunk completion";
         return MC_WS_ERR_DATA;
     }
-    if (!src_exists || (completion == mc::flat::Completion::missing && empty_slot)) {
+    const bool generated = mc_store_chunk_source(store, cx, cz) == 2;
+    // Generation can occupy a previously empty slot in an existing region.
+    // Never replace a populated slot or treat malformed source data as empty.
+    if (!src_exists || (empty_slot && (generated || completion == mc::flat::Completion::missing))) {
         std::vector<std::uint16_t> states(kSections * kBlocksPerSec, 0);
         for (std::size_t sy = 0; sy < block_states.size(); ++sy) {
             if (const auto& section = block_states[sy]) {
@@ -1108,7 +1163,7 @@ int rewrite_chunk_node(int cx, int cz, const ChunkStates& block_states,
         const auto data_version = completion == mc::flat::Completion::missing
             ? preset.data_version : MC_WS_DEFAULT_DATA_VERSION;
         const int rc = build_new_chunk_node(cx, cz, states.data(), states.size(),
-                                           data_version, &created.t, err);
+                                           data_version, &created.t, err, generated ? store : nullptr);
         if (rc != MC_WS_OK) return rc;
         if (!mc::containers::apply_chunk(container_updates, created.t, err)) return MC_WS_ERR_DATA;
         *root = created.release();
@@ -1220,7 +1275,9 @@ int rewrite_chunk_node(int cx, int cz, const ChunkStates& block_states,
         err = "cannot invalidate saved light";
         return MC_WS_ERR_DATA;
     }
-    if (!finish_flat && *sections_replaced == 0 && container_updates.empty()) return MC_WS_OK;
+    if (!finish_flat && *sections_replaced == 0 && container_updates.empty() && !field_changes) {
+        return MC_WS_OK;
+    }
     if (!mc::containers::apply_chunk(container_updates, owned.t, err)) return MC_WS_ERR_DATA;
     *root = owned.release();
     return MC_WS_OK;
@@ -1235,6 +1292,11 @@ struct WsSlot {
 };
 
 }  // namespace
+
+bool mc::worldsave::write_data_file(const std::string& path,
+                                     const std::vector<std::uint8_t>& bytes, std::string& error) {
+    return write_whole_file_atomic(path, bytes, error);
+}
 
 int mc::worldsave::read_chunk_nbt(const mc_chunk_store* store, int cx, int cz,
                                   std::vector<std::uint8_t>& nbt, std::string& error) {
@@ -1509,6 +1571,7 @@ struct RegionSavePlan {
     std::vector<PlannedChunk> terrain;
     std::vector<PlannedChunk> cross_region_light;
     std::vector<std::size_t> captured_indices;
+    std::vector<std::size_t> time_indices;
     bool copy_source = false;
 };
 
@@ -1591,6 +1654,21 @@ int commit_planned_edits(const std::vector<PlannedChunk>& chunks, const std::str
     return region_write_edits(dst, src, edits.data(), edits.size(), compression, stats);
 }
 
+// Overlay only explicitly changed fields. Metadata alone leaves saved light and
+// height maps intact, and an empty PDC removes only its own compound.
+bool apply_chunk_extras(mc_nbt_tag* root, const mc::chunkdata::Snapshot& extra) {
+    using namespace mc::chunkdata;
+    if (extra.replace_time && !w_set_child(root, mc_nbt_new_long(kTime, extra.inhabited))) return false;
+    const auto apply = [&](const char* name, const std::shared_ptr<const Bytes>& doc) {
+        if (!doc) return !w_find(root, name) || w_remove(root, name);
+        const auto prefix = 3U + std::strlen(name);
+        return doc->size() > prefix && w_set_child(root, mc_nbt_new_raw_compound(
+            name, doc->data() + prefix, doc->size() - prefix));
+    };
+    return (!extra.replace_values || apply(kValues, extra.values)) &&
+           (!extra.replace_structures || apply(mc::structures::kRoot, extra.structures));
+}
+
 int write_captured_chunks(mc_chunk_store* s, const char* region_dir, int compression,
                           SaveCapture& captured, mc_ws_stats* stats) {
     if (!compression_valid(compression)) return ws_fail(stats, MC_WS_ERR_ARG, "invalid compression type");
@@ -1602,6 +1680,10 @@ int write_captured_chunks(mc_chunk_store* s, const char* region_dir, int compres
     LightTargets light_targets;
     for (std::size_t i = 0; i < captured.chunks.size(); ++i) {
         plans[chunk_region(captured.chunks[i])].captured_indices.push_back(i);
+    }
+    for (std::size_t i = 0; i < captured.time_only.size(); ++i) {
+        const auto& time = captured.time_only[i];
+        plans[chunk_region({time.cx, time.cz})].time_indices.push_back(i);
     }
     const mc::containers::ChunkUpdates empty;
     for (auto& [region, plan] : plans) {
@@ -1618,27 +1700,46 @@ int write_captured_chunks(mc_chunk_store* s, const char* region_dir, int compres
                               std::filesystem::equivalent(src_path, dst_path, equivalent_error);
         SavedRegion source;
         bool source_read = false;
+        const auto baseline_for = [&](int cx, int cz) -> const SavedRegion* {
+            if (saved.from_source || in_place || !chunk_slot_empty(saved.file, saved.exists, cx, cz)) {
+                return &saved;
+            }
+            if (!source_read) {
+                if (!read_whole_file(src_path, source.file, source.exists, err)) return nullptr;
+                source_read = true;
+            }
+            return &source;
+        };
+        // For unchanged terrain, patch just the root long without copying
+        // 24 sections, decoding palettes or reserializing arbitrary plugin NBT.
+        for (const auto index : plan.time_indices) {
+            const auto [cx, cz, ticks, needs_terrain] = captured.time_only[index];
+            const auto* baseline = baseline_for(cx, cz);
+            if (!baseline) return ws_fail(stats, MC_WS_ERR_IO, "%s", err.c_str());
+            std::vector<std::uint8_t> nbt;
+            const int load_rc = load_source_chunk_nbt(baseline->file, baseline->exists, cx, cz, nbt, err);
+            if (load_rc != MC_WS_OK) return ws_fail(stats, load_rc, "%s", err.c_str());
+            if (!mc::anvil::put_inhabited_time(nbt, ticks)) {
+                return ws_fail(stats, MC_WS_ERR_CORRUPT, "chunk (%d,%d): invalid InhabitedTime", cx, cz);
+            }
+            plan.terrain.push_back({{cx, cz}, std::move(nbt)});
+        }
         for (const auto index : plan.captured_indices) {
             const auto& coordinate = captured.chunks[index];
             const auto [cx, cz] = coordinate;
             const auto update = captured.container_updates.find(coordinate);
             const auto& updates = update == captured.container_updates.end() ? empty : update->second;
             const auto completion = mc::store_detail::flat_completion(s, cx, cz);
-            const bool missing_output_slot = !saved.from_source && !in_place &&
-                                             chunk_slot_empty(saved.file, saved.exists, cx, cz);
-            if (missing_output_slot && !source_read) {
-                if (!read_whole_file(src_path, source.file, source.exists, err)) {
-                    return ws_fail(stats, MC_WS_ERR_IO, "%s", err.c_str());
-                }
-                source_read = true;
-            }
+            const auto* input = baseline_for(cx, cz);
+            if (!input) return ws_fail(stats, MC_WS_ERR_IO, "%s", err.c_str());
+            const auto& baseline = *input;
+            const bool missing_output_slot = input == &source;
             const bool copied_to_output = !in_place && !saved.from_source && !missing_output_slot;
-            const auto& baseline = missing_output_slot ? source : saved;
             TagOwner root;
             std::uint64_t replaced = 0;
             BlockDiff diff;
-            const int rewrite_rc = rewrite_chunk_node(cx, cz, captured.block_states[index],
-                baseline.file, baseline.exists, updates, completion,
+            const int rewrite_rc = rewrite_chunk_node(s, cx, cz, captured.block_states[index],
+                baseline.file, baseline.exists, updates, captured.extras[index].changed(), completion,
                 mc::store_detail::flat_preset(s), copied_to_output, &root.t, &replaced, diff, err);
             if (rewrite_rc != MC_WS_OK) {
                 return ws_fail(stats, rewrite_rc, "chunk (%d,%d): %s", cx, cz, err.c_str());
@@ -1646,6 +1747,9 @@ int write_captured_chunks(mc_chunk_store* s, const char* region_dir, int compres
             // The rewritten tree and light diff own everything used after this point.
             captured.block_states[index] = {};
             if (root.t) {
+                if (!apply_chunk_extras(root.t, captured.extras[index])) {
+                    return ws_fail(stats, MC_WS_ERR_DATA, "chunk (%d,%d): metadata write failed", cx, cz);
+                }
                 std::vector<std::uint8_t> nbt;
                 if (!w_serialize(root.t, nbt)) {
                     return ws_fail(stats, MC_WS_ERR_DATA, "chunk (%d,%d): NBT serialize failed", cx, cz);
@@ -1748,7 +1852,7 @@ int save_chunks_grouped(mc_chunk_store* s, const char* region_dir, int compressi
         }
     }
     std::lock_guard save_guard(g_store_save_mutex);
-    SaveCapture captured{s, chunk_list, {}, {}, {}};
+    SaveCapture captured{s, chunk_list, {}, {}, {}, {}};
     captured.container_updates = mc::containers::capture_for_save(s, &captured,
         [](void* context) -> std::span<const ChunkCoordinate> {
             auto& capture = *static_cast<SaveCapture*>(context);
@@ -2231,8 +2335,12 @@ int current_dirty_dim() {
 }  // namespace
 
 void mc::worldsave::mark_dirty_chunks(std::span<const std::pair<int, int>> chunks) {
+    mark_dirty_chunks(0, chunks);
+}
+
+void mc::worldsave::mark_dirty_chunks(int dimension, std::span<const std::pair<int, int>> chunks) {
     std::set<DirtyKey> pending;
-    for (const auto& c : chunks) pending.emplace(0, c.first, c.second);
+    for (const auto& c : chunks) pending.emplace(dimension, c.first, c.second);
     std::lock_guard guard(g_dirty_mutex);
     g_dirty_chunks.merge(pending);
 }
@@ -2387,6 +2495,7 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
         SaveCapture data;
         std::set<DirtyKey> selected;
         std::vector<ChunkCoordinate> loaded;
+        std::vector<mc::chunkdata::TimeUpdate> activity;
         bool saved = false;
         int dim = 0;
 
@@ -2396,7 +2505,7 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
                 g_dirty_chunks.merge(selected);
             }
         }
-    } capture{{s, {}, {}, {}, {}}, {}, {}, false, store_dim};
+    } capture{{s, {}, {}, {}, {}, {}}, {}, {}, {}, false, store_dim};
     try {
         capture.data.container_updates = mc::containers::capture_for_save(s, &capture,
             [](void* context) -> std::span<const ChunkCoordinate> {
@@ -2422,6 +2531,12 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
                         pending.loaded.push_back({cx, cz});
                     }
                 }
+                pending.activity = mc::chunkdata::capture_activity(pending.data.store);
+                for (const auto& time : pending.activity) {
+                    if (pending.selected.contains({pending.dim, time.cx, time.cz})) continue;
+                    if (time.needs_terrain) pending.loaded.emplace_back(time.cx, time.cz);
+                    else pending.data.time_only.push_back(time);
+                }
                 pending.data.chunks = pending.loaded;
                 pending.data.copy_states();
                 return pending.data.chunks;
@@ -2438,11 +2553,22 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
         if (!capture.loaded.empty()) {
             const int writable = check_store_writeable(s, out);
             if (writable != MC_WS_OK) return writable;
+        }
+        if (!capture.loaded.empty() || !capture.data.time_only.empty()) {
             const int result = write_captured_chunks(s, region_dir, compression, capture.data, out);
             if (result != MC_WS_OK) return result;
             // 模组方块侧车（第 25 轮）：shutdown 走本路径（mc_world_dirty_flush），
             // 与 region 写回同一事务后重建侧车条目。
-            update_modblocks_sidecar(region_dir, capture.loaded, capture.data.mod_blocks);
+            if (!capture.loaded.empty()) {
+                update_modblocks_sidecar(region_dir, capture.loaded, capture.data.mod_blocks);
+            }
+            // Exporting to another directory never makes the resident source current.
+            std::error_code ec;
+            const char* source = mc_store_source_dir(s);
+            if (!capture.activity.empty() && source &&
+                (std::strcmp(source, region_dir) == 0 || std::filesystem::equivalent(source, region_dir, ec))) {
+                mc::chunkdata::acknowledge_activity(s, capture.activity);
+            }
         }
         capture.saved = true;
         return MC_WS_OK;
@@ -2623,7 +2749,25 @@ bool ld_set_rule(mc_nbt_tag* data, const char* key, bool as_int, std::int64_t va
 }
 
 bool ld_patch_gamerules(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch,
-                        std::int32_t& tags_added) {
+                        const mc_ws_extra_rules* extra, std::int32_t& tags_added) {
+    if (extra && extra->gameplay.present) {
+        const auto& values = extra->gameplay;
+        if (values.present & ~mc::rules::valid_mask) return false;
+        for (unsigned i = 0; i < mc::rules::specs.size(); ++i) {
+            if (!mc::rules::contains(values, i)) continue;
+            const auto& spec = mc::rules::specs[i];
+            const std::string key = std::string("minecraft:") + spec.path;
+            if (!spec.valid(values.value[i]) ||
+                !ld_set_rule(data, key.c_str(), spec.integer, values.value[i], tags_added)) return false;
+        }
+    }
+    if (extra && extra->set_natural_regeneration &&
+        !ld_set_rule(data, "minecraft:natural_health_regeneration", false,
+                     extra->natural_regeneration != 0 ? 1 : 0, tags_added)) return false;
+    if (extra && extra->set_fire_spread_radius &&
+        (extra->fire_spread_radius < -1 ||
+         !ld_set_rule(data, "minecraft:fire_spread_radius_around_player", true,
+                      extra->fire_spread_radius, tags_added))) return false;
     if (!patch.set_gamerules) {
         return true;
     }
@@ -2645,22 +2789,21 @@ bool ld_patch_gamerules(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch,
                      patch.gr_do_weather_cycle != 0 ? 1 : 0, tags_added)) {
         return false;
     }
-    // doFireTick：true 保留已有的正整数半径（缺失/<=0 时写默认 128）；false 写 0。
-    std::int64_t existing_radius = 0;
-    bool has_radius = false;
-    if (auto* rules = w_find(data, "game_rules");
-        rules != nullptr && mc_nbt_type(rules) == MC_NBT_COMPOUND) {
-        auto* t = w_find(rules, "minecraft:fire_spread_radius_around_player");
-        if (t != nullptr && w_get_i64(t, existing_radius)) {
-            has_radius = true;
+    // Old C callers may only have the boolean projection. Preserve an existing
+    // exact radius (including -1) when those callers save an enabled rule.
+    if (!extra || !extra->set_fire_spread_radius) {
+        std::int64_t prior = 0;
+        auto* rules = w_find(data, "game_rules");
+        if (rules && mc_nbt_type(rules) == MC_NBT_COMPOUND) {
+            auto* t = w_find(rules, "minecraft:fire_spread_radius_around_player");
+            if (t) (void)w_get_i64(t, prior);
         }
+        const auto radius = patch.gr_do_fire_tick == 0 ? 0
+                : (prior == -1 || (prior > 0 && prior <= INT32_MAX)) ? prior : 128;
+        if (!ld_set_rule(data, "minecraft:fire_spread_radius_around_player", true, radius,
+                         tags_added)) return false;
     }
-    const std::int64_t radius = (patch.gr_do_fire_tick != 0)
-            ? ((has_radius && existing_radius > 0) ? existing_radius : 128)
-            : 0;
-    if (!ld_set_rule(data, "minecraft:fire_spread_radius_around_player", true, radius,
-                     tags_added) ||
-        !ld_set_rule(data, "minecraft:keep_inventory", false,
+    if (!ld_set_rule(data, "minecraft:keep_inventory", false,
                      patch.gr_keep_inventory != 0 ? 1 : 0, tags_added) ||
         !ld_set_rule(data, "minecraft:immediate_respawn", false,
                      patch.gr_immediate_respawn != 0 ? 1 : 0, tags_added)) {
@@ -2677,10 +2820,8 @@ bool ld_patch_gamerules(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch,
     return true;
 }
 
-bool ld_gamerules_ok(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch) {
-    if (!patch.set_gamerules) {
-        return true;
-    }
+bool ld_gamerules_ok(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch,
+                      const mc_ws_extra_rules* extra) {
     auto get = [&](const char* key, std::int64_t* out) -> bool {
         auto* rules = w_find(data, "game_rules");
         if (rules == nullptr || mc_nbt_type(rules) != MC_NBT_COMPOUND) {
@@ -2693,6 +2834,19 @@ bool ld_gamerules_ok(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch) {
     const auto want_bool = [&](const char* key, int32_t expected) -> bool {
         return get(key, &v) && v == (expected != 0 ? 1 : 0);
     };
+    if (extra && extra->gameplay.present) {
+        for (unsigned i = 0; i < mc::rules::specs.size(); ++i) {
+            if (!mc::rules::contains(extra->gameplay, i)) continue;
+            const std::string key = std::string("minecraft:") + mc::rules::specs[i].path;
+            if (!get(key.c_str(), &v) || v != extra->gameplay.value[i]) return false;
+        }
+    }
+    if (extra && extra->set_natural_regeneration &&
+        !want_bool("minecraft:natural_health_regeneration", extra->natural_regeneration)) return false;
+    if (extra && extra->set_fire_spread_radius &&
+        (!get("minecraft:fire_spread_radius_around_player", &v) ||
+         v != extra->fire_spread_radius)) return false;
+    if (!patch.set_gamerules) return true;
     if (!want_bool("minecraft:pvp", patch.gr_pvp) ||
         !want_bool("minecraft:block_drops", patch.gr_do_tile_drops) ||
         !want_bool("minecraft:mob_drops", patch.gr_do_mob_loot) ||
@@ -2711,7 +2865,8 @@ bool ld_gamerules_ok(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch) {
     if (!get("minecraft:fire_spread_radius_around_player", &v)) {
         return false;
     }
-    if (!(patch.gr_do_fire_tick != 0 ? (v > 0) : (v == 0))) {
+    if ((!extra || !extra->set_fire_spread_radius) &&
+        (patch.gr_do_fire_tick != 0) != (v != 0)) {
         return false;
     }
     std::int32_t max_blocks = patch.gr_max_block_modifications;
@@ -2747,6 +2902,98 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
                                                  const mc_ws_leveldat_patch* patch,
                                                  const mc_ws_spawn_patch* spawn_patch,
                                                  mc_ws_leveldat_stats* out) {
+    return mc_world_save_leveldat_with_rules(level_dat_path, patch, spawn_patch, nullptr, out);
+}
+
+namespace {
+namespace wd = mc::worlddata;
+
+bool read_values(mc_nbt_tag* data, const char* name, wd::Bytes& bytes) {
+    // Reject ambiguous input. A second field with the same key must never be
+    // left behind when a plugin removes its last value.
+    bool seen = false;
+    for (std::size_t i = 0; i < w_count(data); ++i) {
+        auto* tag = mc_nbt_at(data, i);
+        const char* key = mc_nbt_name(tag);
+        if (!key || std::strcmp(key, name) != 0) continue;
+        if (seen || mc_nbt_type(tag) != MC_NBT_COMPOUND ||
+            mc_nbt_serialized_size(tag) > mc::chunkdata::kMaxBytes || !w_serialize(tag, bytes)) return false;
+        seen = true;
+    }
+    return true;
+}
+
+bool same_values(mc_nbt_tag* data, const wd::Changes& changes) {
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        if (!changes[i].dirty()) continue;
+        wd::Bytes bytes;
+        if (!read_values(data, wd::keys[i], bytes) || bytes != *changes[i].current) return false;
+    }
+    return true;
+}
+
+bool apply_values(mc_nbt_tag* data, const wd::Changes& changes, std::vector<std::string>& preserved,
+                  std::int32_t& fields, std::int32_t& added) {
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        const auto& change = changes[i];
+        if (!change.dirty()) continue;
+        const char* name = wd::keys[i];
+        wd::Bytes actual;
+        if (!change.disk || !change.current || !read_values(data, name, actual)
+            || actual != *change.disk) return false;
+        const auto& next = *change.current;
+        if (next.empty()) {
+            if (!actual.empty()) {
+                if (!w_remove(data, name)) return false;
+                std::erase(preserved, name);
+            }
+        } else {
+            TagOwner tag(mc_nbt_parse(next.data(), next.size()));
+            if (!tag.t || !mc_nbt_name(tag.t) || std::strcmp(mc_nbt_name(tag.t), name) != 0
+                || !w_set_child(data, tag.release())) return false;
+            if (actual.empty()) ++added;
+        }
+        ++fields;
+    }
+    return true;
+}
+} // namespace
+
+mc::worlddata::Document mc::worlddata::load(const std::string& level_path, int dim) {
+    if (level_path.empty() || dim < 0 || static_cast<std::size_t>(dim) >= keys.size()) return {};
+    std::vector<std::uint8_t> compressed, nbt;
+    std::string error;
+    bool exists = false;
+    if (!read_whole_file(level_path, compressed, exists, error) || !exists ||
+        !gzip_decompress(compressed.data(), compressed.size(), nbt, error)) return {};
+    TagOwner root(w_parse_root(nbt.data(), nbt.size(), error));
+    mc_nbt_tag* data = nullptr;
+    auto bytes = std::make_shared<Bytes>();
+    if (!ld_find_data(root.t, &data) || !read_values(data, keys[dim], *bytes)) return {};
+    return bytes;
+}
+
+bool mc::worlddata::valid(const Bytes& bytes, int dim) {
+    if (dim < 0 || static_cast<std::size_t>(dim) >= keys.size()
+        || bytes.size() > mc::chunkdata::kMaxBytes) return false;
+    if (bytes.empty()) return true;
+    TagOwner tag(mc_nbt_parse(bytes.data(), bytes.size()));
+    if (!tag.t || !mc_nbt_name(tag.t) || std::strcmp(mc_nbt_name(tag.t), keys[dim]) != 0) return false;
+    Bytes exact;
+    return w_serialize(tag.t, exact) && exact == bytes;
+}
+
+extern "C" int mc_world_save_leveldat_with_rules(const char* level_dat_path,
+                                                 const mc_ws_leveldat_patch* patch,
+                                                 const mc_ws_spawn_patch* spawn_patch,
+                                                 const mc_ws_extra_rules* extra,
+                                                 mc_ws_leveldat_stats* out) {
+    return mc::worlddata::save(level_dat_path, patch, spawn_patch, extra, out, {});
+}
+
+int mc::worlddata::save(const char* level_dat_path, const mc_ws_leveldat_patch* patch,
+                        const mc_ws_spawn_patch* spawn_patch, const mc_ws_extra_rules* extra,
+                        mc_ws_leveldat_stats* out, const Changes& changes) {
     mc_ws_leveldat_stats local{};
     if (out == nullptr) {
         out = &local;
@@ -2776,8 +3023,11 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
             ++requested;
         }
     }
-    if (requested == 0 && !patch->set_advance_time && !spawn_patch &&
-        !patch->set_gamerules) {
+    const bool any_rules = patch->set_gamerules ||
+                           (extra && (extra->set_natural_regeneration || extra->set_fire_spread_radius ||
+                                      extra->gameplay.present));
+    if (requested == 0 && !patch->set_advance_time && !spawn_patch && !any_rules
+        && std::none_of(changes.begin(), changes.end(), [](const Change& change) { return change.dirty(); })) {
         ld_set_error(out, MC_WS_ERR_ARG, "patch specifies no managed field");
         return MC_WS_ERR_ARG;
     }
@@ -2879,8 +3129,8 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
         }
         ++fields_written;
     }
-    if (patch->set_gamerules) {
-        if (!ld_patch_gamerules(data, *patch, tags_added)) {
+    if (any_rules) {
+        if (!ld_patch_gamerules(data, *patch, extra, tags_added)) {
             ld_set_error(out, MC_WS_ERR_DATA, "cannot update runtime gamerules");
             return MC_WS_ERR_DATA;
         }
@@ -2888,6 +3138,12 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
     }
 
     // 5) 序列化 + 内存内自校验（所有原有标签仍在、受管字段值正确、数量守恒）
+    if (!apply_values(data, changes, original_names, fields_written, tags_added)) {
+        ld_set_error(out, MC_WS_ERR_DATA, "world persistent data changed on disk or invalid");
+        return MC_WS_ERR_DATA;
+    }
+    const auto retained = static_cast<std::int32_t>(original_names.size());
+
     std::vector<std::uint8_t> new_nbt;
     if (!w_serialize(root.t, new_nbt)) {
         ld_set_error(out, MC_WS_ERR_DATA, "NBT serialize failed");
@@ -2907,20 +3163,21 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
             return MC_WS_ERR_VERIFY;
         }
         const std::int32_t preserved = ld_count_preserved(cdata, original_names);
-        if (preserved != original_tags) {
+        if (preserved != retained) {
             ld_set_error(out, MC_WS_ERR_VERIFY,
                          "tag preservation self-check failed: %d/%d original tags "
                          "survived",
-                         preserved, original_tags);
+                         preserved, retained);
             return MC_WS_ERR_VERIFY;
         }
         if (!ld_patch_values_ok(cdata, fields, n_fields) || !ld_advance_time_ok(cdata, *patch) ||
-            !ld_gamerules_ok(cdata, *patch) || !ld_spawn_ok(cdata, spawn_patch)) {
+            !ld_gamerules_ok(cdata, *patch, extra) || !ld_spawn_ok(cdata, spawn_patch) ||
+            !same_values(cdata, changes)) {
             ld_set_error(out, MC_WS_ERR_VERIFY,
                          "patched field value self-check failed");
             return MC_WS_ERR_VERIFY;
         }
-        if (static_cast<std::int32_t>(w_count(cdata)) != original_tags + tags_added) {
+        if (static_cast<std::int32_t>(w_count(cdata)) != retained + tags_added) {
             ld_set_error(out, MC_WS_ERR_VERIFY,
                          "Data tag count changed unexpectedly (%d -> %d)",
                          original_tags, static_cast<int>(w_count(cdata)));
@@ -2979,15 +3236,16 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
                             ld_count_preserved(r_data, original_names);
                         const bool values_ok = ld_patch_values_ok(r_data, fields, n_fields)
                                                && ld_advance_time_ok(r_data, *patch)
-                                               && ld_gamerules_ok(r_data, *patch)
-                                               && ld_spawn_ok(r_data, spawn_patch);
+                                               && ld_gamerules_ok(r_data, *patch, extra)
+                                               && ld_spawn_ok(r_data, spawn_patch)
+                                               && same_values(r_data, changes);
                         std::int64_t tv = 0;
                         std::int64_t dva = 0;
                         (void)w_get_i64(w_find(r_data, "Time"), tv);
                         (void)w_get_i64(w_find(r_data, "DayTime"), dva);
                         time_after = tv;
                         day_after = dva;
-                        if (preserved != original_tags) {
+                        if (preserved != retained) {
                             verify_err = "post-write re-read lost original tags";
                         } else if (!values_ok) {
                             verify_err = "post-write re-read managed field mismatch";
@@ -3014,7 +3272,7 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
     }
     out->valid = 1;
     out->original_tags = original_tags;
-    out->preserved_tags = original_tags;
+    out->preserved_tags = retained;
     out->tags_added = tags_added;
     out->fields_written = fields_written;
     out->time_after = time_after;
@@ -3023,7 +3281,7 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
     out->error[0] = '\0';
     std::printf("[worldsave] 已写回 level.dat（保留 %d 个原有标签，改写 %d 个受管字段，"
                 "新增 %d，备份 %s）\n",
-                static_cast<int>(original_tags), static_cast<int>(fields_written),
+                static_cast<int>(retained), static_cast<int>(fields_written),
                 static_cast<int>(tags_added), backup.c_str());
     std::fflush(stdout);
     return MC_WS_OK;

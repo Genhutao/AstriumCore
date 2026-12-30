@@ -1,6 +1,7 @@
 # 手写运行时类白名单：生成器跳过这些 FQN（契约 bukkit-event-subset-v1 §6）
 org.bukkit.Server
 org.bukkit.block.Block
+org.bukkit.block.PistonMoveReaction
 # ---- P0-03：BlockState 改为手写真实接口（真实实现类
 #      com.mcchajian.rt.bukkit.McBlockState；不跳会被生成器覆盖回全 athrow 桩）----
 #      注意：gen-api 未重跑时 tools/codegen/gen-api/org/bukkit/block/BlockState.java 仍是旧桩，
@@ -18,6 +19,7 @@ org.bukkit.plugin.Plugin
 org.bukkit.plugin.PluginManager
 org.bukkit.plugin.SimplePluginManager
 org.bukkit.event.player.PlayerJoinEvent
+org.bukkit.event.player.PlayerRecipeDiscoverEvent
 # ---- 审计 C-1：PlayerRespawnEvent 改为手写真实实现（重生时真实派发；不再生成 athrow 桩）----
 #   java/rt/src/org/bukkit/event/player/PlayerRespawnEvent.java（真实构造器 + HandlerList +
 #   Located 重生点读写；派发点 Bootstrap.networkPlayerRespawn）。不跳会被生成器覆盖回桩。
@@ -29,11 +31,20 @@ org.bukkit.event.player.PlayerRespawnEvent
 #   Biome.class static{} 逐条导出）；实现类 com.mcchajian.rt.bukkit.McBiome。
 #   org.bukkit.generator.BiomeProvider 的生成壳构造器直接 throw，无法被子类化；
 #   手写 java/rt/src/org/bukkit/generator/BiomeProvider.java 后由
-#   McWorld.NativeBiomeProvider 提供真实存档群系。
+#   GeneratorBiomes 提供生成器群系。
 org.bukkit.block.Biome
 org.bukkit.generator.BiomeProvider
+org.bukkit.generator.structure.Structure
+org.bukkit.generator.structure.StructureType
+org.bukkit.StructureType
 org.bukkit.Location
+# Runtime handles with real Paper chunk keys and position arithmetic.
+org.bukkit.Chunk
+io.papermc.paper.math.Position
+io.papermc.paper.math.BlockPosition
+io.papermc.paper.math.FinePosition
 org.bukkit.event.block.BlockPlaceEvent
+org.bukkit.event.block.BlockMultiPlaceEvent
 org.bukkit.event.entity.EntityDamageEvent
 org.bukkit.event.entity.EntityDeathEvent
 org.bukkit.inventory.ItemStack
@@ -165,7 +176,10 @@ com.mcchajian.rt.mod.forge.SubscriberScanner
 org.bukkit.Material
 # ChatColor：颜色/格式码是协议固定常量，全部方法真实实现（含 stripColor/translate）。
 org.bukkit.ChatColor
-# BoundingBox：纯几何 AABB，全部方法真实实现（仅 rayTrace 因 RayTraceResult 壳仍桩而 UOE）。
+# Geometry and material-based line of sight.
+org.bukkit.util.BlockIterator
+com.destroystokyo.paper.block.TargetBlockInfo
+com.destroystokyo.paper.entity.TargetEntityInfo
 org.bukkit.util.BoundingBox
 # 纯固定数据/纯数学类（颜色/染料/模式/难度/朝向/实体名单）：全部方法真实实现或明确 UOE。
 org.bukkit.Color
@@ -250,6 +264,12 @@ org.bukkit.Statistic
 # ---- Bukkit UOE 第三批（task bukkit-uoe2-3）：注册表/数据驱动类（A 类，数据从原版客户端 jar 导出）
 #      Particle / Attribute / potion.*；数据：reference/mcdata/{attributes,mob_effects,potions}.json
 org.bukkit.Particle
+org.bukkit.Effect
+org.bukkit.Instrument
+org.bukkit.Vibration
+com.destroystokyo.paper.ParticleBuilder
+# Protocol 774 named sound holders and Bukkit/Paper registry aliases.
+org.bukkit.Sound
 org.bukkit.attribute.Attribute
 org.bukkit.potion.PotionEffect
 org.bukkit.potion.PotionEffectType
@@ -273,6 +293,7 @@ org.bukkit.enchantments.Enchantment
 #   org.bukkit.persistence.PersistentDataType：生成壳的类型常量全是 null，插件会 NPE；
 #   手写真实常量（custom_data 组件 = PDC 根 compound）。
 org.bukkit.persistence.PersistentDataType
+org.bukkit.persistence.ListPersistentDataTypeProvider
 #   io.papermc.paper.datacomponent.DataComponentTypes：生成壳 96 个组件常量全是 null；
 #   手写 7 个已实现组件的真实线缆 id（其余保持 null = 明确未实现）。
 io.papermc.paper.datacomponent.DataComponentTypes

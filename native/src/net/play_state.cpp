@@ -3,6 +3,8 @@
 //  契约/包 ID 依据见 play_state.h 文件头（GameProtocols 实测 dump）。
 // ============================================================================
 #include "play_state.h"
+#include "play_chunk_scope.h"
+#include "bed_pair.h"
 
 #include <algorithm>
 #include <atomic>
@@ -12,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <array>
+#include <unordered_map>
 #include <string_view>
 #include <new>
 #include <unordered_set>
@@ -24,6 +28,8 @@
 #include "mcchajian/registry/state.h"
 #include "join_game.h"
 #include "light.h"
+#include "packet_light_cache.h"
+#include "chunk_metadata.h"
 #include <jni.h>
 
 #include "blockentity.h"
@@ -36,6 +42,7 @@
 #include "../bridge/threadpool.h" // 整域并行重建（仅在 tick 线程等待）
 #include "../world/stonecutting.h"
 #include "../world/smithing.h"
+#include "../world/world_values.h"
 #include "../world/worldsave.h"  // P0：方块变更 -> 脏区块登记（停服/World.save() 落盘）
 
 // ---------------------------------------------------------------------------
@@ -55,6 +62,8 @@ __declspec(dllimport) void* __stdcall GetProcAddress(void* module, const char* p
 
 namespace mc::net {
 namespace {
+
+std::int64_t pack_block_pos(int x, int y, int z) noexcept;
 
 // ---------------------------------------------------------------------------
 //  全 air 区块：**不再有独立的硬编码 payload**。
@@ -133,8 +142,10 @@ std::atomic<std::int64_t> g_join_level_seed{0};
 std::mutex g_spawn_mutex;
 PlayWorldSpawn g_spawn;
 bool g_spawn_dirty = false;
+mc_ws_extra_rules g_dirty_rules{}; // also guarded by g_spawn_mutex
 std::mutex g_metadata_save_mutex;
 std::string g_level_path;
+mc::worlddata::Changes g_world_values; // under g_metadata_save_mutex
 
 // Pack the difficulty ID and lock bit so readers take a coherent snapshot.
 constexpr std::int32_t kDifficultyLockBit = 4;
@@ -162,9 +173,9 @@ std::atomic<std::int32_t>& difficulty_state_bits() noexcept {
     return state;
 }
 
-// 玩家实体 ID 分配器：只对**真正进入 PLAY 的玩家**分配，从 1 开始。
-// 连接序号同时包含 STATUS ping 等非玩家连接，不能直接当实体 ID。
-std::atomic<std::uint32_t> g_next_player_entity_id{1};
+// Reserve the first PLAY ID independently of status pings and startup entity loads.
+// All subsequent players share the exact allocator used by mobs, drops and XP.
+std::atomic<bool> g_first_player_id_available{true};
 
 }  // namespace
 
@@ -195,8 +206,22 @@ void play_init_world_spawn(PlayWorldSpawn spawn, const std::string& level_path) 
     std::lock_guard save_lock(g_metadata_save_mutex);
     std::lock_guard state_lock(g_spawn_mutex);
     g_level_path = level_path;
+    g_world_values = {};
     g_spawn = spawn;
     g_spawn_dirty = false;
+    g_dirty_rules = {};
+}
+
+void play_store_natural_regeneration(bool enabled) {
+    std::lock_guard lock(g_spawn_mutex);
+    g_dirty_rules.set_natural_regeneration = 1;
+    g_dirty_rules.natural_regeneration = enabled ? 1 : 0;
+}
+
+void play_store_fire_spread_radius(int radius) {
+    std::lock_guard lock(g_spawn_mutex);
+    g_dirty_rules.set_fire_spread_radius = 1;
+    g_dirty_rules.fire_spread_radius = radius;
 }
 
 PlayWorldSpawn play_world_spawn() {
@@ -210,23 +235,77 @@ void play_store_world_spawn(PlayWorldSpawn spawn) {
     g_spawn_dirty = true;
 }
 
-int play_save_world_metadata(mc_ws_leveldat_stats& stats, const mc_ws_leveldat_patch* other_fields) {
+bool play_read_world_values(int dim, std::vector<std::uint8_t>& result) {
+    std::lock_guard lock(g_metadata_save_mutex);
+    if (dim < 0 || static_cast<std::size_t>(dim) >= g_world_values.size()) return false;
+    auto& slot = g_world_values[dim];
+    if (!slot.current) {
+        slot.current = slot.disk = mc::worlddata::load(g_level_path, dim);
+        if (!slot.current) return false;
+    }
+    result = *slot.current;
+    return true;
+}
+
+bool play_set_world_values(int dim, std::vector<std::uint8_t> bytes) {
+    if (!mc::worlddata::valid(bytes, dim)) return false;
+    std::lock_guard lock(g_metadata_save_mutex);
+    auto& slot = g_world_values[dim];
+    if (!slot.disk) return false;
+    if (*slot.disk == bytes) slot.current = slot.disk;
+    else slot.current = std::make_shared<const mc::worlddata::Bytes>(std::move(bytes));
+    return true;
+}
+
+int play_save_world_metadata(mc_ws_leveldat_stats& stats, const mc_ws_leveldat_patch* other_fields, int dim) {
     std::lock_guard save_lock(g_metadata_save_mutex);
+    if (dim < -1 || dim >= static_cast<int>(g_world_values.size())) return MC_WS_ERR_ARG;
+    mc::worlddata::Changes changes{};
+    bool pending_data = false;
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        if ((dim < 0 || dim == static_cast<int>(i)) && g_world_values[i].dirty()) {
+            changes[i] = g_world_values[i];
+            pending_data = true;
+        }
+    }
     const mc_ws_leveldat_patch empty{};
+    if (dim > 0) {
+        if (!pending_data) return MC_WS_OK;
+        int rc = mc::worlddata::save(g_level_path.c_str(), &empty, nullptr, nullptr, &stats, changes);
+        if (rc == MC_WS_OK) g_world_values[dim].disk = changes[dim].current;
+        return rc;
+    }
     PlayWorldSpawn spawn;
+    mc_ws_extra_rules rules;
+    const auto changed = mc::rules::pending();
     bool dirty;
     {
         std::lock_guard lock(g_spawn_mutex);
-        if (!g_spawn_dirty && !other_fields) return MC_WS_OK;
+        if (!g_spawn_dirty && !g_dirty_rules.set_natural_regeneration &&
+            !g_dirty_rules.set_fire_spread_radius && !changed.present && !other_fields && !pending_data) return MC_WS_OK;
+        rules = g_dirty_rules;
+        rules.gameplay = changed;
         spawn = g_spawn;
         dirty = g_spawn_dirty;
     }
     const mc_ws_spawn_patch patch{{spawn.x, spawn.y, spawn.z}, spawn.yaw, spawn.pitch};
-    const int rc = mc_world_save_leveldat_with_spawn(g_level_path.c_str(),
-        other_fields ? other_fields : &empty, dirty ? &patch : nullptr, &stats);
-    if (rc == MC_WS_OK && dirty) {
+    const int rc = mc::worlddata::save(g_level_path.c_str(),
+        other_fields ? other_fields : &empty, dirty ? &patch : nullptr, &rules, &stats, changes);
+    if (rc == MC_WS_OK) {
+        for (std::size_t i = 0; i < changes.size(); ++i) {
+            if (changes[i].dirty()) g_world_values[i].disk = changes[i].current;
+        }
         std::lock_guard lock(g_spawn_mutex);
-        if (spawn == g_spawn) g_spawn_dirty = false; // do not lose concurrent commands
+        mc::rules::acknowledge(changed);
+        if (dirty && spawn == g_spawn) g_spawn_dirty = false; // do not lose concurrent commands
+        if (rules.set_natural_regeneration &&
+            rules.natural_regeneration == g_dirty_rules.natural_regeneration) {
+            g_dirty_rules.set_natural_regeneration = 0;
+        }
+        if (rules.set_fire_spread_radius &&
+            rules.fire_spread_radius == g_dirty_rules.fire_spread_radius) {
+            g_dirty_rules.set_fire_spread_radius = 0;
+        }
     }
     return rc;
 }
@@ -251,20 +330,13 @@ void play_store_difficulty_state(PlayDifficultyState state) noexcept {
                                   std::memory_order_relaxed);
 }
 
-// 取下一个玩家实体 ID（> 0 且单调）。32 位用尽后回绕到 1（实际不可达）。
 std::int32_t next_player_entity_id() noexcept {
-    std::uint32_t value = g_next_player_entity_id.fetch_add(1, std::memory_order_relaxed);
-    if (value == 0U) {  // 回绕
-        value = g_next_player_entity_id.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (value > 0x7FFFFFFFU) {  // 协议 i32 正数上界；钳到 1 保证 > 0
-        value = 1U;
-    }
-    return static_cast<std::int32_t>(value);
+    if (g_first_player_id_available.exchange(false, std::memory_order_relaxed)) return 1;
+    return static_cast<std::int32_t>(mcchajian::bridge::hot::itemdrop_alloc_entity_id());
 }
 
 PlaySession make_play_session(std::uint64_t connection_index) noexcept {
-    (void)connection_index;  // 实体 ID 由独立玩家分配器给出（见 play_state.h）
+    (void)connection_index;  // STATUS and LOGIN connections consume no PLAY entity IDs.
     const PlayJoinGameConfig config = play_join_game_config();
     PlaySession session;
     session.entity_id = next_player_entity_id();
@@ -329,9 +401,11 @@ bool append_play_join_game(WriteBuffer& out, const PlaySession& session, std::st
     params.dimension_type_id = play_dimension_type_id(join_dim);
     params.dimension_index = join_dim;
 
-    std::uint8_t payload[MC_NET_JOIN_GAME_MAX_BYTES] = {};
+    std::uint8_t payload[kJoinGameWithDeathMaxBytes] = {};
     std::size_t length = 0;
-    const int rc = mc_net_encode_join_game(&params, payload, sizeof(payload), &length);
+    const auto& death = session.last_death;
+    const int rc = encode_join_game_with_death(&params, death.dimension,
+        pack_block_pos(death.x, death.y, death.z), payload, sizeof(payload), &length);
     if (rc != MC_JOIN_GAME_OK) {
         err = "play: Join Game encode failed (rc=" + std::to_string(rc) + ")";
         return false;
@@ -345,11 +419,16 @@ bool append_play_join_game(WriteBuffer& out, const PlaySession& session, std::st
 // ---------------------------------------------------------------------------
 bool append_play_sync_position(WriteBuffer& out, const PlaySession& session,
                                std::string& err) {
+    return append_play_sync_position(out, session, err, 0);
+}
+
+bool append_play_sync_position(WriteBuffer& out, const PlaySession& session,
+                               std::string& err, std::uint32_t velocity_relatives) {
     std::uint8_t payload[MC_NET_SYNC_POSITION_MAX_BYTES] = {};
     std::size_t length = 0;
-    const int rc = mc_net_encode_sync_position(
+    const int rc = encode_sync_position_velocity(
         session.start_x, session.start_y, session.start_z, session.start_yaw,
-        session.start_pitch, session.teleport_id, payload, sizeof(payload), &length);
+        session.start_pitch, session.teleport_id, velocity_relatives, payload, sizeof(payload), &length);
     if (rc != MC_JOIN_GAME_OK) {
         err = "play: Synchronize Player Position encode failed (rc=" +
               std::to_string(rc) + ")";
@@ -573,13 +652,14 @@ bool use_saved_chunk_light(const mc_chunk_store* store, int cx, int cz) {
 // 给一个区块准备真实光照；返回后 lc 的状态直接决定编码器走新路径还是旧路径。
 // 注意：mc_light_load_region / mc_light_compute 自身会把 lc 清成"无数据"再填，
 // 失败时 lc 保持"无数据"（= 触发旧路径，绝不把失败说成全黑）。
-void prepare_chunk_light(mc_light_chunk* lc, mc_chunk_store* store, int cx, int cz) {
+void prepare_chunk_light(mc_light_chunk* lc, mc_chunk_store* store, int cx, int cz,
+                         bool allow_saved) {
     if (lc == nullptr) {
         g_light_absent.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     int load_rc = MC_LIGHT_ERR_NO_CHUNK;
-    if (store != nullptr && use_saved_chunk_light(store, cx, cz)) {
+    if (store != nullptr && allow_saved && mc::metadata::has_saved_record(store, cx, cz)) {
         const char* dir = mc_store_source_dir(store); // 未装载返回 ""（绝不 NULL）
         if (dir != nullptr && dir[0] != '\0') {
             load_rc = mc_light_load_region(lc, dir, cx, cz);
@@ -612,7 +692,15 @@ void prepare_chunk_light(mc_light_chunk* lc, mc_chunk_store* store, int cx, int 
 // ---------------------------------------------------------------------------
 bool append_play_chunk_data(WriteBuffer& out, mc_chunk_store* store, int cx, int cz,
                             std::vector<std::uint8_t>& scratch, bool* loaded,
-                            std::string& err) {
+                            std::string& err, ChunkEncodeProfile* timing, bool cache_light) {
+    using Clock = std::chrono::steady_clock;
+    auto start = timing ? Clock::now() : Clock::time_point{};
+    const auto elapsed = [&] {
+        const auto end = Clock::now();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start);
+        start = end;
+        return static_cast<std::uint64_t>(ns.count());
+    };
     if (loaded != nullptr) {
         *loaded = false;
     }
@@ -627,20 +715,45 @@ bool append_play_chunk_data(WriteBuffer& out, mc_chunk_store* store, int cx, int
               ") load failed: " + load_error;
         return false;
     }
+    if (timing) timing->load_ns += elapsed();
     const bool stored = load_rc == MC_STORE_CHUNK_LOADED;
     // B2：维度布局由 store 的 dimension 决定（nether/end = 16 段 / 无天空光）。
     int dimension = store != nullptr ? mc_store_dimension(store) : 0;
     if (dimension < 0 || dimension > 2) dimension = 0;
     mc_light_chunk* light = nullptr;
-    if (stored && dimension == 0) {
+    bool reused_light = false;
+    if (stored) {
         light = thread_light_chunk(); // 连接线程内复用，不每区块分配
-        prepare_chunk_light(light, store, cx, cz);
+        const bool allow_saved = dimension == 0 && use_saved_chunk_light(store, cx, cz);
+        if (light && !cache_light) {
+            prepare_chunk_light(light, store, cx, cz, allow_saved);
+        } else if (light) {
+            reused_light = mc::lighting::packet_cache(store).prepare(
+                light, store, cx, cz, allow_saved, &prepare_chunk_light);
+            if (reused_light && mc_light_saved_authoritative(light) &&
+                !use_saved_chunk_light(store, cx, cz)) {
+                // A live edit was published while waiting for the builder.
+                reused_light = false;
+                prepare_chunk_light(light, store, cx, cz, false);
+            } else if (reused_light) {
+                auto& count = mc_light_saved_authoritative(light)
+                                  ? g_light_from_save : g_light_computed;
+                count.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            g_light_absent.fetch_add(1, std::memory_order_relaxed);
+        }
     } else if (!stored) {
         g_light_absent.fetch_add(1, std::memory_order_relaxed);
     }
 
     std::size_t payload_len = 0;
-    const int rc = dimension == 0
+    if (timing) {
+        timing->light_ns += elapsed();
+        if (reused_light) ++timing->reused_light;
+        else if (light && (mc_light_flags(light) & MC_LIGHT_COMPUTED)) ++timing->computed;
+    }
+    const int rc = stored || dimension == 0
         ? mc_net_encode_chunk_data_light(stored ? store : nullptr, light, cx, cz,
                                          scratch.data(), scratch.size(), &payload_len)
         : mc_net_encode_chunk_data_dim(stored ? store : nullptr, cx, cz, dimension,
@@ -653,6 +766,7 @@ bool append_play_chunk_data(WriteBuffer& out, mc_chunk_store* store, int cx, int
         return false;
     }
     packet_append(out, kPlayClientboundChunkData, scratch.data(), payload_len);
+    if (timing) timing->payload_ns += elapsed();
     if (loaded != nullptr) {
         // A saved chunk can be all air and still counts as loaded.
         *loaded = stored;
@@ -1225,11 +1339,10 @@ std::vector<std::pair<int, int>> play_chunk_view_coordinates(
     std::vector<std::pair<int, int>> coordinates;
     coordinates.reserve((2 * extent + 1) * (2 * extent + 1));
     // ChunkTrackingView.Positioned uses contains(x, z) with the send margin of 2.
+    const PlayChunkScope scope{0, 0, radius};
     for (int dz = -extent; dz <= extent; ++dz) {
-        const int z_distance = std::max(0, std::abs(dz) - 2);
         for (int dx = -extent; dx <= extent; ++dx) {
-            const int x_distance = std::max(0, std::abs(dx) - 2);
-            if (x_distance * x_distance + z_distance * z_distance < radius * radius) {
+            if (scope.contains(dx, dz)) {
                 coordinates.emplace_back(cx + dx, cz + dz);
             }
         }
@@ -1510,20 +1623,28 @@ void append_play_set_entity_data_item(WriteBuffer& out, std::int32_t entity_id,
     if (entity_id <= 0 || count <= 0 || item_registry_id <= 0) {
         return;  // 参数无效：不发半包/不编造物品（调用方按日志处理）
     }
-    WriteBuffer payload;
-    payload.append_varint(entity_id);
-    payload.append_varint(kPlayItemEntityDataIndex);
-    payload.append_varint(kPlayItemEntityDataSerializer);
-    payload.append_varint(count);
-    payload.append_varint(item_registry_id);
     // P2-05：掉落物 ItemStack 的 DataComponentPatch 存在 itemdrop 侧车 nbt 列
     // （mc_itemdrop_set_nbt 写的是**补丁字节本体**，不是完整 ItemStack）。
     // 没有 NBT（普通方块掉落）→ 0,0，与改动前逐字节一致。
     const int drop_slot = mc_itemdrop_slot_of_entity_id(static_cast<uint32_t>(entity_id));
     const std::uint8_t* drop_patch = nullptr;
     const int drop_patch_len = (drop_slot >= 0) ? mc_itemdrop_nbt(drop_slot, &drop_patch) : 0;
-    if (drop_patch_len >= 2 && drop_patch != nullptr) {
-        payload.append(drop_patch, static_cast<std::size_t>(drop_patch_len));
+    append_play_set_entity_data_item(out, entity_id, count, item_registry_id, drop_patch,
+                                     drop_patch_len > 0 ? static_cast<std::size_t>(drop_patch_len) : 0);
+}
+
+void append_play_set_entity_data_item(WriteBuffer& out, std::int32_t entity_id,
+                                      std::int32_t count, std::int32_t item_registry_id,
+                                      const std::uint8_t* patch, std::size_t patch_size) {
+    if (entity_id <= 0 || count <= 0 || item_registry_id <= 0) return;
+    WriteBuffer payload;
+    payload.append_varint(entity_id);
+    payload.append_varint(kPlayItemEntityDataIndex);
+    payload.append_varint(kPlayItemEntityDataSerializer);
+    payload.append_varint(count);
+    payload.append_varint(item_registry_id);
+    if (patch && patch_size >= 2) {
+        payload.append(patch, patch_size);
     } else {
         payload.append_u8(0);  // addedDataComponents = 0
         payload.append_u8(0);  // removedDataComponents = 0
@@ -1563,7 +1684,8 @@ void append_play_set_entity_data_player(WriteBuffer& out, std::int32_t entity_id
 //   · flags 只写本运行时建模的 3 位（on_fire 恒 0，绝不伪造着火/隐身等未建模状态）。
 void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t entity_id,
                                              bool sneaking, bool sprinting,
-                                             bool fall_flying) {
+                                             bool fall_flying, int sleep_update,
+                                             std::int64_t bed_position) {
     if (entity_id <= 0) {
         return;  // 无有效实体：不发半包
     }
@@ -1574,10 +1696,13 @@ void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t ent
     if (sprinting) {
         flags |= kPlayEntityFlagSprinting;
     }
-    // Pose 判定与 Player.updatePlayerPose 的顺序一致：潜行 > 滑翔 > 站立。
-    const std::int32_t pose =
-        sneaking ? kPlayPoseCrouching
-                 : (fall_flying ? kPlayPoseFallFlying : kPlayPoseStanding);
+    if (fall_flying) {
+        flags |= kPlayEntityFlagGliding;
+    }
+    // A crouch key can remain held while gliding. Keep its bit and the
+    // active flying pose, which controls the lower eye and hitbox.
+    const std::int32_t pose = sleep_update > 0 ? kPlayPoseSleeping : fall_flying ? kPlayPoseFallFlying
+        : sneaking ? kPlayPoseCrouching : kPlayPoseStanding;
     WriteBuffer payload;
     payload.append_varint(entity_id);
     // entry0: index 0 DATA_SHARED_FLAGS_ID，serializer 0 (BYTE)
@@ -1588,6 +1713,12 @@ void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t ent
     payload.append_u8(6);
     payload.append_varint(20);
     payload.append_varint(pose);
+    if (sleep_update >= 0) {
+        payload.append_u8(14);  // LivingEntity.DATA_SLEEPING_POS_ID
+        payload.append_varint(11); // OPTIONAL_BLOCK_POS
+        payload.append_u8(sleep_update > 0 ? 1 : 0);
+        if (sleep_update > 0) payload.append_i64(bed_position);
+    }
     payload.append_u8(0xFF);  // SynchedEntityData 终止符（单字节 255）
     packet_append(out, kPlayClientboundSetEntityData, payload.data(), payload.size());
 }
@@ -3019,7 +3150,7 @@ PlayStoreWriteResult play_store_write_block(mc_chunk_store* store, int x, int y,
     }
     // P0 持久化接线：写成功 -> 登记脏区块（O(1)、线程安全、**不写盘**）。
     // 落盘只发生在停服清理链 / Java World.save()，不在 tick 路径。
-    (void)mc_world_dirty_mark_block(x, y, z);
+    (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), x, y, z);
     // 事件打包（两种类型共用同一坐标公式；互斥、一条写入只推一条事件）：
     //   · place == nullptr → EV_BLOCK2_WIDE(type=5)：a=宽坐标；b=新 state；reserved=写前 state。
     //     与 store.cpp 的 commit 逐字段一致（契约 event-dual-decode-v1 §1），
@@ -3087,12 +3218,17 @@ PlayStoreWriteResult play_store_write_block(mc_chunk_store* store, int x, int y,
                             0xFFFFFFFFULL)
                            << kEntityShift);
         }
+        // The player can travel before the tick thread drains this record.
+        // Preserve the source dimension in reserved[48..49] alongside the
+        // old state and entity id. Legacy and primary records remain zero.
+        const int dim = mc_store_dimension(store);
+        if (dim == 1 || dim == 2) ev.reserved |= static_cast<std::uint64_t>(dim) << 48;
         mc_bridge_push_event(bridge, &ev);
         result.event_queued = true;
     }
     // P1-13：方块变更登记（连接线程，线程安全固定环）。tick 线程在
     // play_light_flush() 通知方块刻引擎，并按光照变化发 0x2F。
-    play_light_mark_change(x, y, z, result.old_state, state);
+    play_light_mark_change_dim(mc_store_dimension(store), x, y, z, result.old_state, state);
     result.ok = true;
     result.changed = true;
     return result;
@@ -3119,8 +3255,81 @@ bool play_store_write_state_silent(mc_chunk_store* store, int x, int y, int z,
     if (mc::store_detail::compare_exchange(store, x, y, z, expected_state, state) == 0) {
         return false;
     }
-    (void)mc_world_dirty_mark_block(x, y, z);
+    (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), x, y, z);
     return true;
+}
+
+std::int64_t play_set_bed_occupied(mc_chunk_store* store, int x, int y, int z,
+                                   std::uint32_t head, std::uint32_t foot, bool occupied) {
+    if (!store || mc_store_dimension(store) != 0 || !beds::is_bed(head) || !beds::is_bed(foot) ||
+        mc_reg_block_of_state_exact(head) != mc_reg_block_of_state_exact(foot) ||
+        beds::property(head, "part") != "head" || beds::property(foot, "part") != "foot" ||
+        beds::property(head, "facing") != beds::property(foot, "facing") ||
+        beds::property(head, "occupied") != (occupied ? "false" : "true") ||
+        beds::property(foot, "occupied") != (occupied ? "false" : "true")) return 0;
+    const auto facing = beds::property(head, "facing");
+    for (const auto& dir : beds::kDirections) {
+        if (facing != dir.name) continue;
+        PairedBlock pair{x, y, z, x - dir.x, y, z - dir.z, head, 0U, foot, 0U, 0};
+        if (!pair.loaded(store)) return 0;
+        const auto id = mc_reg_block_of_state_exact(head);
+        const char* keys[] = {"facing", "occupied", "part"};
+        const char* values[] = {dir.name, occupied ? "true" : "false", "head"};
+        pair.after = mc_reg_state_of(id, keys, values, 3);
+        values[2] = "foot";
+        pair.other_after = mc_reg_state_of(id, keys, values, 3);
+        if (!pair.after || !pair.other_after || pair.after == head || pair.other_after == foot) return 0;
+        if (!occupied) {
+            // Commands/plugins may have removed just one half. Release the
+            // surviving half only while its exact occupied state still matches.
+            const auto now_head = mc_store_get(store, x, y, z);
+            const auto now_foot = mc_store_get(store, pair.other_x, y, pair.other_z);
+            if (head != now_head && foot != now_foot) return 0;
+            if (head != now_head) pair.before = pair.after = now_head;
+            if (foot != now_foot) pair.other_before = pair.other_after = now_foot;
+        }
+        if (!pair.commit(store)) return 0;
+        // The occupied bit does not change lighting.
+        if (pair.before != pair.after) play_broadcast_block_update(x, y, z, pair.after, 0);
+        if (pair.other_before != pair.other_after) {
+            play_broadcast_block_update(pair.other_x, y, pair.other_z, pair.other_after, 0);
+        }
+        return (static_cast<std::int64_t>(pair.after) << 32) | pair.other_after;
+    }
+    return 0;
+}
+
+int play_adjust_respawn_anchor(mc_chunk_store* store, int dim, int x, int y, int z,
+                               std::uint32_t expected, int delta) {
+    if (!store || dim < 0 || dim > 2 || mc_store_dimension(store) != dim ||
+        (delta != 1 && (delta != -1 || dim != 1)) || expected > 0xffffU) return -1;
+    const auto block = mc_reg_block_of_state(expected);
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    if (!name || std::strcmp(name, "respawn_anchor") != 0) return -1;
+    const char* keys[1]{};
+    const char* vals[1]{};
+    if (mc_reg_state_props(expected, keys, vals, 1) != 1 || !keys[0] || !vals[0] ||
+        std::strcmp(keys[0], "charges") != 0 || vals[0][0] < '0' || vals[0][0] > '4' ||
+        vals[0][1] != 0) return -1;
+    const int next = vals[0][0] - '0' + delta;
+    if (next < 0 || next > 4) return -1;
+    const char text[2] = {static_cast<char>('0' + next), 0};
+    vals[0] = text;
+    const auto updated = mc_reg_state_of(block, keys, vals, 1);
+    if (!updated || updated == expected || updated > 0xffffU || mc_reg_block_of_state(updated) != block) {
+        return -1;
+    }
+    {
+        std::lock_guard<std::mutex> guard(play_store_write_mutex());
+        if (!mc_store_chunk_is_loaded(store, x >> 4, z >> 4) ||
+            !mc::store_detail::compare_exchange(store, x, y, z, expected, updated)) return -1;
+        (void)mc_world_dirty_mark_block_dim(dim, x, y, z);
+    }
+    // The light queue uses the host's primary store. Never enqueue a Nether
+    // coordinate there, or a respawn would modify the overworld at the same xyz.
+    if (dim != 0 || store == mc_store_current()) play_light_mark_change_dim(dim, x, y, z, expected, updated);
+    play_broadcast_block_update(x, y, z, updated, dim);
+    return static_cast<int>(updated);
 }
 
 // ---------------------------------------------------------------------------
@@ -3167,12 +3376,12 @@ bool play_redstone_toggle_block(mc_chunk_store* store, int x, int y, int z,
     }
     if (written) {
         // P0 持久化接线：拉杆/按钮状态写成功 -> 登记脏区块（不写盘）。
-        (void)mc_world_dirty_mark_block(x, y, z);
+        (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), x, y, z);
         // 光照 dirty + 方块更新广播（与 host_bu_observer 对规则写入做的一致）。
         // 引擎侧：play_light_flush 会在本 tick 末把这条变更 notify 给方块刻引擎，
         // 下一 tick 由红石线/灯规则结算（与玩家放块的 1 tick 延迟一致）。
-        play_light_mark_change(x, y, z, old_state, new_state);
-        play_broadcast_block_update(x, y, z, new_state);
+        play_light_mark_change_dim(mc_store_dimension(store), x, y, z, old_state, new_state);
+        play_broadcast_block_update(x, y, z, new_state, mc_store_dimension(store));
     }
     if (out_old != nullptr) *out_old = old_state;
     if (out_new != nullptr) *out_new = new_state;
@@ -3362,73 +3571,60 @@ bool play_furnace_menu_info(std::uint32_t state, std::int32_t* out_menu_type,
 
 bool play_toggle_open_block(mc_chunk_store* store, int x, int y, int z,
                             std::uint32_t* out_old, std::uint32_t* out_new) {
-    if (store == nullptr) {
-        return false;
-    }
-    std::uint32_t old_state = 0;
+    return play_toggle_open_block_if(store, x, y, z, 0, 0, out_old, out_new);
+}
+
+bool play_toggle_open_block_if(mc_chunk_store* store, int x, int y, int z,
+                               std::uint32_t expected, std::uint32_t expected_neighbor,
+                               std::uint32_t* out_old, std::uint32_t* out_new) {
+    if (!store) return false;
+    const int dimension = mc_store_dimension(store);
+    const auto old_state = play_store_read_block(store, x, y, z);
+    if ((expected && old_state != expected) ||
+        play_classify_block_interaction(old_state) != PlayBlockInteractionKind::openable) return false;
     std::uint32_t new_state = 0;
-    std::uint32_t neighbor_old_state = 0;
-    std::uint32_t neighbor_new_state = 0;
-    int neighbor_y = y;
-    bool written = false;
-    bool neighbor_written = false;
-    {
-        std::lock_guard<std::mutex> guard(play_store_write_mutex());
-        old_state = mc_store_get(store, x, y, z);
-        if (play_classify_block_interaction(old_state) !=
-            PlayBlockInteractionKind::openable) {
-            return false;  // 不是可开合方块（反复位）
-        }
-        int other_dy = 0;
-        if (!interaction_toggle_open_state(old_state, new_state, neighbor_new_state, other_dy)) {
-            return false;  // 没有 open 属性：不做猜测性写回
-        }
-        if (mc_store_apply_silent(store, x, y, z, new_state) == 0) {
-            return false;  // 写失败（未装载/坐标非法）：不广播
-        }
-        written = true;
-        // DoorBlock.updateShape copies the changed half's properties and preserves HALF.
-        // Only synchronize a matching door with the opposite HALF at the expected position.
-        if (other_dy != 0) {
-            neighbor_y = y + other_dy;
-            neighbor_old_state = mc_store_get(store, x, neighbor_y, z);
-            if (neighbor_old_state != neighbor_new_state &&
-                mc_reg_block_of_state(neighbor_old_state) == mc_reg_block_of_state(old_state)) {
-                constexpr std::uint32_t kMaxProps = 8;
-                const char* keys[kMaxProps] = {};
-                const char* vals[kMaxProps] = {};
-                const std::uint32_t count =
-                    mc_reg_state_props(neighbor_old_state, keys, vals, kMaxProps);
-                const char* expected_half = other_dy > 0 ? "upper" : "lower";
-                for (std::uint32_t i = 0; i < count && i < kMaxProps; ++i) {
-                    if (std::strcmp(keys[i], "half") == 0 &&
-                        std::strcmp(vals[i], expected_half) == 0) {
-                        neighbor_written = mc_store_apply_silent(store, x, neighbor_y, z,
-                                                                 neighbor_new_state) != 0;
-                        break;
-                    }
+    std::uint32_t other_after = 0;
+    int dy = 0;
+    if (!interaction_toggle_open_state(old_state, new_state, other_after, dy)) return false;
+
+    std::uint32_t other_before = 0;
+    if (dy) {
+        const int neighbor_y = y + dy;
+        other_before = play_store_read_block(store, x, neighbor_y, z);
+        if (expected && other_before != expected_neighbor) return false;
+        // Only a matching door with the opposite half inherits facing, open and hinge.
+        bool matching = false;
+        if (mc_reg_block_of_state_exact(other_before) == mc_reg_block_of_state_exact(old_state)) {
+            const char* keys[8]{};
+            const char* vals[8]{};
+            const auto size = mc_reg_state_props(other_before, keys, vals, 8);
+            for (std::uint32_t i = 0; i < size && i < 8; ++i) {
+                if (keys[i] && vals[i] && std::strcmp(keys[i], "half") == 0 &&
+                    std::strcmp(vals[i], dy > 0 ? "upper" : "lower") == 0) {
+                    matching = true;
+                    break;
                 }
             }
         }
+        if (!matching) other_after = other_before;
+        const PairedBlock pair{x, y, z, x, neighbor_y, z, old_state, new_state,
+                               other_before, other_after, dimension};
+        if (!pair.commit(store)) return false;
+    } else {
+        std::lock_guard<std::mutex> guard(play_store_write_mutex());
+        if (!mc::store_detail::compare_exchange(store, x, y, z, old_state, new_state)) return false;
+        (void)mc_world_dirty_mark_block_dim(dimension, x, y, z);
     }
-    // The native light model uses block-level opacity and emission. OPEN changes
-    // neither. Keep neighbor notifications and send only the block-state changes.
-    play_light_mark_change(x, y, z, old_state, new_state, false);
-    play_broadcast_block_update(x, y, z, new_state);
-    if (neighbor_written) {
-        play_light_mark_change(x, neighbor_y, z, neighbor_old_state, neighbor_new_state, false);
-        play_broadcast_block_update(x, neighbor_y, z, neighbor_new_state);
+    // OPEN affects neither opacity nor emission. Publish committed changes after the write lock.
+    play_light_mark_change_dim(dimension, x, y, z, old_state, new_state, false);
+    play_broadcast_block_update(x, y, z, new_state, dimension);
+    if (dy && other_before != other_after) {
+        play_light_mark_change_dim(dimension, x, y + dy, z, other_before, other_after, false);
+        play_broadcast_block_update(x, y + dy, z, other_after, dimension);
     }
-    // P0 持久化接线：门/活板门开合写成功 -> 登记脏区块（不写盘）。
-    if (written) {
-        (void)mc_world_dirty_mark_block(x, y, z);
-    }
-    if (neighbor_written) {
-        (void)mc_world_dirty_mark_block(x, neighbor_y, z);
-    }
-    if (out_old != nullptr) *out_old = old_state;
-    if (out_new != nullptr) *out_new = new_state;
-    return written;
+    if (out_old) *out_old = old_state;
+    if (out_new) *out_new = new_state;
+    return true;
 }
 
 // L-P3-04：产品构建不编译该符号（避免误用把放置写死成 stone）；自检构建
@@ -5039,6 +5235,99 @@ void for_affected_light_chunks(int x, int z, Visit&& visit) {
     }
 }
 
+// Block light in the two skyless dimensions never enters the overworld
+// neighbour/sky simulation. Coalesce by resident chunk, including the halo.
+// At most two stores x 4096 resident chunks can be waiting simultaneously.
+struct SideLightQueue {
+    struct Job {
+        int dim, cx, cz;
+        std::uint32_t sections;
+    };
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::uint32_t> pending;
+    std::array<std::uint64_t, 8192> order{};
+    std::size_t head = 0;
+    std::atomic<std::size_t> count{0};
+    std::uint64_t dropped = 0;
+
+    // Store coordinates are signed 17-bit numbers (-65536..65535).
+    void add(Job job) noexcept {
+        const auto key = (static_cast<std::uint64_t>(job.dim) << 34) |
+                         (static_cast<std::uint64_t>(job.cx + 65536) << 17) |
+                         static_cast<std::uint64_t>(job.cz + 65536);
+        if (auto found = pending.find(key); found != pending.end()) {
+            found->second |= job.sections;
+            return;
+        }
+        if (pending.size() < order.size()) {
+            try {
+                order[(head + pending.size()) % order.size()] = key;
+                pending.emplace(key, job.sections);
+                count.store(pending.size(), std::memory_order_release);
+                return;
+            } catch (const std::bad_alloc&) {}
+        }
+        if (++dropped == 1) std::fprintf(stderr, "[light] secondary pending queue unavailable\n");
+    }
+
+    bool take(Job& out) {
+        std::lock_guard lock(mutex);
+        if (pending.empty()) return false;
+        const auto key = order[head];
+        head = (head + 1) % order.size();
+        const auto it = pending.find(key);
+        out = {static_cast<int>(key >> 34), static_cast<int>((key >> 17) & 0x1ffff) - 65536,
+               static_cast<int>(key & 0x1ffff) - 65536, it->second};
+        pending.erase(it);
+        count.store(pending.size(), std::memory_order_release);
+        return true;
+    }
+};
+
+SideLightQueue& side_lights() {
+    static SideLightQueue queue;
+    return queue;
+}
+
+void flush_side_lights(LightPropRuntime& rt) {
+    auto& queue = side_lights();
+    if (queue.count.load(std::memory_order_acquire) == 0) return;
+    auto* light = thread_light_chunk();
+    if (!light) return;
+    // Delay excess work, retaining the full dirty mask. Limit the number of
+    // lookups as well as expensive rebuilds, even if all viewers have left.
+    const auto start = std::chrono::steady_clock::now();
+    unsigned rebuilds = 0;
+    SideLightQueue::Job job{};
+    for (int i = 0; i < 128 && rebuilds < 8 && queue.take(job); ++i) {
+        auto* store = mc_store_dimension_store(job.dim);
+        if (!store || !mc_store_chunk_is_loaded(store, job.cx, job.cz) ||
+            !play_chunk_has_viewers(job.dim, job.cx, job.cz)) continue;
+        ++rebuilds;
+        mc::lighting::Revisions before, after;
+        mc::lighting::revisions(store, job.cx, job.cz, before);
+        const int result = mc_light_compute(light, store, job.cx, job.cz);
+        mc::lighting::revisions(store, job.cx, job.cz, after);
+        if (before != after) {
+            std::lock_guard lock(queue.mutex);
+            queue.add(job);
+            break;
+        }
+        ++rt.stats.full_rebuilds;
+        std::size_t size = 0;
+        if (rt.encode_buf.empty()) rt.encode_buf.resize(MC_NET_LIGHT_UPDATE_MAX_BYTES);
+        if (result == MC_LIGHT_OK && mc_net_encode_side_light_update(light, job.cx, job.cz,
+                job.sections, rt.encode_buf.data(), rt.encode_buf.size(), &size) == MC_CHUNK_ENCODE_OK) {
+            rt.stats.sent_conns += play_broadcast_chunk_light(job.dim, job.cx, job.cz,
+                                                             rt.encode_buf.data(), size);
+            ++rt.stats.chunks_flushed;
+        } else {
+            ++rt.stats.failed;
+        }
+        if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(5)) break;
+    }
+}
+
 void mark_changed_saved_light(const mc_chunk_store* store, int x, int z) {
     auto& live = live_light_chunks();
     std::lock_guard<std::mutex> guard(live.mutex);
@@ -5115,6 +5404,27 @@ void play_light_mark_change(int x, int y, int z, std::uint32_t old_state,
     queue_light_change(x, y, z, old_state, new_state, update_light, true);
 }
 
+void play_light_mark_change_dim(int dimension, int x, int y, int z, std::uint32_t old_state,
+                                std::uint32_t new_state, bool update_light) noexcept {
+    if (dimension == 0) {
+        play_light_mark_change(x, y, z, old_state, new_state, update_light);
+        return;
+    }
+    if ((dimension != 1 && dimension != 2) || static_cast<unsigned>(y) > 255 ||
+        !update_light || play_slots_count() == 0 ||
+        !mc_light_state_changes(old_state, new_state)) return;
+    auto* store = mc_store_dimension_store(dimension);
+    if (!store) return;
+    const int bottom = 1 + (std::max(0, y - MC_LIGHT_HALO) >> 4);
+    const int top = 1 + (std::min(255, y + MC_LIGHT_HALO) >> 4);
+    const auto sections = (1u << (top + 1)) - (1u << bottom);
+    auto& queue = side_lights();
+    std::lock_guard lock(queue.mutex);
+    for_affected_light_chunks(x, z, [&](int cx, int cz, bool) {
+        if (mc_store_chunk_is_loaded(store, cx, cz)) queue.add({dimension, cx, cz, sections});
+    });
+}
+
 void play_light_mark_engine_redstone(int x, int y, int z, std::uint32_t old_state,
                                     std::uint32_t new_state) noexcept {
     // 引擎已传播红石线或灯的变化。光照仍照常更新，刷新时再检查是否需要回退。
@@ -5132,6 +5442,13 @@ void play_light_cache_invalidate() noexcept {
 }
 
 void play_light_prop_release() noexcept {
+    {
+        auto& queue = side_lights();
+        std::lock_guard lock(queue.mutex);
+        queue.pending.clear();
+        queue.count.store(0, std::memory_order_release);
+        queue.head = queue.dropped = 0;
+    }
     LightPropRuntime& rt = light_runtime();
     for (LightCacheSlot& slot : rt.slots) {
         mc_light_domain_destroy(slot.dom);
@@ -5156,6 +5473,12 @@ PlayLightPropStats play_light_prop_stats() noexcept {
         std::lock_guard<std::mutex> guard(ring.mutex);
         out.pending = ring.count;
         out.dropped_records = ring.dropped_total;
+    }
+    {
+        auto& queue = side_lights();
+        std::lock_guard lock(queue.mutex);
+        out.pending += queue.pending.size();
+        out.dropped_records += queue.dropped;
     }
     return out;
 }
@@ -5226,7 +5549,7 @@ void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id,
         if (dimension < 0 || dimension > 2) dimension = 0;
     }
     // 锻造台没有方块实体版本号，必须在合并/丢弃广播前记录曾被替换的窗口。
-    mc::smithing::observe_block_update(x, y, z, state_id);
+    mc::smithing::observe_block_update(x, y, z, state_id, dimension);
     BlockUpdateRing& ring = block_update_ring();
     std::lock_guard<std::mutex> guard(ring.mutex);
     if (ring.count >= kBlockUpdatePendingMax) {
@@ -5301,37 +5624,30 @@ void play_block_updates_flush() noexcept {
     static std::uint16_t pos_at[kSectionLocalMax];
     static std::uint32_t generation = 0;
     // Lite 在本轮 flush 内拼接完整帧；复用 flush_guard 保护的缓冲，不跨 tick 延迟。
-    static const bool coalesce = [] {
-        const char* value = std::getenv("ASTRIUM_LITE");
-        return value && std::strcmp(value, "1") == 0;
-    }();
+    // Adjacent sections of the same chunk have the same audience. Encode
+    // each section once and enqueue a bounded group per interested viewer.
     static WriteBuffer frames;
-    int frames_dim = 0;
-    const auto send_batch = [&frames_dim] {
+    int frames_dim = 0, frames_cx = 0, frames_cz = 0;
+    const auto send_batch = [&] {
         if (!frames.empty()) {
-            play_broadcast_block_frames_dim(frames, frames_dim);
+            play_broadcast_chunk_frames(frames, frames_dim, frames_cx, frames_cz);
             frames.clear();
         }
     };
-    const auto emit = [&](int gdim, std::int32_t id, const WriteBuffer& payload) {
+    const auto emit = [&](int dim, int cx, int cz, std::int32_t id, const WriteBuffer& payload) {
         constexpr std::size_t limit = 16 * 1024;
-        // 包长度与包 ID 各最多五字节。大包走原路径，绝不切分单帧。
-        const auto bound = payload.size() + 10;
-        if (!frames.empty() && frames_dim != gdim) send_batch();
-        frames_dim = gdim;
-        if (coalesce && frames.size() + bound > limit) send_batch();
-        if (!coalesce || bound > limit) {
-            (void)play_send_encoded_packet_dim(gdim, id, payload.data(), payload.size());
-        } else {
-            packet_append(frames, id, payload.data(), payload.size());
-        }
+        if (frames_dim != dim || frames_cx != cx || frames_cz != cz ||
+            frames.size() + payload.size() + 10 > limit) send_batch();
+        frames_dim = dim;
+        frames_cx = cx;
+        frames_cz = cz;
+        packet_append(frames, id, payload.data(), payload.size());
     };
     std::size_t i = 0;
     while (i < n) {
         const int gdim = batch[i].dimension;
-        mc_chunk_store* gstore = gdim == 0 ? const_cast<mc_chunk_store*>(store)
-                                           : mc_store_dimension_store(gdim);
-        if (gstore == nullptr) gstore = const_cast<mc_chunk_store*>(store);
+        const auto* gstore = store && mc_store_dimension(store) == gdim
+            ? store : mc_store_dimension_store(gdim);
         const int sx = batch[i].x >> 4;
         const int sy = batch[i].y >> 4;
         const int sz = batch[i].z >> 4;
@@ -5368,7 +5684,7 @@ void play_block_updates_flush() noexcept {
             payload.append_i64(pack_block_pos(batch[i].x, batch[i].y, batch[i].z));
             payload.append_varint(
                 static_cast<std::int32_t>(current_state(pos_at[0]) & 0x7FFFFFFFU));
-            emit(gdim, kPlayClientboundBlockUpdate, payload);
+            emit(gdim, sx, sz, kPlayClientboundBlockUpdate, payload);
         } else {
             // >=2 条：Section Blocks Update(0x52) = i64(SectionPos) + VarInt(count)
             //          + count × VarLong(stateId << 12 | localPos)。
@@ -5381,11 +5697,11 @@ void play_block_updates_flush() noexcept {
                     static_cast<std::uint64_t>(pos_at[r] & 0xFFFU);
                 payload.append_varlong(static_cast<std::int64_t>(packed));
             }
-            emit(gdim, kPlayClientboundSectionBlocksUpdate, payload);
+            emit(gdim, sx, sz, kPlayClientboundSectionBlocksUpdate, payload);
         }
         i = j;
     }
-    if (coalesce) send_batch();
+    send_batch();
 }
 
 void play_block_updates_flush_if_stale() noexcept {
@@ -5404,6 +5720,11 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
     play_block_updates_flush();
     const auto t0 = std::chrono::steady_clock::now();
     LightPropRuntime& rt = light_runtime();
+    try {
+        flush_side_lights(rt);
+    } catch (const std::bad_alloc&) {
+        ++rt.stats.failed;
+    }
     LightPendingRing& ring = light_ring();
 
     static thread_local LightPendingChange batch[kLightPendingMax];
@@ -5548,7 +5869,6 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
     }
 
     // 774 Play clientbound light_update. The join/view path still uses 0x2C.
-    constexpr std::int32_t kLightUpdateId = 0x2F;
     constexpr std::uint32_t kAllLightSections = (std::uint32_t{1} << MC_LIGHT_SECTIONS) - 1u;
     std::uint64_t payload_bytes = 0;
     std::uint64_t export_ns_total = 0;
@@ -5744,7 +6064,7 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
             }
             const auto send_start = diag ? std::chrono::steady_clock::now() : t0;
             const std::uint64_t sent =
-                play_send_encoded_packet(0, kLightUpdateId, rt.encode_buf.data(), len);
+                play_broadcast_chunk_light(mc_store_dimension(store), job.cx, job.cz, rt.encode_buf.data(), len);
             if (diag) send_ns += elapsed_ns(send_start);
             if (sent != 0) {
                 std::swap(slot.published, rt.lc);
@@ -5822,7 +6142,7 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
         }
         const auto send_start = diag ? std::chrono::steady_clock::now() : t0;
         const std::uint64_t sent =
-            play_send_encoded_packet(0, kLightUpdateId, rt.encode_buf.data(), len);
+            play_broadcast_chunk_light(mc_store_dimension(store), job.cx, job.cz, rt.encode_buf.data(), len);
         if (diag) send_ns += elapsed_ns(send_start);
         if (sent != 0) {
             std::swap(slot.published, rt.lc);
@@ -6546,7 +6866,7 @@ void append_play_animation(WriteBuffer& out, std::int32_t entity_id,
 // CommonPlayerSpawnInfo（ClientboundRespawnPacket 的前缀，1.21.11 线缆）：
 //   VarInt dimensionTypeRegistryId + String dimension + i64 hashedSeed
 //   + u8 gamemode + u8 previousGamemode(-1=0xFF) + bool isDebug + bool isFlat
-//   + option<GlobalPos> lastDeathLocation(false) + VarInt portalCooldown
+//   + option<GlobalPos> lastDeathLocation + VarInt portalCooldown
 //   + VarInt seaLevel
 // 末尾 u8 dataToKeep（3 = KEEP_ALL_DATA）。
 bool append_play_respawn(WriteBuffer& out, const PlayRespawnInfo& info, std::string& err) {
@@ -6555,7 +6875,7 @@ bool append_play_respawn(WriteBuffer& out, const PlayRespawnInfo& info, std::str
         return false;
     }
     WriteBuffer payload;
-    payload.reserve(64);
+    payload.reserve(info.last_death.dimension < 0 ? 64 : 96);
     const int respawn_dim = (info.dimension >= 0 && info.dimension <= 2) ? info.dimension : 0;
     payload.append_varint(play_dimension_type_id(respawn_dim));  // 11. Dimension Type registry id
     payload.append_string(play_dimension_name(respawn_dim));     // 12. Dimension name
@@ -6564,7 +6884,12 @@ bool append_play_respawn(WriteBuffer& out, const PlayRespawnInfo& info, std::str
     payload.append_u8(0xFFU);                      // 15. Previous Game Mode = -1
     payload.append_u8(0U);                         // 16. Is Debug = false
     payload.append_u8(info.is_flat != 0 ? 1U : 0U);  // 17. Is Flat
-    payload.append_u8(0U);                         // 18. Last Death Location 缺席
+    const auto& death = info.last_death;            // 18. Optional GlobalPos
+    if (death.dimension >= 0 && death.dimension <= 2) {
+        payload.append_u8(1U);
+        payload.append_string(play_dimension_name(death.dimension));
+        payload.append_i64(pack_block_pos(death.x, death.y, death.z));
+    } else payload.append_u8(0U);
     payload.append_varint(info.portal_cooldown);   // 19. Portal Cooldown
     payload.append_varint(info.sea_level);         // 20. Sea Level（超平坦 -63 → 5B VarInt）
     payload.append_u8(info.data_to_keep);          // 21. dataToKeep (KEEP_ALL_DATA=3)

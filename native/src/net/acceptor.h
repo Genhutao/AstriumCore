@@ -24,6 +24,8 @@
 #include "play_state.h"
 #include "status.h"
 
+struct JNIEnv_;
+
 // worldtime 是 C ABI 的不透明结构（native/src/world/worldtime.h 的
 // typedef struct mc_worldtime {...} mc_worldtime）；本头文件只需要 tag 名，
 // 不把 worldtime/leveldat 头拖进网络层（宿主侧自行 include worldtime.h）。
@@ -34,10 +36,13 @@ namespace mc::net {
 // P2-01：每连接网络编解码状态（压缩 + AES-CFB8 加密），定义在 acceptor.cpp。
 // 头文件只前向声明（宿主不需要知道其布局）。
 struct NetCodec;
+class ChunkCompressionCache;
+class PlayWriterPool;
 // P2-01：RSA-1024 服务器密钥对（crypt.h），仅 online-mode=true 时生成。
 class RsaKeyPair;
 namespace legacy340 { class World; }
 namespace modern778 { struct Preview; }
+namespace protocol773 { class Tables; }
 
 inline constexpr std::uint16_t kDefaultPort = 25565;
 inline constexpr std::uintptr_t kInvalidSocketHandle =
@@ -46,9 +51,10 @@ inline constexpr std::uintptr_t kInvalidSocketHandle =
 class Acceptor {
 public:
     explicit Acceptor(std::uint16_t port = kDefaultPort, StatusConfig status = StatusConfig{},
-                      std::string bind_ip = {});
+                      std::string bind_ip = {},
+                      std::shared_ptr<const protocol773::Tables> compatibility773 = {});
     Acceptor(std::uint16_t port, std::shared_ptr<const legacy340::World> world,
-             StatusConfig status);
+             StatusConfig status, std::int32_t compression_threshold = -1);
     Acceptor(std::uint16_t port, std::shared_ptr<const modern778::Preview> preview,
              StatusConfig status, std::int32_t max_sessions);
     ~Acceptor();
@@ -130,8 +136,12 @@ private:
     StatusConfig status_;
     std::uint16_t port_ = kDefaultPort;
     std::string bind_ip_;
+    const std::shared_ptr<const protocol773::Tables> compatibility773_;
     const std::shared_ptr<const legacy340::World> legacy_world_;
     const std::shared_ptr<const modern778::Preview> modern_preview_;
+    // A legacy Login Success reserves capacity through Configuration. STATUS
+    // counts a player only after the first PLAY batch reached the socket.
+    std::atomic<std::size_t> legacy_reserved_{0};
     std::atomic<std::size_t> legacy_players_{0};
     // Both 26.4 counts are guarded by clients_mutex_. A LOGIN/CONFIG reservation
     // occupies capacity, but is only counted online after the initial PLAY batch is sent.
@@ -146,6 +156,8 @@ private:
     std::int32_t compression_threshold_ = 256;  // network-compression-threshold 默认值
     // P-perf4-H2：zlib 压缩级别（network-compression-level，1-9，默认 1）。
     std::int32_t compression_level_ = 1;
+    std::shared_ptr<ChunkCompressionCache> chunk_cache_;
+    std::shared_ptr<PlayWriterPool> writers_;
     bool net_profile_ = false;                  // MCCHAJIAN_NET_PROFILE=1（计时日志）
     std::string session_server_ = "https://sessionserver.mojang.com/session/minecraft/hasJoined";
 
@@ -184,6 +196,21 @@ std::uint16_t resolve_port(int argc, char** argv, std::uint16_t fallback = kDefa
 void play_broadcast_block_frames(const WriteBuffer& frames);
 // B2：只发给当前维度 == dimension 的在线 PLAY 连接（方块更新/多维度）。
 void play_broadcast_block_frames_dim(const WriteBuffer& frames, int dimension);
+// A chunk-scoped publication shares the send gate used by respawn. It cannot
+// land after a world switch on a viewer whose old world matched the packet.
+bool play_chunk_has_viewers(int dimension, int cx, int cz);
+std::uint64_t play_broadcast_chunk_frames(const WriteBuffer& frames, int dimension, int cx, int cz);
+std::uint64_t play_broadcast_chunk_light(int dimension, int cx, int cz,
+                                         const std::uint8_t* payload, std::size_t len);
+struct PublishedView {
+    int dimension, cx, cz, radius, requested;
+};
+bool play_view_snapshot(std::int32_t entity_id, PublishedView& out);
+int play_save_player_data(int entity_id, int dimension, double x, double y, double z,
+                          float yaw, float pitch, int mode, int held);
+int play_load_player_data(JNIEnv_* env, int entity_id);
+/** Last accepted movement flag for the online player. Offline slots have no ground contact. */
+bool play_player_on_ground(std::int32_t entity_id);
 std::uint64_t play_send_encoded_packet_dim(int dimension, std::int32_t packet_id,
                                            const std::uint8_t* payload,
                                            std::size_t payload_len);
@@ -197,6 +224,23 @@ std::uint64_t play_send_encoded_packet(std::int32_t target_entity_id,
                                        std::int32_t packet_id,
                                        const std::uint8_t* payload,
                                        std::size_t payload_len);
+
+// Single-recipient effects must still belong to the command world at enqueue.
+std::uint64_t play_send_targeted_dimension_packet(std::int32_t target_entity_id,
+                                                  int dimension, std::int32_t packet_id,
+                                                  const std::uint8_t* payload, std::size_t payload_len);
+
+// Client-only block previews must also belong to the recipient's committed chunk view.
+std::uint64_t play_send_targeted_chunk_packet(std::int32_t target_entity_id, int dimension, int cx, int cz,
+                                              std::int32_t packet_id, const std::uint8_t* payload,
+                                              std::size_t payload_len);
+
+// A caller-selected list only. An empty/invalid list must never imply a broadcast.
+// Each viewer still uses its own writer for compression, encryption and protocol handling.
+inline constexpr std::size_t kPlayDimensionBatchLimit = 256;
+std::uint64_t play_send_targeted_dimension_batch(const std::int32_t* targets, std::size_t count,
+                                                 int dimension, std::int32_t packet_id,
+                                                 const std::uint8_t* payload, std::size_t payload_len);
 
 // P-perf4-H4：在线 PLAY 连接数（原子镜像）。0 时发送路径可整体跳过 JNI 侧拷贝/组帧。
 // 只读、无锁；值可能比真实槽位滞后一个 add/remove 边界（对发包语义无影响）。

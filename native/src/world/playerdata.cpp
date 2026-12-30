@@ -18,9 +18,12 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <unordered_map>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -195,10 +198,13 @@ enum SlotId {
     SLOT_HEALTH,
     SLOT_FOOD,
     SLOT_FOOD_SAT,
+    SLOT_EXHAUSTION,
+    SLOT_FOOD_TIMER,
     SLOT_XP_LEVEL,
     SLOT_XP_P,
     SLOT_XP_TOTAL,
     SLOT_GAME_TYPE,
+    SLOT_DIMENSION,
     SLOT_BUKKIT_FIRST_PLAYED,
     SLOT_BUKKIT_LAST_PLAYED,
     SLOT_BUKKIT_LAST_NAME,
@@ -212,13 +218,32 @@ enum SlotId {
     SLOT_COUNT
 };
 
+constexpr std::array<const char*, MC_PD_DOCUMENTS> document_names{"BukkitValues", "abilities"};
+struct NamedDocument {
+    int occurrences = 0;
+    bool compound = false;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+using DocumentChanges = std::array<std::optional<std::vector<std::uint8_t>>, MC_PD_DOCUMENTS>;
+
 struct Slots {
     std::size_t offset[SLOT_COUNT] = {};
     std::uint8_t type[SLOT_COUNT] = {};
     bool present[SLOT_COUNT] = {};
     std::size_t root_end = 0;  // 根 Compound 的 TAG_End（解压后的尾随字节不属于根）
     bool selected_item_named = false;  // 同名异型标签也不能重复插入
+    std::size_t bukkit_end = 0;
+    std::size_t paper_end = 0;
+    bool identity_conflict = false;
+    bool position_named = false;
     bool food_named = false;
+    bool saturation_named = false;
+    bool exhaustion_named = false;
+    bool food_timer_named = false;
+    bool xp_p_named = false;
+    bool xp_total_named = false;
+    std::size_t exhaustion_type = 0;
     bool health_named = false;
     bool rotation_named = false;
     bool xp_level_named = false;
@@ -228,6 +253,7 @@ struct Slots {
     bool inv_present = false;
     std::size_t inv_tag_start = 0;
     std::size_t inv_payload_end = 0;
+    std::array<NamedDocument, MC_PD_DOCUMENTS> documents{};
     int recipe_book_tags = 0;
     bool recipe_book_compound = false;
     std::size_t recipe_book_payload = 0;
@@ -434,6 +460,16 @@ bool scan_known_slots(const std::uint8_t* data, std::size_t size, Slots& slots) 
             s->inv_payload_end = cursor.pos();
             continue;
         }
+        if (int field = name_is("BukkitValues") ? MC_PD_BUKKIT_VALUES :
+                        name_is("abilities") ? MC_PD_ABILITIES : -1; field >= 0) {
+            if (!cursor.skip_payload(type, 1)) return false;
+            auto& doc = s->documents[field];
+            ++doc.occurrences;
+            doc.compound = type == MC_NBT_COMPOUND;
+            doc.begin = tag_start;
+            doc.end = cursor.pos();
+            continue;
+        }
         if (name_is("recipeBook")) {
             if (!cursor.skip_payload(type, 1)) {
                 return false;
@@ -449,6 +485,10 @@ bool scan_known_slots(const std::uint8_t* data, std::size_t size, Slots& slots) 
             if (type == MC_NBT_INT) {
                 record(SLOT_SELECTED_ITEM);
             }
+        }
+        if (name_is("Pos")) {
+            s->identity_conflict |= s->position_named || type != MC_NBT_LIST;
+            s->position_named = true;
         }
         if (name_is("Pos") && type == MC_NBT_LIST) {
             std::uint8_t elem = 0;
@@ -519,11 +559,30 @@ bool scan_known_slots(const std::uint8_t* data, std::size_t size, Slots& slots) 
             }
             continue;
         }
-        if (name_is("foodSaturationLevel") && type == MC_NBT_FLOAT) {
+        const bool saturation_name = name_is("foodSaturationLevel");
+        s->saturation_named |= saturation_name;
+        if (saturation_name && type == MC_NBT_FLOAT) {
             record(SLOT_FOOD_SAT);
             if (!cursor.skip_bytes(4)) {
                 return false;
             }
+            continue;
+        }
+        const bool exhaustion_name = name_is("foodExhaustionLevel");
+        s->exhaustion_named |= exhaustion_name;
+        // Older Astrium files used TAG_Int(0). It has the same payload width
+        // as the canonical TAG_Float and can be safely upgraded in place.
+        if (exhaustion_name && (type == MC_NBT_FLOAT || type == MC_NBT_INT)) {
+            record(SLOT_EXHAUSTION);
+            s->exhaustion_type = tag_start;
+            if (!cursor.skip_bytes(4)) return false;
+            continue;
+        }
+        const bool timer_name = name_is("foodTickTimer");
+        s->food_timer_named |= timer_name;
+        if (timer_name && type == MC_NBT_INT) {
+            record(SLOT_FOOD_TIMER);
+            if (!cursor.skip_bytes(4)) return false;
             continue;
         }
         const bool xp_level_name = name_is("XpLevel");
@@ -535,25 +594,33 @@ bool scan_known_slots(const std::uint8_t* data, std::size_t size, Slots& slots) 
             }
             continue;
         }
-        if (name_is("XpP") && type == MC_NBT_FLOAT) {
+        const bool xp_p_name = name_is("XpP");
+        s->xp_p_named |= xp_p_name;
+        if (xp_p_name && type == MC_NBT_FLOAT) {
             record(SLOT_XP_P);
             if (!cursor.skip_bytes(4)) {
                 return false;
             }
             continue;
         }
-        if (name_is("XpTotal") && type == MC_NBT_INT) {
+        const bool xp_total_name = name_is("XpTotal");
+        s->xp_total_named |= xp_total_name;
+        if (xp_total_name && type == MC_NBT_INT) {
             record(SLOT_XP_TOTAL);
             if (!cursor.skip_bytes(4)) {
                 return false;
             }
             continue;
         }
-        if (name_is("playerGameType") && type == MC_NBT_INT) {
-            record(SLOT_GAME_TYPE);
-            if (!cursor.skip_bytes(4)) {
-                return false;
+        if (name_is("playerGameType") || name_is("Dimension")) {
+            const bool dimension = name_is("Dimension");
+            const auto id = dimension ? SLOT_DIMENSION : SLOT_GAME_TYPE;
+            if (type != (dimension ? MC_NBT_STRING : MC_NBT_INT) || s->present[id]) {
+                s->identity_conflict = true;
+            } else {
+                record(id);
             }
+            if (!cursor.skip_payload(type, 1)) return false;
             continue;
         }
         if (name_is("SpawnX") && type == MC_NBT_INT) {
@@ -584,81 +651,43 @@ bool scan_known_slots(const std::uint8_t* data, std::size_t size, Slots& slots) 
             }
             continue;
         }
-        if (name_is("bukkit") && type == MC_NBT_COMPOUND) {
-            // bukkit: { firstPlayed:Long, lastPlayed:Long, lastKnownName:String }
-            for (;;) {
-                std::uint8_t child_type = 0;
-                if (!cursor.u8(child_type)) {
-                    return false;
-                }
-                if (child_type == MC_NBT_END) {
-                    break;
-                }
-                std::uint16_t child_len = 0;
-                if (!cursor.u16(child_len) || !cursor.skip_bytes(child_len)) {
-                    return false;
-                }
-                std::size_t child_payload = 0;
-                cursor.payload_pos(child_payload);
-                const std::size_t child_name_off = child_payload - child_len;
-                auto child_is = [&](const char* want) -> bool {
-                    const std::size_t want_len = std::strlen(want);
-                    return want_len == child_len &&
-                           std::memcmp(data + child_name_off, want, want_len) == 0;
-                };
-                if (child_is("firstPlayed") && child_type == MC_NBT_LONG) {
-                    s->offset[SLOT_BUKKIT_FIRST_PLAYED] = child_payload;
-                    s->type[SLOT_BUKKIT_FIRST_PLAYED] = MC_NBT_LONG;
-                    s->present[SLOT_BUKKIT_FIRST_PLAYED] = true;
-                } else if (child_is("lastPlayed") && child_type == MC_NBT_LONG) {
-                    s->offset[SLOT_BUKKIT_LAST_PLAYED] = child_payload;
-                    s->type[SLOT_BUKKIT_LAST_PLAYED] = MC_NBT_LONG;
-                    s->present[SLOT_BUKKIT_LAST_PLAYED] = true;
-                } else if (child_is("lastKnownName") &&
-                           child_type == MC_NBT_STRING) {
-                    s->offset[SLOT_BUKKIT_LAST_NAME] = child_payload;
-                    s->type[SLOT_BUKKIT_LAST_NAME] = MC_NBT_STRING;
-                    s->present[SLOT_BUKKIT_LAST_NAME] = true;
-                }
-                if (!cursor.skip_payload(static_cast<int>(child_type), 2)) {
-                    return false;
-                }
+        if (name_is("bukkit") || name_is("Paper")) {
+            const bool bukkit = name_is("bukkit");
+            auto& end = bukkit ? s->bukkit_end : s->paper_end;
+            if (end || type != MC_NBT_COMPOUND) {
+                s->identity_conflict = true;
+                if (!cursor.skip_payload(type, 1)) return false;
+                continue;
             }
-            continue;
-        }
-        if (name_is("Paper") && type == MC_NBT_COMPOUND) {
             for (;;) {
                 std::uint8_t child_type = 0;
-                if (!cursor.u8(child_type)) {
-                    return false;
-                }
+                if (!cursor.u8(child_type)) return false;
                 if (child_type == MC_NBT_END) {
+                    end = cursor.pos() - 1;
                     break;
                 }
-                std::uint16_t child_len = 0;
-                if (!cursor.u16(child_len) || !cursor.skip_bytes(child_len)) {
-                    return false;
+                std::string_view name;
+                if (!cursor.read_name(name)) return false;
+                auto id = SLOT_COUNT;
+                if (bukkit) {
+                    if (name == "firstPlayed") id = SLOT_BUKKIT_FIRST_PLAYED;
+                    else if (name == "lastPlayed") id = SLOT_BUKKIT_LAST_PLAYED;
+                    else if (name == "lastKnownName") id = SLOT_BUKKIT_LAST_NAME;
+                } else {
+                    if (name == "LastLogin") id = SLOT_PAPER_LAST_LOGIN;
+                    else if (name == "LastSeen") id = SLOT_PAPER_LAST_SEEN;
                 }
-                std::size_t child_payload = 0;
-                cursor.payload_pos(child_payload);
-                const std::size_t child_name_off = child_payload - child_len;
-                auto child_is = [&](const char* want) -> bool {
-                    const std::size_t want_len = std::strlen(want);
-                    return want_len == child_len &&
-                           std::memcmp(data + child_name_off, want, want_len) == 0;
-                };
-                if (child_is("LastLogin") && child_type == MC_NBT_LONG) {
-                    s->offset[SLOT_PAPER_LAST_LOGIN] = child_payload;
-                    s->type[SLOT_PAPER_LAST_LOGIN] = MC_NBT_LONG;
-                    s->present[SLOT_PAPER_LAST_LOGIN] = true;
-                } else if (child_is("LastSeen") && child_type == MC_NBT_LONG) {
-                    s->offset[SLOT_PAPER_LAST_SEEN] = child_payload;
-                    s->type[SLOT_PAPER_LAST_SEEN] = MC_NBT_LONG;
-                    s->present[SLOT_PAPER_LAST_SEEN] = true;
+                if (id != SLOT_COUNT) {
+                    const auto wanted = id == SLOT_BUKKIT_LAST_NAME ? MC_NBT_STRING : MC_NBT_LONG;
+                    if (s->present[id] || child_type != wanted) {
+                        s->identity_conflict = true;
+                    } else {
+                        s->offset[id] = cursor.pos();
+                        s->type[id] = child_type;
+                        s->present[id] = true;
+                    }
                 }
-                if (!cursor.skip_payload(static_cast<int>(child_type), 2)) {
-                    return false;
-                }
+                if (!cursor.skip_payload(child_type, 2)) return false;
             }
             continue;
         }
@@ -741,6 +770,78 @@ bool read_string_field(const mc_nbt_tag* root, const char* name, std::string& ou
     return true;
 }
 
+constexpr const char* kPointDimensions[] = {
+    "minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"
+};
+
+int point_dimension(std::string_view name) {
+    for (int i = 0; i < 3; ++i) {
+        if (name == kPointDimensions[i] || name == kPointDimensions[i] + 10) return i;
+    }
+    if (name == "world") return 0;
+    if (name == "world_nether") return 1;
+    if (name == "world_the_end") return 2;
+    return -1;
+}
+
+bool valid_point(const mc_pd_point& point) {
+    return point.dimension >= 0 && point.dimension < 3 &&
+           point.pos[0] >= -30000000 && point.pos[0] < 30000000 &&
+           point.pos[2] >= -30000000 && point.pos[2] < 30000000 &&
+           point.pos[1] >= -2048 && point.pos[1] <= 2048 &&
+           std::isfinite(point.yaw) && std::isfinite(point.pitch) &&
+           (point.forced == 0 || point.forced == 1);
+}
+
+mc_pd_point read_point(mc_nbt_tag* root, bool death) {
+    mc_pd_point invalid{};
+    invalid.dimension = -1;
+    mc_pd_point result{};
+    std::string world;
+    double yaw = 0.0, pitch = 0.0;
+    std::int64_t forced = 0;
+    if (auto* point = mc_nbt_find(root, death ? "LastDeathLocation" : "respawn")) {
+        if (mc_nbt_type(point) != MC_NBT_COMPOUND ||
+            !read_string_field(point, "dimension", world)) return invalid;
+        auto* pos = mc_nbt_find(point, "pos");
+        if (!pos || mc_nbt_type(pos) != MC_NBT_INT_ARRAY || mc_nbt_array_len(pos) != 3) return invalid;
+        for (int i = 0; i < 3; ++i) {
+            result.pos[i] = static_cast<std::int32_t>(mc_nbt_array_at(pos, i, 0));
+        }
+        if (!death) {
+            if (!read_double_field(point, "yaw", yaw)) read_double_field(point, "angle", yaw);
+            read_double_field(point, "pitch", pitch);
+            read_int_field(point, "forced", forced);
+        }
+    } else if (!death) {
+        // 1.21.4 and older, including the Bukkit SpawnWorld variant.
+        constexpr const char* coords[] = {"SpawnX", "SpawnY", "SpawnZ"};
+        for (int i = 0; i < 3; ++i) {
+            std::int64_t value = 0;
+            if (!read_int_field(root, coords[i], value) || value < INT32_MIN || value > INT32_MAX) {
+                return invalid;
+            }
+            result.pos[i] = static_cast<std::int32_t>(value);
+        }
+        if (!read_string_field(root, "SpawnDimension", world) &&
+            !read_string_field(root, "SpawnWorld", world)) world = kPointDimensions[0];
+        read_double_field(root, "SpawnAngle", yaw);
+        read_int_field(root, "SpawnForced", forced);
+    } else return invalid;
+    if (forced != 0 && forced != 1) return invalid;
+    result.dimension = point_dimension(world);
+    result.forced = static_cast<std::int32_t>(forced);
+    result.yaw = static_cast<float>(yaw);
+    result.pitch = static_cast<float>(pitch);
+    return valid_point(result) ? result : invalid;
+}
+
+bool same_point(const mc_pd_point& a, const mc_pd_point& b) {
+    return a.dimension == b.dimension && (a.dimension < 0 ||
+           (a.yaw == b.yaw && a.pitch == b.pitch && a.forced == b.forced &&
+            a.pos[0] == b.pos[0] && a.pos[1] == b.pos[1] && a.pos[2] == b.pos[2]));
+}
+
 void fill_profile_from_tree(const mc_nbt_tag* root, mc_player_profile& out) {
     if (root == nullptr) {
         return;
@@ -791,13 +892,10 @@ void fill_profile_from_tree(const mc_nbt_tag* root, mc_player_profile& out) {
     {
         std::string dimension;
         if (read_string_field(root, "Dimension", dimension)) {
-            out.has_dimension = 1;
-            if (dimension.find("nether") != std::string::npos) {
-                out.dimension_id = 1;
-            } else if (dimension.find("the_end") != std::string::npos) {
-                out.dimension_id = 2;
-            } else {
-                out.dimension_id = 0;
+            const auto id = point_dimension(dimension);
+            if (id >= 0) {
+                out.has_dimension = 1;
+                out.dimension_id = id;
             }
         }
     }
@@ -903,7 +1001,8 @@ void fill_profile_from_tree(const mc_nbt_tag* root, mc_player_profile& out) {
 
 // 完整读档：文件 → 解压 → NBT 校验 → 档案 + 可选原始字节/slots。
 int load_profile_file(const std::string& path, mc_player_profile& out,
-                      std::vector<std::uint8_t>* out_raw, Slots* out_slots) {
+                      std::vector<std::uint8_t>* out_raw, Slots* out_slots,
+                      mc_pd_points* points = nullptr) {
     std::memset(&out, 0, sizeof(out));
     std::vector<std::uint8_t> compressed;
     std::string err;
@@ -937,6 +1036,10 @@ int load_profile_file(const std::string& path, mc_player_profile& out,
     }
     out.valid = 1;
     fill_profile_from_tree(root, out);
+    if (points) {
+        points->respawn = read_point(root, false);
+        points->last_death = read_point(root, true);
+    }
     mc_nbt_free(root);
 
     if (out_slots != nullptr) {
@@ -998,8 +1101,13 @@ using InventoryPayload = std::vector<std::uint8_t>;
 using InventoryPayloads = std::array<InventoryPayload, MC_PD_INVENTORY_SLOTS>;
 constexpr std::size_t kPayloadHeaderSize = 3;
 
+struct Metabolism {
+    float exhaustion = 0;
+    std::int32_t timer = 0;
+};
+
 bool build_new_player_nbt(const mc_player_profile& profile, std::vector<std::uint8_t>& nbt,
-                          std::string& err) {
+                          std::string& err, const Metabolism* food) {
     NbtGuard root(mc_nbt_new_compound(nullptr));
     if (root.t == nullptr) {
         err = "内存不足（新玩家 NBT 模板）";
@@ -1071,14 +1179,13 @@ bool build_new_player_nbt(const mc_player_profile& profile, std::vector<std::uin
         }
     }
     // Health / 饥饿 / 经验
-    if (!need(mc_nbt_new_double("Health", profile.health > 0.0 ? profile.health : 20.0)) ||
-        !need(mc_nbt_new_int("foodLevel", profile.food_level > 0 ? profile.food_level : 20)) ||
-        !need(mc_nbt_new_float(
-            "foodSaturationLevel",
-            static_cast<float>(profile.food_saturation > 0.0 ? profile.food_saturation
-                                                             : 5.0))) ||
-        !need(mc_nbt_new_int("foodExhaustionLevel", 0)) ||
-        !need(mc_nbt_new_int("foodTickTimer", 0)) ||
+    // Zero is a valid health (dead at disconnect), food level and saturation.
+    if (!need(mc_nbt_new_double("Health", profile.has_health ? profile.health : 20.0)) ||
+        !need(mc_nbt_new_int("foodLevel", profile.has_food_level ? profile.food_level : 20)) ||
+        !need(mc_nbt_new_float("foodSaturationLevel", profile.has_food_saturation
+                ? static_cast<float>(profile.food_saturation) : 5.0f)) ||
+        !need(mc_nbt_new_float("foodExhaustionLevel", food ? food->exhaustion : 0.f)) ||
+        !need(mc_nbt_new_int("foodTickTimer", food ? food->timer : 0)) ||
         !need(mc_nbt_new_int("XpLevel", profile.xp_level)) ||
         !need(mc_nbt_new_float("XpP", static_cast<float>(profile.xp_p))) ||
         !need(mc_nbt_new_int("XpTotal", profile.xp_total)) ||
@@ -1314,10 +1421,6 @@ void apply_profile_patches(std::vector<std::uint8_t>& buf, const Slots& slots,
     if (profile.has_last_played) {
         patch_i64(buf, slots, SLOT_BUKKIT_LAST_PLAYED, profile.last_played_ms);
     }
-    if (profile.has_name) {
-        const char* name = profile.name;
-        patch_string_same_size(buf, slots, SLOT_BUKKIT_LAST_NAME, name);
-    }
     if (profile.has_last_login) {
         patch_i64(buf, slots, SLOT_PAPER_LAST_LOGIN, profile.last_login_ms);
     }
@@ -1365,6 +1468,175 @@ void append_nbt_i32(std::vector<std::uint8_t>& out, std::int32_t value) {
 void append_nbt_string_payload(std::vector<std::uint8_t>& out, const std::string& value) {
     append_nbt_u16(out, static_cast<std::uint16_t>(value.size()));
     out.insert(out.end(), value.begin(), value.end());
+}
+
+// Rewrite just the fields that a live player changed. Preserve unrelated root
+// tags, trailing bytes and unknown plugin children inside both point compounds.
+// Fixed-size fields are patched in place. Apply resizes in descending
+// offset order so every edit still uses the original byte offsets. Unowned
+// children of bukkit/Paper, mod tags and trailing data stay byte-identical.
+bool patch_profile_metadata(std::vector<std::uint8_t>& nbt, const Slots& slots,
+                            const mc_player_profile& profile, std::int32_t& tag_count,
+                            std::vector<std::uint8_t>& additions, bool& resized) {
+    using Bytes = std::vector<std::uint8_t>;
+    struct Edit { std::size_t pos, length; Bytes bytes; };
+    if (slots.identity_conflict || (profile.has_dimension &&
+        (profile.dimension_id < 0 || profile.dimension_id > 2))) return false;
+    std::vector<Edit> edits;
+    const auto string_field = [&](Bytes& out, SlotId id, const char* name, const char* value) {
+        if (!slots.present[id]) {
+            out.push_back(MC_NBT_STRING);
+            append_nbt_string_payload(out, name);
+            append_nbt_string_payload(out, value);
+            return;
+        }
+        const auto off = slots.offset[id];
+        const auto old_size = read_be<std::uint16_t>(nbt.data() + off);
+        const auto size = std::strlen(value);
+        if (size == old_size) {
+            std::memcpy(nbt.data() + off + 2, value, size);
+        } else {
+            auto& edit = edits.emplace_back(Edit{off, 2U + old_size, {}});
+            append_nbt_string_payload(edit.bytes, value);
+        }
+    };
+    if (profile.has_dimension) {
+        string_field(additions, SLOT_DIMENSION, "Dimension", kPointDimensions[profile.dimension_id]);
+        if (!slots.present[SLOT_DIMENSION]) ++tag_count;
+    }
+    const auto timestamp = [&](Bytes& out, SlotId id, const char* name, std::int64_t value) {
+        if (slots.present[id]) return;
+        out.push_back(MC_NBT_LONG);
+        append_nbt_string_payload(out, name);
+        const auto offset = out.size();
+        out.resize(offset + 8);
+        write_be<std::int64_t>(out.data() + offset, value);
+    };
+    const auto group = [&](std::size_t end, const char* name, Bytes& out) {
+        if (out.empty()) return;
+        if (end) edits.push_back({end, 0, std::move(out)});
+        else {
+            additions.push_back(MC_NBT_COMPOUND);
+            append_nbt_string_payload(additions, name);
+            additions.insert(additions.end(), out.begin(), out.end());
+            additions.push_back(MC_NBT_END);
+            ++tag_count;
+        }
+    };
+    Bytes bukkit, paper;
+    if (profile.has_name) string_field(bukkit, SLOT_BUKKIT_LAST_NAME, "lastKnownName", profile.name);
+    if (profile.has_first_played) timestamp(bukkit, SLOT_BUKKIT_FIRST_PLAYED, "firstPlayed", profile.first_played_ms);
+    if (profile.has_last_played) timestamp(bukkit, SLOT_BUKKIT_LAST_PLAYED, "lastPlayed", profile.last_played_ms);
+    if (profile.has_last_login) timestamp(paper, SLOT_PAPER_LAST_LOGIN, "LastLogin", profile.last_login_ms);
+    if (profile.has_last_seen) timestamp(paper, SLOT_PAPER_LAST_SEEN, "LastSeen", profile.last_seen_ms);
+    group(slots.bukkit_end, "bukkit", bukkit);
+    group(slots.paper_end, "Paper", paper);
+    resized = !edits.empty();
+    if (!resized) return true;
+    std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.pos > b.pos; });
+    for (const auto& edit : edits) {
+        if (edit.pos + edit.length > nbt.size() ||
+            nbt.size() - edit.length + edit.bytes.size() > kMaxNbtBytes) return false;
+        nbt.erase(nbt.begin() + edit.pos, nbt.begin() + edit.pos + edit.length);
+        nbt.insert(nbt.begin() + edit.pos, edit.bytes.begin(), edit.bytes.end());
+    }
+    return true;
+}
+
+bool patch_points(std::vector<std::uint8_t>& nbt, const mc_pd_points& points,
+                  std::int32_t& expected_tag_count) {
+    NbtScan scan(nbt.data(), nbt.size());
+    std::uint8_t type = 0;
+    if (!scan.u8(type) || type != MC_NBT_COMPOUND || !scan.skip_string()) return false;
+    std::vector<std::uint8_t> output;
+    output.reserve(nbt.size() + 192);
+    std::size_t kept = 0;
+    bool written[2] = {};
+    const auto field = [&](std::uint8_t tag_type, const char* name) {
+        output.push_back(tag_type);
+        append_nbt_string_payload(output, name);
+    };
+    const auto angle = [&](const char* name, float value) {
+        field(MC_NBT_FLOAT, name);
+        std::int32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        append_nbt_i32(output, bits);
+    };
+    const auto write = [&](int index, bool merge) {
+        const auto& point = index == 0 ? points.respawn : points.last_death;
+        if (point.dimension == -1) return true;
+        if (!valid_point(point)) return false;
+        field(MC_NBT_COMPOUND, index == 0 ? "respawn" : "LastDeathLocation");
+        bool legacy_angle = false;
+        if (merge) {
+            for (;;) {
+                const auto start = scan.pos();
+                std::uint8_t child = 0;
+                if (!scan.u8(child)) return false;
+                if (child == MC_NBT_END) break;
+                std::string_view name;
+                if (!scan.read_name(name) || !scan.skip_payload(child, 2)) return false;
+                if (name == "dimension" || name == "pos") continue;
+                if (index == 0) {
+                    if (name == "angle") legacy_angle = true;
+                    if (name == "yaw" || name == "pitch" || name == "forced" || name == "angle") continue;
+                }
+                output.insert(output.end(), nbt.begin() + start, nbt.begin() + scan.pos());
+            }
+        }
+        field(MC_NBT_STRING, "dimension");
+        append_nbt_string_payload(output, kPointDimensions[point.dimension]);
+        field(MC_NBT_INT_ARRAY, "pos");
+        append_nbt_i32(output, 3);
+        for (auto coordinate : point.pos) append_nbt_i32(output, coordinate);
+        if (index == 0) {
+            angle("yaw", point.yaw);
+            angle("pitch", point.pitch);
+            if (legacy_angle) angle("angle", point.yaw);
+            field(MC_NBT_BYTE, "forced");
+            output.push_back(static_cast<std::uint8_t>(point.forced));
+        }
+        output.push_back(MC_NBT_END);
+        ++expected_tag_count;
+        return true;
+    };
+    for (;;) {
+        const auto start = scan.pos();
+        if (!scan.u8(type)) return false;
+        if (type == MC_NBT_END) {
+            output.insert(output.end(), nbt.begin() + kept, nbt.begin() + start);
+            for (int i = 0; i < 2; ++i) {
+                if ((points.changed & (1 << i)) && !written[i] && !write(i, false)) return false;
+            }
+            output.insert(output.end(), nbt.begin() + start, nbt.end());
+            if (output.size() > kMaxNbtBytes) return false;
+            nbt.swap(output);
+            return true;
+        }
+        std::string_view name;
+        if (!scan.read_name(name)) return false;
+        int index = -1;
+        if (name == "respawn" && (points.changed & 1)) index = 0;
+        if (name == "LastDeathLocation" && (points.changed & 2)) index = 1;
+        const bool legacy = (points.changed & 1) &&
+                (name == "SpawnX" || name == "SpawnY" || name == "SpawnZ" ||
+                 name == "SpawnDimension" || name == "SpawnAngle" ||
+                 name == "SpawnWorld" || name == "SpawnForced");
+        if (index == -1 && !legacy) {
+            if (!scan.skip_payload(type, 1)) return false;
+            continue;
+        }
+        output.insert(output.end(), nbt.begin() + kept, nbt.begin() + start);
+        --expected_tag_count;
+        const bool merge = index != -1 && !written[index] && type == MC_NBT_COMPOUND &&
+                (index == 0 ? points.respawn : points.last_death).dimension != -1;
+        if (!merge && !scan.skip_payload(type, 1)) return false;
+        if (index != -1 && !written[index]) {
+            if (!write(index, merge)) return false;
+            written[index] = true;
+        }
+        kept = scan.pos();
+    }
 }
 
 bool inventory_core_field(std::string_view name) {
@@ -1678,6 +1950,60 @@ bool replace_inventory_tag(std::vector<std::uint8_t>& nbt, const Slots& slots,
     return true;
 }
 
+bool document_field(int field) {
+    return field >= 0 && field < MC_PD_DOCUMENTS;
+}
+
+int validate_document(int field, const std::uint8_t* data, std::size_t size) {
+    if (size > MC_PD_VALUES_CAP) return MC_PD_ERR_CAPACITY;
+    if (!data || !size) return MC_PD_ERR_NBT;
+    NbtScan scan(data, size);
+    std::uint8_t kind;
+    std::string_view name;
+    return scan.u8(kind) && kind == MC_NBT_COMPOUND && scan.read_name(name)
+        && name == document_names[field] && scan.skip_payload(MC_NBT_COMPOUND, 1, true) && scan.pos() == size
+        ? MC_PD_OK : MC_PD_ERR_NBT;
+}
+
+int read_document(int field, const std::vector<std::uint8_t>& nbt, const Slots& slots,
+                  const std::uint8_t** data, std::size_t* size) {
+    *data = nullptr;
+    *size = 0;
+    const auto& doc = slots.documents[field];
+    if (!doc.occurrences) return 0;
+    if (doc.occurrences != 1 || !doc.compound || doc.begin >= doc.end || doc.end > nbt.size())
+        return MC_PD_ERR_NBT;
+    auto* begin = nbt.data() + doc.begin;
+    auto length = doc.end - doc.begin;
+    const int rc = validate_document(field, begin, length);
+    if (rc != MC_PD_OK) return rc;
+    *data = begin;
+    *size = length;
+    return 1;
+}
+
+int patch_document(int field, std::vector<std::uint8_t>& nbt, const std::vector<std::uint8_t>& bytes,
+                   std::int32_t& tag_count) {
+    Slots slots{};
+    if (!scan_known_slots(nbt.data(), nbt.size(), slots)) return MC_PD_ERR_NBT;
+    const std::uint8_t* original = nullptr;
+    std::size_t size = 0;
+    const int found = read_document(field, nbt, slots, &original, &size);
+    if (found < 0) return found;
+    const auto& doc = slots.documents[field];
+    const auto start = found ? doc.begin : slots.root_end;
+    if (found) nbt.erase(nbt.begin() + start, nbt.begin() + doc.end);
+    if (nbt.size() > kMaxNbtBytes || bytes.size() > kMaxNbtBytes - nbt.size()) return MC_PD_ERR_CAPACITY;
+    nbt.insert(nbt.begin() + start, bytes.begin(), bytes.end());
+    tag_count += (bytes.empty() ? 0 : 1) - found;
+    if (!scan_known_slots(nbt.data(), nbt.size(), slots)
+        || read_document(field, nbt, slots, &original, &size) != (bytes.empty() ? 0 : 1)
+        || size != bytes.size() || (size && std::memcmp(original, bytes.data(), size) != 0)) {
+        return MC_PD_ERR_VERIFY;
+    }
+    return MC_PD_OK;
+}
+
 int validate_recipe_book(const std::uint8_t* data, std::size_t size) {
     if (size > MC_PD_RECIPE_BOOK_CAP) {
         return MC_PD_ERR_CAPACITY;
@@ -1752,7 +2078,8 @@ int patch_recipe_book(std::vector<std::uint8_t>& nbt,
 
 // 写回复验：重新解析补丁后的 NBT，检查标签数与已写字段回读一致。
 bool verify_patched(const std::vector<std::uint8_t>& nbt, const mc_player_profile& expected,
-                    std::int32_t expected_tag_count, std::string& err) {
+                    std::int32_t expected_tag_count, std::string& err,
+                    const Metabolism* food, const mc_pd_points* points) {
     mc_nbt_tag* root = mc_nbt_parse(nbt.data(), nbt.size());
     if (root == nullptr) {
         err = "写回后不是合法 NBT";
@@ -1760,14 +2087,45 @@ bool verify_patched(const std::vector<std::uint8_t>& nbt, const mc_player_profil
     }
     mc_player_profile actual{};
     fill_profile_from_tree(root, actual);
+    if (points && (((points->changed & 1) && !same_point(read_point(root, false), points->respawn)) ||
+                   ((points->changed & 2) && !same_point(read_point(root, true), points->last_death)))) {
+        mc_nbt_free(root);
+        err = "Respawn or LastDeathLocation did not round-trip";
+        return false;
+    }
+    if (food) {
+        double exhaustion = 0;
+        std::int64_t timer = 0;
+        if (!read_double_field(root, "foodExhaustionLevel", exhaustion) ||
+            exhaustion != food->exhaustion ||
+            !read_int_field(root, "foodTickTimer", timer) || timer != food->timer ||
+            !actual.has_food_saturation || actual.food_saturation != static_cast<float>(expected.food_saturation)) {
+            mc_nbt_free(root);
+            err = "Food saturation, exhaustion or timer did not round-trip";
+            return false;
+        }
+    }
     mc_nbt_free(root);
     if (expected_tag_count >= 0 && actual.tag_count != expected_tag_count) {
         err = "写回后顶层标签数变化: " + std::to_string(expected_tag_count) + " → " +
               std::to_string(actual.tag_count);
         return false;
     }
+    if ((expected.has_dimension && (!actual.has_dimension || actual.dimension_id != expected.dimension_id)) ||
+        (expected.has_game_type && (!actual.has_game_type || actual.game_type != expected.game_type))) {
+        err = "Dimension or playerGameType did not round-trip";
+        return false;
+    }
+    if ((expected.has_name && (!actual.has_name || std::strcmp(expected.name, actual.name) != 0)) ||
+        (expected.has_first_played && (!actual.has_first_played || actual.first_played_ms != expected.first_played_ms)) ||
+        (expected.has_last_played && (!actual.has_last_played || actual.last_played_ms != expected.last_played_ms)) ||
+        (expected.has_last_login && (!actual.has_last_login || actual.last_login_ms != expected.last_login_ms)) ||
+        (expected.has_last_seen && (!actual.has_last_seen || actual.last_seen_ms != expected.last_seen_ms))) {
+        err = "Player name or timestamps did not round-trip";
+        return false;
+    }
     if (expected.has_pos &&
-        (actual.pos[0] != expected.pos[0] || actual.pos[1] != expected.pos[1] ||
+        (!actual.has_pos || actual.pos[0] != expected.pos[0] || actual.pos[1] != expected.pos[1] ||
          actual.pos[2] != expected.pos[2])) {
         err = "写回后 Pos 回读不一致";
         return false;
@@ -1778,15 +2136,24 @@ bool verify_patched(const std::vector<std::uint8_t>& nbt, const mc_player_profil
         err = "Rotation does not match saved player orientation";
         return false;
     }
-    if (expected.has_health && actual.health != expected.health) {
+    if (expected.has_health && (!actual.has_health ||
+        (actual.health != expected.health && actual.health != static_cast<float>(expected.health)))) {
         err = "写回后 Health 回读不一致";
         return false;
     }
-    if (expected.has_food_level && actual.food_level != expected.food_level) {
+    if (expected.has_food_level && (!actual.has_food_level || actual.food_level != expected.food_level)) {
         err = "写回后 foodLevel 回读不一致";
         return false;
     }
-    if (expected.has_xp_level && actual.xp_level != expected.xp_level) {
+    if (expected.has_xp_p && (!actual.has_xp_p || actual.xp_p != static_cast<float>(expected.xp_p))) {
+        err = "XpP did not round-trip";
+        return false;
+    }
+    if (expected.has_xp_total && (!actual.has_xp_total || actual.xp_total != expected.xp_total)) {
+        err = "XpTotal did not round-trip";
+        return false;
+    }
+    if (expected.has_xp_level && (!actual.has_xp_level || actual.xp_level != expected.xp_level)) {
         err = "写回后 XpLevel 回读不一致";
         return false;
     }
@@ -1816,13 +2183,29 @@ bool verify_patched(const std::vector<std::uint8_t>& nbt, const mc_player_profil
 }
 
 // 写入（既有文件定点覆写；不存在则生成新档）。
+using PlayerImage = std::vector<std::uint8_t>;
+
+// Reject a stale patch even when another writer preserved mtime and file size.
+// Compare the decompressed bytes so a different gzip header is harmless. Hold
+// only a per-path stripe during the final comparison and atomic replace.
+bool same_source(const std::string& path, const PlayerImage& expected) {
+    PlayerImage encoded, raw;
+    std::string error;
+    const auto status = read_binary_file(path, encoded, error);
+    if (status == ReadStatus::kMissing) return expected.empty();
+    return status != ReadStatus::kError && !expected.empty() &&
+           mc_nbt::gzip_decompress(encoded.data(), encoded.size(), raw, error) && raw == expected;
+}
+
 int write_profile(const std::string& path, mc_player_profile& profile,
                   const std::vector<std::uint8_t>* existing_raw,
                   const Slots* existing_slots, mc_player_profile* out_after,
                   const mc_pd_item* baseline_items, int baseline_inventory_count,
                   int baseline_inventory_present, const InventoryPayloads* payloads = nullptr,
                   const InventoryPayloads* baseline_payloads = nullptr,
-                  const std::vector<std::uint8_t>* recipe_book = nullptr) {
+                  const std::vector<std::uint8_t>* recipe_book = nullptr,
+                  const Metabolism* food = nullptr, const mc_pd_points* points = nullptr,
+                  const DocumentChanges* documents = nullptr, PlayerImage* written = nullptr) {
     std::vector<std::uint8_t> nbt;
     std::int32_t expected_tag_count = -1;
     if (existing_raw != nullptr && existing_slots != nullptr && !existing_raw->empty()) {
@@ -1838,11 +2221,62 @@ int write_profile(const std::string& path, mc_player_profile& profile,
             append_nbt_i32(additions, bits);
             ++expected_tag_count;
         };
+        Slots shifted{};
+        bool resized = false;
+        if (!patch_profile_metadata(nbt, *existing_slots, profile, expected_tag_count, additions, resized) ||
+            (resized && !scan_known_slots(nbt.data(), nbt.size(), shifted))) {
+            std::snprintf(profile.error, sizeof(profile.error), "Invalid or ambiguous player identity fields");
+            return MC_PD_ERR_NBT;
+        }
+        if (resized) existing_slots = &shifted;
+        if (profile.has_game_type && !existing_slots->present[SLOT_GAME_TYPE]) {
+            append_scalar(MC_NBT_INT, "playerGameType", profile.game_type);
+        }
+        if (profile.has_pos && !existing_slots->position_named) {
+            additions.push_back(MC_NBT_LIST);
+            append_nbt_string_payload(additions, "Pos");
+            additions.push_back(MC_NBT_DOUBLE);
+            append_nbt_i32(additions, 3);
+            for (double coordinate : profile.pos) {
+                const auto offset = additions.size();
+                additions.resize(offset + 8);
+                std::uint64_t bits;
+                std::memcpy(&bits, &coordinate, sizeof(bits));
+                write_be(additions.data() + offset, bits);
+            }
+            ++expected_tag_count;
+        }
         if (profile.has_selected_item_slot && !existing_slots->selected_item_named) {
             append_scalar(MC_NBT_INT, "SelectedItemSlot", profile.selected_item_slot);
         }
         if (profile.has_food_level && !existing_slots->food_named) {
             append_scalar(MC_NBT_INT, "foodLevel", profile.food_level);
+        }
+        const auto float_bits = [](float value) {
+            std::int32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            return bits;
+        };
+        if (profile.has_food_saturation && !existing_slots->saturation_named) {
+            append_scalar(MC_NBT_FLOAT, "foodSaturationLevel",
+                          float_bits(static_cast<float>(profile.food_saturation)));
+        }
+        if (food) {
+            if (existing_slots->present[SLOT_EXHAUSTION]) {
+                nbt[existing_slots->exhaustion_type] = MC_NBT_FLOAT;
+                write_be<std::uint32_t>(nbt.data() + existing_slots->offset[SLOT_EXHAUSTION],
+                                        static_cast<std::uint32_t>(float_bits(food->exhaustion)));
+            } else if (!existing_slots->exhaustion_named) {
+                append_scalar(MC_NBT_FLOAT, "foodExhaustionLevel", float_bits(food->exhaustion));
+            }
+            if (existing_slots->food_timer_named) patch_i32(nbt, *existing_slots, SLOT_FOOD_TIMER, food->timer);
+            else append_scalar(MC_NBT_INT, "foodTickTimer", food->timer);
+        }
+        if (profile.has_xp_p && !existing_slots->xp_p_named) {
+            append_scalar(MC_NBT_FLOAT, "XpP", float_bits(static_cast<float>(profile.xp_p)));
+        }
+        if (profile.has_xp_total && !existing_slots->xp_total_named) {
+            append_scalar(MC_NBT_INT, "XpTotal", profile.xp_total);
         }
         if (profile.has_xp_level && !existing_slots->xp_level_named) {
             append_scalar(MC_NBT_INT, "XpLevel", profile.xp_level);
@@ -1903,7 +2337,7 @@ int write_profile(const std::string& path, mc_player_profile& profile,
         if (payloads != nullptr) {
             template_profile.inventory_count = 0;
         }
-        if (!build_new_player_nbt(template_profile, nbt, nbt_err)) {
+        if (!build_new_player_nbt(template_profile, nbt, nbt_err, food)) {
             std::snprintf(profile.error, sizeof(profile.error),
                           "内部错误：新档模板构造失败: %s", nbt_err.c_str());
             return MC_PD_ERR_NBT;
@@ -1946,7 +2380,23 @@ int write_profile(const std::string& path, mc_player_profile& profile,
         }
     }
     std::string err;
-    if (!verify_patched(nbt, profile, expected_tag_count, err)) {
+    if (points && !patch_points(nbt, *points, expected_tag_count)) {
+        std::snprintf(profile.error, sizeof(profile.error), "Invalid respawn or LastDeathLocation");
+        return MC_PD_ERR_NBT;
+    }
+    if (documents) {
+        for (int field = 0; field < MC_PD_DOCUMENTS; ++field) {
+            const auto& change = (*documents)[field];
+            if (!change.has_value()) continue;
+            const int rc = patch_document(field, nbt, *change, expected_tag_count);
+            if (rc != MC_PD_OK) {
+                std::snprintf(profile.error, sizeof(profile.error), "%s patch failed (rc=%d)",
+                              document_names[field], rc);
+                return rc;
+            }
+        }
+    }
+    if (!verify_patched(nbt, profile, expected_tag_count, err, food, points)) {
         std::snprintf(profile.error, sizeof(profile.error), "写回校验失败: %s", err.c_str());
         return MC_PD_ERR_VERIFY;
     }
@@ -1955,9 +2405,15 @@ int write_profile(const std::string& path, mc_player_profile& profile,
         std::snprintf(profile.error, sizeof(profile.error), "gzip 压缩失败: %s", err.c_str());
         return MC_PD_ERR_GZIP;
     }
-    if ((payloads != nullptr || recipe_book != nullptr) && compressed.size() > kMaxPlayerdataFile) {
+    if (compressed.size() > kMaxPlayerdataFile) {
         std::snprintf(profile.error, sizeof(profile.error), "写回后压缩存档过大（>16 MiB）");
         return MC_PD_ERR_CAPACITY;
+    }
+    static std::array<std::mutex, 64> writers;
+    std::lock_guard<std::mutex> guard(writers[std::hash<std::string>{}(path) % writers.size()]);
+    if (existing_raw && !same_source(path, *existing_raw)) {
+        std::snprintf(profile.error, sizeof(profile.error), "playerdata changed on disk before save");
+        return MC_PD_ERR_CONFLICT;
     }
     if (!write_binary_atomic(path, compressed, err)) {
         std::snprintf(profile.error, sizeof(profile.error), "写回失败: %s", err.c_str());
@@ -1968,6 +2424,7 @@ int write_profile(const std::string& path, mc_player_profile& profile,
     profile.file_size = static_cast<std::int64_t>(compressed.size());
     profile.file_mtime_ms = file_mtime_ms(path);
     profile.tag_count = expected_tag_count;
+    if (written) *written = std::move(nbt);
     if (out_after != nullptr) {
         *out_after = profile;
     }
@@ -1982,8 +2439,9 @@ struct PdState {
     std::string server_dir;
     std::string level_name;
     bool configured = false;
-    char last_error[MC_PD_ERROR_CAP] = {};
 };
+
+thread_local char pd_error[MC_PD_ERROR_CAP] = {};
 
 PdState& pd_state() {
     static PdState s;
@@ -1991,7 +2449,7 @@ PdState& pd_state() {
 }
 
 void pd_set_error(const char* msg) {
-    copy_cstr(pd_state().last_error, sizeof(pd_state().last_error),
+    copy_cstr(pd_error, sizeof(pd_error),
               msg != nullptr ? std::string(msg) : std::string());
 }
 
@@ -2001,7 +2459,7 @@ void pd_set_errorf(const char* fmt, ...) {
     va_start(ap, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    copy_cstr(pd_state().last_error, sizeof(pd_state().last_error), buf);
+    copy_cstr(pd_error, sizeof(pd_error), buf);
 }
 
 const char* pd_env(const char* name) {
@@ -2066,11 +2524,37 @@ std::string uuid_file_stem(const char* uuid) {
 // ============================================================================
 //  线程局部会话（进服读 → 退服写）
 // ============================================================================
+// Only immutable NBT crosses from one thread to another. Session state
+// (including inventory payloads, slot offsets and pending edits) stays local.
+struct OnlineProfile {
+    std::mutex writer;
+    int entity_id = -1;
+    std::string uuid, name;
+    std::int64_t login_ms = 0;
+    std::shared_ptr<const PlayerImage> latest;
+    bool open = true;
+};
+
+struct OnlineProfiles {
+    std::mutex mutex;
+    std::unordered_map<int, std::weak_ptr<OnlineProfile>> players;
+};
+
+OnlineProfiles& online_profiles() {
+    static OnlineProfiles registry;
+    return registry;
+}
+
 struct Session {
     bool active = false;
     std::string path;
     mc_player_profile profile{};
-    std::vector<std::uint8_t> raw;
+    std::int64_t login_ms = 0;
+    std::shared_ptr<const PlayerImage> raw;
+    std::shared_ptr<OnlineProfile> online;
+    // A non-null base identifies a temporary session, never the connection.
+    std::shared_ptr<const PlayerImage> checkpoint_base;
+    bool reload = false;
     Slots slots{};
     // fix-reconnect-state（A3）：进服时读到的背包基线（写回时与它比较，未变化
     // 就不重写 Inventory 字节）。
@@ -2080,7 +2564,11 @@ struct Session {
     InventoryPayloads baseline_payloads;
     InventoryPayloads inventory_payloads;
     bool authoritative_inventory = false;
+    bool food_changed = false;
+    Metabolism food;
+    mc_pd_points points{};
     std::vector<std::uint8_t> updated_recipe_book;
+    DocumentChanges documents;
 };
 
 Session& tls_session() {
@@ -2642,13 +3130,12 @@ extern "C" int mc_playerdata_init(void) {
 }
 
 extern "C" void mc_playerdata_shutdown(void) {
-    Session& session = tls_session();
-    session = Session();
+    mc_playerdata_session_abort();
     pd_set_error("");
 }
 
 extern "C" const char* mc_playerdata_last_error(void) {
-    return pd_state().last_error;
+    return pd_error;
 }
 
 extern "C" int mc_playerdata_playerdata_path(const char* uuid, char* out, size_t cap) {
@@ -2783,7 +3270,9 @@ extern "C" int mc_playerdata_session_begin(const char* uuid, mc_player_profile* 
     copy_cstr(profile.uuid, sizeof(profile.uuid), stem);
     std::vector<std::uint8_t> raw;
     Slots slots{};
-    const int rc = load_profile_file(path, profile, &raw, &slots);
+    mc_pd_points points{};
+    points.respawn.dimension = points.last_death.dimension = -1;
+    const int rc = load_profile_file(path, profile, &raw, &slots, &points);
     if (rc < 0) {
         pd_set_error(profile.error);
         return rc;
@@ -2796,8 +3285,10 @@ extern "C" int mc_playerdata_session_begin(const char* uuid, mc_player_profile* 
     copy_cstr(profile.uuid, sizeof(profile.uuid), stem);  // load 内部 memset 清零过
     session.active = true;
     session.path = path;
+    session.login_ms = now_unix_ms();
     session.profile = profile;
-    session.raw = std::move(raw);
+    session.points = points;
+    session.raw = std::make_shared<const PlayerImage>(std::move(raw));
     session.slots = slots;
     session.baseline_payloads = std::move(baseline_payloads);
     // fix-reconnect-state：背包基线（未变化时写回不改 Inventory 字节）。
@@ -2812,12 +3303,107 @@ extern "C" int mc_playerdata_session_begin(const char* uuid, mc_player_profile* 
     return rc;  // 0 = 已有存档；1 = 新玩家（无存档）
 }
 
+extern "C" int mc_playerdata_session_publish(int entity_id, const char* name) {
+    auto& session = tls_session();
+    if (!session.active || session.checkpoint_base) return MC_PD_ERR_STATE;
+    if (entity_id <= 0 || !name || !*name) return MC_PD_ERR_ARG;
+    if (session.online) return session.online->entity_id == entity_id ? MC_PD_OK : MC_PD_ERR_STATE;
+    auto profile = std::make_shared<OnlineProfile>();
+    profile->entity_id = entity_id;
+    profile->uuid = session.profile.uuid;
+    profile->name = name;
+    profile->login_ms = session.login_ms;
+    profile->latest = session.raw;
+    auto& registry = online_profiles();
+    std::lock_guard<std::mutex> guard(registry.mutex);
+    auto& entry = registry.players[entity_id];
+    if (!entry.expired()) return MC_PD_ERR_STATE;
+    session.online = profile;
+    entry = profile;
+    return MC_PD_OK;
+}
+
+extern "C" int mc_playerdata_checkpoint_begin(int entity_id, int reload) {
+    auto& session = tls_session();
+    if (session.active) return MC_PD_ERR_STATE;
+    std::shared_ptr<OnlineProfile> profile;
+    {
+        auto& registry = online_profiles();
+        std::lock_guard<std::mutex> guard(registry.mutex);
+        const auto found = registry.players.find(entity_id);
+        if (found == registry.players.end()) return MC_PD_ERR_STATE;
+        profile = found->second.lock();
+    }
+    if (!profile) return MC_PD_ERR_STATE;
+    // Do not hold this mutex during calls into Java. Recheck the immutable
+    // base under the same lock when committing, including on explicit reload.
+    std::lock_guard<std::mutex> guard(profile->writer);
+    if (!profile->open) return MC_PD_ERR_STATE;
+    int rc = mc_playerdata_session_begin(profile->uuid.c_str(), nullptr);
+    if (rc < 0) return rc;
+    if (reload && rc == 1) {
+        session = Session();
+        return 1; // no file yet
+    }
+    if (!reload && *session.raw != *profile->latest) {
+        session = Session();
+        pd_set_error("playerdata changed on disk; load it explicitly before saving");
+        return MC_PD_ERR_CONFLICT;
+    }
+    session.online = profile;
+    session.checkpoint_base = profile->latest;
+    session.reload = reload != 0;
+    session.login_ms = profile->login_ms;
+    return mc_playerdata_session_set_name(profile->name.c_str());
+}
+
+extern "C" int mc_playerdata_checkpoint_accept(void) {
+    auto& tls = tls_session();
+    if (!tls.active || !tls.reload || !tls.online || !tls.checkpoint_base) return MC_PD_ERR_STATE;
+    auto session = std::exchange(tls, Session{});
+    auto& profile = *session.online;
+    std::lock_guard<std::mutex> guard(profile.writer);
+    if (!profile.open || profile.latest != session.checkpoint_base) return MC_PD_ERR_CONFLICT;
+    if (*profile.latest != *session.raw) profile.latest = session.raw;
+    return MC_PD_OK;
+}
+
+static void unpublish(const std::shared_ptr<OnlineProfile>& profile) {
+    auto& registry = online_profiles();
+    std::lock_guard<std::mutex> guard(registry.mutex);
+    const auto found = registry.players.find(profile->entity_id);
+    if (found != registry.players.end() && found->second.lock() == profile) {
+        registry.players.erase(found);
+    }
+}
+
+extern "C" int mc_playerdata_session_prepare_close(void) {
+    auto& session = tls_session();
+    if (!session.active || session.checkpoint_base) return MC_PD_ERR_STATE;
+    auto profile = std::move(session.online);
+    if (!profile) return MC_PD_OK;
+    unpublish(profile);
+    std::lock_guard<std::mutex> guard(profile->writer);
+    profile->open = false;
+    if (profile->latest == session.raw) return MC_PD_OK;
+    // Finish against the last committed checkpoint, not the login image.
+    // Otherwise a later return to an old value can get lost as a "no-op".
+    session = Session();
+    int rc = mc_playerdata_session_begin(profile->uuid.c_str(), nullptr);
+    if (rc < 0) return rc;
+    session.login_ms = profile->login_ms;
+    if (*session.raw == *profile->latest) return MC_PD_OK;
+    session = Session();
+    pd_set_error("playerdata changed after the last checkpoint");
+    return MC_PD_ERR_CONFLICT;
+}
+
 extern "C" std::uint64_t mc_playerdata_session_prototype_slots(void) {
     const Session& session = tls_session();
     if (!session.active || !session.slots.inv_present) {
         return 0;
     }
-    const auto* data = session.raw.data() + session.slots.inv_tag_start;
+    const auto* data = session.raw->data() + session.slots.inv_tag_start;
     NbtScan scan(data, session.slots.inv_payload_end - session.slots.inv_tag_start);
     std::uint8_t list_type = 0;
     std::uint8_t element_type = 0;
@@ -2894,6 +3480,71 @@ extern "C" int mc_playerdata_session_set_food(int food_level) {
     }
     session.profile.has_food_level = 1;
     session.profile.food_level = food_level;
+    return MC_PD_OK;
+}
+
+extern "C" int mc_playerdata_session_read_points(mc_pd_points* out) {
+    const Session& session = tls_session();
+    if (!session.active) return MC_PD_ERR_STATE;
+    if (!out) return MC_PD_ERR_ARG;
+    *out = session.points;
+    return MC_PD_OK;
+}
+
+extern "C" int mc_playerdata_session_set_points(const mc_pd_points* points) {
+    Session& session = tls_session();
+    if (!session.active) return MC_PD_ERR_STATE;
+    if (!points || (points->changed & ~3) != 0) return MC_PD_ERR_ARG;
+    if ((points->changed & 1) && points->respawn.dimension != -1 && !valid_point(points->respawn)) {
+        return MC_PD_ERR_ARG;
+    }
+    if ((points->changed & 2) && points->last_death.dimension != -1 &&
+        (!valid_point(points->last_death) || points->last_death.forced != 0 ||
+         points->last_death.yaw != 0 || points->last_death.pitch != 0)) return MC_PD_ERR_ARG;
+    if (points->changed & 1) session.points.respawn = points->respawn;
+    if (points->changed & 2) session.points.last_death = points->last_death;
+    session.points.changed |= points->changed;
+    return MC_PD_OK;
+}
+
+extern "C" int mc_playerdata_session_read_metabolism(float* exhaustion, int* timer) {
+    const Session& session = tls_session();
+    if (!session.active) return MC_PD_ERR_STATE;
+    if (!exhaustion || !timer) return MC_PD_ERR_ARG;
+    const auto& slots = session.slots;
+    *exhaustion = 0.f;
+    *timer = 0;
+    if (session.food_changed) {
+        *exhaustion = session.food.exhaustion;
+        *timer = session.food.timer;
+        return 1;
+    }
+    if (slots.present[SLOT_EXHAUSTION]) {
+        const auto* ptr = session.raw->data() + slots.offset[SLOT_EXHAUSTION];
+        if (slots.type[SLOT_EXHAUSTION] == MC_NBT_FLOAT) {
+            const auto bits = read_be<std::uint32_t>(ptr);
+            std::memcpy(exhaustion, &bits, sizeof(bits));
+        } else *exhaustion = static_cast<float>(read_be<std::int32_t>(ptr));
+        if (!std::isfinite(*exhaustion) || *exhaustion < 0 || *exhaustion > 40) *exhaustion = 0.f;
+    }
+    if (slots.present[SLOT_FOOD_TIMER]) {
+        *timer = std::max(0, static_cast<int>(read_be<std::int32_t>(
+            session.raw->data() + slots.offset[SLOT_FOOD_TIMER])));
+    }
+    return slots.present[SLOT_EXHAUSTION] || slots.present[SLOT_FOOD_TIMER] ? 1 : 0;
+}
+
+extern "C" int mc_playerdata_session_set_metabolism(float saturation, float exhaustion, int timer) {
+    Session& session = tls_session();
+    if (!session.active) return MC_PD_ERR_STATE;
+    if (!std::isfinite(saturation) || saturation < 0 || saturation > 20 ||
+        !std::isfinite(exhaustion) || exhaustion < 0 || exhaustion > 40 || timer < 0) {
+        return MC_PD_ERR_ARG;
+    }
+    session.profile.has_food_saturation = 1;
+    session.profile.food_saturation = saturation;
+    session.food = {exhaustion, timer};
+    session.food_changed = true;
     return MC_PD_OK;
 }
 
@@ -3070,6 +3721,39 @@ extern "C" int mc_playerdata_session_set_dimension(int dimension_id) {
     return MC_PD_OK;
 }
 
+extern "C" int mc_playerdata_session_read_document(int field, const std::uint8_t** data, std::size_t* size) {
+    if (!document_field(field) || !data || !size) return MC_PD_ERR_ARG;
+    const auto& session = tls_session();
+    if (!session.active) return MC_PD_ERR_STATE;
+    return read_document(field, *session.raw, session.slots, data, size);
+}
+
+extern "C" int mc_playerdata_session_set_document(int field, const std::uint8_t* data, std::size_t size) {
+    if (!document_field(field)) return MC_PD_ERR_ARG;
+    auto& session = tls_session();
+    if (!session.active) return MC_PD_ERR_STATE;
+    if (size) {
+        int valid = validate_document(field, data, size);
+        if (valid != MC_PD_OK) return valid;
+    }
+    const std::uint8_t* original = nullptr;
+    std::size_t length = 0;
+    int found = read_document(field, *session.raw, session.slots, &original, &length);
+    if (found < 0) return found;
+    auto& change = session.documents[field];
+    if (size == length && (!size || std::memcmp(data, original, size) == 0)) {
+        change.reset();
+    } else {
+        try {
+            if (size) change.emplace(data, data + size);
+            else change.emplace();
+        } catch (const std::bad_alloc&) {
+            return MC_PD_ERR_CAPACITY;
+        }
+    }
+    return MC_PD_OK;
+}
+
 extern "C" int mc_playerdata_session_read_recipe_book(const std::uint8_t** data,
                                                         std::size_t* size) {
     if (data == nullptr || size == nullptr) {
@@ -3081,7 +3765,7 @@ extern "C" int mc_playerdata_session_read_recipe_book(const std::uint8_t** data,
     if (!session.active) {
         return MC_PD_ERR_STATE;
     }
-    return read_recipe_book(session.raw, session.slots, data, size);
+    return read_recipe_book(*session.raw, session.slots, data, size);
 }
 
 extern "C" int mc_playerdata_session_set_recipe_book(const std::uint8_t* data,
@@ -3099,7 +3783,7 @@ extern "C" int mc_playerdata_session_set_recipe_book(const std::uint8_t* data,
     }
     const std::uint8_t* original = nullptr;
     std::size_t original_size = 0;
-    const int found = read_recipe_book(session.raw, session.slots, &original, &original_size);
+    const int found = read_recipe_book(*session.raw, session.slots, &original, &original_size);
     if (found < 0) {
         return found;
     }
@@ -3154,9 +3838,19 @@ extern "C" int mc_playerdata_session_info(int* out_has_file, int* out_tag_count,
 }
 
 extern "C" int mc_playerdata_session_end(mc_player_profile* out_after) {
-    Session& session = tls_session();
-    if (!session.active) {
-        return 1;
+    auto& tls = tls_session();
+    if (!tls.active) return 1;
+    if (tls.reload || (tls.online && !tls.checkpoint_base)) return MC_PD_ERR_STATE;
+    auto session = std::exchange(tls, Session{});
+    std::unique_lock<std::mutex> guard;
+    std::shared_ptr<PlayerImage> written;
+    if (session.online) {
+        guard = std::unique_lock<std::mutex>(session.online->writer);
+        if (!session.online->open || session.online->latest != session.checkpoint_base) {
+            pd_set_error("playerdata session closed or superseded");
+            return MC_PD_ERR_CONFLICT;
+        }
+        written = std::make_shared<PlayerImage>();
     }
     const int64_t now = now_unix_ms();
     // vanilla 退出时刷新时间戳（真实写回的变化字段）
@@ -3164,45 +3858,36 @@ extern "C" int mc_playerdata_session_end(mc_player_profile* out_after) {
     session.profile.last_played_ms = now;
     if (!session.profile.has_first_played) {
         session.profile.has_first_played = 1;
-        session.profile.first_played_ms = now;
+        session.profile.first_played_ms = session.login_ms;
     }
     session.profile.has_last_login = 1;
-    session.profile.last_login_ms = now;
+    session.profile.last_login_ms = session.login_ms;
     session.profile.has_last_seen = 1;
     session.profile.last_seen_ms = now;
     if (!session.profile.has_name && out_after != nullptr && out_after->has_name) {
         session.profile.has_name = 1;
         copy_cstr(session.profile.name, sizeof(session.profile.name), out_after->name);
     }
-    mc_player_profile profile = session.profile;
-    const std::string path = session.path;
-    std::vector<std::uint8_t> raw = std::move(session.raw);
-    Slots slots = session.slots;
-    // fix-reconnect-state（A3）：背包基线随会话一起取走（写回时决定是否重写 Inventory）。
-    mc_pd_item baseline_items[MC_PD_INVENTORY_SLOTS]{};
-    const int baseline_inventory_count = session.baseline_inventory_count;
-    const int baseline_inventory_present = session.baseline_inventory_present;
-    for (int i = 0; i < baseline_inventory_count; ++i) {
-        baseline_items[i] = session.baseline_items[i];
-    }
-    const bool authoritative = session.authoritative_inventory;
-    auto baseline_payloads = std::move(session.baseline_payloads);
-    auto payloads = std::move(session.inventory_payloads);
-    auto recipe_book = std::move(session.updated_recipe_book);
-    session = Session();
-    const int rc = write_profile(path, profile, &raw, &slots, out_after, baseline_items,
-                                 baseline_inventory_count, baseline_inventory_present,
-                                 authoritative ? &payloads : nullptr,
-                                 authoritative ? &baseline_payloads : nullptr,
-                                 recipe_book.empty() ? nullptr : &recipe_book);
-    if (rc != MC_PD_OK) {
-        pd_set_error(profile.error);
-    }
+    const int rc = write_profile(
+        session.path, session.profile, session.raw.get(), &session.slots, out_after,
+        session.baseline_items, session.baseline_inventory_count, session.baseline_inventory_present,
+        session.authoritative_inventory ? &session.inventory_payloads : nullptr,
+        session.authoritative_inventory ? &session.baseline_payloads : nullptr,
+        session.updated_recipe_book.empty() ? nullptr : &session.updated_recipe_book,
+        session.food_changed ? &session.food : nullptr,
+        session.points.changed ? &session.points : nullptr, &session.documents, written.get());
+    if (rc != MC_PD_OK) pd_set_error(session.profile.error);
+    else if (session.online) session.online->latest = std::move(written);
     return rc;
 }
 
 extern "C" void mc_playerdata_session_abort(void) {
-    tls_session() = Session();
+    auto session = std::exchange(tls_session(), Session{});
+    if (session.online && !session.checkpoint_base) {
+        unpublish(session.online);
+        std::lock_guard<std::mutex> guard(session.online->writer);
+        session.online->open = false;
+    }
 }
 
 // ------------------------------------------------------------------ 统计
@@ -3987,6 +4672,30 @@ Java_com_mcchajian_rt_playerdata_NativePlayerData_nativePlayerdataRead(JNIEnv* e
         return to_string_array(env, out);
     } catch (...) {
         return to_string_array(env, {});
+    }
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_mcchajian_rt_playerdata_NativePlayerData_nativePlayerdataValues(JNIEnv* env, jclass, jstring uuid) {
+    try {
+        const auto stem = uuid_file_stem(jstr_to_utf8(env, uuid).c_str());
+        if (stem.empty()) return nullptr;
+        const auto path = pd_join(resolve_dirs().playerdata_dir, stem + ".dat");
+        std::vector<std::uint8_t> raw;
+        Slots slots{};
+        mc_player_profile profile{};
+        int loaded = load_profile_file(path, profile, &raw, &slots);
+        if (loaded < 0) return nullptr;
+        if (loaded > 0) return env->NewByteArray(0);
+        const std::uint8_t* bytes = nullptr;
+        std::size_t size = 0;
+        if (read_document(MC_PD_BUKKIT_VALUES, raw, slots, &bytes, &size) < 0) return nullptr;
+        auto result = env->NewByteArray(static_cast<jsize>(size));
+        if (result && size) env->SetByteArrayRegion(result, 0, static_cast<jsize>(size),
+                                                   reinterpret_cast<const jbyte*>(bytes));
+        return result;
+    } catch (...) {
+        return nullptr;
     }
 }
 

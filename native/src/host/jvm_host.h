@@ -147,12 +147,16 @@ public:
     // 每 tick upcall Bootstrap.onTick(J)V。Java 抛异常时返回 false。
     bool tick(std::uint64_t tick_index, std::string& error);
 
+    // The clock calls into Java only when a natural weather transition is due.
+    void advance_worldtime(struct mc_worldtime* clock) noexcept;
+
     // P1-12：世界 API 自检（--world-probe）。调用 Java 侧
     // com.mcchajian.rt.bukkit.McWorld.worldApiSelfTest() 一次（tick 线程上）；
     // 自检输出由 Java 侧打印（真实值/一致性/ns/op/线程约束）。失败返回 false 并写 error。
     bool run_world_api_probe(std::string& error);
 
     // 收尾调用 Bootstrap.shutdown()V，异常被清除并忽略。
+    void finish_player_events() noexcept;
     void shutdown() noexcept;
 
     // DestroyJavaVM（释放全局引用后再销毁）。

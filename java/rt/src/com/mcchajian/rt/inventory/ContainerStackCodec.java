@@ -143,7 +143,8 @@ public final class ContainerStackCodec {
             throw new IllegalArgumentException("Container stack count exceeds its maximum");
         }
         return new Encoded(prototype.itemId(), prototype.max(), traits(prototype.equipment(),
-                prototype.max(), prototype.emptyBucket(), prototype.bundle(), false, false),
+                prototype.max(), prototype.emptyBucket(), prototype.bundle(), false, false)
+                | (ItemComponentDefaults.has(prototype.components(), MAX_DAMAGE) ? InventoryBridge.GRINDABLE : 0),
                 new byte[] {0, 0});
     }
 
@@ -209,18 +210,21 @@ public final class ContainerStackCodec {
         final String id = stack.getType().name().toLowerCase(Locale.ROOT);
         final byte[] payload = diskPayload(meta);
         final ItemMetaImpl restored = (ItemMetaImpl) decodeDiskStack(id, stack.getAmount(), payload).getItemMeta();
-        // ItemMetaImpl.deepEquals uses reference equality for some boxed integers.
+        // Validate every encoded field, including explicit empty values and PDC bytes.
         if (!Objects.equals(meta.customModelData, restored.customModelData)
                 || !Objects.equals(meta.maxStackSize, restored.maxStackSize)
                 || !Objects.equals(meta.damage, restored.damage)
                 || !Objects.equals(meta.repairCost, restored.repairCost)
                 || !Objects.equals(meta.glintOverride, restored.glintOverride)
                 || !Objects.equals(meta.potionContents, restored.potionContents)
+                || !Objects.equals(meta.trim, restored.trim)
                 || meta.unbreakable != restored.unbreakable
+                || !Objects.equals(meta.glider, restored.glider)
                 || !Objects.equals(meta.customName, restored.customName)
                 || !Objects.equals(meta.itemName, restored.itemName)
                 || !Objects.equals(meta.lore, restored.lore)
                 || !Objects.equals(meta.enchantments, restored.enchantments)
+                || !Objects.equals(meta.storedEnchantments, restored.storedEnchantments)
                 || (meta.customData != null && !meta.customData.isEmpty()
                     && (restored.customData == null || !Arrays.equals(Nbt.toBytes(meta.customData),
                             Nbt.toBytes(restored.customData))))) {
@@ -240,6 +244,9 @@ public final class ContainerStackCodec {
             putInt(components, "minecraft:damage", meta.damage);
             if (meta.unbreakable) {
                 components.put("minecraft:unbreakable", new CompoundTag());
+            }
+            if (meta.glider != null) {
+                components.put(meta.glider ? "minecraft:glider" : "!minecraft:glider", new CompoundTag());
             }
             if (meta.customName != null) {
                 components.put("minecraft:custom_name", Nbt.fromBytes(componentValue(meta.customName)));
@@ -265,6 +272,11 @@ public final class ContainerStackCodec {
                 final var levels = new CompoundTag();
                 meta.enchantments.forEach((enchantment, level) -> levels.putInt(enchantment.getKey().toString(), level));
                 components.put("minecraft:enchantments", levels);
+            }
+            if (meta.storedEnchantments != null) {
+                final var levels = new Nbt.CompoundTag();
+                meta.storedEnchantments.forEach((key, level) -> levels.putInt(key.getKey().toString(), level));
+                components.put("minecraft:stored_enchantments", levels);
             }
             if (meta.customModelData != null) {
                 final float modelNumber = meta.customModelData.floatValue();
@@ -355,7 +367,6 @@ public final class ContainerStackCodec {
                 | (patched ? HAS_RAW_PATCH : 0);
     }
 
-    private static final int STORED_ENCHANTMENTS = 41;
     private static final int MAX_NBT_BYTES = 2 * 1024 * 1024;
     private static final int MAX_NBT_DEPTH = 512;
 
@@ -377,6 +388,8 @@ public final class ContainerStackCodec {
         boolean bundle = prototype.bundle();
         boolean maxDamage = ItemComponentDefaults.has(prototype.components(), MAX_DAMAGE);
         boolean binding = false;
+        boolean enchanted = false;
+        boolean unbreakable = false;
         if (components != null) {
             for (final var entry : components.compound().entrySet()) {
                 final String key = entry.getKey();
@@ -412,7 +425,8 @@ public final class ContainerStackCodec {
                             wire = intValue(rangedInt(value, 1, Integer.MAX_VALUE, key));
                         }
                         case DAMAGE, REPAIR_COST -> wire = intValue(rangedInt(value, 0, Integer.MAX_VALUE, key));
-                        case UNBREAKABLE -> {
+                        case UNBREAKABLE, GLIDER -> {
+                            if (type == UNBREAKABLE) unbreakable = true;
                             requireUnit(value, key);
                             wire = NO_PAYLOAD;
                         }
@@ -421,6 +435,7 @@ public final class ContainerStackCodec {
                         case ENCHANTMENTS, STORED_ENCHANTMENTS -> {
                             final Map<Enchantment, Integer> values = enchantments(value);
                             wire = enchantmentsValue(values);
+                            enchanted |= !values.isEmpty();
                             if (type == ENCHANTMENTS) {
                                 binding = values.containsKey(Enchantment.BINDING_CURSE);
                             }
@@ -450,7 +465,8 @@ public final class ContainerStackCodec {
             throw invalid("component patch exceeds the network size limit");
         }
         return new Encoded(prototype.itemId(), max,
-                traits(equipment, max, prototype.emptyBucket(), bundle, binding, true), wire.toByteArray());
+                traits(equipment, max, prototype.emptyBucket(), bundle, binding, true)
+                | (enchanted || (maxDamage && !unbreakable) ? InventoryBridge.GRINDABLE : 0), wire.toByteArray());
     }
 
     /** Disk {@code {material:"ns:id", pattern:"ns:id"}} -> {@link ArmorTrimValue}. */

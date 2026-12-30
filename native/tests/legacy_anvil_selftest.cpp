@@ -195,6 +195,20 @@ void synthetic_tests(const std::filesystem::path& scratch) {
     try_region("zero_file", {}, ReadStatus::corrupt);
     try_region("short_file", Bytes(2 * Sector - 1), ReadStatus::corrupt);
     try_region("zlib", region(zlib, 2), ReadStatus::ok);
+    const auto directory = scratch / "zlib" / "region";
+    const auto first = la::open_region(directory, X, Z);
+    require(first.status == ReadStatus::ok && first.bytes, "open a validated region lease");
+    expect(la::decode_region_chunk(*first.bytes, X, Z, dim), ReadStatus::ok, "decode leased region");
+    expect(la::decode_region_chunk(std::span(*first.bytes).first(Sector), X, Z, dim),
+           ReadStatus::corrupt, "short leased region header");
+    const auto path = directory / "r.-2.1.mca";
+    const auto stamp = std::filesystem::last_write_time(path);
+    write_file(path, Bytes(first.bytes->size()));
+    std::filesystem::last_write_time(path, stamp);
+    const auto replaced = la::open_region(directory, X, Z);
+    require(replaced.bytes && replaced.bytes != first.bytes, "same-size region changed with preserved mtime");
+    expect(la::decode_region_chunk(*replaced.bytes, X, Z, dim), ReadStatus::missing, "new lease has a hole");
+    expect(la::decode_region_chunk(*first.bytes, X, Z, dim), ReadStatus::ok, "active old lease stays intact");
     try_region("gzip", region(gzip, 1), ReadStatus::ok);
     gzip.back() ^= 1;
     try_region("bad_gzip", region(gzip, 1), ReadStatus::corrupt);

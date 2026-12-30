@@ -1,0 +1,7 @@
+name: RayProbe
+main: probe.RayProbe
+version: 1.0
+api-version: '1.21'
+commands:
+  rayprobe:
+    description: Verify world and player sight queries

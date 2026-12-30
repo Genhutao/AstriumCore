@@ -1,0 +1,7 @@
+name: ChunkApiProbe
+main: probe.ChunkApiProbe
+version: 1.0
+api-version: '1.21'
+commands:
+  caprobe:
+    description: Check public Paper chunk API against a live world

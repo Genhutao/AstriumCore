@@ -31,6 +31,11 @@
 #include "modblocks.h"
 #include "biome_overrides.h"
 #include "blockentity.h"
+#include "chunk_metadata.h"
+#include "chunk_extras.h"
+#include "structure_starts.h"
+#include "nbt.h"
+#include "packet_light_cache.h"
 #include "storeview.h"
 #include "play_state.h"  // P0：Java setDropItems(false) 下行通知的登记/消费接口 + flags 常量
 
@@ -40,6 +45,7 @@
 #include <bit>
 #include <cstdlib>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -62,6 +68,7 @@
 #include "anvil.h"
 #include "leveldat.h"
 #include "worldsave.h"
+#include "forceload.h"
 #include "mcchajian/bridge/abi.h"
 #include "mcchajian/bridge/impl/bridge_impl.h"
 #include "mcchajian/registry/api.h"
@@ -97,6 +104,10 @@ constexpr int          kMaxY           = 319;     // 24 段覆盖 y -64..319
 constexpr std::size_t  kMaxChunks      = 4096;
 constexpr std::size_t  kLazyBuckets    = 1024;
 constexpr std::size_t  kMissingBuckets = 4096;
+constexpr std::size_t  kLoadStripes    = 64;
+// Both bucket arrays are indexed by the same hash. A collision in either
+// array must select the same mutex, including for unrelated coordinates.
+static_assert(kLazyBuckets % kLoadStripes == 0 && kMissingBuckets % kLoadStripes == 0);
 constexpr auto         kMissingTtl     = std::chrono::seconds(30);
 constexpr std::uint32_t kInvalidBlock  = 0xFFFFFFFFU;
 
@@ -142,6 +153,16 @@ struct store_chunk {
     // P0：该区块是否由 worldgen 生成（仅生成区块为 true；发布前写、发布后只读）。
     // chunk_packet 的群系钩子据此只在生成区块上写真实群系，存档区块字节不变。
     bool generated_by_worldgen = false;
+    // Internal only. Publish the new version after a successful block change.
+    std::atomic<std::uint64_t> light_revision{1};
+    // False for generated terrain, flat completion of an absent slot and
+    // mod-only chunks. They have no saved record for the v1 side tables.
+    bool has_saved_record = false;
+    // The owning metadata mutex guards these fields after publication.
+    mc::chunkdata::Snapshot extras;
+    std::uint64_t last_inhabited_step = 0;
+    bool activity_pending = false;
+    bool activity_saved = false;
 };
 
 // Nodes and links are immutable after publication. Block writes affect only
@@ -183,12 +204,12 @@ struct mc_chunk_store {
     int                     nz     = 0;
     store_chunk**           grid   = nullptr;   // nx*nz
 
-    // The cold-load lock coalesces simultaneous misses and owns the count and
-    // negative cache. The positive index is append-only until quiescent clear.
-    std::mutex              chunk_load_mu;
+    // A stripe owns its append-only index chains and expiring negative cache.
+    // Other stripes may decode or generate terrain concurrently.
+    std::array<std::mutex, kLoadStripes> chunk_load_mu;
     std::array<std::atomic<lazy_chunk*>, kLazyBuckets> lazy_chunks{};
     std::array<missing_chunk, kMissingBuckets> missing_chunks{};
-    std::uint64_t           chunks_loaded      = 0;
+    std::atomic<std::uint64_t> chunks_loaded{0};
     // 真实段分配数（CAS 成功才 +1）：多线程可同时分配不同区块的段 -> 原子计数。
     std::atomic<std::uint64_t> sections_allocated{0};
 
@@ -204,10 +225,20 @@ struct mc_chunk_store {
 
     // P11-2：源 region 目录（写回时读回原 chunk 用；只读访问器见 mc_store_source_dir）。
     std::string             source_dir;
+    std::shared_ptr<mc::biomeoverrides::State> biome_overrides;
+    mc::metadata::State metadata;
+    std::shared_ptr<mc::structures::SearchIndex> structure_index; // host tick only
+    std::uint64_t inhabited_step = 0;
+    std::vector<std::pair<int, int>> active_changes;
+    mc::tickets::State tickets;
+    mc::lighting::PacketLightCache packet_light;
     // 模组方块侧车（第 25 轮）：chunk_key -> 尚未落地的运行时方块条目。
     // 加载时/运行时方块注册后应用到已装载区块；未装载区块保留条目等待加载。
     std::mutex              modblocks_mu;
     bool                    modblocks_loaded = false;
+    // Immutable between load_region and quiescent clear. No per-chunk lock
+    // for the usual case of a world without a mod block sidecar.
+    bool                    has_modblock_entries = false;
     std::unordered_map<std::uint64_t, std::vector<mc::modblocks::Entry>> modblocks;
     mc::flat::Preset        flat_preset;
 
@@ -253,6 +284,13 @@ void store_clear(mc_chunk_store* s) noexcept {
     // delete[] 后表里仍是旧 VA 即悬垂。顺序：清空全部指针槽 + epoch++（读者此后读不到
     // 旧指针），再把段挂进 retire 列表（epoch 宽限期后才真正 free）。
     mc_store_view_invalidate_all(s);
+    s->metadata.attrs.reset();
+    s->metadata.entities.clear();
+    s->inhabited_step = 0;
+    s->active_changes.clear();
+    s->structure_index.reset();
+    s->tickets.clear();
+    s->packet_light.clear();
     if (s->grid != nullptr) {
         const std::size_t cells =
             static_cast<std::size_t>(s->nx) * static_cast<std::size_t>(s->nz);
@@ -282,6 +320,7 @@ void store_clear(mc_chunk_store* s) noexcept {
     s->overlay_count = 0; // 覆盖层随装载清空（bridge 绑定时效跨装载保持）
     s->source_dir.clear(); // P11-2：源目录随内容失效（装载成功后再记录）
     s->modblocks_loaded = false;
+    s->has_modblock_entries = false;
     s->modblocks.clear();
     s->flat_preset = {};
     s->worldgen_enabled = false;
@@ -357,16 +396,22 @@ void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry
 // Callers publishing terrain can request flat completion. Read-only lighting
 // snapshots pass no preset and decode exactly the saved block states.
 int decode_chunk(const char* region_dir, int cx, int cz, load_ctx& ctx, mc_anvil_stats& st,
-                 const mc::flat::Preset* preset, bool allow_missing) {
+                 const mc::flat::Preset* preset, bool allow_missing, std::uint64_t load_id = 0) {
     int rc;
     try {
         bool can_finish = false;
-        rc = mc::anvil::visit_palette_chunk(region_dir, cx, cz, &visit_block, &ctx, &st, preset, &can_finish);
+        mc::chunkdata::Snapshot extras;
+        rc = mc::anvil::visit_palette_chunk(region_dir, cx, cz, &visit_block, &ctx, &st,
+                                            preset, &can_finish, load_id, &extras);
         const bool present = st.chunks_read != 0;
         const bool finish = rc == 0 && ctx.chunk == nullptr && preset != nullptr &&
             (present ? can_finish : allow_missing && preset->structures_disabled);
         if (rc == 0 && (present || finish) && ctx.chunk == nullptr) {
             ctx.chunk = new store_chunk();
+        }
+        if (present && ctx.chunk) {
+            ctx.chunk->has_saved_record = true;
+            ctx.chunk->extras = std::move(extras);
         }
         if (finish) {
             for (int y = 0; y < mc::flat::kHeight && preset->layers[y] != 0; ++y) {
@@ -407,6 +452,19 @@ struct worldgen_emit_ctx {
     std::uint32_t section_mask = 0;
 };
 
+std::uint16_t* worldgen_section(void* user, int sy) {
+    auto* ctx = static_cast<worldgen_emit_ctx*>(user);
+    if (!ctx->chunk) ctx->chunk = new store_chunk();
+    auto& slot = ctx->chunk->sections[sy];
+    auto* blocks = slot.load(std::memory_order_relaxed);
+    if (!blocks) {
+        blocks = new std::uint16_t[kBlocksPerSec]();
+        slot.store(blocks, std::memory_order_relaxed);
+        ctx->section_mask |= std::uint32_t{1} << sy;
+    }
+    return blocks;
+}
+
 void worldgen_emit(void* user, int lx, int y, int lz, std::uint16_t state) {
     auto* ctx = static_cast<worldgen_emit_ctx*>(user);
     if (ctx == nullptr || state == 0) return;
@@ -422,26 +480,19 @@ void worldgen_emit(void* user, int lx, int y, int lz, std::uint16_t state) {
     const std::size_t idx =
         (static_cast<std::size_t>(ly) * 16U + static_cast<std::size_t>(lz)) * 16U +
         static_cast<std::size_t>(lx);
-    if (ctx->chunk == nullptr) {
-        ctx->chunk = new store_chunk();
-    }
-    std::uint16_t* sec = ctx->chunk->sections[sy].load(std::memory_order_relaxed);
-    if (sec == nullptr) {
-        if (carve) return; // 段不存在 = 全 air，无需挖空
-        std::uint16_t* fresh = new std::uint16_t[kBlocksPerSec]();
-        ctx->chunk->sections[sy].store(fresh, std::memory_order_relaxed);
-        sec = fresh;
-        ctx->section_mask |= std::uint32_t{1} << sy;
-    }
+    if (carve && !(ctx->section_mask & (std::uint32_t{1} << sy))) return;
+    auto* sec = worldgen_section(user, sy);
     sec[idx] = carve ? 0 : state;
 }
 
 // 生成 (cx,cz) 到 ctx.chunk。失败：释放半成品、写 error、返回 1。
 int generate_worldgen_chunk(int dimension, std::int64_t seed, int cx, int cz, load_ctx& ctx,
-                            char* error, std::size_t error_n) {
+                            char* error, std::size_t error_n, bool collect_pieces = true) {
     worldgen_emit_ctx emit;
     try {
-        mc::worldgen::ChunkSink sink{&emit, &worldgen_emit};
+        std::vector<mc::structures::Piece> pieces;
+        mc::worldgen::ChunkSink sink{&emit, &worldgen_emit, &worldgen_section,
+                                     collect_pieces ? &pieces : nullptr};
         char werr[160] = {};
         if (mc::worldgen::generate_chunk_dim(seed, dimension, cx, cz, sink, werr,
                                              sizeof(werr)) != 0) {
@@ -450,6 +501,16 @@ int generate_worldgen_chunk(int dimension, std::int64_t seed, int cx, int cz, lo
                 std::snprintf(error, error_n, "%s", werr[0] != '\0' ? werr : "worldgen failed");
             }
             return 1;
+        }
+        if (emit.chunk && !pieces.empty()) {
+            auto& extra = emit.chunk->extras;
+            extra.structures = mc::structures::generate(cx, cz, pieces);
+            extra.replace_structures = true;
+        }
+        // The End contains true void. Publish an empty chunk with no sections,
+        // not an out-of-world bedrock block to get a non-null callback.
+        if (!emit.chunk && dimension == static_cast<int>(mc::worldgen::Dim::End)) {
+            emit.chunk = new store_chunk();
         }
     } catch (const std::bad_alloc&) {
         destroy_chunk(emit.chunk, false);
@@ -478,6 +539,7 @@ int generate_worldgen_chunk(int dimension, std::int64_t seed, int cx, int cz, lo
 //  每个 chunk 只写自己的 grid[li] 与自己的计数器（天然隔离），装载后按 grid
 //  顺序汇总，保证统计/错误与串行版逐位一致。index == grid 线性下标。
 struct store_load_task {
+    std::uint64_t               load_id    = 0;
     mc_chunk_store*             s          = nullptr;
     const char*                 region_dir = nullptr;
     int                         cx0        = 0;
@@ -509,7 +571,7 @@ void store_load_one_chunk(void* user, int index) {
     ctx.blocks_written = &(*t->written)[li];
     // 段数统计以装载后按 grid 重数为准（与旧实现同口径），装载期不累加。
 
-    (*t->rcs)[li] = decode_chunk(t->region_dir, cx, cz, ctx, (*t->stats)[li], &t->s->flat_preset, false);
+    (*t->rcs)[li] = decode_chunk(t->region_dir, cx, cz, ctx, (*t->stats)[li], &t->s->flat_preset, false, t->load_id);
     if ((*t->rcs)[li] == 0) {
         // 模组方块侧车：已注册的运行时方块还原进区块；未注册的留待注册后应用。
         modblocks_apply_chunk(t->s, cx, cz, ctx.chunk);
@@ -534,6 +596,14 @@ const std::uint32_t* world_blocks(const mc_bridge* b) noexcept {
 
 } // namespace
 
+// P8b-4a：当前 store 单例。host attach 分支写入，JNI storeSet 与每 tick 的
+// commit 读取；默认 nullptr（未 attach 时 storeSet 返回 0）。
+namespace {
+mc_chunk_store* g_store_current = nullptr;
+thread_local mc_chunk_store* tls_store_current = nullptr;
+mc_chunk_store* g_dimension_stores[3] = {nullptr, nullptr, nullptr};
+}  // namespace
+
 // ------------------------------------------------------------------ lifecycle
 extern "C" mc_chunk_store* mc_store_create(void) {
     return new (std::nothrow) mc_chunk_store();
@@ -543,11 +613,16 @@ extern "C" void mc_store_destroy(mc_chunk_store* s) {
     if (s == nullptr) {
         return;
     }
+    // Destruction is quiescent, as for store_clear. Avoid leaving global or
+    // current-thread bindings pointing at an address a new store may reuse.
+    if (g_store_current == s) g_store_current = nullptr;
+    if (tls_store_current == s) tls_store_current = nullptr;
+    for (auto& binding : g_dimension_stores) {
+        if (binding == s) binding = nullptr;
+    }
     mc::containers::forget(s);
     store_clear(s);
-    // R3：destroy 之后不可能再有读者（契约：destroy 只在进程/会话收尾调用）——
-    // 强制回收 retire 列表，避免 1000 次 create/destroy 压力测试中内存持续增长。
-    mc_store_view_retire_flush_force();
+    mc::store_detail::forget_view_owner(s);
     delete s;
 }
 
@@ -597,16 +672,10 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
             region_dir, s->flat_preset.data_version != 0, s->dimension);
         s->worldgen_enabled = wg.enabled;
         s->worldgen_seed = wg.seed;
+        s->biome_overrides = mc::biomeoverrides::load(s->source_dir);
     } catch (...) {
         set_error(out, "out of memory");
         return 1;
-    }
-
-    // /fillbiome：按 region 目录推导并加载群系覆盖侧车（<world>/biomes.dat）。
-    // B2 修正：附加载的 DIM-1/DIM1 store 不得覆盖全局群系覆盖路径（fillbiome 目前只支持
-    // overworld；否则 /fillbiome 会尝试写 <world>/DIM1/biomes.dat.tmp 并失败）。
-    if (s->dimension == 0) {
-        mc::biomeoverrides::set_region_dir(region_dir);
     }
 
     s->min_cx = cx0;
@@ -631,7 +700,10 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
     std::vector<int> rcs(cell_count, 0);
     std::vector<mc_anvil_stats> stats(cell_count);
 
+    // One explicit batch per API call, even if two stores reload concurrently.
+    static std::atomic<std::uint64_t> next_load_id{1};
     store_load_task task;
+    task.load_id    = next_load_id.fetch_add(1, std::memory_order_relaxed);
     task.s          = s;
     task.region_dir = region_dir;
     task.cx0        = s->min_cx;
@@ -643,6 +715,7 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
     task.stats      = &stats;
     // 模组方块侧车在并行装载前一次性读入（避免多线程首次加载竞态）。
     modblocks_ensure_loaded(s);
+    s->has_modblock_entries = !s->modblocks.empty();
     mc_threadpool_parallel_for(static_cast<int>(cell_count), &store_load_one_chunk, &task);
 
     std::uint64_t unresolved_total = 0;
@@ -673,12 +746,14 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
     // chunks_loaded 只说明"文件里存在这个区块"（全 air 区块也算），容易被读成
     // "有数据的区块"；下面两个计数给出真正有内容的量。
     std::uint64_t chunks_with_data = 0;
+    std::uint64_t resident = 0;
     std::uint64_t sections_used = 0;
     for (std::size_t i = 0; i < cells; ++i) {
         const store_chunk* ch = s->grid[i];
         if (ch == nullptr) {
             continue;
         }
+        ++resident;
         std::uint64_t non_empty = 0;
         for (int si = 0; si < kSections; ++si) {
             if (ch->sections[si].load(std::memory_order_acquire) != nullptr) {
@@ -703,7 +778,7 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
     }
 
     // 装载完成：按网格实际分配结果重置计数（装载期是静止期，无并发写）。
-    s->chunks_loaded = chunks_loaded;
+    s->chunks_loaded.store(resident, std::memory_order_relaxed);
     s->sections_allocated.store(sections_used, std::memory_order_relaxed);
     s->saved_unresolved.store(unresolved_total, std::memory_order_relaxed);
 
@@ -795,6 +870,98 @@ MC_HOT std::uint32_t store_get_impl(const mc_chunk_store* s, int x, int y, int z
 
 extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s, int x, int y, int z) {
     return store_get_impl(s, x, y, z);
+}
+
+// Callers serialize block writers. Validate both complete cuboids before any masked skip
+// or early mismatch. mc_store_get otherwise maps an unloaded cell to indistinguishable air.
+namespace {
+MC_HOT bool store_air(std::uint32_t state) noexcept {
+    if (state == 0) return true;
+    const auto default_state = [](const char* name) -> std::uint32_t {
+        const auto block = mc_reg_find_block(name);
+        return block < 0 ? UINT32_MAX : mc_reg_block_default_state(static_cast<std::uint32_t>(block));
+    };
+    static const auto cave_air = default_state("cave_air");
+    static const auto void_air = default_state("void_air");
+    return state == cave_air || state == void_air;
+}
+}
+
+extern "C" std::uint64_t mc_store_resident_count(const mc_chunk_store* s) {
+    return s ? s->chunks_loaded.load(std::memory_order_relaxed) : 0;
+}
+
+extern "C" int mc_store_surface_y(const mc_chunk_store* s, int x, int z) {
+    if (!s) return kMinY;
+    const int floor_y = s->dimension == 0 ? kMinY : 0;
+    const int ceiling_y = s->dimension == 0 ? kMaxY : 255;
+    const auto* chunk = lookup_chunk(s, x >> 4, z >> 4);
+    if (!chunk) return floor_y;
+    const auto column = ((z & 15) << 4) | (x & 15);
+    for (int section = (ceiling_y - kMinY) >> 4; section >= (floor_y - kMinY) >> 4; --section) {
+        const auto* data = chunk->sections[section].load(std::memory_order_acquire);
+        if (!data) continue;
+        for (int ly = 15; ly >= 0; --ly) {
+            const auto state = std::atomic_ref<const std::uint16_t>(data[(ly << 8) + column])
+                                   .load(std::memory_order_relaxed);
+            if (!store_air(state)) return kMinY + (section << 4) + ly;
+        }
+    }
+    return floor_y;
+}
+
+extern "C" int mc_store_compare_blocks(const mc_chunk_store* s, int sx, int sy, int sz,
+                                       int dx, int dy, int dz, int nx, int ny, int nz, int masked) {
+    if (!s) return -3;
+    if (nx < 1 || ny < 1 || nz < 1 || nx > 32768 || ny > 32768 || nz > 32768 ||
+        static_cast<std::int64_t>(nx) * ny * nz > 32768 || (masked != 0 && masked != 1)) {
+        return -2;
+    }
+    const int dim = mc_store_dimension(s);
+    if (dim < 0) return -3;
+    const auto bounded = [&](int x, int y, int z) {
+        return x >= -30000000 && x <= 30000000 - nx && z >= -30000000 && z <= 30000000 - nz &&
+               y >= (dim == 0 ? -64 : 0) && y <= (dim == 0 ? 320 : 256) - ny;
+    };
+    if (!bounded(sx, sy, sz) || !bounded(dx, dy, dz)) return -2;
+    const auto loaded = [&](int x, int z) {
+        for (int cz = z >> 4; cz <= (z + nz - 1) >> 4; ++cz) {
+            for (int cx = x >> 4; cx <= (x + nx - 1) >> 4; ++cx) {
+                if (!lookup_chunk(s, cx, cz)) return false;
+            }
+        }
+        return true;
+    };
+    if (!loaded(sx, sz) || !loaded(dx, dz)) return -3;
+    const bool identical = sx == dx && sy == dy && sz == dz;
+    if (!masked && identical) return nx * ny * nz;
+    int count = 0;
+    std::uint32_t last_state = UINT32_MAX;
+    auto kind = mc::containers::Kind::none;
+    auto budget = mc::containers::CommandCompareBudget{};
+    for (int y = 0; y < ny; ++y) {
+        for (int z = 0; z < nz; ++z) {
+            for (int x = 0; x < nx; ++x) {
+                const auto state = store_get_impl(s, sx + x, sy + y, sz + z);
+                if (masked && store_air(state)) continue;
+                ++count;
+                if (identical) continue;
+                if (state != store_get_impl(s, dx + x, dy + y, dz + z)) return -1;
+                if (state == 0) continue;
+                if (state != last_state) {
+                    last_state = state;
+                    kind = mc::containers::kind_of_state(state);
+                }
+                if (kind != mc::containers::Kind::none) {
+                    const int equal = mc::containers::compare_command_data(s, kind,
+                            {sx + x, sy + y, sz + z}, {dx + x, dy + y, dz + z}, budget);
+                    if (equal < 0) return -4;
+                    if (equal == 0) return -1;
+                }
+            }
+        }
+    }
+    return count;
 }
 
 // ------------------------------------------------- section ptr（P9b-2）
@@ -913,11 +1080,16 @@ int store_apply_block_ex(mc_chunk_store* s, int x, int y, int z, std::uint32_t s
         bool wrote_early = false;
         sec = store_section_alloc(s, ch, si, idx, v, &wrote_early);
         if (sec == nullptr) return 0;
-        if (wrote_early) return 1;
+        if (wrote_early) {
+            ch->light_revision.fetch_add(1, std::memory_order_release);
+            return 1;
+        }
     }
     auto previous = static_cast<std::uint16_t>(expected);
-    return std::atomic_ref<std::uint16_t>(sec[idx]).compare_exchange_strong(
-        previous, v, std::memory_order_relaxed);
+    if (!std::atomic_ref<std::uint16_t>(sec[idx]).compare_exchange_strong(
+            previous, v, std::memory_order_relaxed)) return 0;
+    if (expected != state) ch->light_revision.fetch_add(1, std::memory_order_release);
+    return 1;
 }
 
 // ============================================================================
@@ -992,15 +1164,13 @@ bool modblocks_write_entry(mc_chunk_store* s, store_chunk*& ch, const mc::modblo
         std::atomic_ref<std::uint16_t>(sec[idx]).store(static_cast<std::uint16_t>(state),
                                                        std::memory_order_relaxed);
     }
+    ch->light_revision.fetch_add(1, std::memory_order_release);
     return true;
 }
 
 // 对一块已解码/已装载区块应用侧车条目；全部未注册时原样保留。
 void modblocks_apply_chunk(mc_chunk_store* s, int cx, int cz, store_chunk*& ch) {
-    if (s == nullptr) {
-        return;
-    }
-    modblocks_ensure_loaded(s);
+    if (!s || !s->has_modblock_entries) return;
     std::lock_guard<std::mutex> lock(s->modblocks_mu);
     auto it = s->modblocks.find(modblocks_key(cx, cz));
     if (it == s->modblocks.end()) {
@@ -1307,6 +1477,7 @@ extern "C" std::uint64_t mc_store_fill_dense(mc_chunk_store* s,
                     }
                 }
             }
+            ch->light_revision.fetch_add(1, std::memory_order_release);
         }
     }
     s->sections_allocated.fetch_add(sections, std::memory_order_relaxed); // 与 grid 实际分配保持一致（诚实统计）
@@ -1570,7 +1741,7 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
         const int zi = static_cast<int>(static_cast<std::int32_t>(z));
 
         if ((flags & mc::net::kCmdRingFlagKindMask) == mc::net::kCmdRingFlagDropGuard) {
-            mc::net::play_note_block_break_drop_suppressed(xi, yi, zi);
+            mc::net::play_note_block_break_drop_suppressed(xi, yi, zi, static_cast<int>(flags & 0xFFU));
             continue;  // 通知记录：不是方块写入，不标脏、不推 EV_BLOCK2
         }
 
@@ -1634,6 +1805,175 @@ extern "C" int mc_store_has_chunk(const mc_chunk_store* s, int cx, int cz) {
     return s != nullptr && lookup_chunk(s, cx, cz) != nullptr;
 }
 
+mc::tickets::State& mc::tickets::state(mc_chunk_store* store) noexcept {
+    return store->tickets;
+}
+
+std::shared_ptr<mc::structures::SearchIndex>& mc::structures::search_index(mc_chunk_store* store) {
+    return store->structure_index;
+}
+
+mc::metadata::State& mc::metadata::state(mc_chunk_store* store) noexcept {
+    return store->metadata;
+}
+
+const mc::metadata::State& mc::metadata::state(const mc_chunk_store* store) noexcept {
+    return store->metadata;
+}
+
+mc::lighting::PacketLightCache& mc::lighting::packet_cache(mc_chunk_store* store) noexcept {
+    return store->packet_light;
+}
+
+void mc::lighting::revisions(const mc_chunk_store* store, int cx, int cz, Revisions& out) noexcept {
+    std::size_t i = 0;
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const auto* chunk = lookup_chunk(store, cx + dx, cz + dz);
+            out[i++] = chunk ? chunk->light_revision.load(std::memory_order_acquire) : 0;
+        }
+    }
+}
+
+void mc::chunkdata::advance(mc_chunk_store* store, std::span<const PlayerPoint> players,
+                            int simulation_distance) {
+    if (!store || players.empty()) return;
+    const int radius = std::clamp(simulation_distance, 0, 8);
+    std::unique_lock guard(store->metadata.mutex);
+    const auto step = ++store->inhabited_step;
+    for (const auto& p : players) {
+        if (!(std::abs(p.x) <= 30000000 && std::abs(p.z) <= 30000000)) continue;
+        const int pcx = static_cast<int>(std::floor(p.x / 16.0));
+        const int pcz = static_cast<int>(std::floor(p.z / 16.0));
+        for (int cz = pcz - radius; cz <= pcz + radius; ++cz) {
+            const double dz = cz * 16 + 8 - p.z;
+            for (int cx = pcx - radius; cx <= pcx + radius; ++cx) {
+                const double dx = cx * 16 + 8 - p.x;
+                if (dx * dx + dz * dz >= 128.0 * 128.0) continue;
+                auto* chunk = lookup_chunk(store, cx, cz);
+                if (!chunk || chunk->last_inhabited_step == step) continue;
+                chunk->last_inhabited_step = step;
+                auto& extra = chunk->extras;
+                if (extra.invalid_time || extra.inhabited == INT64_MAX) continue;
+                if (!chunk->activity_pending) {
+                    store->active_changes.emplace_back(cx, cz);
+                    chunk->activity_pending = true;
+                }
+                ++extra.inhabited;
+                extra.replace_time = true;
+            }
+        }
+    }
+}
+
+bool mc::chunkdata::has_activity(const mc_chunk_store* store) {
+    if (!store) return false;
+    std::shared_lock guard(store->metadata.mutex);
+    return !store->active_changes.empty();
+}
+
+std::vector<mc::chunkdata::TimeUpdate> mc::chunkdata::capture_activity(const mc_chunk_store* store) {
+    std::vector<TimeUpdate> result;
+    std::shared_lock guard(store->metadata.mutex);
+    result.reserve(store->active_changes.size());
+    for (const auto [cx, cz] : store->active_changes) {
+        const auto* chunk = lookup_chunk(store, cx, cz);
+        if (!chunk) continue;
+        const bool needs_terrain = !chunk->activity_saved &&
+            (!chunk->has_saved_record || chunk->flat_completion.load(std::memory_order_acquire) !=
+                                         mc::flat::Completion::none);
+        result.push_back({cx, cz, chunk->extras.inhabited, needs_terrain});
+    }
+    return result;
+}
+
+void mc::chunkdata::acknowledge_activity(mc_chunk_store* store, std::span<const TimeUpdate> saved) {
+    if (saved.empty()) return;
+    std::unique_lock guard(store->metadata.mutex);
+    // The region I/O runs without the metadata lock. Keep new arrivals and any
+    // ticks accrued after capture in the queue, including on the same chunk.
+    for (const auto& update : saved) {
+        auto* chunk = lookup_chunk(store, update.cx, update.cz);
+        if (!chunk) continue;
+        chunk->activity_saved = true;
+        if (chunk->extras.inhabited == update.ticks) chunk->activity_pending = false;
+    }
+    std::erase_if(store->active_changes, [store](const auto& coord) {
+        const auto* chunk = lookup_chunk(store, coord.first, coord.second);
+        return !chunk || !chunk->activity_pending;
+    });
+}
+
+bool mc::chunkdata::read(const mc_chunk_store* store, int cx, int cz, Snapshot& result) {
+    const auto* chunk = store ? lookup_chunk(store, cx, cz) : nullptr;
+    if (!chunk) return false;
+    std::shared_lock guard(store->metadata.mutex);
+    result = chunk->extras;
+    return true;
+}
+
+bool mc::chunkdata::set_values(mc_chunk_store* store, int cx, int cz, Bytes bytes) {
+    auto* chunk = store ? lookup_chunk(store, cx, cz) : nullptr;
+    if (!chunk || bytes.size() > kMaxBytes) return false;
+    std::shared_ptr<const Bytes> replacement;
+    if (!bytes.empty()) {
+        constexpr std::size_t name_size = sizeof(kValues) - 1;
+        if (bytes.size() < 4U + name_size || bytes[0] != MC_NBT_COMPOUND ||
+            bytes[1] != 0 || bytes[2] != name_size ||
+            std::memcmp(bytes.data() + 3, kValues, name_size) != 0) return false;
+        std::unique_ptr<mc_nbt_tag, decltype(&mc_nbt_free)> tag(
+            mc_nbt_parse(bytes.data(), bytes.size()), mc_nbt_free);
+        if (!tag || mc_nbt_serialized_size(tag.get()) != bytes.size()) return false;
+        replacement = std::make_shared<const Bytes>(std::move(bytes));
+    }
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.invalid_values) return false;
+    if (!replacement ? !extra.values : extra.values && *extra.values == *replacement) return true;
+    // Dirty capture releases its index lock before reading the metadata snapshot.
+    // An allocation failure in mark_chunk must leave both API and store unchanged.
+    if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), cx, cz) != MC_WS_OK) return false;
+    extra.values = std::move(replacement);
+    extra.replace_values = true;
+    return true;
+}
+
+bool mc::chunkdata::set_structure_data(mc_chunk_store* store, int cx, int cz, const char* key,
+                                       bool generated, bool add_reference,
+                                       std::span<const std::uint8_t> values) {
+    auto* chunk = store ? lookup_chunk(store, cx, cz) : nullptr;
+    Snapshot before;
+    if (!chunk || !read(store, cx, cz, before) || before.invalid_structures) return false;
+    auto next = structures::update(before.structures, key, generated, add_reference, values);
+    if (!next) return false;
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.structures != before.structures) return false;
+    if (*next == *extra.structures) return true;
+    if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), cx, cz) != MC_WS_OK) return false;
+    extra.structures = std::move(next);
+    extra.replace_structures = true;
+    return true;
+}
+
+bool mc::chunkdata::set_time(mc_chunk_store* store, int cx, int cz, std::int64_t ticks) {
+    auto* chunk = store ? lookup_chunk(store, cx, cz) : nullptr;
+    if (!chunk || ticks < 0) return false;
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.invalid_time) return false;
+    if (extra.inhabited == ticks) return true;
+    if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), cx, cz) != MC_WS_OK) return false;
+    extra.inhabited = ticks;
+    extra.replace_time = true;
+    return true;
+}
+
+bool mc::metadata::has_saved_record(const mc_chunk_store* store, int cx, int cz) noexcept {
+    const auto* ch = lookup_chunk(store, cx, cz);
+    return ch && ch->has_saved_record;
+}
+
 extern "C" void mc_store_visit_chunks(const mc_chunk_store* s,
                                        mc_store_chunk_visitor visitor, void* ctx) {
     if (s == nullptr || visitor == nullptr) {
@@ -1681,8 +2021,8 @@ extern "C" uint32_t mc_store_chunk_section_mask(const mc_chunk_store* s, int cx,
     return mask;
 }
 
-extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
-                                    char* error, std::size_t error_n) {
+static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
+                                std::size_t error_n, bool generate) {
     if (error != nullptr && error_n != 0) {
         error[0] = 0;
     }
@@ -1695,30 +2035,18 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
     if (s == nullptr) {
         return MC_STORE_CHUNK_MISSING;
     }
-    if (in_preload_grid(s, cx, cz)) {
-        const auto index = static_cast<std::size_t>((cz - s->min_cz) * s->nx + cx - s->min_cx);
-        if (s->grid[index] != nullptr) {
-            return MC_STORE_CHUNK_LOADED;
-        }
-    } else if (lookup_chunk(s, cx, cz) != nullptr) {
-        return MC_STORE_CHUNK_LOADED;
-    }
+    if (!chunk_coord_valid(cx, cz)) return MC_STORE_CHUNK_MISSING;
+    if (lookup_chunk(s, cx, cz)) return MC_STORE_CHUNK_LOADED;
+    if (s->source_dir.empty()) return MC_STORE_CHUNK_MISSING;
 
-    if (s->source_dir.empty() || !chunk_coord_valid(cx, cz)) {
-        return MC_STORE_CHUNK_MISSING;
-    }
-
-    // Recheck under the cold-load lock so another connection cannot decode or
-    // replace this coordinate once it has been published and can be mutated.
-    std::lock_guard<std::mutex> guard(s->chunk_load_mu);
-    if (lookup_chunk(s, cx, cz) != nullptr) {
-        return MC_STORE_CHUNK_LOADED;
-    }
     const auto hash = chunk_hash(cx, cz);
+    std::lock_guard guard(s->chunk_load_mu[hash % kLoadStripes]);
+    // A racing connection may already have published this exact coordinate.
+    if (lookup_chunk(s, cx, cz)) return MC_STORE_CHUNK_LOADED;
     auto& missing = s->missing_chunks[hash % kMissingBuckets];
     // worldgen 开启时缺失区块可生成；negative cache 只用于"确实无源"的既有路径。
-    const bool can_generate = worldgen_active(s);
-    if (!can_generate && missing.cx == cx && missing.cz == cz &&
+    const bool can_generate = generate && worldgen_active(s);
+    if (generate && !can_generate && missing.cx == cx && missing.cz == cz &&
         missing.expires > std::chrono::steady_clock::now()) {
         return MC_STORE_CHUNK_MISSING;
     }
@@ -1727,7 +2055,7 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
     load_ctx ctx;
     ctx.unresolved = &unresolved;
     mc_anvil_stats stats{};
-    if (decode_chunk(s->source_dir.c_str(), cx, cz, ctx, stats, &s->flat_preset, true) != 0) {
+    if (decode_chunk(s->source_dir.c_str(), cx, cz, ctx, stats, &s->flat_preset, generate) != 0) {
         return fail(stats.error[0] ? stats.error : "chunk read failed");
     }
     if (ctx.chunk == nullptr && can_generate) {
@@ -1739,27 +2067,48 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
             return fail(gen_error[0] != '\0' ? gen_error : "worldgen failed");
         }
     }
-    // 模组方块侧车：把该区块的运行时方块还原进刚解码的区块（未注册的留待注册后应用；
-    // 只有侧车条目且方块已注册时才会在 ctx.chunk==nullptr 时分配区块）。
-    modblocks_apply_chunk(s, cx, cz, ctx.chunk);
-    if (ctx.chunk == nullptr) {
-        // The Anvil visitor reports both a missing region and an empty location
-        // entry as a successful read of zero chunks. Expire misses so a region
-        // added or repaired while the store is running can be retried.
-        missing = missing_chunk{cx, cz, std::chrono::steady_clock::now() + kMissingTtl};
+    const auto note_missing = [&] {
+        if (generate) missing = missing_chunk{cx, cz, std::chrono::steady_clock::now() + kMissingTtl};
         return MC_STORE_CHUNK_MISSING;
-    }
-    if (s->chunks_loaded >= kMaxChunks) {
-        destroy_chunk(ctx.chunk, false);
-        return fail("store capacity exceeds 4096 loaded chunks");
-    }
+    };
+    if (!ctx.chunk && !s->has_modblock_entries) return note_missing();
 
+    // Capacity is shared by all stripes. Reserve before consuming mod block
+    // entries, and release the reservation on a miss or publication failure.
+    auto occupied = s->chunks_loaded.load(std::memory_order_relaxed);
+    do {
+        if (occupied >= kMaxChunks) {
+            destroy_chunk(ctx.chunk, false);
+            return fail("store capacity exceeds 4096 loaded chunks");
+        }
+    } while (!s->chunks_loaded.compare_exchange_weak(occupied, occupied + 1,
+                                                     std::memory_order_relaxed));
+    struct Reservation {
+        mc_chunk_store* store;
+        ~Reservation() {
+            if (store) store->chunks_loaded.fetch_sub(1, std::memory_order_relaxed);
+        }
+    } reservation{s};
     auto& bucket = s->lazy_chunks[hash % kLazyBuckets];
     auto* node = new (std::nothrow) lazy_chunk{cx, cz, ctx.chunk,
                                              bucket.load(std::memory_order_relaxed)};
-    if (node == nullptr) {
+    if (!node) {
         destroy_chunk(ctx.chunk, false);
         return fail("out of memory indexing loaded chunk");
+    }
+    if (s->has_modblock_entries) {
+        try {
+            modblocks_apply_chunk(s, cx, cz, ctx.chunk);
+        } catch (const std::bad_alloc&) {
+            delete node;
+            destroy_chunk(ctx.chunk, false);
+            return fail("out of memory restoring mod block entries");
+        }
+        if (!ctx.chunk) {
+            delete node;
+            return note_missing();
+        }
+        node->chunk = ctx.chunk;
     }
     if (ctx.chunk->flat_completion.load(std::memory_order_relaxed) != mc::flat::Completion::none) {
         struct Publication { std::atomic<lazy_chunk*>& bucket; lazy_chunk* node; } publication{bucket, node};
@@ -1777,7 +2126,7 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
     } else {
         bucket.store(node, std::memory_order_release);
     }
-    ++s->chunks_loaded;
+    reservation.store = nullptr;
     const auto sections = static_cast<std::uint64_t>(std::popcount(ctx.section_mask));
     s->sections_allocated.fetch_add(sections, std::memory_order_relaxed);
     s->saved_unresolved.fetch_add(unresolved, std::memory_order_release);
@@ -1832,7 +2181,7 @@ int mc::store_detail::snapshot_light_chunk(const mc_chunk_store* store, int cx, 
         // 与存档邻区的 transient 解码同语义。仅 worldgen 生效的存档走到这里。
         char gen_error[256] = {};
         if (generate_worldgen_chunk(store->dimension, store->worldgen_seed, cx, cz, ctx,
-                                    gen_error, sizeof(gen_error)) != 0) {
+                                    gen_error, sizeof(gen_error), false) != 0) {
             if (error != nullptr && error_n != 0) {
                 std::snprintf(error, error_n, "%s",
                               gen_error[0] != '\0' ? gen_error : "worldgen failed");
@@ -1867,6 +2216,33 @@ void mc::store_detail::flat_saved(mc_chunk_store* store, int cx, int cz) {
 }
 
 // ------------------------------------------------ P11-2 写回用只读访问器
+extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
+                                    char* error, std::size_t error_n) {
+    return load_requested_chunk(s, cx, cz, error, error_n, true);
+}
+
+extern "C" int mc_store_load_saved_chunk(mc_chunk_store* s, int cx, int cz,
+                                          char* error, std::size_t error_n) {
+    return load_requested_chunk(s, cx, cz, error, error_n, false);
+}
+
+extern "C" int mc_store_chunk_exists(const mc_chunk_store* s, int cx, int cz) {
+    if (!s || !chunk_coord_valid(cx, cz)) return 0;
+    if (lookup_chunk(s, cx, cz)) return 1;
+    if (s->source_dir.empty()) return 0;
+    // Probe using the same checked Anvil decoder as actual loads. This also
+    // handles oversized regions without pinning their contents or accepting
+    // a corrupt location entry. Never modify the negative cache or the store.
+    load_ctx ctx;
+    std::uint64_t unresolved = 0;
+    ctx.unresolved = &unresolved;
+    mc_anvil_stats stats{};
+    const int rc = decode_chunk(s->source_dir.c_str(), cx, cz, ctx, stats, nullptr, false);
+    const bool present = rc == 0 && stats.chunks_read != 0;
+    destroy_chunk(ctx.chunk, false);
+    return present ? 1 : 0;
+}
+
 extern "C" const char* mc_store_source_dir(const mc_chunk_store* s) {
     if (s == nullptr) {
         return "";
@@ -2103,17 +2479,6 @@ extern "C" int mc_store_bench(const mc_chunk_store* s, char* msg,
 }
 
 // ------------------------------------------------------------------ current
-// P8b-4a：当前 store 单例。host attach 分支写入，JNI storeSet 与每 tick 的
-// commit 读取；默认 nullptr（未 attach 时 storeSet 返回 0）。
-namespace {
-mc_chunk_store* g_store_current = nullptr;
-} // namespace
-
-namespace {
-thread_local mc_chunk_store* tls_store_current = nullptr;
-mc_chunk_store* g_dimension_stores[3] = {nullptr, nullptr, nullptr};
-}  // namespace
-
 extern "C" void mc_store_set_current(mc_chunk_store* s) {
     g_store_current = s;
 }
@@ -2169,6 +2534,17 @@ extern "C" void mc_store_on_runtime_block_registered(const char* name) {
 // R13：装载期未解析 palette 项计数（0 = 干净；>0 时写回必须拒绝，否则会不可逆丢块）
 extern "C" std::uint64_t mc_store_palette_unresolved(const mc_chunk_store* s) {
     return (s == nullptr) ? 0 : s->saved_unresolved.load(std::memory_order_acquire);
+}
+
+mc::biomeoverrides::State* mc::biomeoverrides::state(const mc_chunk_store* store) noexcept {
+    return store ? store->biome_overrides.get() : nullptr;
+}
+
+// Return the true origin of a loaded chunk without sampling any noise.
+extern "C" int mc_store_chunk_source(const mc_chunk_store* s, int cx, int cz) {
+    if (!s || !chunk_coord_valid(cx, cz)) return 0;
+    const auto* ch = lookup_chunk(s, cx, cz);
+    return ch == nullptr ? 0 : ch->generated_by_worldgen ? 2 : 1;
 }
 
 // /fillbiome：区块是否已装载/生成（lookup_chunk 非空；越界/未载入返回 0）。

@@ -11,6 +11,8 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.ComponentLike;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
@@ -33,7 +35,7 @@ import org.bukkit.entity.Player;
  * 世界、实体池坐标、背包都是真实数据源），只有消息输出被捕获而不下发。
  *
  * <p><b>线程</b>：只在 tick 线程（{@link CommandBridge#processPending(long)}）创建/使用；
- * 无静态状态、无锁。
+ * 直接执行插件命令时临时将当前回执绑定到真实玩家，退出回调即恢复此前的绑定。
  *
  * <p><b>回执上限</b>：单条 {@value #MAX_LINE_CHARS} 字符、最多 {@value #MAX_LINES} 行、
  * 合计 {@value #MAX_TOTAL_CHARS} 字符（超出明确截断标记 {@code ...(truncated)}）——
@@ -48,7 +50,9 @@ public final class CapturingCommandSender implements InvocationHandler {
     /** 回执总字符上限。 */
     static final int MAX_TOTAL_CHARS = 32768;
 
+    private static final ThreadLocal<CapturingCommandSender> ACTIVE_PLUGIN = new ThreadLocal<>();
     private final CommandSender base;
+    private boolean network;
     /**
      * 捕获到的输出行。用同步包装：命令体可能把 sender 交给异步任务（插件常见），
      * 异步回调里的 sendMessage 也必须是安全的（tick 线程之外的追加不破坏列表）。
@@ -78,6 +82,57 @@ public final class CapturingCommandSender implements InvocationHandler {
         final Class<?> iface = player ? Player.class : CommandSender.class;
         handler.proxy = newProxy(iface, handler);
         return handler;
+    }
+
+    static CapturingCommandSender forNetwork(CommandSender base) {
+        var capture = of(base);
+        capture.network = true;
+        return capture;
+    }
+
+    /**
+     * Plugins retain the sender, use identity comparisons and pass it to other APIs.
+     * Bind synchronous replies only for a direct network dispatch. In particular,
+     * keep execution contexts with substituted location or permissions intact.
+     */
+    public static boolean executePlugin(CommandExecutor target, CommandSender sender,
+                                        Command command, String label, String[] args) {
+        if (!(sender instanceof Player) || !Proxy.isProxyClass(sender.getClass())
+                || !(Proxy.getInvocationHandler(sender) instanceof CapturingCommandSender capture)
+                || !capture.network || !(capture.base instanceof com.mcchajian.rt.bukkit.McPlayer)) {
+            return target.onCommand(sender, command, label, args);
+        }
+        CapturingCommandSender previous = ACTIVE_PLUGIN.get();
+        ACTIVE_PLUGIN.set(capture);
+        try {
+            return target.onCommand(capture.base, command, label, args);
+        } finally {
+            if (previous == null) ACTIVE_PLUGIN.remove();
+            else ACTIVE_PLUGIN.set(previous);
+        }
+    }
+
+    public static boolean captureReply(Player sender, String message) {
+        var active = ACTIVE_PLUGIN.get();
+        if (active == null || active.base != sender) return false;
+        active.add(message);
+        return true;
+    }
+
+    public static boolean captureReply(Player sender, Component message) {
+        var active = ACTIVE_PLUGIN.get();
+        if (active == null || active.base != sender) return false;
+        active.add(plain(message));
+        return true;
+    }
+
+    /** Unwrap only our network reply wrapper when a command needs the target's native identity.
+     * Keep using the original sender for replies, permissions and command execution. */
+    public static Player unwrapPlayer(final Player player) {
+        if (player != null && Proxy.isProxyClass(player.getClass())
+                && Proxy.getInvocationHandler(player) instanceof CapturingCommandSender capture
+                && capture.base instanceof Player base) return base;
+        return player;
     }
 
     private static CommandSender newProxy(Class<?> type, InvocationHandler handler) {

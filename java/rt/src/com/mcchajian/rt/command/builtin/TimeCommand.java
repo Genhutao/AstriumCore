@@ -89,13 +89,13 @@ public final class TimeCommand implements BuiltinCommand {
                 return query(sender, world, rawValue);
             }
             if ("set".equals(action)) {
-                world.setFullTime(ticks.longValue());
+                if (!applyTime(world, ticks.longValue())) return CommandSupport.error(sender, "Time change cancelled.");
                 CommandSupport.send(sender, "Set the time to " + world.getTime());
                 return true;
             }
             final Long delta = ticks;
             final long next = Math.addExact(world.getFullTime(), delta.longValue());
-            world.setFullTime(next);
+            if (!applyTime(world, next)) return CommandSupport.error(sender, "Time change cancelled.");
             CommandSupport.send(sender, "Added " + delta + " to the time; the time is now "
                     + world.getTime());
             return true;
@@ -105,6 +105,14 @@ public final class TimeCommand implements BuiltinCommand {
             // 真实数据源不可用（未配置 level.dat 且命令尚未写过时间）→ 明确报错，不返回假时间。
             return CommandSupport.error(sender, "World time is unavailable: " + ex.getMessage());
         }
+    }
+
+    private static boolean applyTime(World world, long target) {
+        if (world instanceof com.mcchajian.rt.bukkit.McWorld runtime) {
+            return runtime.applyTime(target, org.bukkit.event.world.TimeSkipEvent.SkipReason.COMMAND);
+        }
+        world.setFullTime(target);
+        return true;
     }
 
     /** 是否是合法 {@code /time query} 取值。 */

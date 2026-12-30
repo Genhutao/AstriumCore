@@ -152,8 +152,8 @@ std::atomic<bool> watching{false};
 
 }  // namespace
 
-TableWatch::TableWatch(int x, int y, int z, std::uint32_t state)
-    : x_(x), y_(y), z_(z), state_(state) {
+TableWatch::TableWatch(int x, int y, int z, std::uint32_t state, int dimension)
+    : x_(x), y_(y), z_(z), dimension_(dimension), state_(state) {
     std::lock_guard lock(watch_mutex);
     watches.push_back(this);
     watching.store(true, std::memory_order_release);
@@ -165,11 +165,12 @@ TableWatch::~TableWatch() {
     if (watches.empty()) watching.store(false, std::memory_order_release);
 }
 
-void observe_block_update(int x, int y, int z, std::uint32_t state) noexcept {
+void observe_block_update(int x, int y, int z, std::uint32_t state, int dimension) noexcept {
     if (!watching.load(std::memory_order_acquire)) return;
     std::lock_guard lock(watch_mutex);
     for (auto* watch : watches) {
-        if (x == watch->x_ && y == watch->y_ && z == watch->z_ && state != watch->state_)
+        if (dimension == watch->dimension_ && x == watch->x_ && y == watch->y_ &&
+            z == watch->z_ && state != watch->state_)
             watch->valid_.store(false, std::memory_order_release);
     }
 }

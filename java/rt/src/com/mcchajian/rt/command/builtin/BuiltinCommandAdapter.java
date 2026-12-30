@@ -45,6 +45,7 @@ public final class BuiltinCommandAdapter extends Command {
             throw new IllegalArgumentException("BuiltinCommandAdapter.execute: sender 不能为 null");
         }
         if (!sender.hasPermission(builtin.permission())) {
+            com.mcchajian.rt.command.CommandResults.fail();
             sender.sendMessage(CommandSupport.PERMISSION_DENIED);
             return true;
         }

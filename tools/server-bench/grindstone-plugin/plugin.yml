@@ -1,0 +1,7 @@
+name: GrindstoneProbe
+main: probe.GrindstoneProbe
+version: 1.0
+api-version: '1.21'
+commands:
+  gstest:
+    description: Prepare isolated repair fixtures

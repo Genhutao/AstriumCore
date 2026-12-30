@@ -16,7 +16,7 @@ import org.bukkit.entity.Player;
  *
  * <p>语义对齐 vanilla {@code ExperienceCommand}（1.21.11）：
  * <ul>
- *   <li>{@code add <targets> <amount> [points|levels]}：points 加总经验并重算等级/进度；
+ *   <li>{@code add <targets> <amount> [points|levels]}：points 增减经验条及历史总数，两者各自独立；
  *       levels 增减等级；</li>
  *   <li>{@code set <targets> <amount> [points|levels]}：points 只设当前等级内进度
  *       （不得超过升级所需经验，否则报 vanilla {@code Cannot set experience points above
@@ -109,36 +109,16 @@ public final class ExperienceCommand implements BuiltinCommand {
         for (final Player target : targets) {
             if (levels) {
                 if (add) {
-                    final long after = (long) target.getLevel() + (long) amount;
-                    if (amount == 0) {
-                        changed++;
-                    } else if (after < 0L) {
-                        target.setLevel(0);
-                        target.setExp(0.0f);
-                        target.setTotalExperience(0);
-                        changed++;
-                    } else {
-                        target.giveExpLevels(amount);
-                        changed++;
-                    }
+                    if (amount != 0) target.giveExpLevels(amount);
                 } else {
                     target.setLevel(amount);
-                    changed++;
                 }
+                changed++;
             } else if (add) {
-                if (amount == 0) {
-                    changed++;
-                } else {
-                    long next = (long) target.calculateTotalExperiencePoints() + (long) amount;
-                    if (next < 0L) {
-                        next = 0L;
-                    }
-                    if (next > Integer.MAX_VALUE) {
-                        next = Integer.MAX_VALUE;
-                    }
-                    target.setTotalExperience((int) next);
-                    changed++;
-                }
+                // Preserve the independent XpTotal counter on players whose
+                // level/progress were edited by a plugin, anvil or /xp set.
+                if (amount != 0) target.giveExp(amount);
+                changed++;
             } else {
                 final int needed = target.getExperiencePointsNeededForNextLevel();
                 if (needed <= 0 || amount >= needed) {
@@ -199,7 +179,7 @@ public final class ExperienceCommand implements BuiltinCommand {
                     + " experience levels");
         } else {
             final int needed = target.getExperiencePointsNeededForNextLevel();
-            final int points = (int) Math.floor((double) target.getExp() * (double) needed);
+            final int points = (int) Math.floor(target.getExp() * needed);
             CommandSupport.send(sender, target.getName() + " has " + points
                     + " experience points");
         }

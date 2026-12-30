@@ -1,6 +1,5 @@
 package com.mcchajian.rt.entity;
 
-import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 import org.bukkit.Location;
@@ -34,8 +33,8 @@ import com.mcchajian.rt.inventory.ItemRegistryIds;
  * <p><b>限制（写下来，不冒充 vanilla）</b>：不占冻结实体池的 64 槽（改走独立的
  * 128 槽 ITEMDROP 表，见 itemdrop.h）；物品组件（DataComponentPatch）<b>已实现</b>：
  * {@link #spawn} 把 ItemStack 的组件补丁写进侧车 nbt 列，网络层 0x61 Set Entity Data
- * 携带它，拾取 upcall 再解码还原（B2）；owner/thrower 仅记录不限制拾取；生物拾取路径
- * 未实现（只有玩家拾取）；物品实体不参与 {@code World.getEntities()} 的池快照。
+ * 携带它，拾取 upcall 再解码还原（B2）；owner 按玩家 UUID 限制拾取，thrower 只记录来源；生物拾取路径
+ * 未实现（只有玩家拾取）；世界查询按实际维度和已加载区块列出已发布槽位。
  */
 public class McItem implements Item {
 
@@ -82,6 +81,7 @@ public class McItem implements Item {
     private static final int OFF_NBT_LEN = 48;
     private static final int OFF_FLAGS = 52;
     private static final int OFF_FIRE = 56;
+    private static final int OFF_THROWER = 60;
     /** header 偏移。 */
     private static final int OFF_H_ABI = 8;
     private static final int OFF_H_CAPACITY = 16;
@@ -211,7 +211,12 @@ public class McItem implements Item {
      * 该标记保证 {@code remove() → isValid()==false} / {@code isDead()==true} 语义稳定，
      * 即使槽随后被其它 spawn 复用也不会翻转。
      */
-    private boolean removed;
+    private volatile boolean removed;
+    /** The packet, hopper and pickup readers ignore this row until its id is published. */
+    private volatile boolean staged;
+    private ItemStack stagedStack;
+    /** Only present during a primary-thread pickup. Preview quantities never touch the sidecar. */
+    private ItemPickup pickup;
 
     // ==================================================================
     // Task-121 补：Java 侧实体可变状态（真实字段，不再是 null/0/false 占位）
@@ -229,8 +234,6 @@ public class McItem implements Item {
 
     /** 剩余冰冻 tick（0 = 未冰冻）。 */
     private int freezeTicks;
-    /** 生成时的宿主 tick（{@link #getTicksLived()} 的基准，由 {@link NativeBridge#readTicks()} 提供）。 */
-    private long spawnTick;
     /** 是否有重力。 */
     private boolean gravity = true;
     /** 是否禁用物理（no physics）。 */
@@ -310,6 +313,12 @@ public class McItem implements Item {
      */
     McItem(final int itemSlot, final int wireEntityId, final double x, final double y,
            final double z, final com.mcchajian.rt.bukkit.McWorld world) {
+        this(itemSlot, wireEntityId, x, y, z, world, null, false);
+    }
+
+    private McItem(final int itemSlot, final int wireEntityId, final double x, final double y,
+                   final double z, final com.mcchajian.rt.bukkit.McWorld world, final UUID owner,
+                   final boolean staged) {
         if (itemSlot < 0 || itemSlot >= ITEM_CAPACITY) {
             throw new IllegalArgumentException("非法掉落物槽号: " + itemSlot);
         }
@@ -318,15 +327,15 @@ public class McItem implements Item {
         }
         this.name = "item#" + wireEntityId;
         this.type = EntityType.ITEM;
-        // 名字派生 UUID：同进程两次运行结果一致（不含随机源），便于确定性比对。
-        this.uuid = UUID.nameUUIDFromBytes(
-                ("McItem:" + wireEntityId).getBytes(StandardCharsets.UTF_8));
+        // Keep plugin identity identical to the Add Entity packet's UUID.
+        this.uuid = wireUuid(wireEntityId);
+        this.ownerUuid = owner;
+        this.staged = staged;
         this.entityId = wireEntityId;
         this.slot = itemSlot;
         this.world = world;
         this.removed = false;
         // Task-121：Java 侧状态初值（真实初值，不是占位）。
-        this.spawnTick = safeReadTicks();
         this.spawnReason = org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CUSTOM;
         this.origin = new Location(world, x, y, z);
         // vanilla ItemEntity 尺寸 0.25 × 0.25（纸面值），眼高 0.2125。
@@ -351,47 +360,77 @@ public class McItem implements Item {
     /** slot → 句柄；LinkedHashMap 保证 spawn 顺序稳定（快照输出可确定性比对）。 */
     private static final java.util.Map<Integer, McItem> LIVE = new java.util.LinkedHashMap<>();
 
-    /**
-     * P5：{@code world} 内<b>有效</b>实体句柄快照（未 remove()、未 dead）。
-     *
-     * <p>语义来源：C++ 实体池 slot 表 + Java 侧句柄登记表；不创建新对象、不读盘、0 JNI
-     * （dead 位读池内 48B 槽的 {@code +40}）。返回顺序 = spawn 顺序。
-     *
-     * @param world 目标世界（{@code ==} 比较；{@code null} 表示只取无世界上下文的句柄）
-     * @return 句柄快照（可能是空列表；绝不 null）
-     */
-    public static java.util.List<McItem> snapshotInWorld(
-            final com.mcchajian.rt.bukkit.McWorld world) {
-        final java.util.List<McItem> out = new java.util.ArrayList<>();
-        synchronized (LIVE) {
-            for (final McItem e : LIVE.values()) {
-                if (e.world != world || e.removed) {
-                    continue;
-                }
-                // 只列有效实体（dead 或已移除的不在世界活实体集合里）；池不可用时跳过而不是崩。
-                boolean dead;
-                try {
-                    dead = e.isDead();
-                } catch (IllegalStateException poolUnavailable) {
-                    dead = false;
-                }
-                if (!dead) {
-                    out.add(e);
-                }
-            }
-        }
-        return out;
+    private static UUID wireUuid(int id) {
+        return new UUID(0x4d43495400003000L | (id & 0xffff0fffL),
+                0x8000000000495445L | ((long) id << 24));
     }
 
-    // ==================================================================
-    // 生成 / 槽认领 / 实体 id（**0 JNI**：Java 直写 C++ 侧车，C++ tick 接管物理）
-    // ==================================================================
+    public static java.util.List<McItem> snapshotInWorld(com.mcchajian.rt.bukkit.McWorld world) {
+        return snapshot(world, 0);
+    }
 
-    /**
-     * 生成一个掉落物实体：{@code pickupDelay} = vanilla 默认 10 tick。
-     *
-     * @see #spawn(ItemStack, Location, com.mcchajian.rt.bukkit.McWorld, int)
-     */
+    /** A synthetic UUID carries the entire positive wire ID. Match both halves. */
+    public static McItem byUuid(com.mcchajian.rt.bukkit.McWorld world, UUID uuid) {
+        if (uuid == null) return null;
+        int id = (int) (uuid.getLeastSignificantBits() >>> 24);
+        if (id <= 0 || !wireUuid(id).equals(uuid)) return null;
+        var found = snapshot(world, id);
+        return found.isEmpty() ? null : found.getFirst();
+    }
+
+    private static java.util.List<McItem> snapshot(com.mcchajian.rt.bukkit.McWorld world, int wanted) {
+        if (ITEM_BASE == 0L) return java.util.List.of();
+        if (world != null && com.mcchajian.rt.store.StoreView.isAttached()) {
+            if (com.mcchajian.rt.bukkit.BukkitBridge.pluginManager() != null && !org.bukkit.Bukkit.isPrimaryThread()) {
+                throw new IllegalStateException("Cannot query item entities outside the primary thread");
+            }
+            try {
+                long[] rows = com.mcchajian.rt.NativeBridge.itemDropSnapshot(world.dimensionId(), wanted);
+                if (rows == null || rows.length == 0) return java.util.List.of();
+                var result = new java.util.ArrayList<McItem>(rows.length / 2);
+                for (int i = 0; i < rows.length;) {
+                    long key = rows[i++], flags = rows[i++];
+                    int slot = (int) key, id = (int) (key >>> 32);
+                    boolean owned = (flags & 1) != 0;
+                    int owner = i;
+                    if (owned) i += 2;
+                    if (slot < 0 || slot >= ITEM_CAPACITY || id <= 0 || i > rows.length) {
+                        throw new IllegalStateException("Invalid item snapshot");
+                    }
+                    McItem handle;
+                    synchronized (LIVE) {
+                        long core = coreAddress(slot);
+                        // Never rebind a handle that belongs to an older generation.
+                        if (AtomicInt.getVolatile(core + OFF_ID) != id) continue;
+                        handle = LIVE.get(slot);
+                        if (handle == null || handle.entityId != id || handle.removed || handle.world != world) {
+                            UUID pickup = owned ? new UUID(rows[owner], rows[owner + 1]) : null;
+                            handle = new McItem(slot, id, readDouble(core + OFF_X),
+                                    readDouble(core + OFF_Y), readDouble(core + OFF_Z), world, pickup, false);
+                            int thrower = (int) (flags >>> 1);
+                            if (thrower > 0) {
+                                var player = com.mcchajian.rt.player.PlayerRegistry.get(thrower);
+                                if (player != null) handle.throwerUuid = player.getUniqueId();
+                            }
+                        }
+                    }
+                    if (!handle.staged && handle.isValid()) result.add(handle);
+                }
+                return result;
+            } catch (UnsatisfiedLinkError olderHost) {
+                // Older hosts have no row query. Only Java-created handles are known.
+            }
+        }
+        var result = new java.util.ArrayList<McItem>();
+        synchronized (LIVE) {
+            for (McItem item : LIVE.values()) {
+                if (item.world == world && !item.staged && (wanted == 0 || item.entityId == wanted)
+                        && item.isValid()) result.add(item);
+            }
+        }
+        return result;
+    }
+
     public static McItem spawn(final ItemStack stack, final Location location,
                                final com.mcchajian.rt.bukkit.McWorld world) {
         return spawn(stack, location, world, DEFAULT_PICKUP_DELAY);
@@ -415,9 +454,38 @@ public class McItem implements Item {
     public static McItem spawn(final ItemStack stack, final Location location,
                                final com.mcchajian.rt.bukkit.McWorld world,
                                final int pickupDelay) {
+        return spawnInDimension(stack, location, world, pickupDelay, world == null ? 0 : world.dimensionId());
+    }
+
+    /** Tag a non-overworld row while it is still private to its producer. */
+    public static McItem spawnInDimension(final ItemStack stack, final Location location,
+                               final com.mcchajian.rt.bukkit.McWorld world,
+                               final int pickupDelay, final int dimension) {
+        return spawnInDimension(stack, location, world, pickupDelay, dimension, null);
+    }
+
+    public static McItem spawnInDimension(final ItemStack stack, final Location location,
+                               final com.mcchajian.rt.bukkit.McWorld world,
+                               final int pickupDelay, final int dimension, final UUID owner) {
+        return spawnPrepared(stack, location, world, pickupDelay, dimension, owner, null, null);
+    }
+
+    /**
+     * Reserve capacity and encode components before allowing an inventory debit.
+     * The callback receives a private handle. A veto or an exception frees the
+     * row, so even a hopper ticking concurrently cannot see a cancelled drop.
+     */
+    public static McItem spawnPrepared(final ItemStack stack, final Location location,
+                               final com.mcchajian.rt.bukkit.McWorld world,
+                               final int pickupDelay, final int dimension, final UUID owner,
+                               final java.util.function.Predicate<McItem> prepare,
+                               final java.util.function.BooleanSupplier commit) {
         if (ITEM_BASE == 0L) {
             throw new IllegalStateException(ITEM_BASE_ERROR);
         }
+        final var target = world != null && world.dimensionId() == dimension ? world
+                : com.mcchajian.rt.bukkit.BukkitBridge.world(dimension);
+        if (target == null) throw new IllegalArgumentException("Missing item world " + dimension);
         if (stack == null || stack.isEmpty()) {
             throw new IllegalArgumentException("掉落物物品栈为空（空栈不生成实体）");
         }
@@ -468,6 +536,7 @@ public class McItem implements Item {
         UnsafeAccess.putLong(extra + OFF_FALL, 0L);
         UnsafeAccess.putInt(extra + OFF_FLAGS, 0);
         UnsafeAccess.putInt(extra + OFF_FIRE, 0);
+        UnsafeAccess.putInt(extra + OFF_THROWER, 0);
         writeSidecarPatch(slot, componentPatch);
         // core（与冻结池槽同布局；id 最后发布）
         UnsafeAccess.putInt(core + OFF_TYPE, ENTITY_TYPE_ITEM);
@@ -477,10 +546,47 @@ public class McItem implements Item {
         UnsafeAccess.putLong(core + OFF_HEALTH,
                 Double.doubleToRawLongBits(DEFAULT_ITEM_HEALTH));
         UnsafeAccess.putInt(core + OFF_DEAD, 0);
-        // 发布：id 用 volatile 写，C++ 读者 acquire 看到非 0 id 时其余字段必已就绪。
-        AtomicInt.putVolatile(core + OFF_ID, wireId);
-        return new McItem(slot, wireId, location.getX(), location.getY(), location.getZ(),
-                world);
+        try {
+            if (dimension != 0 && !com.mcchajian.rt.NativeBridge.itemDropDimension(slot, wireId, dimension)) {
+                throw new IllegalStateException("Invalid item dimension or slot: " + dimension + "/" + slot);
+            }
+            if (owner != null && !com.mcchajian.rt.NativeBridge.itemDropOwner(slot, wireId, true,
+                    true, owner.getMostSignificantBits(), owner.getLeastSignificantBits())) {
+                throw new IllegalStateException("Cannot reserve pickup target for item " + wireId);
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            releaseSlot(slot);
+            throw failure;
+        }
+        McItem handle = null;
+        boolean published = false;
+        try {
+            handle = new McItem(slot, wireId, location.getX(), location.getY(), location.getZ(),
+                    target, owner, true);
+            synchronized (handle) {
+                if (prepare != null) {
+                    // During the callback Item#getItemStack is a mutable mirror.
+                    // Encode its final value before the last fallible operation (the debit).
+                    handle.stagedStack = stack.clone();
+                    if (!prepare.test(handle) || !handle.isValid()) return null;
+                    if (handle.stagedStack.isEmpty()) return null;
+                    // Also refresh when setItemStack followed by mutation restored the
+                    // original value. The staged mirror is authoritative until publish.
+                    handle.setItemStack(handle.stagedStack);
+                    handle.stagedStack = null;
+                }
+                if (commit != null && !commit.getAsBoolean()) return null;
+                AtomicInt.putVolatile(core + OFF_ID, wireId);
+                handle.staged = false;
+                published = true;
+                return handle;
+            }
+        } finally {
+            if (!published) {
+                if (handle == null) releaseSlot(slot);
+                else handle.remove();
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -506,6 +612,11 @@ public class McItem implements Item {
                     + ((itemMeta == null) ? "null" : itemMeta.getClass().getName()));
         }
         final ItemMetaImpl meta = (ItemMetaImpl) itemMeta;
+        // Legacy stacks up to 64 retain their existing representation. A
+        // larger row is safe only when the component on the wire allows it.
+        if (stack.getAmount() > 64 && (!meta.hasMaxStackSize() || stack.getAmount() > meta.getMaxStackSize())) {
+            throw new IllegalArgumentException("Oversized item entity requires an explicit max_stack_size");
+        }
         if (meta.isEmpty()) {
             return null;
         }
@@ -520,6 +631,24 @@ public class McItem implements Item {
                     + NBT_STRIDE + " B（拒绝截断：截断会让组件解码失败/静默丢组件）");
         }
         return patch;
+    }
+
+    /** Validate a persisted wire patch before native code publishes any restored entity. */
+    public static boolean validateSavedPatch(final byte[] patch) {
+        return validateSavedStack(patch, 1);
+    }
+
+    public static boolean validateSavedStack(final byte[] patch, int count) {
+        if (count < 1 || count > 99 || patch == null || patch.length < 2 || patch.length > NBT_STRIDE ||
+                patch[0] < 0 || patch[0] > 32 || patch[1] != 0) return false;
+        try {
+            // The runtime emits only the component types handled by this codec.
+            // Preserve the original bytes after validation rather than resynthesizing metadata.
+            var meta = ItemComponentCodec.decodePatch(patch);
+            return count <= 64 || meta.hasMaxStackSize() && meta.getMaxStackSize() >= count;
+        } catch (RuntimeException invalid) {
+            return false;
+        }
     }
 
     /** 写侧车 nbt 槽 + nbt_len（{@code patch == null} → 清空 nbt_len）。 */
@@ -568,14 +697,16 @@ public class McItem implements Item {
 
     /** 认领一个空槽（CAS 0 → 哨兵）；返回槽号，-1 = 表满。 */
     private static int claimSlot() {
-        for (int i = 0; i < ITEM_CAPACITY; ++i) {
-            final long address = coreAddress(i) + OFF_ID;
-            if (AtomicInt.getVolatile(address) != 0) {
-                continue;
-            }
-            if (AtomicInt.casInt(address, 0, CLAIM_SENTINEL)) {
-                setActiveBit(i);
-                return i;
+        for (int word = 0; word < (ITEM_CAPACITY + 63) / 64; word++) {
+            long free = ~UnsafeAccess.getLongVolatile(ITEM_ACTIVE_BASE + word * 8L);
+            while (free != 0) {
+                int slot = word * 64 + Long.numberOfTrailingZeros(free);
+                if (slot >= ITEM_CAPACITY) return -1;
+                free &= free - 1;
+                if (AtomicInt.casInt(coreAddress(slot) + OFF_ID, 0, CLAIM_SENTINEL)) {
+                    setActiveBit(slot);
+                    return slot;
+                }
             }
         }
         return -1;
@@ -587,11 +718,9 @@ public class McItem implements Item {
         for (;;) {
             final int cur = AtomicInt.getVolatile(address);
             int next = cur + 1;
-            if (next == 0) {
-                next = 1;
-            } else if (next == CLAIM_SENTINEL) {
-                next = 2;
-            }
+            // ID 1 belongs to the first PLAY session. The same CAS in itemdrop.h
+            // serves native drops, pool entities, XP and later players.
+            if (next < 2 || next == Integer.MAX_VALUE) next = 2;
             if (AtomicInt.casInt(address, cur, next)) {
                 return next;
             }
@@ -610,8 +739,10 @@ public class McItem implements Item {
         }
         UnsafeAccess.putLong(core + OFF_HEALTH, 0L);
         UnsafeAccess.putInt(core + OFF_DEAD, 1);
-        AtomicInt.putVolatile(core + OFF_ID, 0); // 最后归 0：C++/Java 读者见 0 = 空槽
+        // Keep the claim until the bitmap is clean. Otherwise a second producer
+        // could reactivate this slot before this release clears its active bit.
         clearActiveBit(slot);
+        AtomicInt.putVolatile(core + OFF_ID, 0);
     }
 
     /** 置活跃位（64 位字 CAS 循环；与 C++ 的 fetch_or 等价）。 */
@@ -629,7 +760,7 @@ public class McItem implements Item {
         }
     }
 
-    /** 清活跃位（仅在槽 id 已归 0 后调用；漏清只会让 tick 多做一次空槽检查）。 */
+    /** Clear while still owning the claim sentinel. */
     private static void clearActiveBit(final int slot) {
         final long address = ITEM_ACTIVE_BASE + (long) (slot >>> 6) * 8L;
         final long bit = 1L << (slot & 63);
@@ -653,8 +784,13 @@ public class McItem implements Item {
     }
 
     /** 读侧车槽前的校验：侧车可用且本句柄未 remove()。 */
+    private boolean ownsSlot() {
+        return !removed && AtomicInt.getVolatile(coreAddress(slot) + OFF_ID)
+                == (staged ? CLAIM_SENTINEL : entityId);
+    }
+
     private int requireItemSlot() {
-        if (removed) {
+        if (!ownsSlot()) {
             throw new IllegalStateException("掉落物已移除（侧车槽已释放）: slot=" + slot);
         }
         if (ITEM_BASE == 0L) {
@@ -812,19 +948,6 @@ public class McItem implements Item {
         return readU32(slotAddress(base, slot) + OFF_ID);
     }
 
-    /**
-     * 读宿主 tick（{@link NativeBridge#readTicks()}，桥头 {@code tick_index}）。
-     *
-     * <p>桥未就绪时返回 0（不静默降级成假状态：0 时 {@link #getTicksLived()} 为 0，
-     * 与"刚生成"一致；宿主运行时桥一定可用）。
-     */
-    private static long safeReadTicks() {
-        try {
-            return NativeBridge.readTicks();
-        } catch (RuntimeException bridgeUnavailable) {
-            return 0L;
-        }
-    }
 
     /** 把 yaw 归一化到 {@code [-180, 180)}（{@link #getFacing()} 用）。 */
     private static float normalizeYaw(final float yaw) {
@@ -884,7 +1007,7 @@ public class McItem implements Item {
      * @throws IllegalStateException 池不可用，或实体已 despawn（槽可能已被复用）
      */
     private long requireLiveSlotAddress() {
-        if (removed) {
+        if (!ownsSlot()) {
             throw new IllegalStateException("实体已移除（despawn）：槽 " + slot
                     + " 已归还池，坐标/血量不可再读");
         }
@@ -899,10 +1022,7 @@ public class McItem implements Item {
      */
     @Override
     public boolean isDead() {
-        if (removed) {
-            return true;
-        }
-        return readU32(requireLiveSlotAddress() + OFF_DEAD) != 0;
+        return !ownsSlot() || readU32(coreAddress(slot) + OFF_DEAD) != 0;
     }
 
     @Override
@@ -928,15 +1048,14 @@ public class McItem implements Item {
      * 的语义不被槽复用翻转。1 次 JNI；幂等。
      */
     @Override
-    public void remove() {
-        if (removed) {
-            return;
-        }
+    public synchronized void remove() {
+        if (removed) return;
+        final boolean release = staged || AtomicInt.casInt(coreAddress(slot) + OFF_ID, entityId, CLAIM_SENTINEL);
         removed = true; // 先置标记：即使槽随后被复用，本句柄也不再 valid
         synchronized (LIVE) {
             LIVE.remove(Integer.valueOf(slot), this);
         }
-        releaseSlot(slot); // 0 JNI：置 dead=1 后把 core.id 归 0（C++ 读者见 0 = 空槽）
+        if (release) releaseSlot(slot);
     }
     @Override
     public String getName() {
@@ -1025,7 +1144,7 @@ public class McItem implements Item {
 
     /** 掉落物专属的 Java 侧可变状态（C++ 侧车没有的 Bukkit 附加字段）。 */
     private boolean invulnerableItem;
-    private java.util.UUID ownerUuid;
+    private volatile java.util.UUID ownerUuid;
     private java.util.UUID throwerUuid;
     private net.kyori.adventure.util.TriState frictionState =
             net.kyori.adventure.util.TriState.NOT_SET;
@@ -1052,11 +1171,17 @@ public class McItem implements Item {
     @Override
     public ItemStack getItemStack() {
         final int itemSlot = requireItemSlot();
+        if (stagedStack != null) return stagedStack;
+        if (pickup != null && pickup.view != null) return pickup.view;
         final long extra = extraAddress(itemSlot);
         final int itemId = UnsafeAccess.getInt(extra + OFF_ITEM_ID);
         final int count = UnsafeAccess.getInt(extra + OFF_COUNT);
         if (itemId <= 0 || count <= 0) {
             return new ItemStack(org.bukkit.Material.AIR);
+        }
+        if (com.mcchajian.rt.inventory.ModItemRegistry.isRuntimeId(itemId)) {
+            String name = com.mcchajian.rt.inventory.ModItemRegistry.nameOf(itemId);
+            if (name != null) return ItemStack.modItem(name, itemId, count);
         }
         final org.bukkit.Material material = materialOfItemId(itemId);
         if (material == null) {
@@ -1094,7 +1219,10 @@ public class McItem implements Item {
         if (stack == null || stack.isEmpty()) {
             throw new IllegalArgumentException("setItemStack: 物品栈为空（Item 实体必须携带物品）");
         }
-        final int itemId = ItemRegistryIds.idOf(stack.getType());
+        final int itemId = stack.isModItem()
+                ? (stack.getModItemRuntimeId() > 0 ? stack.getModItemRuntimeId()
+                        : com.mcchajian.rt.inventory.ModItemRegistry.runtimeIdFor(stack.getModItemId()))
+                : ItemRegistryIds.idOf(stack.getType());
         if (itemId <= 0) {
             throw new IllegalArgumentException("setItemStack: Material 无网络物品 id: "
                     + stack.getType());
@@ -1105,6 +1233,8 @@ public class McItem implements Item {
         UnsafeAccess.putInt(extra + OFF_ITEM_ID, itemId);
         UnsafeAccess.putInt(extra + OFF_COUNT, Math.max(1, stack.getAmount()));
         writeSidecarPatch(itemSlot, componentPatch);
+        if (staged) stagedStack = stack.clone();
+        if (pickup != null) pickup.replaced(stack);
     }
 
     /** 剩余拾取延迟（tick；0 = 可拾取）。真值在 C++ 侧车（每 tick 递减）。 */
@@ -1152,9 +1282,15 @@ public class McItem implements Item {
         UnsafeAccess.putInt(extra + OFF_FLAGS, flags);
     }
 
-    /** 物品的"所有者"（仅记录，不参与拾取判定——vanilla 的 owner 限制未实现）。 */
+    /** Owner affects player pickup only. The thrower identifies who created the item. */
     @Override
-    public void setOwner(final java.util.UUID owner) {
+    public synchronized void setOwner(final java.util.UUID owner) {
+        requireLiveSlotAddress();
+        if (!com.mcchajian.rt.NativeBridge.itemDropOwner(slot, entityId, staged, owner != null,
+                owner == null ? 0 : owner.getMostSignificantBits(),
+                owner == null ? 0 : owner.getLeastSignificantBits())) {
+            throw new IllegalStateException("Item no longer live: " + entityId);
+        }
         this.ownerUuid = owner;
     }
 
@@ -1163,9 +1299,11 @@ public class McItem implements Item {
         return this.ownerUuid;
     }
 
-    /** 投掷者（仅记录，不参与拾取判定）。 */
+    /** 投掷者（同步真实玩家的 wire entity id，不参与拾取判定）。 */
     @Override
     public void setThrower(final java.util.UUID thrower) {
+        final var player = thrower == null ? null : com.mcchajian.rt.player.PlayerRegistry.byUuid(thrower);
+        UnsafeAccess.putInt(extraAddress(requireItemSlot()) + OFF_THROWER, player == null ? 0 : player.getEntityId());
         this.throwerUuid = thrower;
     }
 
@@ -1279,6 +1417,91 @@ public class McItem implements Item {
         return collectItem(playerEntityId, itemId, count, null);
     }
 
+    private static McItem forEvent(int slot, int id, com.mcchajian.rt.bukkit.McWorld level) {
+        if (level == null || id <= 0 || slot < 0 || slot >= ITEM_CAPACITY) return null;
+        McItem item;
+        synchronized (LIVE) {
+            item = LIVE.get(slot);
+        }
+        if (item == null || item.entityId != id || item.world != level || item.removed) {
+            // Native drops (including restored rows) need a real, generation-bound handle.
+            var found = snapshot(level, id);
+            if (found.isEmpty()) return null;
+            item = found.getFirst();
+        }
+        return item.slot == slot && !item.staged && item.ownsSlot() ? item : null;
+    }
+
+    /** Return an explicit max_stack_size, zero for the item prototype, or -1 for an unsafe patch. */
+    public static int dropStackLimit(int slot, int id) {
+        if (ITEM_BASE == 0L || slot < 0 || slot >= ITEM_CAPACITY || id <= 0
+                || AtomicInt.getVolatile(coreAddress(slot) + OFF_ID) != id) return -1;
+        try {
+            byte[] patch = readSidecarPatch(slot);
+            if (patch == null) return 0;
+            var meta = ItemComponentCodec.decodePatch(patch);
+            return meta.hasMaxStackSize() ? meta.getMaxStackSize() : 0;
+        } catch (RuntimeException invalid) {
+            return -1;
+        }
+    }
+
+    public static int dropEventMask() {
+        if (com.mcchajian.rt.bukkit.BukkitBridge.pluginManager() == null || !org.bukkit.Bukkit.isPrimaryThread()) {
+            return 0;
+        }
+        int mask = 0;
+        if (org.bukkit.event.entity.ItemMergeEvent.getHandlerList().getRegisteredListeners().length != 0) mask |= 1;
+        if (org.bukkit.event.entity.ItemDespawnEvent.getHandlerList().getRegisteredListeners().length != 0) mask |= 2;
+        return mask;
+    }
+
+    public static boolean allowDropMerge(int from, int fromId, int to, int toId, int dimension) {
+        var level = com.mcchajian.rt.bukkit.BukkitBridge.world(dimension);
+        var source = forEvent(from, fromId, level);
+        var target = forEvent(to, toId, level);
+        if (source == null || target == null || source == target || !org.bukkit.Bukkit.isPrimaryThread()) return false;
+        var event = new org.bukkit.event.entity.ItemMergeEvent(source, target);
+        com.mcchajian.rt.bukkit.BukkitBridge.pluginManager().call(event);
+        return !event.isCancelled() && source.isValid() && target.isValid();
+    }
+
+    public static boolean allowDropExpiry(int slot, int id, int dimension) {
+        var item = forEvent(slot, id, com.mcchajian.rt.bukkit.BukkitBridge.world(dimension));
+        if (item == null || !org.bukkit.Bukkit.isPrimaryThread()) return false;
+        var event = new org.bukkit.event.entity.ItemDespawnEvent(item, item.getLocation());
+        com.mcchajian.rt.bukkit.BukkitBridge.pluginManager().call(event);
+        return !event.isCancelled() && item.isValid();
+    }
+
+    /**
+     * Native live-drop path. The low word is the inventory credit, the high word
+     * controls the optional take animation separately. Legacy callers retain
+     * collectItem, which is also the fast path when there are no listeners.
+     */
+    public static long collectItemFromDrop(int playerEntityId, int slot, int entityId,
+                                            int itemId, int count, byte[] patch, double rangeSquared) {
+        if (com.mcchajian.rt.bukkit.BukkitBridge.pluginManager() == null || !ItemPickup.listening()) {
+            int added = collectItem(playerEntityId, itemId, count, patch);
+            return ItemPickup.result(added, Math.max(0, added));
+        }
+        if (!org.bukkit.Bukkit.isPrimaryThread()) return 0;
+        final var picker = com.mcchajian.rt.player.PlayerRegistry.get(playerEntityId);
+        if (picker == null || !(picker.getWorld() instanceof com.mcchajian.rt.bukkit.McWorld level)) {
+            return ItemPickup.result(-2, 0);
+        }
+        var item = forEvent(slot, entityId, level);
+        if (item == null || item.pickup != null) return 0;
+        var inventory = com.mcchajian.rt.inventory.InventoryBridge.inventoryOf(playerEntityId);
+        if (inventory == null) return ItemPickup.result(-2, 0);
+        item.pickup = new ItemPickup(item, picker, inventory, playerEntityId, rangeSquared);
+        try {
+            return item.pickup.transfer();
+        } finally {
+            item.pickup = null;
+        }
+    }
+
     /**
      * <b>拾取事务（带组件）</b>：四参重载，JNI 描述符 {@code (III[B)I}。
      *
@@ -1311,7 +1534,8 @@ public class McItem implements Item {
                     com.mcchajian.rt.player.PlayerRegistry.get(playerEntityId);
             if (picker != null) {
                 try {
-                    if (picker.getHealth() <= 0.0d) {
+                    if (picker.getHealth() <= 0.0d || picker.getGameMode() == org.bukkit.GameMode.SPECTATOR
+                            || !picker.getCanPickupItems()) {
                         return 0;
                     }
                 } catch (RuntimeException | LinkageError ignored) {
@@ -1332,16 +1556,7 @@ public class McItem implements Item {
                             playerEntityId, itemId, count, -2, org.bukkit.Material.AIR);
                     return -2;
                 }
-                final java.util.HashMap<Integer, ItemStack> modLeftover =
-                        inventory.addItem(modStack);
-                int modRemaining = 0;
-                if (modLeftover != null) {
-                    for (final ItemStack rest : modLeftover.values()) {
-                        if (rest != null) {
-                            modRemaining += rest.getAmount();
-                        }
-                    }
-                }
+                final int modRemaining = inventory.giveToStorage(modStack);
                 final int modPlaced = Math.max(0, count - modRemaining);
                 com.mcchajian.rt.inventory.InventoryBridge.tracePickupRoute(
                         playerEntityId, itemId, count, modPlaced, org.bukkit.Material.AIR);
@@ -1367,16 +1582,7 @@ public class McItem implements Item {
                         playerEntityId, itemId, count, -2, material);
                 return -2;
             }
-            final java.util.HashMap<Integer, ItemStack> leftover =
-                    inventory.addItem(stack);
-            int remaining = 0;
-            if (leftover != null) {
-                for (final ItemStack rest : leftover.values()) {
-                    if (rest != null) {
-                        remaining += rest.getAmount();
-                    }
-                }
-            }
+            final int remaining = inventory.giveToStorage(stack);
             final int placed = Math.max(0, count - remaining);
             // 诊断（默认关闭，MCCHAJIAN_PICKUP_TRACE=1 时打印）：upcall 身份 + 实际放入件数
             // + 所有已登记玩家背包的该材料总量（多客户端验收贴数字用，不参与任何逻辑）。
@@ -1696,7 +1902,7 @@ public class McItem implements Item {
 
     @Override
     public org.bukkit.Chunk getChunk() {
-        throw new UnsupportedOperationException("not implemented: getChunk（缺 Chunk 实现：McWorld.getChunkAt 同样 UOE，native 无区块句柄）");
+        return getLocation().getChunk();
     }
 
     @Override
@@ -1784,23 +1990,14 @@ public class McItem implements Item {
     }
 
     @Override
-    public java.util.List<org.bukkit.entity.Entity> getNearbyEntities(double p0, double p1, double p2) {
-        // 真实实现：同世界活实体快照 + 池内真实坐标（0 JNI），按 Bukkit 的盒式半径过滤。
-        final java.util.List<org.bukkit.entity.Entity> out = new java.util.ArrayList<>();
-        final double ox = getX();
-        final double oy = getY();
-        final double oz = getZ();
-        for (final McItem other : snapshotInWorld(this.world)) {
-            if (other == this) {
-                continue;
-            }
-            if (Math.abs(other.getX() - ox) <= p0
-                    && Math.abs(other.getY() - oy) <= p1
-                    && Math.abs(other.getZ() - oz) <= p2) {
-                out.add(other);
-            }
-        }
-        return out;
+    public java.util.List<org.bukkit.entity.Entity> getNearbyEntities(double dx, double dy, double dz) {
+        var world = getWorld();
+        if (world == null) return new java.util.ArrayList<>();
+        var body = getBoundingBox();
+        var bounds = new org.bukkit.util.BoundingBox(
+                body.getMinX() - dx, body.getMinY() - dy, body.getMinZ() - dz,
+                body.getMaxX() + dx, body.getMaxY() + dy, body.getMaxZ() + dz);
+        return new java.util.ArrayList<>(world.getNearbyEntities(bounds, other -> other != this));
     }
 
     @Override
@@ -1911,14 +2108,28 @@ public class McItem implements Item {
     }
     @Override
     public java.util.Set<org.bukkit.entity.Player> getTrackedBy() {
-        // 合理空集合：无客户端连接 → 没有跟踪本实体的玩家。
-        return java.util.Collections.emptySet();
+        if (staged || world == null || !isValid()) return java.util.Set.of();
+        if (com.mcchajian.rt.bukkit.BukkitBridge.pluginManager() != null && !org.bukkit.Bukkit.isPrimaryThread()) {
+            throw new IllegalStateException("Item tracking queries require the primary thread");
+        }
+        final int[] ids;
+        try {
+            ids = com.mcchajian.rt.NativeBridge.itemDropTrackers(world.dimensionId(), entityId);
+        } catch (UnsatisfiedLinkError olderHost) {
+            return java.util.Set.of();
+        }
+        if (ids == null || ids.length == 0) return java.util.Set.of();
+        var viewers = new java.util.LinkedHashSet<org.bukkit.entity.Player>();
+        for (int id : ids) {
+            var player = com.mcchajian.rt.player.PlayerRegistry.get(id);
+            if (player != null && player.getWorld() == world && player.isOnline()) viewers.add(player);
+        }
+        return java.util.Collections.unmodifiableSet(viewers);
     }
 
     @Override
     public java.util.Set<org.bukkit.entity.Player> getTrackedPlayers() {
-        // 合理空集合：无客户端连接 → 本实体没有需要跟踪的玩家。
-        return java.util.Collections.emptySet();
+        return getTrackedBy();
     }
 
     @Override
@@ -2064,8 +2275,9 @@ public class McItem implements Item {
 
     @Override
     public boolean isInWorld() {
-        // 真实实现：本句柄构造时注入了世界（McWorld 单例）即“在世界内”。
-        return this.world != null;
+        return world != null && !staged && isValid()
+                && (!com.mcchajian.rt.store.StoreView.isAttached()
+                    || world.isChunkLoaded((int) Math.floor(getX()) >> 4, (int) Math.floor(getZ()) >> 4));
     }
 
     @Override
@@ -2121,13 +2333,12 @@ public class McItem implements Item {
 
     @Override
     public boolean isTicking() {
-        return this.ticking;
+        return this.ticking && isInWorld();
     }
 
     @Override
-    public boolean isTrackedBy(org.bukkit.entity.Player p0) {
-        // 合理 false：本运行时没有客户端连接，实体不可能被任何玩家“跟踪/可见”。
-        return false;
+    public boolean isTrackedBy(org.bukkit.entity.Player player) {
+        return player != null && getTrackedBy().contains(player);
     }
 
     @Override
@@ -2538,14 +2749,17 @@ public class McItem implements Item {
 
     @Override
     public void setTicksLived(int p0) {
-        // 真实实现：把 Java 侧年龄基准换算到宿主 tick（不小于 0）。
-        this.spawnTick = safeReadTicks() - Math.max(0, p0);
+        if (p0 < 1) throw new IllegalArgumentException("Ticks lived must be positive");
+        UnsafeAccess.putInt(extraAddress(requireItemSlot()) + OFF_AGE, p0);
     }
 
     @Override
     public void setVelocity(org.bukkit.util.Vector p0) {
         if (p0 == null) {
             throw new IllegalArgumentException("setVelocity: vector 不能为 null");
+        }
+        if (!(Double.isFinite(p0.getX()) && Double.isFinite(p0.getY()) && Double.isFinite(p0.getZ()))) {
+            throw new IllegalArgumentException("Item velocity must be finite");
         }
         final long extra = extraAddress(requireItemSlot());
         UnsafeAccess.putLong(extra + OFF_VX, Double.doubleToRawLongBits(p0.getX()));

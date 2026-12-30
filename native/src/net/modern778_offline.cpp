@@ -12,12 +12,13 @@ constexpr auto kStageTimeout = std::chrono::seconds(15);
 constexpr std::int32_t kConfigCustomPayload = 0x02;
 constexpr std::size_t kMaxCustomPayload = 32767;
 
-const std::array<KnownPack, 1> kCore = {{{"minecraft", "core", "26.4"}}};
+const std::array<KnownPack, 1> kCore264 = {{{"minecraft", "core", "26.4"}}};
+const std::array<KnownPack, 1> kCore263 = {{{"minecraft", "core", "26.3"}}};
 const std::array<std::string, 1> kFeatures = {"minecraft:vanilla"};
 
-bool matches_core(const std::vector<KnownPack>& packs) {
-    return packs.size() == 1 && packs[0].name_space == kCore[0].name_space &&
-           packs[0].id == kCore[0].id && packs[0].version == kCore[0].version;
+bool matches_core(const std::vector<KnownPack>& packs, const KnownPack& core) {
+    return packs.size() == 1 && packs[0].name_space == core.name_space &&
+           packs[0].id == core.id && packs[0].version == core.version;
 }
 
 bool valid_name(const std::string& name) {
@@ -45,7 +46,7 @@ void OfflineConfigSession::advance(Phase next, Clock::time_point now) noexcept {
 }
 
 bool OfflineConfigSession::fail(WriteBuffer& out, std::string& why, const char* reason) {
-    why = reason;
+    why = release_message(frames_.release, reason);
     if (phase_ == Phase::login_start || phase_ == Phase::login_ack) {
         append_login_disconnect(out, why);
     } else if (phase_ == Phase::known_packs || phase_ == Phase::config_finish) {
@@ -58,7 +59,7 @@ bool OfflineConfigSession::fail(WriteBuffer& out, std::string& why, const char* 
 bool OfflineConfigSession::tick(WriteBuffer& out, Clock::time_point now, std::string& why) {
     why.clear();
     if (phase_ == Phase::closed) {
-        why = "26.4 preview session closed";
+        why = release_message(frames_.release, "26.4 preview session closed");
         return false;
     }
     if (phase_ != Phase::ready && now >= deadline_) {
@@ -72,6 +73,7 @@ bool OfflineConfigSession::handle(const PacketView& packet, WriteBuffer& out,
     if (!tick(out, now, why)) {
         return false;
     }
+    const auto& core = frames_.release == Release::v263 ? kCore263 : kCore264;
     if (phase_ == Phase::login_start) {
         LoginStart start;
         LoginSuccess success;
@@ -84,7 +86,7 @@ bool OfflineConfigSession::handle(const PacketView& packet, WriteBuffer& out,
         }
         success.game_profile.name = std::move(start.name);
         success.session_id = server_session_id_;
-        if (!append_login_success(out, success)) {
+        if (!append_login_success(out, success, frames_.release)) {
             return fail(out, why, "Cannot encode 26.4 preview login");
         }
         profile_ = std::move(success.game_profile);
@@ -99,7 +101,7 @@ bool OfflineConfigSession::handle(const PacketView& packet, WriteBuffer& out,
         advance(Phase::known_packs, now);
         WriteBuffer frames;
         if (!append_config_feature_flags(frames, kFeatures) ||
-            !append_config_select_known_packs(frames, kCore)) {
+            !append_config_select_known_packs(frames, core)) {
             return fail(out, why, "Cannot encode 26.4 configuration offer");
         }
         out.append(frames.data(), frames.size());
@@ -126,7 +128,7 @@ bool OfflineConfigSession::handle(const PacketView& packet, WriteBuffer& out,
         if (parse_config_known_packs(packet, packs) != CodecError::none) {
             return fail(out, why, "Expected 26.4 Select Known Packs");
         }
-        const auto frames = matches_core(packs) ? frames_.matching_core : frames_.full_nbt;
+        const auto frames = matches_core(packs, core[0]) ? frames_.matching_core : frames_.full_nbt;
         out.append(frames.data(), frames.size());
         append_config_finish(out);
         advance(Phase::config_finish, now);

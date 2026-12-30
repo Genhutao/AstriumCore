@@ -1,0 +1,7 @@
+name: ManagedDimensionProbe
+main: probe.ManagedDimensionProbe
+version: 1.0
+api-version: '1.21'
+commands:
+  mdprobe:
+    description: Observe native cross-dimension block actions

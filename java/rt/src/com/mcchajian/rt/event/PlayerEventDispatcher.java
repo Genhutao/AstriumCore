@@ -116,12 +116,13 @@ public final class PlayerEventDispatcher {
      * @param player 该连接的真实玩家句柄
      */
     public static void onQuit(final McPlayer player) {
-        if (player == null) {
-            return;
-        }
+        if (player != null) enqueueQuit(player, null);
+    }
+
+    public static void enqueueQuit(final McPlayer player, final java.util.concurrent.CountDownLatch saved) {
         final String name = player.getName();
         QUITS.offer(new QuitRecord(player,
-                Component.text(((name != null) ? name : "<unknown>") + " left the game")));
+                Component.text(((name != null) ? name : "<unknown>") + " left the game"), saved));
     }
 
     /**
@@ -174,7 +175,8 @@ public final class PlayerEventDispatcher {
     public static void pump(final SimplePluginManager pm) {
         if (pm == null) {
             JOINS.clear();
-            QUITS.clear();
+            QuitRecord quit;
+            while ((quit = QUITS.poll()) != null) quit.complete();
             return;
         }
         bind(pm);
@@ -196,19 +198,27 @@ public final class PlayerEventDispatcher {
         // quit：退服顺序派发（玩家仍 online；PlayerRegistry.onLeave 在入队后才置离线）。
         QuitRecord quit;
         while ((quit = QUITS.poll()) != null) {
-            final PlayerQuitEvent event =
-                    new PlayerQuitEvent(quit.player, quit.message, PlayerQuitEvent.QuitReason.DISCONNECTED);
-            pm.call(event);
-            // 一处派发 → 两个订阅者：同一真实 quit 事件源也 post 到 Forge 游戏总线。
-            com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerLoggedOut(
-                    quit.player, quit.player.getName());
-            // Fabric：ServerPlayConnectionEvents.DISCONNECT（同一个真实 quit 派发点）。
-            com.mcchajian.rt.mod.FabricEventHooks.onQuit(quit.player);
-            QUIT_DISPATCHED.incrementAndGet();
+            try {
+                final PlayerQuitEvent event =
+                        new PlayerQuitEvent(quit.player, quit.message, PlayerQuitEvent.QuitReason.DISCONNECTED);
+                pm.call(event);
+                // 一处派发 → 两个订阅者：同一真实 quit 事件源也 post 到 Forge 游戏总线。
+                com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerLoggedOut(
+                        quit.player, quit.player.getName());
+                // Fabric：ServerPlayConnectionEvents.DISCONNECT（同一个真实 quit 派发点）。
+                com.mcchajian.rt.mod.FabricEventHooks.onQuit(quit.player);
+                QUIT_DISPATCHED.incrementAndGet();
+            } finally {
+                quit.complete();
+            }
         }
     }
 
     /** 当前待派发队列表（join/quit）是否为空（诊断/探针用）。 */
+    public static void finishPending() {
+        pump(boundManager);
+    }
+
     public static boolean isEmpty() {
         return JOINS.isEmpty() && QUITS.isEmpty();
     }
@@ -252,9 +262,20 @@ public final class PlayerEventDispatcher {
         final McPlayer player;
         final Component message;
 
-        QuitRecord(final McPlayer player, final Component message) {
+        final java.util.concurrent.CountDownLatch saved;
+
+        QuitRecord(final McPlayer player, final Component message, final java.util.concurrent.CountDownLatch saved) {
             this.player = player;
             this.message = message;
+            this.saved = saved;
+        }
+
+        void complete() {
+            try {
+                com.mcchajian.rt.bukkit.PlayerSleep.detach(player);
+            } finally {
+                if (saved != null) saved.countDown();
+            }
         }
     }
 }

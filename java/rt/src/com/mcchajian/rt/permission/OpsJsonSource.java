@@ -328,7 +328,18 @@ public final class OpsJsonSource {
      *
      * @return 命中条目；未命中或未配置返回 {@code null}
      */
+    // The operator can normalize its immutable name once. Always read the
+    // current snapshot, including when a previously unknown user is promoted.
+    boolean isOpCanonical(final String canonicalName, final UUID uuid) {
+        final Entry entry = lookup(canonicalName, uuid, true);
+        return entry != null && entry.isOp();
+    }
+
     public Entry find(final String name, final UUID uuid) {
+        return lookup(name, uuid, false);
+    }
+
+    private Entry lookup(final String name, final UUID uuid, final boolean canonical) {
         final Snapshot data = snapshot;
         if (uuid != null) {
             final Entry byId = data.byUuid.get(uuid);
@@ -337,7 +348,7 @@ public final class OpsJsonSource {
             }
         }
         if (name != null) {
-            return data.byName.get(name.toLowerCase(Locale.ROOT));
+            return data.byName.get(canonical ? name : name.toLowerCase(Locale.ROOT));
         }
         return null;
     }

@@ -197,7 +197,7 @@ public abstract class PotionEffectType implements org.bukkit.Keyed, org.bukkit.T
     public double getAttributeModifierAmount(final org.bukkit.attribute.Attribute attribute,
                                              final int amplifier) {
         for (final Object[] mod : attributeModifiers()) {
-            if (attribute != null && attribute.name().equals(mod[0])) {
+            if (attribute != null && attribute.getKey().getKey().equals(mod[0])) {
                 return ((Double) mod[1]) * (amplifier + 1);
             }
         }

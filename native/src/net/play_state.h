@@ -456,6 +456,8 @@ inline constexpr std::int32_t kPlaySoundRegistryBlockShulkerBoxClose = 1403; // 
 inline constexpr std::int32_t kPlaySoundRegistryBlockShulkerBoxOpen = 1404;  // block.shulker_box.open
 inline constexpr std::int32_t kPlaySoundRegistryBlockStoneBreak = 1535;  // block.stone.break
 inline constexpr std::int32_t kPlaySoundRegistryBlockStonePlace = 1540;  // block.stone.place
+inline constexpr std::int32_t kPlaySoundRegistryPlayerAttackCrit = 1241;    // entity.player.attack.crit
+inline constexpr std::int32_t kPlaySoundRegistryPlayerAttackWeak = 1246;    // entity.player.attack.weak
 inline constexpr std::int32_t kPlaySoundRegistryPlayerAttackStrong = 1244;  // entity.player.attack.strong
 inline constexpr std::int32_t kPlaySoundRegistryPlayerHurt = 1251;          // entity.player.hurt
 // 生物受伤/死亡音效（source = HOSTILE(5)；数据源 reference/mcdata/sound_events.json）。
@@ -843,9 +845,14 @@ void play_init_world_spawn(PlayWorldSpawn spawn, const std::string& level_path);
 PlayWorldSpawn play_world_spawn();
 void play_store_world_spawn(PlayWorldSpawn spawn);  // acceptor: under the broadcast mutex
 bool play_change_world_spawn(PlayWorldSpawn spawn); // Bukkit/command; broadcasts changes only
+void play_store_natural_regeneration(bool enabled);
+void play_store_fire_spread_radius(int radius);
 // World.save() with no other fields, or shutdown with a time/weather patch.
+bool play_read_world_values(int dim, std::vector<std::uint8_t>& result);
+bool play_set_world_values(int dim, std::vector<std::uint8_t> bytes);
+// dim = -1 at shutdown, otherwise flush only the requested world's data.
 int play_save_world_metadata(mc_ws_leveldat_stats& stats,
-                             const mc_ws_leveldat_patch* other_fields = nullptr);
+                             const mc_ws_leveldat_patch* other_fields = nullptr, int dim = -1);
 
 // 设置 Join Game 全局字段（宿主在 net start 之前调用；参数越界时内部 clamp）。
 void play_set_join_game_config(const PlayJoinGameConfig& config) noexcept;
@@ -856,11 +863,19 @@ void play_set_join_game_config(const PlayJoinGameConfig& config) noexcept;
 void set_idle_timeout_minutes(int minutes) noexcept;
 int idle_timeout_minutes() noexcept;
 
-// /fillbiome：请求所有在线连接重发其当前已发送的全部区块（群系覆盖变更后；
-// 连接线程在 ≤200ms 循环内执行，重发 Level Chunk With Light 0x2C）。
-void play_request_chunk_resync_all() noexcept;
+// Notify viewers in this dimension. Each connection intersects the changed
+// chunk keys with its own sent view before encoding anything.
+void play_request_biome_resync(int dimension, const std::vector<std::uint64_t>& chunks);
 // 读取当前配置（主要供自测/日志使用；连接线程也可安全调用）。
 PlayJoinGameConfig play_join_game_config() noexcept;
+
+// Negative dimension denotes an absent last-death GlobalPos.
+struct PlayDeathLocation {
+    int dimension = -1;
+    int x = 0;
+    int y = 0;
+    int z = 0;
+};
 
 // 一个连接的 PLAY 会话参数（连接线程局部；不跨连接共享）。
 struct PlaySession {
@@ -897,6 +912,7 @@ struct PlaySession {
     int dimension = 0;
     std::int64_t world_age = kPlayDefaultWorldAge;    // Set Time.game_time
     std::int64_t world_time = kPlayDefaultWorldTime;  // 未接线时首帧 Set Time.day_time 的回退值
+    PlayDeathLocation last_death{};
 };
 
 // Join Game 的 20. Sea Level（VarInt）：普通（噪声）世界 63；超平坦世界 -63。
@@ -923,7 +939,7 @@ inline std::int32_t play_dimension_type_id(int dimension) noexcept {
 // 连接序号（Acceptor::connections_total）→ 会话参数。
 // **entity_id 不再等于连接序号**：连接序号还包含 STATUS ping 等非玩家连接，
 // 直接拿来当实体 ID 会得到 2、3…（Paper 首个玩家 = 1，抓包实测）。这里用
-// 进程内"玩家实体 ID 分配器"从 1 开始单调分配，保证 > 0 且互不相同。
+// 首名玩家保留 ID 1，其余玩家与生物、物品和经验球共用同一个原子计数器。
 PlaySession make_play_session(std::uint64_t connection_index) noexcept;
 
 // ===========================================================================
@@ -997,6 +1013,8 @@ const char* play_game_event_name(std::uint8_t event) noexcept;
 // 成功返回 true；编码失败（参数/缓冲/字段越界）返回 false 并填 err，不产生半包。
 bool append_play_join_game(WriteBuffer& out, const PlaySession& session, std::string& err);
 bool append_play_sync_position(WriteBuffer& out, const PlaySession& session, std::string& err);
+bool append_play_sync_position(WriteBuffer& out, const PlaySession& session, std::string& err,
+                               std::uint32_t velocity_relatives);
 void append_play_set_center_chunk(WriteBuffer& out, const PlaySession& session);
 void append_play_game_event(WriteBuffer& out, std::uint8_t event, float value);
 
@@ -1121,6 +1139,11 @@ inline constexpr double kPlayMaxAbsVertical = 4096.0;
 inline constexpr double kPlayEyeHeightStanding = 1.62;
 /** 潜行眼睛高度（vanilla Player.getEyeHeight(Pose.SNEAKING) = 1.27）。 */
 inline constexpr double kPlayEyeHeightSneaking = 1.27;
+inline constexpr double kPlayEyeHeightGliding = 0.4;
+inline constexpr double player_eye_height(unsigned pose_bits) noexcept {
+    return (pose_bits & 8u) ? 0.2 : (pose_bits & 4u) ? kPlayEyeHeightGliding
+            : (pose_bits & 1u) ? kPlayEyeHeightSneaking : kPlayEyeHeightStanding;
+}
 
 struct PlayPosition {
     double x = 8.5;
@@ -1138,6 +1161,9 @@ struct PlayPosition {
 // 从会话的出生点参数生成连接局部初始位置（PLAY 首屏 Synchronize Player Position
 // 发的就是这组坐标；之后由 Move Player 包更新）。
 PlayPosition make_play_position(const PlaySession& session) noexcept;
+
+// Called lazily by world simulation at most once per active tick. Excludes spectators.
+void play_simulation_positions(int dimension, std::vector<PlayPosition>& out);
 
 // 一条 serverbound 移动包的解析结果（has_position/has_rotation 区分四种包）。
 struct PlayMovePacket {
@@ -1348,6 +1374,10 @@ inline constexpr std::int32_t kPlayItemEntityDataSerializer = 7;
 void append_play_set_entity_data_item(WriteBuffer& out, std::int32_t entity_id,
                                       std::int32_t count,
                                       std::int32_t item_registry_id);
+// The observer pass already owns a validated patch. Avoid an ID-to-slot scan per viewer.
+void append_play_set_entity_data_item(WriteBuffer& out, std::int32_t entity_id,
+                                      std::int32_t count, std::int32_t item_registry_id,
+                                      const std::uint8_t* patch, std::size_t patch_size);
 
 // 追加一帧 Set Entity Data(0x61)：**本地玩家自己**的血量/hat 层（Paper 每次 join 都发）。
 //
@@ -1379,15 +1409,18 @@ void append_play_set_entity_data_player(WriteBuffer& out, std::int32_t entity_id
 //  故 flags=0、pose=6 成立。
 void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t entity_id,
                                              bool sneaking, bool sprinting,
-                                             bool fall_flying);
+                                             bool fall_flying, int sleep_update = -1,
+                                             std::int64_t bed_position = 0);
 
 /** Entity.sharedFlags 的位（setSharedFlag 的 flag 序号）。 */
 inline constexpr std::uint8_t kPlayEntityFlagOnFire = 1U << 0;     // flag 0
 inline constexpr std::uint8_t kPlayEntityFlagSneaking = 1U << 1;   // flag 1
 inline constexpr std::uint8_t kPlayEntityFlagSprinting = 1U << 3;  // flag 3
+inline constexpr std::uint8_t kPlayEntityFlagGliding = 1U << 7;     // flag 7
 /** Pose.id（BY_ID / STREAM_CODEC 的 VarInt 值）。 */
 inline constexpr std::int32_t kPlayPoseStanding = 0;
 inline constexpr std::int32_t kPlayPoseFallFlying = 1;
+inline constexpr std::int32_t kPlayPoseSleeping = 2;
 inline constexpr std::int32_t kPlayPoseCrouching = 5;
 
 // 追加一帧 Entity Update Attributes(0x81)：**本地玩家自己**的 3 条基础属性。
@@ -1530,9 +1563,17 @@ int mc_net_encode_empty_chunk_data(int cx, int cz, std::uint8_t* out, std::size_
 //   不是假数据：客户端需要"该坐标存在一个空区块"才会渲染周围地形。
 // scratch 由调用方复用（会被 resize 到 kPlayChunkPayloadMaxBytes 一次）。
 // 失败返回 false 并填 err（已装载区块的编码错误**不会**被静默降级成空区块）。
+struct ChunkEncodeProfile {
+    std::uint64_t load_ns = 0;
+    std::uint64_t light_ns = 0;
+    std::uint64_t payload_ns = 0;
+    std::uint64_t computed = 0;
+    std::uint64_t reused_light = 0;
+};
 bool append_play_chunk_data(WriteBuffer& out, mc_chunk_store* store, int cx, int cz,
                             std::vector<std::uint8_t>& scratch, bool* loaded,
-                            std::string& err);
+                            std::string& err, ChunkEncodeProfile* timing = nullptr,
+                            bool cache_light = true);
 
 // Chunk Data 光照来源统计（进程级累计、线程安全；诊断/验收用，不参与协议）。
 struct PlayChunkLightStats {
@@ -1700,7 +1741,7 @@ void append_play_animation(WriteBuffer& out, std::int32_t entity_id,
 // 一条 Clientbound Respawn(0x50) 的 CommonPlayerSpawnInfo 参数。
 //   Dimension Type registry id 固定 0 = minecraft:overworld（与 Join Game 同一值）；
 //   dimension = minecraft:overworld；is_flat/hashed_seed/gamemode 来自真实会话；
-//   lastDeathLocation 不发（optional=false，客户端的死亡点仅影响重生按钮语义）；
+//   lastDeathLocation 可选，使用原死亡维度和 BlockPos；
 //   dataToKeep = 3（KEEP_ALL_DATA：保留属性/实体数据，客户端不重置本地玩家）。
 struct PlayRespawnInfo {
     std::int32_t gamemode = 1;                        // 0..3（u8）
@@ -1714,6 +1755,7 @@ struct PlayRespawnInfo {
     // keepInventory=false → 发 0（客户端重建本地玩家状态，随后由 0x46/0x66/0x65
     // 下发权威位置/血量/经验）。不要发 3（KEEP_ALL_DATA），否则与原版不同。
     std::uint8_t data_to_keep = 0;
+    PlayDeathLocation last_death{};
 };
 bool append_play_respawn(WriteBuffer& out, const PlayRespawnInfo& info, std::string& err);
 
@@ -1848,6 +1890,13 @@ bool play_store_write_state_silent(mc_chunk_store* store, int x, int y, int z,
 // 的 Java World.save() 落盘路径：写盘期间持同一把锁，避免与连接线程写者并发读写
 // store 段（save 在 tick 线程调用时，tick 线程自身的写者天然不与它并发）。
 std::mutex& play_store_write_mutex();
+// Exact one-step charge/depletion. A stale expected state can never succeed,
+// even if a second player has already transitioned it to the desired state.
+int play_adjust_respawn_anchor(mc_chunk_store* store, int dim, int x, int y, int z,
+                               std::uint32_t expected, int delta);
+// Exact expected head and foot. Return resulting state ids, or zero if stale.
+std::int64_t play_set_bed_occupied(mc_chunk_store* store, int x, int y, int z,
+                                   std::uint32_t head, std::uint32_t foot, bool occupied);
 // 当前 store 里方块 state；store 为空返回 0（air）。
 std::uint32_t play_store_read_block(mc_chunk_store* store, int x, int y, int z);
 
@@ -1892,8 +1941,8 @@ bool play_place_target_replaceable(std::uint32_t target_state,
 // ---------------------------------------------------------------------------
 inline constexpr std::uint32_t kCmdRingFlagKindMask = 0xFFFFFF00U;
 inline constexpr std::uint32_t kCmdRingFlagDropGuard = 0x44524700U;  // "DRG\0"
-void play_note_block_break_drop_suppressed(int x, int y, int z);
-bool play_break_drop_suppressed(int x, int y, int z);
+void play_note_block_break_drop_suppressed(int x, int y, int z, int dimension = 0);
+bool play_break_drop_suppressed(int x, int y, int z, int dimension = 0);
 
 // ---------------------------------------------------------------------------
 //  G2：右键交互（拉杆 / 按钮）—— Interact Block 语义（连接线程）
@@ -1963,6 +2012,10 @@ bool play_furnace_menu_info(std::uint32_t state, std::int32_t* out_menu_type,
 // @return true = 命中且已消费本次右键（*out_old/*out_new = 点击位置切换前后 state）。
 bool play_toggle_open_block(mc_chunk_store* store, int x, int y, int z,
                             std::uint32_t* out_old, std::uint32_t* out_new);
+// The event may have edited either cell. Never toggle the replacement or overwrite its other half.
+bool play_toggle_open_block_if(mc_chunk_store* store, int x, int y, int z,
+                               std::uint32_t expected, std::uint32_t expected_neighbor,
+                               std::uint32_t* out_old, std::uint32_t* out_new);
 
 // 【遗留 / 仅供诊断】放块默认方块：返回 registry 里 stone 的 defaultState（id=1）。
 //
@@ -2491,6 +2544,10 @@ bool play_command_bridge_probe(std::string* why);
 // 登记一次方块变更（old_state != new_state；连接线程/任意线程可调用，线程安全）。
 // store 类型用文件头已有的全局前置声明（bridge/store.h 的 C ABI 不透明结构）。
 // update_light=false 仍保留方块邻居通知，但不重新计算或发送光照。
+// Route block-light changes in the two skyless worlds without notifying the
+// primary world's physics engine. Dimensions use separate resident stores.
+void play_light_mark_change_dim(int dimension, int x, int y, int z, std::uint32_t old_state,
+                                std::uint32_t new_state, bool update_light = true) noexcept;
 void play_light_mark_change(int x, int y, int z, std::uint32_t old_state,
                             std::uint32_t new_state, bool update_light = true) noexcept;
 

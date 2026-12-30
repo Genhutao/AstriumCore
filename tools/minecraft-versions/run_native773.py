@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Use 1.21.9, 1.21.10 and 1.21.11 directly on the same staged writable server.
+
+All packets come from verified local reports and all sockets use loopback.
+Three host lifetimes separate the writes from both cross-version reads.
+"""
+import argparse
+from datetime import datetime, timezone
+import gzip
+import json
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import struct
+import time
+
+from generate_native773 import DIGEST, FILENAME, OLD, PACKET_DIGESTS, VERSIONS
+from release_chest_storage import REGION, read_origin, saved_chests
+from release_chunks import require
+from release_containers import CHESTS, ChestSetup, chest_click, read_open
+from release_gameplay import Game, place_stone, read_menu, registered_session, saved_hotbar
+from release_packets import Profile
+from release_wire import list_command, login_start, probe, replay
+from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapshot, write_json
+from run_release_play import ROOT, check_status, free_ports, host_evidence, stage, start_backend, stop_host, wait_log
+from viaproxy import LOOPBACK, MAX_FRAME, Payload, Wire, encode_string, encode_varint
+
+STARS = {773: 1236, 774: 1240}  # minecraft:nether_star in the two pinned reports
+STAR_NAME = b'minecraft:nether_star'
+
+
+def profile_for(directory, release):
+    require(release in VERSIONS, 'unsupported test version')
+    protocol = 773 if release in OLD else 774
+    path = directory / f'packets-{protocol}.json'
+    require(sha256_file(path) == PACKET_DIGESTS[protocol], f'unverified packet table for {release}')
+    report = json.loads(path.read_text('utf-8'))
+
+    def table(state, direction):
+        return {key.removeprefix('minecraft:').upper(): value['protocol_id']
+                for key, value in report[state][direction].items()}
+
+    return Profile(release, protocol, {'source': 'official server report', 'sha256': PACKET_DIGESTS[protocol]},
+                   *(table(state, direction) for state in ('play', 'configuration')
+                     for direction in ('clientbound', 'serverbound')))
+
+
+def rejected(port, protocol):
+    """Check an immediate LOGIN disconnect, before compression or an allocated PLAY slot."""
+    with socket.create_connection((LOOPBACK, port), timeout=6) as sock:
+        wire = Wire(sock, time.monotonic() + 6)
+        wire.send(0, encode_varint(protocol) + encode_string(LOOPBACK) + struct.pack('>HB', port, 2))
+        wire.send(0, login_start(protocol, 'GateCheck'))
+        kind, data = wire.receive()
+        require(kind == 0, f'protocol {protocol} unexpectedly entered login')
+        reason = data.string()
+        data.finish()
+        require('774' in reason, f'unexpected rejection for protocol {protocol}: {reason}')
+        return reason
+
+
+def config_sections(binary):
+    require(sha256_file(binary) == DIGEST, 'unverified compatibility data')
+    data = Payload(binary.read_bytes())
+    require(data.read(8) == b'ASTR773\x01', 'wrong 773 format')
+    for _ in range(8):
+        old, _new = data.unpack('>HH')
+        data.read(old * 2)
+    full, known, tags = (bytes(data.read(data.unpack('>I')[0])) for _ in range(3))
+    data.finish()
+    return {False: full + tags, True: known + tags}
+
+
+def captured_config(path):
+    """Collect CONFIG Registry Data and Update Tags exactly as sent by the live host."""
+    config = False
+    frames = bytearray()
+    with gzip.open(path, 'rb') as trace:
+        for _ in range(1024):
+            direction, packet, size = struct.unpack('>cII', trace.read(9))
+            require(size <= MAX_FRAME, 'oversized trace packet')
+            body = trace.read(size)
+            require(len(body) == size, 'short trace packet')
+            if direction == b'S' and packet == 3:
+                if config:
+                    return bytes(frames)
+                config = True
+            if direction == b'C' and config and packet in (7, 13):
+                frames += encode_varint(1 + size) + bytes((packet,)) + body
+    raise ValueError('missing configuration acknowledgement')
+
+
+def hashed(stack):
+    if not stack:
+        return b'\0'
+    item, count = stack
+    return b'\1' + encode_varint(item) + encode_varint(count) + b'\0\0'
+
+
+class MappedChest:
+    """Send a renamed numeric item ID through a real menu and verify the unchanged item key."""
+    def __init__(self, profile, action):
+        self.profile = profile
+        self.action = action
+        self.target = CHESTS[0]
+        self.stack = (STARS[profile.protocol], 1)
+        self.menu = self.state = None
+        self.sent = self.before = self.clicked = self.updated = self.awaiting_list = False
+
+    def observe(self, kind, data, row):
+        cb = self.profile.cb
+        protocol = self.profile.protocol
+        if kind == cb['OPEN_SCREEN']:
+            require(self.sent and self.menu is None, 'unexpected menu open')
+            self.menu = row['menu'] = read_open(data, protocol)
+        if kind != cb['CONTAINER_SET_CONTENT'] or self.awaiting_list:
+            return
+        if not self.sent:
+            _, slots = read_menu(data, protocol, 0, 46)
+            before = slots[36]
+            expected = {'deposit': (1, 64), 'withdraw': None, 'check': self.stack}[self.action]
+            require(before == expected, f'wrong initial stack {before} != {expected}')
+            row['hotbar_before'] = before and list(before)
+        elif self.menu is not None:
+            state, slots = read_menu(data, protocol, self.menu, 63)
+            if self.state is not None:
+                require(self.clicked and state != self.state, 'stale or duplicate chest revision')
+            in_chest = (self.action == 'deposit' and self.clicked) or (self.action == 'withdraw' and not self.clicked)
+            top, hand = (self.stack, None) if in_chest else (None, self.stack)
+            require(slots[:27] == [top] + [None] * 26 and slots[54] == hand,
+                    f'wrong chest or player contents: {slots[:27]} {slots[54]}')
+            row['after' if self.clicked else 'before'] = {
+                'state': state, 'chest': top and list(top), 'hand': hand and list(hand)}
+            self.state = state
+            self.before = True
+            self.updated = self.clicked
+
+    def step(self, wire, chunk, row, timestamp):
+        if self.awaiting_list:
+            return
+        sb = self.profile.sb
+        if not self.sent:
+            if 'hotbar_before' not in row:
+                return
+            require(row['join']['game_mode'] == 1 and chunk['sample_state'] > 0, 'missing creative test chest')
+            row.update(action=self.action, target=list(self.target), item_id=self.stack[0])
+            if self.action == 'deposit':
+                wire.send(sb['SET_CREATIVE_MODE_SLOT'], struct.pack('>hB', 36, 1) +
+                          encode_varint(self.stack[0]) + b'\0\0')
+            x, y, z = self.target
+            wire.send(sb['USE_ITEM_ON'], place_stone(self.profile.protocol, (x, y + 1, z)))
+            self.sent = True
+        elif self.before and not self.clicked and self.action != 'check':
+            base = chest_click(self.profile.protocol, self.menu, self.state, 0)
+            require(base.endswith(b'\x02\0\0'), 'unexpected swap format')
+            # Include predictions with the *client* item registry and an empty cursor.
+            top, hand = (self.stack, None) if self.action == 'deposit' else (None, self.stack)
+            predicted = b'\2\0\0' + hashed(top) + b'\0\x36' + hashed(hand) + b'\0'
+            wire.send(sb['CONTAINER_CLICK'], base[:-2] + predicted)
+            self.clicked = True
+        elif self.updated or (self.before and self.action == 'check'):
+            wire.send(sb['CONTAINER_CLOSE'], encode_varint(self.menu))
+            wire.send(*list_command(self.profile, timestamp))
+            self.awaiting_list = True
+
+    def backend(self, log, row, player):
+        conn, _ = registered_session(log, row)
+        local = log[log.index(f'[net] play conn={conn} player registry:'):]
+        local = local[:local.index(f'[net] conn={conn} play stats:')]
+        clicks = re.findall(r'container click committed: window=(\d+) slot=0 mode=2 changes=2 cursor_after=0', local)
+        require(clicks == ([] if self.action == 'check' else [str(self.menu)]) and
+                'container click rejected:' not in local and 'container click NOT committed:' not in local,
+                'wrong authoritative container transaction')
+        if self.action == 'deposit':
+            require('slot=36 (menu) count=1 itemId=1240 -> applied' in local, 'missing backend item conversion')
+        saved = saved_hotbar(player, expected_item=STAR_NAME, allow_empty=True)
+        require(saved == int(self.action != 'deposit'), 'wrong saved nether star count')
+        return {'connection': int(conn), 'swaps': len(clicks), 'saved_nether_stars': saved}
+
+
+def run(args):
+    before = tree_snapshot(args.world)
+    out = args.out.resolve()
+    for source in (args.world, args.classes, args.demo, args.tables, args.host.parent):
+        require(not out.is_relative_to(source.resolve(strict=True)), 'output inside inputs')
+    sections = config_sections(args.tables / FILENAME)
+    profiles = {release: profile_for(args.tables, release) for release in VERSIONS}
+    old, next_patch, native = profiles.values()
+    out.mkdir(parents=True)
+    nonce = secrets.token_hex(3)
+    admin, motd, port = 'Ctl' + nonce, 'Native773-' + nonce, free_ports()[0]
+    server = stage(args, out, admin, port, motd)
+    world = server / 'world'
+    report = {'schema': 'astrium.direct-773.v1', 'started': datetime.now(timezone.utc).isoformat(),
+              'scope': 'direct writable 774 server, loopback only', 'source': before, 'host': sha256_file(args.host),
+              'bridge': sha256_file(args.host.with_name('mcchajian_bridge.dll')), 'tables': DIGEST,
+              'classes': tree_snapshot(server / 'rt'), 'demo': tree_snapshot(server / 'demo'),
+              'rounds': [], 'pass': False}
+    require(tree_snapshot(world)['sha256_manifest'] == before['sha256_manifest'], 'world copy mismatch')
+    host = None
+    try:
+        for index, (mode, build, chest) in enumerate(zip(('deposit', 'withdraw', 'check'),
+                                                       ('place', 'break', 'check'),
+                                                       (next_patch, native, old))):
+            folder = out / mode
+            folder.mkdir()
+            log_path = folder / 'host.log'
+            part = {'action': mode, 'sessions': []}
+            report['rounds'].append(part)
+            host = start_backend(args, server, port, log_path, 5, compat_773=args.tables)
+            wait_log(log_path, '[host] holding for ', host, args.startup_timeout)
+            if index == 0:
+                part['rejected'] = {str(p): rejected(port, p) for p in (772, 775)}
+
+            def session(profile, role, make_game=None):
+                player = role + nonce
+                path = folder / (role + '.bin.gz')
+                print(f'{mode} {role} {profile.release}', flush=True)
+                status = check_status(port, profile.protocol, motd)
+                use_pack = profile.release == '1.21.10' and role != 'Build'
+                pack = profile.release if use_pack else None
+                game = make_game() if make_game else None
+                row = probe(port, profile, player, args.timeout, path, game=game, known_core=pack)
+                row.update(status=status, core=pack, trace_sha256=sha256_file(path))
+                part['sessions'].append(row)
+                require(row['wire_pass'], f'{mode}/{role}: {row.get("phase")} {row.get("error")}')
+                if profile.protocol == 773:
+                    require(captured_config(path) == sections[use_pack], 'different live registry/tag payloads')
+                    require(row['config']['known_pack_offer'] == [['minecraft', 'core', '1.21.10']],
+                            'wrong core offer')
+                log = wait_log(log_path, f'unregister player "{player}"', host, 12)
+                player_file = world / 'playerdata' / (row['uuid'] + '.dat')
+                evidence = replay(path, profile, row, game=make_game() if make_game else None, known_core=pack)
+                require(all(row.get(k) == val for k, val in evidence.items()), 'wire replay differs from live run')
+                row['backend'] = (game.backend(log, row, player_file) if game else host_evidence(log, row, world))
+                row['player_sha256'] = sha256_file(player_file)
+                shutil.copy2(player_file, folder / (role + '.dat'))
+                row['pass'] = True
+
+            if index == 0:
+                session(native, 'Fixture', lambda: ChestSetup(native, 1))
+            builder = (old, next_patch, native)[index]
+            session(builder, 'Build', lambda: Game(builder, 0, build))
+            session(chest, 'Storage', lambda: MappedChest(chest, mode))
+            session((old, next_patch, native)[index], 'Move' + str(index))
+            stop_host(host, port, motd, admin, native)
+            part['shutdown'] = stop_process(host, 'Astrium')
+            host = None
+            region = folder / REGION
+            shutil.copy2(world / 'region' / REGION, region)
+            part['chests'] = saved_chests(read_origin(region), 1, mode, expected_item=STAR_NAME)
+            part['region_sha256'] = sha256_file(region)
+            write_json(folder / 'result.json', part)
+        for role in ('Build', 'Storage'):
+            ids = [r['uuid'] for part in report['rounds'] for r in part['sessions'] if r['username'] == role + nonce]
+            require(len(ids) == 3 and len(set(ids)) == 1, 'account identity did not survive restart')
+        report['pass'] = True
+    except Exception as error:
+        report.update(error=f'{type(error).__name__}: {error}')
+    finally:
+        if host is not None:
+            report['cleanup'] = stop_process(host, 'Astrium')
+        report['source_unchanged'] = tree_snapshot(args.world) == before
+        report['pass'] &= report['source_unchanged']
+        report['finished'] = datetime.now(timezone.utc).isoformat()
+        write_json(out / 'report.json', report)
+    print(json.dumps({key: report.get(key) for key in ('pass', 'source_unchanged', 'error')}), flush=True)
+    return 0 if report['pass'] else 1
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--tables', type=Path, required=True, help='output from generate_native773.py')
+    p.add_argument('--world', type=Path, required=True, help='unmodified flat 774 test world to copy')
+    p.add_argument('--out', type=Path, required=True, help='new disposable run folder')
+    p.add_argument('--host', type=Path, required=True)
+    p.add_argument('--classes', type=Path, required=True)
+    p.add_argument('--demo', type=Path, required=True)
+    p.add_argument('--deps-cp', type=Path, default=ROOT / 'tools/codegen/deps-cp.txt')
+    p.add_argument('--timeout', type=bounded_int(15, 180), default=40)
+    p.add_argument('--startup-timeout', type=bounded_int(30, 300), default=120)
+    return p
+
+
+if __name__ == '__main__':
+    raise SystemExit(run(parser().parse_args()))

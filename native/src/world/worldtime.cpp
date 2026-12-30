@@ -61,6 +61,34 @@ void toggle_thunder(mc_worldtime* wt) {
     wt->change_seq++;
 }
 
+int32_t weather_flags(const mc_worldtime& wt) {
+    return wt.raining | (wt.thundering << 1);
+}
+
+bool same_weather(const mc_worldtime& a, const mc_worldtime& b) {
+    return a.weather_known == b.weather_known && a.weather_cycle == b.weather_cycle &&
+           a.raining == b.raining && a.thundering == b.thundering &&
+           a.clear_weather_time == b.clear_weather_time && a.rain_time == b.rain_time &&
+           a.thunder_time == b.thunder_time;
+}
+
+void advance_weather_timers(mc_worldtime* wt) {
+    if (wt->rain_time > 0 && --wt->rain_time == 0) toggle_rain(wt);
+    if (wt->thunder_time > 0 && --wt->thunder_time == 0) toggle_thunder(wt);
+}
+
+// A cancelled natural transition keeps its old flags. Re-arm only expired
+// clocks for their current phase so a veto does not fire again every tick.
+void postpone_weather_timers(mc_worldtime* wt) {
+    if (wt->rain_time > 0 && --wt->rain_time == 0) {
+        wt->rain_time = wt->raining ? MC_WORLD_TIME_RAIN_START_TICKS : MC_WORLD_TIME_RAIN_STOP_TICKS;
+    }
+    if (wt->thunder_time > 0 && --wt->thunder_time == 0 && wt->raining) {
+        wt->thunder_time = wt->thundering ? MC_WORLD_TIME_THUNDER_START_TICKS
+                                        : MC_WORLD_TIME_THUNDER_STOP_TICKS;
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -115,15 +143,11 @@ void mc_worldtime_init(mc_worldtime* wt, const mc_leveldat* ld) {
     if (wt->thundering != 0) {
         wt->raining = 1;
     }
-    if (wt->raining == 0) {
-        wt->thunder_time = 0;  // 不下雨时没有"停雷/起雷"倒计时
-    }
     if (wt->clear_weather_time > 0) {
-        // 强制晴天期间：立即清雨清雷，自然切换在倒计时内冻结。
+        // Restore the flags independently of the delays. A frozen world can contain
+        // plugin-set rain and thunder timers even while the sky is forced clear.
         wt->raining = 0;
         wt->thundering = 0;
-        wt->rain_time = 0;
-        wt->thunder_time = 0;
     }
 }
 
@@ -154,6 +178,10 @@ void mc_worldtime_reset(mc_worldtime* wt) {
 }
 
 void mc_worldtime_tick(mc_worldtime* wt) {
+    mc_worldtime_tick_guarded(wt, nullptr, nullptr);
+}
+
+void mc_worldtime_tick_guarded(mc_worldtime* wt, mc_weather_approval approve, void* context) {
     if (wt == nullptr) {
         return;
     }
@@ -181,20 +209,22 @@ void mc_worldtime_tick(mc_worldtime* wt) {
         }
         return;
     }
-    if (wt->rain_time > 0) {
-        --wt->rain_time;
-        if (wt->rain_time <= 0) {
-            wt->rain_time = 0;
-            toggle_rain(wt);
+    if (approve != nullptr && (wt->rain_time == 1 || wt->thunder_time == 1)) {
+        const mc_worldtime before = *wt;
+        mc_worldtime proposal = before;
+        advance_weather_timers(&proposal);
+        if (weather_flags(proposal) != weather_flags(before)) {
+            const bool accepted = approve(context, weather_flags(proposal)) != 0;
+            // The listener saw the previous weather and can change delays or
+            // freeze natural cycling. Never publish a stale transition over it.
+            if (!same_weather(*wt, before)) return;
+            if (!accepted) {
+                postpone_weather_timers(wt);
+                return;
+            }
         }
     }
-    if (wt->thunder_time > 0) {
-        --wt->thunder_time;
-        if (wt->thunder_time <= 0) {
-            wt->thunder_time = 0;
-            toggle_thunder(wt);
-        }
-    }
+    advance_weather_timers(wt);
 }
 
 void mc_worldtime_tick_n(mc_worldtime* wt, int64_t n) {
@@ -348,6 +378,24 @@ void mc_worldtime_clear_weather(mc_worldtime* wt) {
     wt->thunder_time = 0;
     wt->clear_weather_time = 0;
     wt->change_seq++;
+}
+
+int mc_worldtime_apply_weather(mc_worldtime* wt, int32_t flags, int64_t clear_time,
+                               int64_t rain_time, int64_t thunder_time) {
+    if (wt == nullptr || (flags != 0 && flags != 1 && flags != 3) ||
+        clear_time < 0 || rain_time < 0 || thunder_time < 0 ||
+        clear_time > INT32_MAX || rain_time > INT32_MAX || thunder_time > INT32_MAX ||
+        (clear_time > 0 && flags != 0)) {
+        return 0;
+    }
+    wt->weather_known = 1;
+    wt->raining = flags & 1;
+    wt->thundering = (flags >> 1) & 1;
+    wt->clear_weather_time = clear_time;
+    wt->rain_time = rain_time;
+    wt->thunder_time = thunder_time;
+    wt->change_seq++;
+    return 1;
 }
 
 void mc_worldtime_command_weather(mc_worldtime* wt, int32_t mode, int32_t duration) {

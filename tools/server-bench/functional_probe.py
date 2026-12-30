@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -228,11 +230,11 @@ class Bot(threading.Thread):
 
         # PLAY: only Sync Position starts with the teleport-id VarInt.  Chunk Data
         # starts with raw big-endian chunk coordinates, so never parse it as VarInt.
-        rid = read_vi(body)[0] if pid == 0x46 else -1
+        rid, position_offset = read_vi(body) if pid == 0x46 else (-1, 0)
         self.packets.append((pid, body, rid))
         if pid == 0x46:  # Synchronize Player Position
             self.send(0, vi(rid))
-            self.pos = struct.unpack('>ddd', body[1:25])
+            self.pos = struct.unpack_from('>ddd', body, position_offset)
             self.ready.set()
         elif pid == 0x2B:  # Keep Alive
             self.send(0x1B, body)
@@ -314,6 +316,136 @@ class Bot(threading.Thread):
         self.join(timeout=2)
 
 
+def wait_initial_sync(bot, timeout=60.0):
+    """Wait for the local inventory and player list entry, even with empty equipment."""
+    deadline = time.monotonic() + timeout
+    offset = 0
+    inventory = listed = False
+    identity = offline_uuid(bot.name)
+    while time.monotonic() < deadline:
+        if bot.error or bot.kicked or not bot.is_alive():
+            raise RuntimeError(('disconnect during initial sync', bot.name, bot.state, bot.error, bot.kicked))
+        end = len(bot.packets)
+        for pid, body, _ in bot.packets[offset:end]:
+            if pid == 0x12 and read_vi(body)[0] == 0:
+                inventory = True
+            if pid == 0x44 and body and body[0] & 1:
+                # This host emits one profile per ADD_PLAYER update.
+                count, pos = read_vi(body, 1)
+                if count == 1 and body[pos:pos + 16] == identity:
+                    listed = True
+        offset = end
+        if inventory and listed:
+            return
+        time.sleep(.025)
+    raise TimeoutError(('initial sync', bot.name, bot.state, bot.entity_id, inventory, listed, bot.trace[-6:]))
+
+
+def prepare_survival_target(world, name, origin):
+    """Write only this disposable world's target player, leaving the issuer's creative tests intact."""
+    def tag(kind, key, data):
+        return struct.pack('>BH', kind, len(key)) + key.encode('ascii') + data
+
+    x, y, z = origin
+    player = (b'\x0a\0\0' +
+              tag(3, 'DataVersion', struct.pack('>i', 4671)) +
+              tag(3, 'playerGameType', struct.pack('>i', 0)) +
+              tag(9, 'Pos', struct.pack('>Biddd', 6, 3, x, y, z + 2)) +
+              tag(9, 'Rotation', struct.pack('>Biff', 5, 2, 180, 0)) +
+              tag(5, 'Health', struct.pack('>f', 20)) +
+              tag(3, 'foodLevel', struct.pack('>i', 20)) +
+              tag(5, 'foodSaturationLevel', struct.pack('>f', 5)) +
+              tag(9, 'Inventory', struct.pack('>Bi', 10, 0)) +
+              tag(8, 'Dimension', b'\0\x13minecraft:overworld') + b'\0')
+    directory = world / 'playerdata'
+    directory.mkdir(exist_ok=True)
+    (directory / (str(uuid.UUID(bytes=offline_uuid(name))) + '.dat')).write_bytes(gzip.compress(player))
+
+
+def wait_player_pair(viewer, other, timeout=10):
+    """Require this player's profile and actual Add Entity in order, not a mob or the viewer itself."""
+    identity = offline_uuid(other.name)
+    offset = 0
+    listed = False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if viewer.error or viewer.kicked or not viewer.is_alive():
+            raise RuntimeError(('disconnect while pairing', viewer.name, viewer.error, viewer.kicked))
+        end = len(viewer.packets)
+        for pid, body, _ in viewer.packets[offset:end]:
+            if pid == 0x44 and body and body[0] & 1:
+                count, pos = read_vi(body, 1)
+                if count == 1 and body[pos:pos + 16] == identity:
+                    size, pos = read_vi(body, pos + 16)
+                    listed = body[pos:pos + size] == other.name.encode('utf8')
+            elif pid == 0x01:
+                entity, pos = read_vi(body)
+                if entity != other.entity_id or body[pos:pos + 16] != identity:
+                    continue
+                kind, pos = read_vi(body, pos + 16)
+                if not listed or kind != 155:
+                    raise AssertionError(('unexpected peer', viewer.name, other.name, listed, kind))
+                return struct.unpack_from('>ddd', body, pos)
+        offset = end
+        time.sleep(.02)
+    raise TimeoutError(('player pairing', viewer.name, other.name, other.entity_id, listed))
+
+
+def join_game_mode(bot):
+    """Read the authoritative initial mode from protocol 774's Join Game."""
+    body = next(data for pid, data, _ in bot.packets if pid == 0x30)
+    count, pos = read_vi(body, 5)  # entity ID, hardcore, dimension list
+    for _ in range(count):
+        size, pos = read_vi(body, pos)
+        pos += size
+    for _ in range(3):  # maximum players, view distance, simulation distance
+        _, pos = read_vi(body, pos)
+    _, pos = read_vi(body, pos + 3)  # three option flags and dimension type
+    size, pos = read_vi(body, pos)
+    return body[pos + size + 8]  # current dimension and hashed seed
+
+
+def combat_probe(a, b, result):
+    checks = result['checks']
+    b_seen = wait_player_pair(a, b)
+    a_seen = wait_player_pair(b, a)
+    checks['player_info_b'] = a_seen == a.pos
+    checks['player_info_a'] = b_seen == b.pos
+    checks['add_entity_seen'] = checks['player_info_a'] and checks['player_info_b']
+    distance = math.dist(a_seen, b_seen)
+    checks['combat_in_range'] = 0 < distance <= 3.0
+    ability = b.wait_packet(lambda p: p[0] == 0x3e)
+    initial = b.wait_packet(lambda p: p[0] == 0x66)
+    mode = join_game_mode(b)
+    checks['combat_survival_target'] = mode == 0 and bool(ability and ability[1][0] == 0)
+    health_before = struct.unpack_from('>f', initial[1])[0] if initial else None
+    st_a, st_b = len(a.packets), len(b.packets)
+    a.send(0x19, vi(b.entity_id) + vi(1) + b'\x00')
+
+    def from_attacker(packet):
+        pid, body, _ = packet
+        if pid != 0x19:
+            return False
+        target, pos = read_vi(body)
+        _, pos = read_vi(body, pos)
+        cause, pos = read_vi(body, pos)
+        direct, _ = read_vi(body, pos)
+        return target == b.entity_id and cause == direct == a.entity_id + 1
+
+    event = b.wait_packet(from_attacker, start=st_b, timeout=6)
+    sync = b.wait_packet(lambda p: p[0] == 0x66 and health_before is not None and
+                          0 < struct.unpack_from('>f', p[1])[0] < health_before,
+                          start=st_b, timeout=6 if event else .25)
+    health_after = struct.unpack_from('>f', sync[1])[0] if sync else None
+    result['combat'] = dict(attacker=a.entity_id, target=b.entity_id, attacker_xyz=a_seen, target_xyz=b_seen,
+                            target_mode=mode, distance=distance, health_before=health_before,
+                            health_after=health_after)
+    result['combat_pids_b'] = [p[0] for p in b.packets[st_b:]]
+    result['combat_pids_a'] = [p[0] for p in a.packets[st_a:]]
+    checks['combat_hurt_or_damage'] = event is not None
+    checks['combat_health_sync'] = sync is not None
+
+
 def status_query(port: int):
     with socket.create_connection(('127.0.0.1', port), timeout=3) as s:
         host = '127.0.0.1'
@@ -356,6 +488,8 @@ def free_port() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', type=Path, required=True)
+    ap.add_argument('--classes', type=Path, help='Optional isolated runtime classes')
+    ap.add_argument('--demo', type=Path, help='Optional isolated demonstration classes')
     ap.add_argument('--region', type=Path, required=True)
     ap.add_argument('--plugins', type=Path)
     ap.add_argument('--out', type=Path, required=True)
@@ -365,7 +499,9 @@ def main() -> int:
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     root = Path(__file__).resolve().parents[2]
-    classes = f'{root}/java/rt/build/classes;{root}/java/demo/build/classes'
+    classes = os.pathsep.join(str(path.resolve()) for path in
+                              (args.classes or root / 'java/rt/build/classes',
+                               args.demo or root / 'java/demo/build/classes'))
     port = free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
     env['ASTRIUM_LITE'] = '0'
@@ -411,6 +547,8 @@ def main() -> int:
     result = {'mode': args.mode, 'checks': {}, 'host_exit': None}
     failed = []
     try:
+        from host_readiness import wait_for_host
+        wait_for_host(proc, log_path, 180)
         # STATUS probe (wait for listener startup)
         st = None
         for _ in range(150):
@@ -426,68 +564,20 @@ def main() -> int:
         result['checks']['status_motd'] = 'ProbeMOTD' in json.dumps(st.get('description'), ensure_ascii=False)
         result['checks']['status_max_players'] = st.get('players', {}).get('max') == 8
 
-        a = None
-        for _attempt in range(40):
-            a = Bot(port, 1, 'ProbeA', result)
-            a.start()
-            if a.ready.wait(3):
-                break
-            if a.error and '正在启动' in a.error:
-                a.close()
-                time.sleep(0.15)
-                continue
-            raise RuntimeError('ProbeA failed to reach PLAY: ' + str(a.error) + ' trace=' + str(a.trace[-12:]))
-        else:
-            raise RuntimeError('ProbeA failed to reach PLAY: ' + str(a.error) + ' trace=' + str(a.trace[-12:]))
-        # Wait for chunk batch / sync.
-        for _ in range(200):
-            if a.chunks >= 16:
-                break
-            time.sleep(0.05)
-        time.sleep(0.5)
+        a = Bot(port, 1, 'ProbeA', result)
+        a.start()
+        wait_initial_sync(a)
         result['checks']['join'] = a.entity_id is not None and a.pos is not None
         result['checks']['chunks_received'] = a.chunks >= 16
         result['entity_id'] = a.entity_id
         result['chunks'] = a.chunks
 
-        b = None
-        for _attempt in range(20):
-            b = Bot(port, 2, 'ProbeB', result)
-            b.start()
-            if b.ready.wait(3):
-                break
-            if b.error and '正在启动' in b.error:
-                b.close()
-                time.sleep(0.15)
-                continue
-            raise RuntimeError('ProbeB failed to reach PLAY: ' + str(b.error))
-        else:
-            raise RuntimeError('ProbeB failed to reach PLAY: ' + str(b.error))
-        time.sleep(1.5)
+        prepare_survival_target(world, 'ProbeB', a.pos)
+        b = Bot(port, 2, 'ProbeB', result)
+        b.start()
+        wait_initial_sync(b)
 
-        # Basic combat: A attacks B with Use Entity(0x19) mouse=1 (ATTACK).
-        st_b = len(b.packets)
-        st_a = len(a.packets)
-        a.send(0x19, vi(b.entity_id) + vi(1) + b'\x00')
-        time.sleep(0.9)
-        combat_b = [p[0] for p in b.packets[st_b:]]
-        combat_a = [p[0] for p in a.packets[st_a:]]
-        result['combat_pids_b'] = combat_b
-        result['combat_pids_a'] = combat_a
-        result['checks']['combat_hurt_or_damage'] = (0x29 in combat_b or 0x19 in combat_b)
-        result['checks']['combat_health_sync'] = (0x66 in combat_b or 0x61 in combat_b
-                                                  or 0x42 in combat_b)
-
-        # Two-player visibility
-        result['checks']['player_info_b'] = any(
-            p[0] == 0x44 and (body_has(p[1], 'ProbeA') or body_has(p[1], 'ProbeB'))
-            for p in b.packets)
-        result['checks']['player_info_a'] = any(
-            p[0] == 0x44 and (body_has(p[1], 'ProbeA') or body_has(p[1], 'ProbeB'))
-            for p in a.packets)
-        # Add Entity for the other player (type 155 is player; verify presence of any Add Entity after second join)
-        result['checks']['add_entity_seen'] = any(p[0] == 0x01 for p in a.packets) and \
-            any(p[0] == 0x01 for p in b.packets)
+        combat_probe(a, b, result)
 
         # Public chat
         start = len(b.packets)
@@ -714,7 +804,7 @@ def main() -> int:
             ]:
                 st = len(a.packets)
                 a.command(cmdline)
-                time.sleep(0.38)
+                a.wait_text(expect, timeout=4, start=st)
                 texts = []
                 for p in a.packets[st:]:
                     if p[0] in (0x77, 0x3F, 0x21):
@@ -743,6 +833,7 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
         result['host_exit'] = proc.returncode
+    result['checks']['host_shutdown'] = result['host_exit'] == 0
     failed = [k for k, v in result['checks'].items() if not v]
     result['failed'] = failed
     result['pass'] = not failed

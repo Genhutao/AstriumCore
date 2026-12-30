@@ -22,6 +22,7 @@
 //  边界段沿用计算路径约定：世界下方全 0，上方 sky 15、block 0。
 // ============================================================================
 #include "light.h"
+#include "packet_light_cache.h"
 
 #include <algorithm>
 #include <array>
@@ -58,9 +59,63 @@ struct mc_light_chunk {
     std::uint32_t flags = 0;      // MC_LIGHT_* 位集
     std::uint32_t malformed = 0;  // 长度 != 2048 的 light 数组个数
     std::uint64_t computed_ns = 0;
+    bool neighbor_read_failed = false;
     std::int32_t cx = INT32_MIN;
     std::int32_t cz = INT32_MIN;
 };
+
+namespace mc::lighting {
+
+bool PacketLight::reusable(const mc_light_chunk& source) noexcept {
+    return !source.neighbor_read_failed &&
+           (source.flags & (MC_LIGHT_COMPUTED | MC_LIGHT_SAVE_AUTHORITATIVE)) != 0;
+}
+
+PacketLight::PacketLight(const mc_light_chunk& source)
+    : sky_(source.sky_mask), block_(source.block_mask), flags_(source.flags) {
+    std::size_t count = 0;
+    for (int i = 0; i < 2 * MC_LIGHT_SECTIONS; ++i) {
+        const int section = i % MC_LIGHT_SECTIONS;
+        const bool sky = i < MC_LIGHT_SECTIONS;
+        if (!((sky ? sky_ : block_) & (1U << section))) continue;
+        const auto* p = sky ? source.sky[section] : source.block[section];
+        if ((*p == 0 || *p == 255) && std::memcmp(p, p + 1, MC_LIGHT_SECTION_BYTES - 1) == 0) {
+            encoding_[i] = *p == 255 ? 1 : 0;
+        } else {
+            encoding_[i] = 2;
+            ++count;
+        }
+    }
+    arrays_.reserve(count * MC_LIGHT_SECTION_BYTES);
+    for (int i = 0; i < 2 * MC_LIGHT_SECTIONS; ++i) {
+        if (encoding_[i] != 2) continue;
+        const auto* p = i < MC_LIGHT_SECTIONS ? source.sky[i] : source.block[i - MC_LIGHT_SECTIONS];
+        arrays_.insert(arrays_.end(), p, p + MC_LIGHT_SECTION_BYTES);
+    }
+}
+
+void PacketLight::restore(mc_light_chunk& light, int cx, int cz) const {
+    light.cx = cx;
+    light.cz = cz;
+    light.sky_mask = sky_;
+    light.block_mask = block_;
+    light.flags = flags_;
+    light.malformed = 0;
+    light.neighbor_read_failed = false;
+    light.computed_ns = 0;
+    const auto* data = arrays_.data();
+    for (int i = 0; i < 2 * MC_LIGHT_SECTIONS; ++i) {
+        auto* p = i < MC_LIGHT_SECTIONS ? light.sky[i] : light.block[i - MC_LIGHT_SECTIONS];
+        if (encoding_[i] == 2) {
+            std::memcpy(p, data, MC_LIGHT_SECTION_BYTES);
+            data += MC_LIGHT_SECTION_BYTES;
+        } else {
+            std::memset(p, encoding_[i] ? 255 : 0, MC_LIGHT_SECTION_BYTES);
+        }
+    }
+}
+
+}  // namespace mc::lighting
 
 namespace {
 
@@ -134,6 +189,7 @@ void clear_handle(mc_light_chunk* lc) noexcept {
     lc->block_mask = 0;
     lc->flags = 0;
     lc->malformed = 0;
+    lc->neighbor_read_failed = false;
     lc->computed_ns = 0;
     lc->cx = INT32_MIN;
     lc->cz = INT32_MIN;
@@ -414,6 +470,7 @@ struct light_arrays {
     std::vector<std::uint8_t> sky;
     std::vector<std::uint8_t> block;
     std::uint16_t resident = 0;
+    bool block_only = false;
     bool neighbor_read_failed = false;
 };
 
@@ -557,7 +614,6 @@ std::vector<std::uint32_t>& build_queue() {
 
 light_arrays& thread_buf() {
     static thread_local light_arrays buf;
-    resize_arrays(buf);
     return buf;
 }
 
@@ -683,12 +739,74 @@ void seed_sky_frontier(light_arrays& b, std::vector<std::uint32_t>& queue) {
 // Fill the same domain for full calculations and cached incremental updates.
 // A positive path spends at least one level per horizontal step, so a column
 // more than 14 horizontal steps from the target cannot contribute to it.
+struct ChunkSections {
+    mc::store_detail::LightChunkSnapshot snapshot;
+    const std::uint16_t* sections[MC_LIGHT_WORLD_SECTIONS]{};
+    int last_section = -1;
+    bool present = false;
+    bool resident = false;
+};
+
+// No light can spread across a complete opaque plane. If every participating
+// column has the same top, all cells above it have the air optical profile and
+// no emitter exists anywhere, both layers are known without a flood fill.
+// This also covers entirely empty domains. Reject partial roofs, translucent
+// blocks and directional shapes. Dense terrain uses the regular path directly.
+int uniform_sky_floor(const ChunkSections (&chunks)[3][3]) noexcept {
+    int common = -1;
+    for (const auto& row : chunks) {
+        for (const auto& chunk : row) {
+            if (!chunk.present) continue;
+            if (chunk.last_section > 3) return -1;
+            int floor = 0;
+            const auto read = [&](const std::uint16_t& cell) {
+                const auto state = chunk.resident
+                    ? std::atomic_ref<const std::uint16_t>(cell).load(std::memory_order_relaxed)
+                    : cell;
+                return optical::profile_for_state(state);
+            };
+            for (int si = chunk.last_section; si >= 0; --si) {
+                const auto* section = chunk.sections[si];
+                if (!section) continue;
+                for (int ly = 15; ly >= 0; --ly) {
+                    const auto* layer = section + ly * 256;
+                    if (floor) {
+                        for (int i = 0; i < 256; ++i)
+                            if (optical::emission(read(layer[i]))) return -1;
+                        continue;
+                    }
+                    const auto first = read(layer[0]);
+                    if (first == optical::kAirProfile) {
+                        for (int i = 1; i < 256; ++i)
+                            if (read(layer[i]) != optical::kAirProfile) return -1;
+                    } else {
+                        if (optical::opacity(first) < 15 || optical::emission(first)) return -1;
+                        for (int i = 1; i < 256; ++i) {
+                            const auto profile = read(layer[i]);
+                            if (optical::opacity(profile) < 15 || optical::emission(profile))
+                                return -1;
+                        }
+                        floor = 1 + si * 16 + ly;
+                    }
+                }
+            }
+            if (common != -1 && floor != common) return -1;
+            common = floor;
+        }
+    }
+    return common;
+}
+
 int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk, void* ctx,
-                int cx, int cz, const mc_chunk_store* store = nullptr, bool frontier = false) {
+                int cx, int cz, const mc_chunk_store* store = nullptr, bool frontier = false,
+                int* uniform = nullptr) {
     if (section_ptr == nullptr || has_chunk == nullptr) {
         return MC_LIGHT_ERR_ARG;
     }
-    resize_arrays(b);
+    const int dimension = store ? mc_store_dimension(store) : 0;
+    b.block_only = dimension == 1 || dimension == 2;
+    const int first_section = b.block_only ? 4 : 0;
+    const int end_section = b.block_only ? 20 : MC_LIGHT_WORLD_SECTIONS;
     b.resident = resident_mask(has_chunk, ctx, cx, cz);
     b.neighbor_read_failed = false;
     if ((b.resident & (1u << 4)) == 0) {
@@ -697,13 +815,6 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
 
     // The target must be resident. Neighbors can borrow resident sections or
     // own a transient Anvil decode, with no generation or store publication.
-    struct ChunkSections {
-        mc::store_detail::LightChunkSnapshot snapshot;
-        const std::uint16_t* sections[MC_LIGHT_WORLD_SECTIONS]{};
-        int last_section = -1;
-        bool present = false;
-        bool resident = false;
-    };
     ChunkSections chunks[3][3];
     for (int czz = 0; czz < 3; ++czz) {
         for (int cxx = 0; cxx < 3; ++cxx) {
@@ -745,11 +856,18 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
             }
         }
     }
+    // Incremental light domains still need every profile, even on a flat world.
+    if (uniform && !b.neighbor_read_failed && (*uniform = uniform_sky_floor(chunks)) >= 0) {
+        if (b.block_only) *uniform = kDomH;
+        return MC_LIGHT_OK;
+    }
+    resize_arrays(b);
     // 方块光种子按列序收集，与传播的格子布局一致。
     auto* profiles = b.profiles.data();
     auto* block = b.block.data();
     auto* sky = b.sky.data();
     std::memset(block, 0, kDomCells);
+    if (b.block_only) std::memset(sky, 0, kDomCells);
     auto& queue = build_queue();
     for (int dz = 0; dz < kDomW; ++dz) {
         const int czz = chunk_grid_index(dz);
@@ -764,10 +882,18 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
                 b.source_floor[column] = -1;
                 continue;
             }
-            std::memset(profiles + col, optical::kAirProfile, kDomH);
+            // Outside the actual world height light cannot travel around a
+            // wall through otherwise unused negative or upper store cells.
+            if (b.block_only) {
+                std::memset(profiles + col, optical::kUnavailableProfile, 64);
+                std::memset(profiles + col + 64, optical::kAirProfile, 256);
+                std::memset(profiles + col + 320, optical::kUnavailableProfile, 64);
+            } else {
+                std::memset(profiles + col, optical::kAirProfile, kDomH);
+            }
             const int local = (((dz - kHalo) & 15) * 16) + ((dx - kHalo) & 15);
             int lo = 0;
-            for (int si = 0; si <= source.last_section; ++si) {
+            for (int si = first_section; si < end_section && si <= source.last_section; ++si) {
                 const auto* section = source.sections[si];
                 if (section == nullptr) {
                     continue;
@@ -784,10 +910,12 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
                     // A full upper face or nonzero opacity closes its incoming edge even
                     // when the next section above is entirely air. Otherwise test the
                     // other vertical edge with the already-read voxel below.
-                    if (direct_sky_stops(optical::kAirProfile, profile)) {
-                        lo = dy + 1;
-                    } else if (dy > lo && optical::occludes(profile, profiles[i - 1], optical::Down)) {
-                        lo = dy;
+                    if (!b.block_only) {
+                        if (direct_sky_stops(optical::kAirProfile, profile)) {
+                            lo = dy + 1;
+                        } else if (dy > lo && optical::occludes(profile, profiles[i - 1], optical::Down)) {
+                            lo = dy;
+                        }
                     }
                     const auto emission = optical::emission(profile);
                     block[i] = emission;
@@ -796,10 +924,18 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
                     }
                 }
             }
+            if (b.block_only) {
+                b.source_floor[column] = -1;
+                continue;
+            }
             b.source_floor[column] = static_cast<std::int16_t>(lo);
             std::memset(sky + col, 0, lo);
             std::memset(sky + col + lo, 15, kDomH - lo);
         }
+    }
+    if (b.block_only) {
+        bfs_propagate(profiles, block, queue);
+        return MC_LIGHT_OK;
     }
     if (frontier && relight::restore(b, cx, cz)) return MC_LIGHT_OK;
     bfs_propagate(profiles, block, queue);
@@ -850,14 +986,23 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
 }
 
 // 把域结果打包进 lc：24 个世界段 + 2 个边界派生段（与 mc_light_compute 一致）。
-void pack_domain(mc_light_chunk* lc, const light_arrays& b) {
-    for (int si = 1; si <= MC_LIGHT_WORLD_SECTIONS; ++si) {
-        pack_levels(lc, si, b.sky.data(), b.block.data());
+void pack_domain(mc_light_chunk* lc, const light_arrays& b, int uniform = -1) {
+    if (uniform >= 0) {
+        static_assert(MC_LIGHT_SECTION_BYTES == 16 * 128);
+        const auto dark = static_cast<std::size_t>(uniform) * 128;
+        auto* data = reinterpret_cast<unsigned char*>(&lc->sky) + MC_LIGHT_SECTION_BYTES;
+        std::memset(data, 0, dark);
+        std::memset(data + dark, 255, MC_LIGHT_WORLD_SECTIONS * MC_LIGHT_SECTION_BYTES - dark);
+        std::memset(lc->block, 0, sizeof(lc->block));
+    } else {
+        for (int si = 1; si <= MC_LIGHT_WORLD_SECTIONS; ++si) {
+            pack_levels(lc, si, b.sky.data(), b.block.data());
+        }
     }
     // 边界段派生值：下方全 0；上方 sky 全 15 / block 全 0。
     std::memset(lc->sky[0], 0, MC_LIGHT_SECTION_BYTES);
     std::memset(lc->block[0], 0, MC_LIGHT_SECTION_BYTES);
-    std::memset(lc->sky[MC_LIGHT_SECTIONS - 1], 0xFF, MC_LIGHT_SECTION_BYTES);
+    std::memset(lc->sky[MC_LIGHT_SECTIONS - 1], b.block_only ? 0 : 0xFF, MC_LIGHT_SECTION_BYTES);
     std::memset(lc->block[MC_LIGHT_SECTIONS - 1], 0, MC_LIGHT_SECTION_BYTES);
 
     lc->sky_mask = kAllSections;
@@ -865,6 +1010,7 @@ void pack_domain(mc_light_chunk* lc, const light_arrays& b) {
     lc->flags = MC_LIGHT_HAS_SKY | MC_LIGHT_HAS_BLOCK | MC_LIGHT_ALL_SKY |
                 MC_LIGHT_ALL_BLOCK | MC_LIGHT_COMPUTED;
     lc->malformed = 0;
+    lc->neighbor_read_failed = b.neighbor_read_failed;
 }
 
 // 全量计算（域 -> 打包）。
@@ -875,7 +1021,8 @@ int compute_impl(mc_light_chunk* lc, section_fn section_ptr, has_chunk_fn has_ch
     }
     const auto t0 = std::chrono::steady_clock::now();
     light_arrays& b = thread_buf();
-    const int rc = fill_domain(b, section_ptr, has_chunk, ctx, cx, cz, store);
+    int uniform = -1;
+    const int rc = fill_domain(b, section_ptr, has_chunk, ctx, cx, cz, store, false, &uniform);
     if (rc != MC_LIGHT_OK) {
         clear_handle(lc);
         lc->cx = cx;
@@ -885,7 +1032,7 @@ int compute_impl(mc_light_chunk* lc, section_fn section_ptr, has_chunk_fn has_ch
     // Packing overwrites all 26 sky and block sections and their masks.
     lc->cx = cx;
     lc->cz = cz;
-    pack_domain(lc, b);
+    pack_domain(lc, b, uniform);
     const auto t1 = std::chrono::steady_clock::now();
     lc->computed_ns = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
@@ -1180,6 +1327,7 @@ int mc_light_domain_apply_change(mc_light_domain* d, struct mc_chunk_store* stor
     }
     const auto t0 = std::chrono::steady_clock::now();
     light_arrays& b = d->a;
+    if (b.block_only && (y < 0 || y > 255)) return MC_LIGHT_ERR_ARG;
     std::uint8_t* sky_l = b.sky.data();
     std::uint8_t* block_l = b.block.data();
     auto* profiles = b.profiles.data();
@@ -1237,7 +1385,7 @@ int mc_light_domain_apply_change(mc_light_domain* d, struct mc_chunk_store* stor
         return MC_LIGHT_ERR_INTERNAL;
     }
 
-    if (edges_changed) {
+    if (edges_changed && !b.block_only) {
         reset_queues(rq, aq);
         auto& floor = b.source_floor[dz * kDomW + dx];
         const int previous = floor;

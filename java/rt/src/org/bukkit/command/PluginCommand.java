@@ -76,7 +76,8 @@ public final class PluginCommand extends Command implements PluginIdentifiableCo
             return false;
         }
         try {
-            return target.onCommand(sender, this, commandLabel, args);
+            return com.mcchajian.rt.command.CapturingCommandSender.executePlugin(
+                    target, sender, this, commandLabel, args);
         } catch (final Throwable ex) {
             throw new CommandException("Unhandled exception executing command '" + commandLabel
                     + "' in plugin " + owningPlugin.getDescription().getFullName(), ex);

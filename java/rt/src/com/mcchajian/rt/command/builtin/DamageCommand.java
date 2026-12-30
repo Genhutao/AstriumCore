@@ -2,37 +2,21 @@ package com.mcchajian.rt.command.builtin;
 
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
-
 import org.bukkit.command.CommandSender;
+import org.bukkit.damage.DamageType;
 import org.bukkit.entity.Player;
+import com.mcchajian.rt.player.PlayerDamage;
 
 /**
  * {@code /damage <target> <amount> [cause]} —— 对目标玩家造成真实伤害。
  *
- * <p><b>真实路径</b>：{@link Player#damage(double)} → {@code McEntity.damage} →
- * {@code NativeBridge.entityDamage}（C++ 实体池结算血量/死亡，1 次 JNI）；之后
- * {@link Player#getHealth()} 读回同一份池内存，回执给出 before → after。
- *
- * <p><b>cause 边界</b>：本运行时没有可构造的 {@code DamageType}/{@code DamageSource}
- * 注册表（{@code McPlayer.damage(double, DamageSource)} 也只是转调
- * {@code super.damage(amount)}），因此 cause 仅做 vanilla 名称校验并原样回显，
- * 不会伪造火焰/摔落等来源特有结算；真实效果统一是"扣 amount 血"。
+ * <p>Resolve the damage registry key, apply matching game rules, then let Bukkit
+ * listeners edit or cancel before committing to the entity pool. Health in the
+ * reply comes from that pool, including any listener adjustments.</p>
  *
  * <p>权限：{@code minecraft.command.damage}（默认 OP）。
  */
 public final class DamageCommand implements BuiltinCommand {
-
-    /** vanilla 1.21 伤害类型名（用于校验；不声称做了来源特有结算）。 */
-    private static final Set<String> CAUSES = Set.of(
-            "in_fire", "lightning_bolt", "on_fire", "lava", "hot_floor", "in_wall",
-            "cramming", "drown", "starve", "cactus", "fall", "fly_into_wall",
-            "out_of_world", "generic", "magic", "wither", "dragon_breath", "dry_out",
-            "sweet_berry_bush", "freeze", "stalagmite", "outside_border", "generic_kill",
-            "sonic_boom", "campfire", "mob_attack", "mob_attack_no_aggro", "player_attack",
-            "arrow", "trident", "mob_projectile", "spit", "fireworks", "fireball",
-            "unattributed_fireball", "wither_skull", "thrown", "indirect_magic", "thorns",
-            "explosion", "player_explosion");
 
     @Override
     public String name() {
@@ -70,9 +54,12 @@ public final class DamageCommand implements BuiltinCommand {
                     + " (expected a positive number)");
         }
         String cause = null;
+        DamageType type = DamageType.GENERIC;
         if (args.length == 3) {
             cause = args[2].toLowerCase(Locale.ROOT);
-            if (!CAUSES.contains(cause)) {
+            type = DamageType.getDamageType(cause.startsWith("minecraft:")
+                    ? cause.substring("minecraft:".length()) : cause);
+            if (type == null) {
                 return CommandSupport.error(sender, "Unknown damage cause: " + args[2]);
             }
         }
@@ -99,7 +86,13 @@ public final class DamageCommand implements BuiltinCommand {
                 continue;
             }
             try {
-                target.damage(amount.doubleValue());
+                if (!PlayerDamage.command(target, type,
+                        amount.doubleValue(), false)) {
+                    String reason = PlayerDamage.allowed(type) ? "cancelled or ineffective"
+                            : type.getKey() + " disabled by game rules";
+                    CommandSupport.error(sender, "Unable to damage " + target.getName() + ": " + reason);
+                    continue;
+                }
             } catch (RuntimeException ex) {
                 CommandSupport.error(sender, "Unable to damage " + target.getName()
                         + ": " + ex.getMessage());

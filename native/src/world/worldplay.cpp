@@ -3,6 +3,7 @@
 //  设计边界见 worldplay.h 顶部与 docs/audits/2026-12-15-worldsim.md。
 // ============================================================================
 #include "worldplay.h"
+#include "gameplay_rules.h"
 
 #include "blockupdates.h"
 #include "blockupdates_internal.h"
@@ -248,7 +249,9 @@ struct Worldplay {
     bool ready = false;
     bool fast = false;
     bool watch_enabled = false;  // watch 热点表仅在 FAST / 探针加速模式开启
-    bool do_fire_tick = true;    // doFireTick（round 131）：false 时抑制火方块刻
+    int fire_radius = 128;
+    bool fire_positions_valid = false;
+    uint64_t fire_positions_tick = 0;
     int random_tick_speed = 3;   // randomTickSpeed（round 132）：每段每 tick 均匀采样数（0=停随机刻）
     mc_chunk_store* store = nullptr;
     int sample_per_section = 3;  // 生产默认每段 3 个均匀采样；FAST=8；SAMPLE 可覆盖
@@ -692,7 +695,8 @@ uint32_t desired_water(int x, int y, int z, uint32_t cur, int level, bool fallin
     }
     if (level == 0 && !falling) return cur;  // 水源恒定
     // 无限水源：相邻 ≥2 水源 + 下方 solid/源 -> 本格转源（water only）。
-    if (horizontal_water_source_count(x, y, z) >= 2 && water_below_solid_or_source(x, y, z)) {
+    if (mc::rules::enabled(mc::rules::Id::WaterSourceConversion) &&
+        horizontal_water_source_count(x, y, z) >= 2 && water_below_solid_or_source(x, y, z)) {
         return make_water(0, false);
     }
     static const int dx[4] = {1, -1, 0, 0};
@@ -733,7 +737,8 @@ uint32_t desired_water(int x, int y, int z, uint32_t cur, int level, bool fallin
 // 空气/可替代/非碰撞格是否应被水填充。
 uint32_t desired_open(int x, int y, int z, uint32_t cur) {
     // 无限水源：相邻 ≥2 水源 + 下方 solid/源 -> 本格直接成源。
-    if (horizontal_water_source_count(x, y, z) >= 2 && water_below_solid_or_source(x, y, z)) {
+    if (mc::rules::enabled(mc::rules::Id::WaterSourceConversion) &&
+        horizontal_water_source_count(x, y, z) >= 2 && water_below_solid_or_source(x, y, z)) {
         return make_water(0, false);
     }
     const uint32_t above = get_state_at(x, y + 1, z);
@@ -770,20 +775,33 @@ bool lava_target_cell(uint32_t cur) {
 // 某格从相邻岩浆得到的目标状态：上方岩浆 -> 下落 level8；水平岩浆 level 0/2/4 ->
 // level+2（2/4/6）；level 6 及下落水不再水平供流。
 bool lava_desired_at(int x, int y, int z, uint32_t cur, uint32_t* out) {
-    if (!lava_target_cell(cur)) return false;
+    // A newly placed second source can also promote an already flowing cell.
+    const bool flowing = is_lava(cur) && lava_level_of(cur) != 0;
+    if (!flowing && !lava_target_cell(cur)) return false;
     if (y + 1 <= kMaxY && is_lava(get_state_at(x, y + 1, z))) {
+        if (flowing) return false;
         *out = make_lava(8, true);
         return true;
     }
     static const int dx[4] = {1, -1, 0, 0};
     static const int dz[4] = {0, 0, 1, -1};
     int min_l = 99;
+    int sources = 0;
     for (int i = 0; i < 4; ++i) {
         const uint32_t ns = get_state_at(x + dx[i], y, z + dz[i]);
         if (!is_lava(ns)) continue;
         const int nl = lava_level_of(ns);
+        if (nl == 0) ++sources;
         if (nl <= 4 && nl < min_l) min_l = nl;
     }
+    if (sources >= 2 && mc::rules::enabled(mc::rules::Id::LavaSourceConversion)) {
+        const auto below = get_state_at(x, y - 1, z);
+        if (is_lava(below) ? lava_level_of(below) == 0 : !is_water(below) && !is_open_cell(below)) {
+            *out = make_lava(0, false);
+            return true;
+        }
+    }
+    if (flowing) return false;
     if (min_l < 99) {
         *out = make_lava(min_l + 2, false);
         return true;
@@ -887,6 +905,8 @@ uint32_t rule_fluid(void* ctx, int x, int y, int z, uint32_t cur, uint32_t cause
             uint32_t desired = 0;
             if (pending_take(x, y, z, kKindLava, cur,
                              static_cast<int64_t>(current_tick_safe()), &desired)) {
+                // Neighbors or conversion rules may have changed during the 30-tick delay.
+                if (!lava_desired_at(x, y, z, cur, &desired)) return cur;
                 ++g.stat_lava_writes;
                 // 写入后引擎会以 kind=104 通知 6 邻居；邻居各自在下方分支 offer
                 // 下一步（due=now+30），因此这里不需要额外排程。
@@ -894,7 +914,8 @@ uint32_t rule_fluid(void* ctx, int x, int y, int z, uint32_t cur, uint32_t cause
             }
             // 引擎写入后的自动通知 / 无 pending 的 kind104：若当前可从相邻岩浆流入
             // （此时 store 已是写入后的状态），排下一步。
-            if (lava_target_cell(cur)) {
+            if (lava_target_cell(cur) || (is_lava(cur) && lava_level_of(cur) != 0 &&
+                     mc::rules::enabled(mc::rules::Id::LavaSourceConversion))) {
                 uint32_t tgt = 0;
                 if (lava_desired_at(x, y, z, cur, &tgt)) {
                     lava_offer(x, y, z, tgt, cur, current_tick_safe());
@@ -906,6 +927,11 @@ uint32_t rule_fluid(void* ctx, int x, int y, int z, uint32_t cur, uint32_t cause
         if (is_lava(cur)) {
             // 岩浆源/流格被更新：向 6 邻居 offer 流向（放置时邻居可能未被 notify）。
             const uint64_t now = current_tick_safe();
+            uint32_t promoted = 0;
+            if (lava_level_of(cur) != 0 && mc::rules::enabled(mc::rules::Id::LavaSourceConversion) &&
+                lava_desired_at(x, y, z, cur, &promoted)) {
+                lava_offer(x, y, z, promoted, cur, now);
+            }
             for (int i = 0; i < 6; ++i) {
                 const int nx = x + dx6[i], ny = y + dy6[i], nz = z + dz6[i];
                 if (ny < kMinY || ny > kMaxY) continue;
@@ -1207,10 +1233,33 @@ void leaf_schedule_near(int x, int y, int z, uint32_t cur, uint64_t now) {
     }
 }
 
+// The position vector is outside Worldplay because that object is reset as POD.
+std::vector<mc::net::PlayPosition> fire_positions;
+
+bool near_fire(int x, int y, int z, int radius,
+               std::span<const mc::net::PlayPosition> positions) {
+    if (radius <= 0) return radius == -1;
+    const double limit = static_cast<double>(radius) * radius;
+    for (const auto& p : positions) {
+        const double dx = p.x - x, dy = p.y - y, dz = p.z - z;
+        if (dx * dx + dy * dy + dz * dz < limit) return true;
+    }
+    return false;
+}
+
+bool fire_is_active(int x, int y, int z, uint64_t tick) {
+    if (g.fire_radius <= 0) return g.fire_radius == -1;
+    if (!g.fire_positions_valid || g.fire_positions_tick != tick) {
+        mc::net::play_simulation_positions(mc_store_dimension(g.store), fire_positions);
+        g.fire_positions_tick = tick;
+        g.fire_positions_valid = true;
+    }
+    return near_fire(x, y, z, g.fire_radius, fire_positions);
+}
+
 // 火方块刻：Paper fireTickDelay=30+rand(10)；FAST/探针加速模式用 kFireDelayFast。
 bool schedule_fire_tick(int x, int y, int z, uint64_t now) {
     if (g.fire_block == 0u || !g.fire_props.ok) return false;
-    if (!g.do_fire_tick) return false;  // doFireTick=false：不排任何新火刻
     if (g.pending_used >= kPendingLimit) return false;
     if (mc::world::has_scheduled_tick(x, y, z, kKindFireTick)) return false;
     int delay = kFireDelayBase;
@@ -1229,7 +1278,6 @@ bool schedule_fire_tick(int x, int y, int z, uint64_t now) {
 
 void ensure_fire_ticks_near(int x, int y, int z, uint32_t cur, uint64_t now) {
     if (g.fire_block == 0u || !g.fire_props.ok) return;
-    if (!g.do_fire_tick) return;
     if (block_of(cur) == g.fire_block) (void)schedule_fire_tick(x, y, z, now);
     static const int dx[6] = {0, 0, 1, -1, 0, 0};
     static const int dy[6] = {1, -1, 0, 0, 0, 0};
@@ -1492,9 +1540,10 @@ uint32_t rule_random(void* ctx, int x, int y, int z, uint32_t cur, uint32_t caus
             return cur;
         }
         if (g.fire_block == 0u || !g.fire_props.ok || block_of(cur) != g.fire_block) return cur;
-        if (!g.do_fire_tick) {
-            // doFireTick=false：marker 已消费，跳过 fire_tick_at 且不续排（火不老化/不蔓延/
-            // 不烧尽）；恢复后由邻接更新或重新放置触发重新排程。
+        if (!fire_is_active(x, y, z, now)) {
+            // Keep just one future check. Neither movement nor a rule change
+            // guarantees a neighbor update at this block.
+            (void)schedule_fire_tick(x, y, z, now);
             return cur;
         }
         const uint32_t next = fire_tick_at(x, y, z, cur, now);
@@ -1663,6 +1712,7 @@ void collect_gravity_and_flammable() {
 }
 
 void reset_transient() {
+    g.fire_positions_valid = false;
     pending_reset();
     watch_reset();
     g.stat_ticks = 0;
@@ -1727,7 +1777,7 @@ int mc_worldplay_init(struct mc_chunk_store* store) {
     if (mc_world_updates_ready() == 0) return -1;
 
     std::memset(&g, 0, sizeof(g));
-    g.do_fire_tick = true;      // doFireTick 默认 true（memset 清零后必须显式恢复）
+    g.fire_radius = 128;
     g.random_tick_speed = 3;    // randomTickSpeed 默认 3（vanilla 默认；= 生产 sample_per_section）
     g.store = store;
 
@@ -1931,17 +1981,28 @@ void mc_worldplay_tick(uint64_t tick_index, struct mc_chunk_store* store) {
 void mc_worldplay_shutdown(void) {
     mc::compost::reset(nullptr);
     std::vector<FireOdds>().swap(fire_by_state);
+    std::vector<mc::net::PlayPosition>().swap(fire_positions);
     g.ready = false;
     g.store = nullptr;
     reset_transient();
 }
 
+int mc_worldplay_set_fire_spread_radius(int blocks) {
+    if (blocks < -1) return -1;
+    g.fire_radius = blocks;
+    return 0;
+}
+
+int mc_worldplay_fire_spread_radius(void) {
+    return g.fire_radius;
+}
+
 void mc_worldplay_set_do_fire_tick(int enable) {
-    g.do_fire_tick = enable != 0;
+    g.fire_radius = enable ? 128 : 0;
 }
 
 int mc_worldplay_do_fire_tick(void) {
-    return g.do_fire_tick ? 1 : 0;
+    return g.fire_radius != 0 ? 1 : 0;
 }
 
 int mc_worldplay_set_random_tick_speed(int speed) {
@@ -2071,6 +2132,8 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
         cx = pick.cx;
         cz = pick.cz;
     }
+    const int probe_old_radius = g.fire_radius;
+    g.fire_radius = -1; // the standalone probe has no PLAY clients
     const int bx = cx * 16;
     const int bz = cz * 16;
     constexpr int kBaseY = 238;
@@ -2534,8 +2597,18 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
 
     // ---- 断言 20/21：doFireTick 门控（关闭抑制火刻 / 恢复后火刻恢复；round 131） ----
     {
-        const bool probe_old_gate = g.do_fire_tick;
-        g.do_fire_tick = true;
+        mc::net::PlayPosition edge{};
+        edge.x = 3.0;
+        edge.y = 4.0;
+        edge.z = 0.0;
+        const std::span<const mc::net::PlayPosition> one(&edge, 1);
+        probe_report("fire.radius_boundary",
+                     !near_fire(0, 0, 0, 5, one) && near_fire(0, 0, 0, 6, one) &&
+                     !near_fire(3, 4, 0, 0, one) && !near_fire(0, 0, 0, 128, {}) &&
+                     near_fire(0, 0, 0, -1, {}) && near_fire(0, 0, 0, INT32_MAX, one) &&
+                     mc_worldplay_set_fire_spread_radius(-2) != 0 &&
+                     mc_worldplay_fire_spread_radius() == -1 && mc_worldplay_do_fire_tick() == 1,
+                     "strict 3D, 0 paused, -1 unlimited, invalid unchanged");
         // 预热：消化前序场景残留火刻，避免污染关闭窗口的 fire_ticks 统计。
         for (uint64_t t = 150; t <= 190; ++t) {
             probe_engine_tick(t, store);
@@ -2582,9 +2655,11 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
                      off_fire_kept && off_planks_ok && off_near_fires == 1 && off_delta == 0,
                      detail);
 
-        // 恢复门控：对火自身 notify（等价邻接更新/重新放置）触发重新排程。
+        // No neighbor event: the retained marker must resume the same fire.
         mc_worldplay_set_do_fire_tick(1);
-        probe_notify(gx, gy, gz, g.fire_default);
+        probe_report("fire.legacy_gate", mc_worldplay_fire_spread_radius() == 128,
+                     "legacy true maps to radius 128");
+        (void)mc_worldplay_set_fire_spread_radius(-1);
         const uint64_t on_ticks0 = g.stat_fire_ticks;
         bool on_spread = false;
         for (uint64_t t = 300; t <= 380; ++t) {
@@ -2615,7 +2690,6 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
                       on_spread ? 1 : 0, on_planks_changed ? 1 : 0);
         probe_report("fire.dofiretick_true_resumes",
                      on_delta > 0 && (on_burned || on_spread || on_planks_changed), detail);
-        g.do_fire_tick = probe_old_gate;
     }
 
     // ---- 断言 22/23：randomTickSpeed 门控（0 停随机刻 / 64 恢复草蔓延；round 132） ----
@@ -2721,6 +2795,7 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
     // 恢复生产/调用方原先的加速开关（host 在探针后继续按生产默认跑主循环）。
     g.watch_enabled = probe_old_watch;
     g.fast = probe_old_fast;
+    g.fire_radius = probe_old_radius;
     g.sample_per_section = probe_old_sps;
     // 消化掉残留的延迟刻（到点后规则对恢复后的方块均为 no-op）。
     for (uint64_t t = kTicks + 48; t <= kTicks + 60; ++t) probe_engine_tick(t, store);

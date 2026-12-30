@@ -53,7 +53,8 @@ void append_death_position(WriteBuffer& out, const GlobalPosition& death) {
 }
 
 bool append_spawn_info(WriteBuffer& payload, const CommonPlayerSpawnInfo& spawn,
-                       std::span<const std::string_view> dimension_types) {
+                       std::span<const std::string_view> dimension_types, Release release = Release::v264,
+                       std::int64_t biome_seed = 0) {
     if (!valid_identifier(spawn.dimension_type) || !valid_identifier(spawn.dimension) ||
         !valid_game_mode(spawn.game_mode) ||
         (spawn.previous_game_mode && !valid_game_mode(*spawn.previous_game_mode)) ||
@@ -66,8 +67,10 @@ bool append_spawn_info(WriteBuffer& payload, const CommonPlayerSpawnInfo& spawn,
     }
     payload.append_varint(static_cast<std::int32_t>(type - dimension_types.begin()));
     append_identifier(payload, spawn.dimension);
+    if (release == Release::v263) payload.append_i64(biome_seed);
     payload.append_varint(static_cast<std::int32_t>(spawn.game_mode));
     payload.append_varint(spawn.previous_game_mode ? 1 + static_cast<std::int32_t>(*spawn.previous_game_mode) : 0);
+    if (release == Release::v263) payload.append_u8(0);  // not a debug world
     payload.append_u8(spawn.is_flat);
     payload.append_u8(spawn.last_death_location.has_value());
     if (spawn.last_death_location) {
@@ -104,7 +107,7 @@ bool matches_packet(const PacketView& packet, std::int32_t id) noexcept {
 }  // namespace
 
 bool append_play_login(WriteBuffer& out, const PlayLogin& login,
-                       std::span<const std::string_view> dimension_types) {
+                       std::span<const std::string_view> dimension_types, Release release, std::int64_t biome_seed) {
     // A canonical Identifier occupies at least two characters plus its length byte.
     if (login.levels.size() > kMaxPlayPayload / 3U) {
         return false;
@@ -129,7 +132,7 @@ bool append_play_login(WriteBuffer& out, const PlayLogin& login,
     payload.append_u8(login.reduced_debug_info);
     payload.append_u8(login.show_death_screen);
     payload.append_u8(login.limited_crafting);
-    if (!append_spawn_info(payload, login.spawn, dimension_types)) {
+    if (!append_spawn_info(payload, login.spawn, dimension_types, release, biome_seed)) {
         return false;
     }
     payload.append_u8(login.online_mode);
@@ -137,7 +140,7 @@ bool append_play_login(WriteBuffer& out, const PlayLogin& login,
     if (payload.size() > kMaxPlayPayload) {
         return false;
     }
-    packet_append(out, kPlayClientboundLogin, payload.raw());
+    packet_append(out, clientbound_play(release, kPlayClientboundLogin), payload.raw());
     return true;
 }
 
@@ -152,7 +155,7 @@ bool append_play_respawn(WriteBuffer& out, const CommonPlayerSpawnInfo& spawn,
     return true;
 }
 
-bool append_play_player_position(WriteBuffer& out, const PlayerPosition& position) {
+bool append_play_player_position(WriteBuffer& out, const PlayerPosition& position, Release release) {
     if ((position.relatives & ~relative::all) != 0) {
         return false;
     }
@@ -163,7 +166,7 @@ bool append_play_player_position(WriteBuffer& out, const PlayerPosition& positio
     append_float(payload, position.yaw);
     append_float(payload, position.pitch);
     payload.append_i32(std::bit_cast<std::int32_t>(position.relatives));
-    packet_append(out, kPlayClientboundPlayerPosition, payload.raw());
+    packet_append(out, clientbound_play(release, kPlayClientboundPlayerPosition), payload.raw());
     return true;
 }
 

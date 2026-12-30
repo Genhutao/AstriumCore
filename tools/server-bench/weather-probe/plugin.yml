@@ -1,0 +1,11 @@
+name: WeatherStateProbe
+version: "1.0"
+main: org.astrium.probe.WeatherStateProbe
+api-version: "1.21"
+commands:
+  weatherprobe:
+    description: Exercise weather callbacks in a disposable test world
+    permission: weatherprobe.admin
+permissions:
+  weatherprobe.admin:
+    default: op

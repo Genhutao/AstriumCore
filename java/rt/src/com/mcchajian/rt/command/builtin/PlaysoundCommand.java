@@ -1,27 +1,21 @@
 package com.mcchajian.rt.command.builtin;
 
-import java.io.ByteArrayOutputStream;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
 
 import org.bukkit.Location;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
-import com.mcchajian.rt.NativeBridge;
-import com.mcchajian.rt.bukkit.McPlayer;
+import com.mcchajian.rt.bukkit.WorldEffects;
+import com.mcchajian.rt.command.CommandResults;
 
 /**
- * {@code /playsound <sound> <source> <targets> [pos] [volume] [pitch] [minVolume]} ——
+ * {@code /playsound <sound> [<source> [<targets> [pos] [volume] [pitch] [minVolume]]]} ——
  * 通过真实 {@code sound_effect(0x73)} 包播放音效。
  *
  * <p><b>真实路径</b>：按 774 实测布局在 Java 侧编码 payload（Holder id+1 / SoundSource
  * ordinal / 1/8 格定点坐标 / volume / pitch / seed），经
- * {@link NativeBridge#sendPlayPacket(int, int, byte[])} 定向发给目标玩家连接（不在本地
+ * {@link WorldEffects} 定向发给目标玩家连接（不在本地
  * 伪造播放状态）。包布局与 SoundSource ordinal 的真源见
  * {@code native/src/net/play_state.h} 的 {@code sound_effect(0x73)} 注释。
  *
@@ -29,51 +23,23 @@ import com.mcchajian.rt.bukkit.McPlayer;
  * {@code BuiltInRegistries.SOUND_EVENT} 全量 1838 条 name→numeric id（数据源：
  * {@code J:/MC-chajian/build/tmp/sound_dump/sound_ids.tsv}，由 {@code DumpSounds} 对
  * Paper 1.21.11 服务端实际注册序导出；与 native {@code play_state.h} 已固化的 10 个常量
- * 逐条核对一致）。名称可带或不带 {@code minecraft:} 前缀；未知名称明确报
- * {@code Unknown sound}，不猜 id。
+ * 逐条核对一致）。已注册声音使用数值 Holder，资源包声音使用完整标识符。
+ * 省略来源时使用 master，省略目标时仅发送给玩家执行者。
  *
- * <p><b>诚实边界</b>：{@code minVolume} 只做 0..1 校验——0x73 包本身不带 minVolume，
- * 本实现按目标列表直接投递，不模拟距离衰减筛选；{@code playsound} 不做客户端附近的
- * 可见性裁剪（Packet 直发目标列表）。
+ * <p>位置来自执行源，支持相对与局部坐标。按实际执行维度与音量计算听众，
+ * 超距时仅在指定正 {@code minVolume} 后为该听众单独重算播放位置与音量。
  *
  * <p>权限：{@code minecraft.command.playsound}（默认 OP）。
  */
 public final class PlaysoundCommand implements BuiltinCommand {
-
-    /** 774 clientbound sound_effect 包 ID（native play_state.h 实测冻结）。 */
-    private static final int PACKET_SOUND_EFFECT = 0x73;
 
     /** vanilla {@code playsound}/{@code stopsound} source 字面量（命令补全序）。 */
     static final List<String> SOURCE_LITERALS = List.of(
             "master", "music", "record", "weather", "block", "hostile", "neutral", "player",
             "ambient", "voice", "ui");
 
-    /** vanilla source 字面量 → SoundSource ordinal（play_state.h:419-431）。 */
-    private static final Map<String, Integer> SOURCE_IDS = new LinkedHashMap<>();
-
-    /**
-     * 解析 source 字面量 → SoundSource ordinal；未知返回 null。
-     * 供 {@link StopsoundCommand} 共用同一份映射（不能猜 ordinal）。
-     */
     static Integer sourceId(final String raw) {
-        return SOURCE_IDS.get(CommandSupport.lower(raw));
-    }
-
-    static {
-        SOURCE_IDS.put("master", Integer.valueOf(0));
-        SOURCE_IDS.put("music", Integer.valueOf(1));
-        SOURCE_IDS.put("record", Integer.valueOf(2));
-        SOURCE_IDS.put("records", Integer.valueOf(2));
-        SOURCE_IDS.put("weather", Integer.valueOf(3));
-        SOURCE_IDS.put("block", Integer.valueOf(4));
-        SOURCE_IDS.put("blocks", Integer.valueOf(4));
-        SOURCE_IDS.put("hostile", Integer.valueOf(5));
-        SOURCE_IDS.put("neutral", Integer.valueOf(6));
-        SOURCE_IDS.put("player", Integer.valueOf(7));
-        SOURCE_IDS.put("players", Integer.valueOf(7));
-        SOURCE_IDS.put("ambient", Integer.valueOf(8));
-        SOURCE_IDS.put("voice", Integer.valueOf(9));
-        SOURCE_IDS.put("ui", Integer.valueOf(10));
+        return WorldEffects.sourceId(raw);
     }
 
     @Override
@@ -93,7 +59,7 @@ public final class PlaysoundCommand implements BuiltinCommand {
 
     @Override
     public String usage() {
-        return "/playsound <sound> <source> <targets> [x y z] [volume] [pitch] [minVolume]";
+        return "/playsound <sound> [<source> [<targets> [x y z] [volume] [pitch] [minVolume]]]";
     }
 
     @Override
@@ -103,50 +69,37 @@ public final class PlaysoundCommand implements BuiltinCommand {
 
     @Override
     public boolean execute(final CommandSender sender, final String label, final String[] args) {
-        if (args == null || args.length < 3 || args.length == 4 || args.length == 5
+        if (args == null || args.length == 0 || args.length == 4 || args.length == 5
                 || args.length > 9) {
             return CommandSupport.usage(sender, this);
         }
-        final String soundToken = args[0];
-        final String soundName = SoundRegistryIds.normalize(soundToken);
-        final Integer soundId = SoundRegistryIds.id(soundToken);
-        if (soundId == null) {
-            return CommandSupport.error(sender, "Unknown sound: " + soundToken
-                    + " (1.21.11 sound registry snapshot has " + SoundRegistryIds.count()
-                    + " names; use tab completion)");
+        final String soundKey = WorldEffects.identifier(args[0]);
+        if (soundKey == null) {
+            return CommandSupport.error(sender, "Invalid sound identifier: " + args[0]);
         }
-        final String sourceName = CommandSupport.lower(args[1]);
-        final Integer sourceId = SOURCE_IDS.get(sourceName);
+        final Integer soundId = SoundRegistryIds.id(soundKey);
+        final String soundName = soundId == null ? soundKey : SoundRegistryIds.normalize(soundKey);
+        final String sourceName = args.length >= 2 ? CommandSupport.lower(args[1]) : "master";
+        final Integer sourceId = sourceId(sourceName);
         if (sourceId == null) {
             return CommandSupport.error(sender, "Unknown sound source: " + args[1]
                     + " (expected master|music|record|weather|block|hostile|neutral|player|"
                     + "ambient|voice|ui)");
         }
-        boolean explicitPos = false;
-        double px = 0.0d;
-        double py = 0.0d;
-        double pz = 0.0d;
-        if (args.length >= 6) {
-            final Player self = CommandSupport.senderPlayer(sender);
-            final Location base = (self == null) ? null : self.getLocation();
-            final Double x = parsePos(args[3], base == null ? 0.0d : base.getX(), base != null);
-            final Double y = parsePos(args[4], base == null ? 0.0d : base.getY(), base != null);
-            final Double z = parsePos(args[5], base == null ? 0.0d : base.getZ(), base != null);
-            if (x == null || y == null || z == null) {
-                final String bad = (x == null) ? args[3] : ((y == null) ? args[4] : args[5]);
-                return CommandSupport.error(sender, "Invalid sound position: " + bad);
-            }
-            px = x.doubleValue();
-            py = y.doubleValue();
-            pz = z.doubleValue();
-            explicitPos = true;
+        final Location origin = ExecuteCommand.commandOrigin(sender);
+        final Location position;
+        try {
+            position = args.length >= 6 ? ExecuteCommand.commandPosition(
+                    CommandSupport.senderPlayer(sender), origin, args, 3) : origin;
+        } catch (IllegalArgumentException invalid) {
+            return CommandSupport.error(sender, "Invalid sound position: " + invalid.getMessage());
         }
         double volume = 1.0d;
         double pitch = 1.0d;
         double minVolume = 0.0d;
         if (args.length >= 7) {
             final Double v = CommandSupport.parseDouble(args[6]);
-            if (v == null || v.doubleValue() < 0.0d || !Double.isFinite(v.doubleValue())) {
+            if (v == null || v.doubleValue() < 0.0d || !Float.isFinite(v.floatValue())) {
                 return CommandSupport.error(sender, "Invalid volume: " + args[6]
                         + " (expected a number >= 0)");
             }
@@ -154,9 +107,9 @@ public final class PlaysoundCommand implements BuiltinCommand {
         }
         if (args.length >= 8) {
             final Double p = CommandSupport.parseDouble(args[7]);
-            if (p == null || p.doubleValue() <= 0.0d || !Double.isFinite(p.doubleValue())) {
+            if (p == null || p.doubleValue() < 0.0d || p.doubleValue() > 2.0d) {
                 return CommandSupport.error(sender, "Invalid pitch: " + args[7]
-                        + " (expected a number > 0)");
+                        + " (expected 0..2)");
             }
             pitch = p.doubleValue();
         }
@@ -170,129 +123,43 @@ public final class PlaysoundCommand implements BuiltinCommand {
         }
         // 参数（音效/来源/位置/音量/音调）全部校验通过后再解析目标，避免非法参数被
         // "Player not found" 掩盖。
-        final String targetToken = args[2];
         final List<Player> targets;
-        try {
-            targets = CommandSupport.playerTargets(sender, targetToken);
-        } catch (IllegalArgumentException ex) {
-            return CommandSupport.error(sender, ex.getMessage());
-        }
-        if (targets.isEmpty()) {
-            if (targetToken.startsWith("@")) {
-                return CommandSupport.error(sender, "No player was found matching " + targetToken);
-            }
-            return CommandSupport.error(sender, "Player not found: " + targetToken);
-        }
-        int delivered = 0;
-        String lastError = null;
-        for (final Player target : targets) {
-            if (target == null) {
-                continue;
-            }
-            final int entityId = (target instanceof McPlayer)
-                    ? ((McPlayer) target).getNetworkEntityId() : 0;
-            if (entityId <= 0) {
-                continue; // 无真实连接：不伪造送达
-            }
-            final double sx;
-            final double sy;
-            final double sz;
-            if (explicitPos) {
-                sx = px;
-                sy = py;
-                sz = pz;
-            } else {
-                final Location loc = target.getLocation();
-                if (loc == null) {
-                    continue;
-                }
-                sx = loc.getX();
-                sy = loc.getY();
-                sz = loc.getZ();
-            }
-            final byte[] payload = encode(soundId.intValue(), sourceId.intValue(),
-                    sx, sy, sz, volume, pitch);
+        if (args.length < 3) {
+            Player self = CommandSupport.senderPlayer(sender);
+            if (self == null) return CommandSupport.error(sender, "An implicit sound target requires a player");
+            targets = List.of(self);
+        } else {
+            final String targetToken = args[2];
             try {
-                final int rc = NativeBridge.sendPlayPacket(entityId, PACKET_SOUND_EFFECT,
-                        payload);
-                if (rc > 0) {
-                    delivered++;
-                } else if (rc < 0) {
-                    lastError = "NativeBridge.sendPlayPacket rejected sound payload (rc=" + rc
-                            + ")";
+                targets = CommandSupport.playerTargets(sender, targetToken);
+            } catch (IllegalArgumentException ex) {
+                return CommandSupport.error(sender, ex.getMessage());
+            }
+            if (targets.isEmpty()) {
+                if (targetToken.startsWith("@")) {
+                    return CommandSupport.error(sender, "No player was found matching " + targetToken);
                 }
-            } catch (LinkageError | RuntimeException ex) {
-                lastError = "Sound packet channel unavailable: " + ex;
+                return CommandSupport.error(sender, "Player not found: " + targetToken);
             }
         }
+        if (position == null) {
+            return CommandSupport.error(sender, "You must specify a position when running /playsound from the console.");
+        }
+        final int delivered;
+        try {
+            delivered = WorldEffects.sound(ExecuteCommand.commandDimension(sender), targets, position,
+                    soundName, sourceId, (float) volume, (float) pitch, (float) minVolume);
+        } catch (IllegalArgumentException | IllegalStateException | LinkageError unavailable) {
+            return CommandSupport.error(sender, "Sound delivery failed: " + unavailable.getMessage());
+        }
+        CommandResults.report(delivered);
         if (delivered == 0) {
-            return CommandSupport.error(sender, "No sound packet was delivered"
-                    + (lastError == null ? " (targets have no active PLAY connection)"
-                            : " (" + lastError + ")"));
+            return CommandSupport.error(sender, "No sound packet was delivered (no listener in range in this dimension)");
         }
-        CommandSupport.send(sender, "Played sound '" + soundName + "' (id=" + soundId
-                + ", source=" + sourceName + ") for " + delivered + " player(s)"
-                + (explicitPos ? "" : " at each target's position")
-                + (minVolume > 0.0d ? " [minVolume validated; direct delivery]" : ""));
+        final String holder = soundId == null ? "inline" : "id=" + soundId;
+        CommandSupport.send(sender, "Played sound '" + soundName + "' (" + holder
+                + ", source=" + sourceName + ") for " + delivered + " player(s)");
         return true;
-    }
-
-    /** 774 sound_effect payload：Holder(id+1)、source、i32×3 定点坐标(×8)、f32 volume/pitch、i64 seed。 */
-    private static byte[] encode(final int soundId, final int source, final double x,
-                                 final double y, final double z, final double volume,
-                                 final double pitch) {
-        final ByteArrayOutputStream out = new ByteArrayOutputStream(32);
-        writeVarInt(out, soundId + 1);
-        writeVarInt(out, source);
-        writeInt(out, (int) (x * 8.0d));
-        writeInt(out, (int) (y * 8.0d));
-        writeInt(out, (int) (z * 8.0d));
-        writeFloat(out, (float) volume);
-        writeFloat(out, (float) pitch);
-        writeLong(out, ThreadLocalRandom.current().nextLong());
-        return out.toByteArray();
-    }
-
-    private static void writeVarInt(final ByteArrayOutputStream out, int value) {
-        while ((value & ~0x7f) != 0) {
-            out.write((value & 0x7f) | 0x80);
-            value >>>= 7;
-        }
-        out.write(value);
-    }
-
-    private static void writeInt(final ByteArrayOutputStream out, final int value) {
-        out.write((value >>> 24) & 0xff);
-        out.write((value >>> 16) & 0xff);
-        out.write((value >>> 8) & 0xff);
-        out.write(value & 0xff);
-    }
-
-    private static void writeFloat(final ByteArrayOutputStream out, final float value) {
-        writeInt(out, Float.floatToIntBits(value));
-    }
-
-    private static void writeLong(final ByteArrayOutputStream out, final long value) {
-        for (int shift = 56; shift >= 0; shift -= 8) {
-            out.write((int) ((value >>> shift) & 0xff));
-        }
-    }
-
-    private static Double parsePos(final String token, final double base, final boolean hasBase) {
-        if (token == null || token.isEmpty()) {
-            return null;
-        }
-        if (token.charAt(0) == '~') {
-            if (!hasBase) {
-                return null;
-            }
-            if (token.length() == 1) {
-                return Double.valueOf(base);
-            }
-            final Double off = CommandSupport.parseDouble(token.substring(1));
-            return (off == null) ? null : Double.valueOf(base + off.doubleValue());
-        }
-        return CommandSupport.parseDouble(token);
     }
 
     @Override
@@ -301,17 +168,16 @@ public final class PlaysoundCommand implements BuiltinCommand {
             return List.of();
         }
         if (args.length == 1) {
-            return SoundRegistryIds.namesStartingWith(args[0], 100);
+            return SoundRegistryIds.namesStartingWith(args[0], 1000);
         }
         if (args.length == 2) {
-            return List.of("master", "music", "record", "weather", "block", "hostile", "neutral",
-                    "player", "ambient", "voice", "ui");
+            return SOURCE_LITERALS;
         }
         if (args.length == 3) {
             return CommandSupport.tabPlayerTargets(sender);
         }
-        if (args.length == 6) {
-            return List.of("~", "~0");
+        if (args.length >= 4 && args.length <= 6) {
+            return List.of("~", "~0", "^");
         }
         if (args.length == 7) {
             return List.of("1.0", "0.5");
@@ -319,6 +185,7 @@ public final class PlaysoundCommand implements BuiltinCommand {
         if (args.length == 8) {
             return List.of("1.0", "1.2");
         }
+        if (args.length == 9) return List.of("0", "0.5", "1");
         return List.of();
     }
 }

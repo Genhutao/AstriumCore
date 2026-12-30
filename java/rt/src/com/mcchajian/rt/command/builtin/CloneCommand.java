@@ -3,29 +3,13 @@ package com.mcchajian.rt.command.builtin;
 import java.util.List;
 
 import org.bukkit.World;
-import org.bukkit.block.Block;
 import org.bukkit.command.CommandSender;
 
-import com.mcchajian.rt.bukkit.McBlock;
-import com.mcchajian.rt.bukkit.McWorld;
+/** 在同一维度复制或移动方块及受管理容器。重叠区域需要 force 或 move。 */
+public final class CloneCommand extends BlockEditCommand {
 
-/**
- * {@code /clone <x1> <y1> <z1> <x2> <y2> <z2> <dx> <dy> <dz> [replace|masked]} ——
- * 真实方块区域复制。
- *
- * <p><b>真实路径</b>：读取源区域每格 {@link McBlock#rawStateId()}（store 权威 state id），
- * 写入目标区域 {@link McBlock#setBlockState(int, boolean)}（与 /setblock、/fill 同一条
- * BlockUpdate 写入路径）。先完整读取再写入，源/目标重叠也安全。
- *
- * <p><b>模式</b>：{@code replace}（默认，覆盖全部目标格）；{@code masked} 只复制
- * 源区域中非空气的方块（空气格跳过、目标保持原样）。体积上限沿用
- * gamerule {@code max_block_modifications}（默认 32768）；源/目标角必须已装载。
- *
- * <p>权限：{@code minecraft.command.clone}（默认 OP）。
- */
-public final class CloneCommand implements BuiltinCommand {
-
-    private static final List<String> MODES = List.of("replace", "masked");
+    private static final List<String> MODES = List.of("replace", "masked", "filtered");
+    private static final List<String> BEHAVIORS = List.of("normal", "force", "move");
 
     @Override
     public String name() {
@@ -44,7 +28,7 @@ public final class CloneCommand implements BuiltinCommand {
 
     @Override
     public String usage() {
-        return "/clone <x1> <y1> <z1> <x2> <y2> <z2> <dx> <dy> <dz> [replace|masked]";
+        return "/clone <x1> <y1> <z1> <x2> <y2> <z2> <dx> <dy> <dz> [replace|masked|filtered <filter>] [normal|force|move]";
     }
 
     @Override
@@ -53,160 +37,76 @@ public final class CloneCommand implements BuiltinCommand {
     }
 
     @Override
-    public boolean execute(final CommandSender sender, final String label, final String[] args) {
-        if (args == null || args.length < 9 || args.length > 10) {
+    boolean run(CommandSender sender, String[] args, int dimension) {
+        if (args == null || args.length < 9 || args.length > 12) return CommandSupport.usage(sender, this);
+        final int[] coords = CommandBlocks.positions(sender, args, 3);
+        final String mode = args.length == 9 ? "replace" : CommandSupport.lower(args[9]);
+        if (!MODES.contains(mode)) {
+            return CommandSupport.error(sender, "Unknown clone mode: " + args[9]
+                    + " (expected replace|masked|filtered)");
+        }
+        final boolean masked = "masked".equals(mode);
+        final boolean filtered = "filtered".equals(mode);
+        final int option = filtered ? 11 : 10;
+        if ((filtered && args.length <= 10) || args.length > option + 1) {
             return CommandSupport.usage(sender, this);
         }
-        final int[] c = new int[9];
-        for (int i = 0; i < 9; i++) {
-            final Integer parsed = CommandSupport.parseInt(args[i]);
-            if (parsed == null) {
-                return CommandSupport.error(sender, "Invalid coordinate: " + args[i]);
+        final String behavior = args.length > option ? CommandSupport.lower(args[option]) : "normal";
+        if (!BEHAVIORS.contains(behavior)) {
+            return CommandSupport.error(sender, "Unknown clone behavior: " + args[option]
+                    + " (expected normal|force|move)");
+        }
+        final boolean move = "move".equals(behavior);
+        final World world = CommandBlocks.world(sender);
+        final CommandBlocks.Box from = CommandBlocks.region(world, dimension, coords);
+        final CommandBlocks.Box to = from.at(coords[6], coords[7], coords[8]);
+        if ("normal".equals(behavior) && from.overlaps(to)) {
+            return CommandSupport.error(sender, "The source and destination areas cannot overlap");
+        }
+        final BlockStates.Resolved filter = filtered ? BlockStates.resolveFilter(args[10]) : null;
+        final CommandBlocks.Region source = from.read();
+        final CommandBlocks.Region target = to.read();
+        final int volume = from.volume();
+        final CommandBlocks.Plan plan = new CommandBlocks.Plan(dimension, move ? 2 * volume : volume);
+        final boolean[] selected = move ? new boolean[volume] : null;
+        int last = -1;
+        boolean accept = true;
+        for (int i = 0; i < volume; ++i) {
+            final int state = source.state(i);
+            if (state != last && (filter != null || masked)) {
+                last = state;
+                accept = masked ? !BlockStates.isAir(state) : BlockStates.matches(filter, state);
             }
-            c[i] = parsed.intValue();
+            if (!accept) continue;
+            plan.add(target, i, state, source);
+            if (move) selected[i] = true;
         }
-        boolean masked = false;
-        if (args.length == 10) {
-            final String mode = CommandSupport.lower(args[9]);
-            if ("masked".equals(mode)) {
-                masked = true;
-            } else if (!"replace".equals(mode)) {
-                return CommandSupport.error(sender, "Unknown clone mode: " + args[9]
-                        + " (expected replace|masked)");
-            }
-        }
-        final World world = CommandSupport.world(sender);
-        if (world == null) {
-            return CommandSupport.error(sender, "No world is available.");
-        }
-        final int minX = Math.min(c[0], c[3]);
-        final int minY = Math.min(c[1], c[4]);
-        final int minZ = Math.min(c[2], c[5]);
-        final int maxX = Math.max(c[0], c[3]);
-        final int maxY = Math.max(c[1], c[4]);
-        final int maxZ = Math.max(c[2], c[5]);
-        final int sizeX = maxX - minX + 1;
-        final int sizeY = maxY - minY + 1;
-        final int sizeZ = maxZ - minZ + 1;
-        final long volume = (long) sizeX * (long) sizeY * (long) sizeZ;
-        final int limit = blockLimit(world);
-        if (volume > limit) {
-            return CommandSupport.error(sender, "Too many blocks in the specified area (maximum "
-                    + limit + ", but specified " + volume + ")");
-        }
-        final int destMinX = c[6];
-        final int destMinY = c[7];
-        final int destMinZ = c[8];
-        final int destMaxX = destMinX + sizeX - 1;
-        final int destMaxY = destMinY + sizeY - 1;
-        final int destMaxZ = destMinZ + sizeZ - 1;
-        final String srcErr = BlockStates.positionError(world, c[0], c[1], c[2]);
-        if (srcErr != null) {
-            return CommandSupport.error(sender, srcErr);
-        }
-        final String srcErr2 = BlockStates.positionError(world, c[3], c[4], c[5]);
-        if (srcErr2 != null) {
-            return CommandSupport.error(sender, srcErr2);
-        }
-        final String dstErr = BlockStates.positionError(world, destMinX, destMinY, destMinZ);
-        if (dstErr != null) {
-            return CommandSupport.error(sender, dstErr);
-        }
-        final String dstErr2 = BlockStates.positionError(world, destMaxX, destMaxY, destMaxZ);
-        if (dstErr2 != null) {
-            return CommandSupport.error(sender, dstErr2);
-        }
-        if (!(world.getBlockAt(minX, minY, minZ) instanceof McBlock)
-                || !(world.getBlockAt(destMinX, destMinY, destMinZ) instanceof McBlock)) {
-            return CommandSupport.error(sender,
-                    "Clone failed: world does not provide McBlock handles");
-        }
-        // 先完整读取源区域（重叠克隆安全）。
-        final int[] states = new int[(int) volume];
-        int idx = 0;
-        for (int y = minY; y <= maxY; y++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                for (int x = minX; x <= maxX; x++) {
-                    final Block block = world.getBlockAt(x, y, z);
-                    states[idx++] = (block instanceof McBlock)
-                            ? ((McBlock) block).rawStateId() : 0;
-                }
+        final int copied = plan.size();
+        if (copied == 0) return CommandSupport.error(sender, "No blocks were cloned");
+        if (move) {
+            // Sources that are also active destinations already have a planned value.
+            // Clear the remaining selected cells in the same native transaction.
+            final int air = BlockStates.airState();
+            for (int i = 0; i < volume; ++i) {
+                if (!selected[i]) continue;
+                final int dst = to.index(from.xAt(i), from.yAt(i), from.zAt(i));
+                if (dst < 0 || !selected[dst]) plan.add(source, i, air, null);
             }
         }
-        int cloned = 0;
-        int skippedAir = 0;
-        int failures = 0;
-        idx = 0;
-        for (int y = minY; y <= maxY; y++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                for (int x = minX; x <= maxX; x++) {
-                    final int state = states[idx++];
-                    final int tx = destMinX + (x - minX);
-                    final int ty = destMinY + (y - minY);
-                    final int tz = destMinZ + (z - minZ);
-                    if (masked && BlockStates.isAir(state)) {
-                        skippedAir++;
-                        continue;
-                    }
-                    final Block target = world.getBlockAt(tx, ty, tz);
-                    if (!(target instanceof McBlock)) {
-                        failures++;
-                        continue;
-                    }
-                    try {
-                        if (((McBlock) target).setBlockState(state, true)) {
-                            cloned++;
-                        } else {
-                            failures++;
-                        }
-                    } catch (RuntimeException ex) {
-                        failures++;
-                    }
-                }
-            }
-        }
-        if (cloned == 0 && failures == 0) {
-            return CommandSupport.error(sender, "No blocks were cloned");
-        }
-        final StringBuilder message = new StringBuilder("Successfully cloned ")
-                .append(cloned).append(" block(s)");
-        if (masked) {
-            message.append(" (masked; ").append(skippedAir).append(" air block(s) skipped)");
-        }
-        if (failures > 0) {
-            message.append(" (").append(failures).append(" write failure(s))");
-        }
-        CommandSupport.send(sender, message.toString());
-        if (cloned > 0) {
-            com.mcchajian.rt.command.CommandResults.report(cloned);
-        }
-        return cloned > 0;
-    }
-
-    private static int blockLimit(final World world) {
-        if (world instanceof McWorld) {
-            try {
-                return ((McWorld) world).maxBlockModifications();
-            } catch (RuntimeException ignored) {
-                // 回退到通用读取
-            }
-        }
-        try {
-            final String raw = world.getGameRuleValue("max_block_modifications");
-            if (raw != null) {
-                return Math.max(1, Integer.parseInt(raw.trim()));
-            }
-        } catch (RuntimeException ignored) {
-            // 无 level.dat / 无 gamerule 数据源：vanilla 默认
-        }
-        return 32768;
+        plan.commit(sender, world, false);
+        CommandSupport.send(sender, "Successfully cloned " + copied + " block(s)"
+                + (masked ? " (masked; " + (volume - copied) + " air block(s) skipped)" : ""));
+        com.mcchajian.rt.command.CommandResults.report(copied);
+        return true;
     }
 
     @Override
     public List<String> tabComplete(final CommandSender sender, final String[] args) {
-        if (args != null && args.length == 10) {
-            return MODES;
-        }
+        if (args == null || args.length < 10) return List.of();
+        if (args.length == 10) return MODES;
+        final boolean filtered = "filtered".equalsIgnoreCase(args[9]);
+        if (args.length == 11 && filtered) return BlockStates.blockNames();
+        if (args.length == (filtered ? 12 : 11)) return BEHAVIORS;
         return List.of();
     }
 }

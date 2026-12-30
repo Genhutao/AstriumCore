@@ -16,6 +16,7 @@ import org.bukkit.persistence.PersistentDataContainer;
 import com.mcchajian.rt.inventory.ItemComponentCodec;
 import com.mcchajian.rt.inventory.ItemComponentDefaults;
 import com.mcchajian.rt.inventory.ItemMetaImpl;
+import com.mcchajian.rt.inventory.ItemStackBytes;
 import com.mcchajian.rt.inventory.PdcView;
 
 import io.papermc.paper.datacomponent.DataComponentBuilder;
@@ -51,7 +52,7 @@ import net.kyori.adventure.text.Component;
  * <p><b>诚实未实现（UOE，消息写清缺什么）</b>：MaterialData / legacy byte data、
  * 物品翻译键 / i18n（{@link #translationKey()}）、稀有度与使用时长（ItemType 注册表
  * 未实现）、{@link #effectiveName()} / hoverEvent（需要物品默认名原型）、
- * {@link #serializeAsBytes()}（需要 NBT 物品序列化 codec）、can_break/can_place_on、
+ * can_break/can_place_on、
  * food/tool/equippable/attribute_modifiers 等组件、{@link #resetData}（需要物品默认
  * 组件原型）。
  */
@@ -172,7 +173,8 @@ public class ItemStack implements Cloneable,
         this.modItemId = stack.modItemId;
         this.modRuntimeId = stack.modRuntimeId;
         this.meta = (stack.meta == null) ? null : stack.meta.copy();
-        this.componentPatchCache = stack.componentPatchCache;
+        // A network patch can be handed to external code. A copied stack owns its bytes.
+        this.componentPatchCache = null;
     }
 
     // ---------------------------------------------------------------- 静态工厂
@@ -197,7 +199,7 @@ public class ItemStack implements Cloneable,
     /** 可写 meta 引用（必要时创建；空 meta 会被归一化成 null，保证不变量）。 */
     private ItemMetaImpl meta() {
         if (meta == null) {
-            meta = new ItemMetaImpl();
+            meta = ItemMetaImpl.forType(type);
         }
         return meta;
     }
@@ -217,6 +219,9 @@ public class ItemStack implements Cloneable,
     }
 
     public void setType(final Material type) {
+        if (meta != null && (this.type == Material.ENCHANTED_BOOK) != (type == Material.ENCHANTED_BOOK)) {
+            meta = meta.copyFor(type);
+        }
         this.type = type;
         // 改类型即脱离模组物品身份（模组物品没有 Material 等价物）。
         this.modItemId = null;
@@ -229,9 +234,7 @@ public class ItemStack implements Cloneable,
             return this;
         }
         final ItemStack copy = clone();
-        copy.type = type;
-        copy.modItemId = null;
-        copy.modRuntimeId = 0;
+        copy.setType(type);
         return copy;
     }
 
@@ -412,7 +415,7 @@ public class ItemStack implements Cloneable,
      * @return 永不为 null；无组件时返回空 meta
      */
     public ItemMeta getItemMeta() {
-        return meta == null ? new ItemMetaImpl() : meta.copy();
+        return meta == null ? ItemMetaImpl.forType(type) : meta.copy();
     }
 
     /** 是否有任何 meta 组件（真实值）。 */
@@ -437,7 +440,7 @@ public class ItemStack implements Cloneable,
             throw nie("setItemMeta(ItemMeta)",
                     "非 ItemMetaImpl 的 meta 实现（本运行时没有 CraftMetaItem 序列化/反序列化通路）");
         }
-        final ItemMetaImpl incoming = ((ItemMetaImpl) itemMeta).copy();
+        final ItemMetaImpl incoming = ((ItemMetaImpl) itemMeta).copyFor(type);
         this.meta = incoming.isEmpty() ? null : incoming;
         this.componentPatchCache = null;
         return true;
@@ -448,7 +451,7 @@ public class ItemStack implements Cloneable,
         if (consumer == null) {
             throw new IllegalArgumentException("consumer == null");
         }
-        final ItemMetaImpl copy = meta == null ? new ItemMetaImpl() : meta.copy();
+        final ItemMetaImpl copy = meta == null ? ItemMetaImpl.forType(type) : meta.copy();
         consumer.accept(copy);
         final boolean changed = !metaEqualsImpl(copy);
         if (changed) {
@@ -458,16 +461,16 @@ public class ItemStack implements Cloneable,
         return changed;
     }
 
-    /** 指定 meta 类型的 editMeta（本运行时只有 {@link ItemMetaImpl} 一种实现，故按 ItemMeta 判断）。 */
+    /** 指定 meta 类型的 editMeta。 */
     public <M extends ItemMeta> boolean editMeta(final Class<M> metaClass,
             final java.util.function.Consumer<? super M> consumer) {
         if (metaClass == null || consumer == null) {
             throw new IllegalArgumentException("metaClass/consumer == null");
         }
-        if (!metaClass.isInstance(new ItemMetaImpl())) {
-            return false;  // 本运行时没有该 meta 子类型（不是伪造：确实不存在）
+        final ItemMetaImpl copy = meta == null ? ItemMetaImpl.forType(type) : meta.copy();
+        if (!metaClass.isInstance(copy)) {
+            return false;
         }
-        final ItemMetaImpl copy = meta == null ? new ItemMetaImpl() : meta.copy();
         @SuppressWarnings("unchecked")
         final M view = (M) copy;
         consumer.accept(view);
@@ -497,14 +500,14 @@ public class ItemStack implements Cloneable,
     }
 
     public void setLore(final java.util.List<String> lore) {
-        final ItemMetaImpl copy = meta == null ? new ItemMetaImpl() : meta.copy();
+        final ItemMetaImpl copy = meta == null ? ItemMetaImpl.forType(type) : meta.copy();
         copy.setLore(lore);
         this.meta = copy.isEmpty() ? null : copy;
         this.componentPatchCache = null;
     }
 
     public void lore(final java.util.List<? extends Component> lore) {
-        final ItemMetaImpl copy = meta == null ? new ItemMetaImpl() : meta.copy();
+        final ItemMetaImpl copy = meta == null ? ItemMetaImpl.forType(type) : meta.copy();
         copy.lore(lore);
         this.meta = copy.isEmpty() ? null : copy;
         this.componentPatchCache = null;
@@ -526,7 +529,7 @@ public class ItemStack implements Cloneable,
         if (enchantments == null) {
             throw new IllegalArgumentException("enchantments == null");
         }
-        final ItemMetaImpl copy = meta == null ? new ItemMetaImpl() : meta.copy();
+        final ItemMetaImpl copy = meta == null ? ItemMetaImpl.forType(type) : meta.copy();
         for (final Map.Entry<Enchantment, Integer> entry : enchantments.entrySet()) {
             copy.addEnchant(entry.getKey(), entry.getValue(), false);
         }
@@ -542,7 +545,7 @@ public class ItemStack implements Cloneable,
         if (enchantments == null) {
             throw new IllegalArgumentException("enchantments == null");
         }
-        final ItemMetaImpl copy = meta == null ? new ItemMetaImpl() : meta.copy();
+        final ItemMetaImpl copy = meta == null ? ItemMetaImpl.forType(type) : meta.copy();
         for (final Map.Entry<Enchantment, Integer> entry : enchantments.entrySet()) {
             copy.addEnchant(entry.getKey(), entry.getValue(), true);
         }
@@ -667,7 +670,6 @@ public class ItemStack implements Cloneable,
     /** 应用 {@link ItemMetaImpl#serialize()} 的 map（只恢复已实现组件）。 */
     private void applySerializedMeta(final Map<String, Object> data) {
         final ItemMetaImpl m = meta();
-        final com.google.gson.Gson gson = null;
         final Object name = data.get("custom-name");
         if (name instanceof String) {
             m.runtimeSetDataComponent(6, net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson()
@@ -705,6 +707,17 @@ public class ItemStack implements Cloneable,
                 }
             }
         }
+        if (data.get("stored-enchants") instanceof Map<?, ?> stored) {
+            final Map<Enchantment, Integer> levels = new java.util.LinkedHashMap<>();
+            stored.forEach((key, value) -> {
+                if (key instanceof String path && value instanceof Number number) {
+                    final Enchantment enchantment = Enchantment.getByName(
+                            path.startsWith("minecraft:") ? path.substring(10) : path);
+                    if (enchantment != null) levels.put(enchantment, number.intValue());
+                }
+            });
+            m.runtimeSetDataComponent(41, levels);
+        }
         final Object damage = data.get("damage");
         if (damage instanceof Number) {
             m.runtimeSetDataComponent(3, ((Number) damage).intValue());
@@ -712,6 +725,7 @@ public class ItemStack implements Cloneable,
         if (Boolean.TRUE.equals(data.get("unbreakable"))) {
             m.runtimeSetDataComponent(4, Boolean.TRUE);
         }
+        if (data.get("glider") instanceof Boolean value) m.runtimeSetDataComponent(34, value);
         final Object customModelData = data.get("custom-model-data");
         if (customModelData instanceof Number) {
             m.runtimeSetDataComponent(17, ((Number) customModelData).intValue());
@@ -729,9 +743,8 @@ public class ItemStack implements Cloneable,
             m.runtimeSetDataComponent(21, glint);
         }
         final Object customData = data.get("custom-data");
-        if (customData instanceof byte[]) {
-            throw nie("deserialize(custom-data)",
-                    "NBT 二进制解析器（custom_data 反序列化需要解析 NBT tag 树）");
+        if (customData instanceof byte[] bytes) {
+            m.restoreSerializedCustomData(bytes, !data.containsKey("custom-data-version"));
         }
         normalizeMeta();
     }
@@ -741,24 +754,25 @@ public class ItemStack implements Cloneable,
     // ==================================================================
 
     /**
-     * 只读 PDC 视图（{@code custom_data} 组件的根 compound）。
+     * 只读 PDC 视图（{@code custom_data.PublicBukkitValues}）。
      *
      * @return 非 null 视图；无 custom_data 时为空容器
      */
     @Override
     public io.papermc.paper.persistence.PersistentDataContainerView getPersistentDataContainer() {
-        return new PdcView(meta().getPersistentDataContainer());
+        return new PdcView(() -> meta().getPersistentDataContainer());
     }
 
     /** 编辑 PDC：读副本 → 修改 → 写回（Paper API）。 */
-    public void editPersistentDataContainer(final java.util.function.Consumer<PersistentDataContainer> consumer) {
-        if (consumer == null) {
-            throw new IllegalArgumentException("consumer == null");
-        }
-        final ItemMetaImpl copy = meta == null ? new ItemMetaImpl() : meta.copy();
+    public boolean editPersistentDataContainer(final java.util.function.Consumer<PersistentDataContainer> consumer) {
+        if (consumer == null) throw new IllegalArgumentException("consumer == null");
+        if (isEmpty()) return false;
+        final ItemMetaImpl copy = meta == null ? ItemMetaImpl.forType(type) : meta.copy();
         consumer.accept(copy.getPersistentDataContainer());
-        this.meta = copy.isEmpty() ? null : copy;
+        // A plugin retaining its editor cannot mutate the committed component or its wire cache.
+        this.meta = copy.isEmpty() ? null : copy.copy();
         this.componentPatchCache = null;
+        return true;
     }
 
     // ==================================================================
@@ -782,6 +796,7 @@ public class ItemStack implements Cloneable,
         }
         final ItemMetaImpl m = meta;
         if (m != null && m.runtimeHasComponent(id)) {
+            if (id == 13 || id == 41) return cast(m.runtimeEnchantments(id));
             return cast(m.runtimeDataComponent(id));
         }
         final int itemIndex = ItemComponentDefaults.indexOf(this.type);
@@ -809,7 +824,7 @@ public class ItemStack implements Cloneable,
         }
         final ItemMetaImpl m = meta;
         if (m != null && m.runtimeHasComponent(id)) {
-            return true;
+            return id != 34 || m.isGlider();
         }
         return ItemComponentDefaults.has(ItemComponentDefaults.indexOf(this.type), id);
     }
@@ -829,6 +844,7 @@ public class ItemStack implements Cloneable,
             ItemComponentDefaults.forEachType(itemIndex,
                     id -> addType(types, id));
         }
+        if (m != null && Boolean.FALSE.equals(m.runtimeDataComponent(34))) types.remove(DataComponentTypes.GLIDER);
         return types;
     }
 
@@ -861,10 +877,22 @@ public class ItemStack implements Cloneable,
     @Override
     public void setData(final DataComponentType.NonValued type) {
         requireSupport(type);
-        if (componentId(type) != 4) {
+        final int id = componentId(type);
+        if (id == 34) {
+            setGliderComponent(true);
+            return;
+        }
+        if (id != 4) {
             throw nie("setData(NonValued)", "该 NonValued DataComponentType 的语义");
         }
         meta().runtimeSetDataComponent(4, Boolean.TRUE);
+        normalizeMeta();
+    }
+
+    private void setGliderComponent(final boolean value) {
+        final boolean inherited = ItemComponentDefaults.has(ItemComponentDefaults.indexOf(type), 34);
+        if (meta == null && value == inherited) return;
+        meta().runtimeSetDataComponent(34, value == inherited ? null : Boolean.valueOf(value));
         normalizeMeta();
     }
 
@@ -873,6 +901,10 @@ public class ItemStack implements Cloneable,
             throw new IllegalArgumentException("DataComponentType == null");
         }
         final int id = componentId(type);
+        if (id == 34) {
+            setGliderComponent(false);
+            return;
+        }
         final ItemMetaImpl m = meta;
         if (m == null || id < 0 || !isPatchTracked(id)) {
             return;
@@ -945,6 +977,7 @@ public class ItemStack implements Cloneable,
             return false;
         }
         final int itemIndex = ItemComponentDefaults.indexOf(this.type);
+        if (id == 34) return m.isGlider() != ItemComponentDefaults.has(itemIndex, id);
         if (itemIndex < 0 || !ItemComponentDefaults.has(itemIndex, id)) {
             return true;
         }
@@ -982,8 +1015,8 @@ public class ItemStack implements Cloneable,
         if (type != other.type) {
             return false;
         }
-        final ItemMetaImpl mine = meta == null ? new ItemMetaImpl() : meta.copy();
-        final ItemMetaImpl theirs = other.meta == null ? new ItemMetaImpl() : other.meta.copy();
+        final ItemMetaImpl mine = meta == null ? ItemMetaImpl.forType(type) : meta.copy();
+        final ItemMetaImpl theirs = other.meta == null ? ItemMetaImpl.forType(other.type) : other.meta.copy();
         for (final DataComponentType t : types) {
             clearComponent(mine, t);
             clearComponent(theirs, t);
@@ -998,7 +1031,7 @@ public class ItemStack implements Cloneable,
         }
     }
 
-    /** 该组件类型是否由本运行时实现（未实现的常量是 null，或非 7 个已支持 id）。 */
+    /** 该组件类型是否由本运行时实现（未实现的常量是 null，或非 已支持 id）。 */
     private static void requireSupport(final DataComponentType type) {
         if (type == null) {
             throw new IllegalArgumentException(
@@ -1012,19 +1045,22 @@ public class ItemStack implements Cloneable,
             case 4:
             case 6:
             case 9:
+            case 13:
+            case 41:
             case 19:
             case 21:
+            case 34:
                 return;
             default:
                 // 读路径已按原型默认表实现（getData/getDataTypes/hasData）；
-                // 写路径仍只支持能被 patch 线缆编码的 7 个组件，其余明确拒绝。
+                // 写路径仍只支持能被 patch 线缆编码的组件，其余明确拒绝。
                 throw nie("setData", "该组件的补丁写入编码（真实线缆 id=" + id
                         + "；读路径 / 原型默认值已实现，见 getData）");
         }
     }
 
     /** {@link ItemMetaImpl} 补丁实际存储的组件 id（真实 774 patch 编码支持集）。 */
-    private static final int[] PATCH_TYPE_IDS = {0, 1, 3, 4, 6, 9, 11, 13, 17, 19, 21};
+    private static final int[] PATCH_TYPE_IDS = {0, 1, 3, 4, 6, 9, 11, 13, 17, 19, 21, 34, 41};
 
     /** 真实线缆 id；非本运行时类型对象返回 -1。 */
     private static int componentId(final DataComponentType type) {
@@ -1181,23 +1217,23 @@ public class ItemStack implements Cloneable,
     }
 
     public byte[] serializeAsBytes() {
-        throw nie("serializeAsBytes", "NBT 物品序列化 codec（ItemStack 的 NBT/字节形态）");
+        return ItemStackBytes.encode(this);
     }
 
     public static ItemStack deserializeBytes(final byte[] bytes) {
-        throw nie("deserializeBytes", "NBT 物品序列化 codec（ItemStack 的 NBT/字节形态）");
+        return ItemStackBytes.decode(bytes);
     }
 
     public static byte[] serializeItemsAsBytes(final java.util.Collection<ItemStack> items) {
-        throw nie("serializeItemsAsBytes", "NBT 物品序列化 codec（多物品列表字节形态）");
+        return ItemStackBytes.encodeAll(items);
     }
 
     public static byte[] serializeItemsAsBytes(final ItemStack[] items) {
-        throw nie("serializeItemsAsBytes", "NBT 物品序列化 codec（多物品列表字节形态）");
+        return ItemStackBytes.encodeAll(java.util.Arrays.asList(items));
     }
 
     public static ItemStack[] deserializeItemsFromBytes(final byte[] bytes) {
-        throw nie("deserializeItemsFromBytes", "NBT 物品序列化 codec（多物品列表字节形态）");
+        return ItemStackBytes.decodeAll(bytes);
     }
 
     // ---------------------------------------------------------------- 内部工具

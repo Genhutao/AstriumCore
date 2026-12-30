@@ -5,26 +5,21 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 
 import org.bukkit.Location;
-import org.bukkit.Material;
-import org.bukkit.Server;
 import org.bukkit.World;
-import org.bukkit.block.Biome;
-import org.bukkit.block.Block;
+import org.bukkit.Server;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
-import org.bukkit.inventory.ItemStack;
 import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Score;
 import org.bukkit.scoreboard.Scoreboard;
 
-import com.mcchajian.rt.bukkit.McBiomeRegistry;
-import com.mcchajian.rt.bukkit.McBlock;
+import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.McPlayer;
-import com.mcchajian.rt.bukkit.McWorld;
 import com.mcchajian.rt.command.CommandFunctions;
 import com.mcchajian.rt.command.CommandRegistry;
 import com.mcchajian.rt.command.CommandResults;
@@ -45,7 +40,7 @@ import com.mcchajian.rt.inventory.Nbt;
  *   <li>{@code rotated <yaw> <pitch>} / {@code rotated as <targets>}：设置朝向；</li>
  *   <li>{@code facing <x> <y> <z>} / {@code facing entity <targets> [feet|eyes]}：朝目标点；</li>
  *   <li>{@code anchored feet|eyes}：局部坐标/朝向起点锚点（eyes 加真实眼高）；</li>
- *   <li>{@code if|unless block|blocks|score|entity|biome|dimension|loaded|function|data|items ...}：
+ *   <li>{@code if|unless block|blocks|score|entity|biome|dimension|loaded|function|predicate|data|items ...}：
  *       逐上下文求值条件，不满足的上下文被过滤；全部不满足时发 {@code Condition failed: ...}
  *       并返回 false；</li>
  *   <li>{@code if|unless items entity <targets> <slot> <item_predicate>}：任一目标玩家的该槽位
@@ -54,8 +49,7 @@ import com.mcchajian.rt.inventory.Nbt;
  *       槽位支持 {@code weapon.mainhand/weapon.offhand/armor.head|chest|legs|feet}、
  *       {@code mainhand/offhand/head/chest/legs/feet/hotbar.N/inventory.N/0..40}（实体）与
  *       {@code container.N/0..53}（方块容器）；物品谓词支持 {@code *}（任意非空物品）、
- *       物品 id、{@code #物品标签}（真实 item tag 表）；组件/数量谓词（{@code [...]}）明确
- *       不支持；</li>
+ *       物品 id、{@code #物品标签}（真实 item tag 表）、数量和受支持的物品组件条件。</li>
  *   <li>{@code if|unless loaded <x> <y> <z>}：区块 (x&gt;&gt;4, z&gt;&gt;4) 是否已在权威 store
  *       加载（含 forceload/懒加载，不触发加载）；坐标支持绝对/相对/局部，需位置源；无 store
  *       或 native 未绑定时明确报错；</li>
@@ -65,8 +59,7 @@ import com.mcchajian.rt.inventory.Nbt;
  *   <li>{@code if|unless data block <x> <y> <z> <path>}：读容器 BE 真实 NBT 视图
  *       （round 134 的只读快照，支持路径查询；非 BE 方块 → 条件为 false；非容器 BE →
  *       明确报 "has no NBT view"）；{@code data entity <target> <path>}：玩家 NBT 只读子集；
- *       {@code data storage <id> <path>}：命令存储；路径须恰好命中 1 个标签（与
- *       {@code /data get} 单标签语义一致），0 个或多于 1 个 → 条件为 false；</li>
+ *       {@code data storage <id> <path>}：条件返回路径命中数，0 个为假。</li>
  *   <li>{@code align <axes>}（round 141）：按当前执行位置对指定轴向下取整（{@code x}/{@code y}/
  *       {@code z} 的非重复子集，任意顺序；不改锚点/朝向/维度）；</li>
  *   <li>{@code store (result|success) &lt;target&gt; ...}（round 141）：记录存储位置，分支
@@ -76,23 +69,24 @@ import com.mcchajian.rt.inventory.Nbt;
  *       max 至少 1）、{@code storage <id> <path> <type> <scale>}（真实 CommandStorage；
  *       byte/short/int/long 取 floor(result×scale) 并做范围校验，float/double 存
  *       (float)/(double)(result×scale)；按 Snbt 路径写入/覆盖，storage 不存在则创建）；
- *       {@code block}/{@code entity} 目标明确报不支持（block 写限 /data 容器 Items；玩家
- *       NBT 只读）。{@code store} 必须后接最终 {@code run}（store without run 明确不支持）；
+ *       {@code block}：容器 Items[n].Slot/count，按声明位置解析目标，整批原子提交；
+ *       玩家 NBT 只读。{@code store} 可以用 {@code run} 或 {@code if/unless} 条件结束；
  *       store 在 fork 后逐分支应用（同一位置后执行分支覆盖先前值）；</li>
  *   <li>{@code run <command...>}：剩余文本经 {@link CommandRegistry#dispatch} 递归分发。</li>
  * </ul>
  *
- * <p><b>诚实边界</b>：{@code at/positioned/rotated/facing/anchored} 需要 Player 执行者
- * （控制台用 {@code execute as <player> ...}）；未支持 {@code in/on/summon/if predicate}
+ * <p><b>诚实边界</b>：控制台可用 {@code positioned} 绝对位置或 {@code at} 建立位置源，
+ * 不会因此获得玩家身份。显式维度下的世界读写仅开放给 {@link #DIMENSION_COMMANDS}
+ * 中已接入维度存储的命令。{@code on vehicle|passengers} 使用在线玩家的实际骑乘关系，
+ * 未支持 {@code on owner|controller}、执行子命令 {@code summon}
  * 等，遇到明确报 "Unsupported execute subcommand/condition"，不静默忽略；
  * {@code store ... run <cmd>} 的精确 result 由命令显式报告（{@code /fill}/{@code /clone}
  * 方块数、{@code /random} 取值、{@code /scoreboard players get} 分数、嵌套
  * {@code /execute store ... run} 分支和），其余命令按 vanilla {@code SINGLE_SUCCESS}
- * 约定（成功=1/失败=0）；{@code /function} 的 void/return 输出值未建模（按 1/0）；
- * {@code store} without {@code run}（以条件结尾的输出存储）不支持；{@code store block}
- * 与 {@code store entity} 明确不支持；storage 数值转换越界明确报错（不静默回绕），
+ * 约定（成功=1/失败=0）；{@code /function} 透传显式返回值和失败状态，未返回时沿用默认值；
+ * storage 数值转换越界明确报错（不静默回绕），
  * 与 vanilla 溢出的细节差异是本运行时诚实边界；条件求值全部读当前真实状态
- * （方块 state、主计分板分数、在线玩家、存档群系、单世界维度=overworld；{@code if data}
+ * （方块 state、主计分板分数、在线玩家、存档群系、已挂载维度；{@code if data}
  * 读容器 BE 快照/玩家 NBT 子集/命令存储，非容器 BE 与无宿主时明确报错，不伪装条件失败）。
  *
  * <p>权限：{@code minecraft.command.execute}（默认 OP）。
@@ -100,8 +94,8 @@ import com.mcchajian.rt.inventory.Nbt;
 public final class ExecuteCommand implements BuiltinCommand {
 
     private static final List<String> KEYWORDS = List.of(
-            "as", "at", "positioned", "rotated", "facing", "anchored", "align", "store",
-            "if", "unless", "run");
+            "as", "at", "on", "positioned", "rotated", "facing", "anchored", "align", "store",
+            "in", "if", "unless", "run");
 
     @Override
     public String name() {
@@ -120,10 +114,11 @@ public final class ExecuteCommand implements BuiltinCommand {
 
     @Override
     public String usage() {
-        return "/execute [as <targets>] [at <targets>] [positioned <x y z>|as <targets>]"
+        return "/execute [as <targets>] [at <targets>] [on vehicle|passengers]"
+                + " [positioned <x y z>|as <targets>]"
                 + " [rotated <yaw> <pitch>|as <targets>] [facing <x y z>|entity <targets>"
-                + " [feet|eyes]] [anchored feet|eyes] [if|unless block|blocks|score|entity|biome|"
-                + "dimension ...] run <command...>";
+                + " [feet|eyes]] [anchored feet|eyes] [align <axes>] [in <dimension>]"
+                + " [store result|success <target> ...] [if|unless <condition>] [run <command...>]";
     }
 
     @Override
@@ -131,24 +126,128 @@ public final class ExecuteCommand implements BuiltinCommand {
         return "按 as/at/positioned/rotated/facing/anchored/if/unless 修改执行上下文后递归执行命令";
     }
 
-    /** 一次执行的上下文：执行者玩家 + 可选覆盖位置/朝向 + 锚点 + 维度（B2）。 */
-    private static final class Ctx {
-        final Player base;
-        final Location location;
-        final boolean anchoredEyes;
-        final String dimension;
+    /** Keep an entity's coordinates distinct from an execute cursor used for distance and sorting. */
+    private interface Cursor {
+        Ctx context();
+        CommandSender delegate();
+    }
 
-        Ctx(final Player base, final Location location, final boolean anchoredEyes) {
-            // dimension == null：未显式 /execute in → 条件求值时查询玩家真实维度（native）。
-            this(base, location, anchoredEyes, null);
+    static Player actualPlayer(final Player player) {
+        return player instanceof Cursor cursor ? cursor.context().base : player;
+    }
+
+    static int sourceDimension(final Player player) {
+        if (player instanceof Cursor cursor) return cursor.context().dimensionId();
+        if (player == null) return 0;
+        // A network sender can be a reply-capturing Player proxy. Its entity ID still belongs
+        // to the actual native player even though the proxy is not an McPlayer.
+        try {
+            return NativeBridge.playerDimension(player.getEntityId());
+        } catch (final LinkageError | UnsupportedOperationException standalone) {
+            // Pure Java command tests can use players with neither a native store nor a pool id.
+            return 0;
+        }
+    }
+
+    static int commandDimension(final CommandSender sender) {
+        return sender instanceof Cursor cursor ? cursor.context().dimensionId()
+                : sourceDimension(CommandSupport.senderPlayer(sender));
+    }
+
+    static World commandWorld(final CommandSender sender, final World original) {
+        if (sender instanceof Cursor cursor && cursor.context().dimension != null) {
+            return CommandSupport.inDimension(original, cursor.context().dimensionId());
+        }
+        return original;
+    }
+
+    /** Preserve a positioned console as a console. Never fabricate a player for relative coordinates. */
+    static Location commandOrigin(final CommandSender sender) {
+        if (sender instanceof Cursor cursor) {
+            final Location origin = currentLocation(cursor.context());
+            return origin == null ? null : origin.clone();
+        }
+        return sender instanceof Player player ? player.getLocation() : null;
+    }
+
+    static Location explicitPosition(final CommandSender sender) {
+        return sender instanceof Cursor ? commandOrigin(sender) : null;
+    }
+
+    private static Ctx initialContext(final CommandSender sender) {
+        if (sender instanceof Cursor cursor) return cursor.context();
+        return new Ctx(CommandSupport.senderPlayer(sender), null, false, null, List.of());
+    }
+
+    static String dimensionName(final int id) {
+        return switch (id) {
+            case 0 -> "minecraft:overworld";
+            case 1 -> "minecraft:the_nether";
+            case 2 -> "minecraft:the_end";
+            default -> throw new IllegalArgumentException("Player dimension unavailable");
+        };
+    }
+
+    /** 一次执行的上下文：执行者玩家 + 可选覆盖位置/朝向 + 锚点 + 维度（B2）。 */
+    private record Ctx(Player base, Location location, boolean anchoredEyes, String dimension,
+                       List<BoundStore> stores) {
+        Ctx withPosition(final Location pos) {
+            return new Ctx(base, pos, anchoredEyes, dimension, stores);
         }
 
-        Ctx(final Player base, final Location location, final boolean anchoredEyes,
-            final String dimension) {
-            this.base = base;
-            this.location = location;
-            this.anchoredEyes = anchoredEyes;
-            this.dimension = dimension;
+        Ctx withStore(final BoundStore store) {
+            final List<BoundStore> next = new ArrayList<>(stores.size() + 1);
+            next.addAll(stores);
+            next.add(store);
+            return new Ctx(base, location, anchoredEyes, dimension, List.copyOf(next));
+        }
+
+        CommandSender sender(final CommandSender original) {
+            if (location == null && !anchoredEyes && dimension == null) {
+                return base == null ? original : base;
+            }
+            return positionedSender(original, this);
+        }
+
+        CommandSender resolver(final CommandSender original, final String token) {
+            return "@p".equals(token) || (token.startsWith("@") && token.length() > 2)
+                    ? sender(original) : base != null ? actualPlayer(base) : original;
+        }
+
+        int dimensionId() {
+            if (dimension != null) return ExecuteCommand.dimensionId(dimension);
+            return sourceDimension(base);
+        }
+
+        Ctx as(final Player target) {
+            if (base == target || (base == null && location == null)) {
+                return new Ctx(target, location, anchoredEyes, dimension, stores);
+            }
+            // Changing the actor does not move the command origin. "at" moves it explicitly.
+            final int oldDimension = dimensionId();
+            final String dim = dimension != null || oldDimension == sourceDimension(target)
+                    ? dimension : dimensionName(oldDimension);
+            return new Ctx(target, currentLocation(this), anchoredEyes, dim, stores);
+        }
+
+        Ctx at(final Player target, final Location position) {
+            final int targetDimension = sourceDimension(target);
+            final String dim = targetDimension == dimensionId() ? dimension : dimensionName(targetDimension);
+            return new Ctx(base, position.clone(), anchoredEyes, dim, stores);
+        }
+
+        Ctx inDimension(final String target) {
+            final int from = dimensionId();
+            final int to = ExecuteCommand.dimensionId(target);
+            final Location pos = currentLocation(this);
+            Location adjusted = location;
+            if (pos != null && (from == 1) != (to == 1)) {
+                final double ratio = to == 1 ? 0.125d : 8.0d;
+                adjusted = pos.clone();
+                adjusted.setX(pos.getX() * ratio);
+                adjusted.setZ(pos.getZ() * ratio);
+            }
+            return new Ctx(base, adjusted, anchoredEyes, target, stores);
         }
     }
 
@@ -161,9 +260,19 @@ public final class ExecuteCommand implements BuiltinCommand {
         }
     }
 
-    /** 已解析的条件（test 内读取真实运行时状态）。 */
+    // An empty masked comparison can succeed with 0, so failure needs a distinct value.
+    private static final int NO_MATCH = -1;
+
+    private static int match(final boolean passed) {
+        return passed ? 1 : NO_MATCH;
+    }
+
+    private static int count(final int affected) {
+        return affected > 0 ? affected : NO_MATCH;
+    }
+
     private interface Condition {
-        boolean test(CommandSender sender, Ctx ctx) throws ConditionError;
+        int result(CommandSender sender, Ctx ctx) throws ConditionError;
 
         String describe();
     }
@@ -183,8 +292,8 @@ public final class ExecuteCommand implements BuiltinCommand {
         if (args == null || args.length == 0) {
             return CommandSupport.usage(sender, this);
         }
-        List<Ctx> contexts = null; // null = 原始 sender
-        final List<StoreSpec> stores = new ArrayList<>();
+        List<Ctx> contexts = List.of(initialContext(sender));
+        final ForkBudget forks = new ForkBudget();
         int i = 0;
         while (i < args.length) {
             final String sub = CommandSupport.lower(args[i]);
@@ -200,17 +309,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 + " (supported: minecraft:overworld, minecraft:the_nether, minecraft:the_end)");
                     }
                     final List<Ctx> next = new ArrayList<>();
-                    if (contexts == null) {
-                        if (sender instanceof Player) {
-                            next.add(new Ctx((Player) sender, null, false, dim));
-                        } else {
-                            next.add(new Ctx(null, null, false, dim));
-                        }
-                    } else {
-                        for (final Ctx ctx : contexts) {
-                            next.add(new Ctx(ctx.base, ctx.location, ctx.anchoredEyes, dim));
-                        }
-                    }
+                    for (final Ctx ctx : contexts) next.add(ctx.inDimension(dim));
                     contexts = next;
                     i += 2;
                     break;
@@ -220,7 +319,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return CommandSupport.error(sender,
                                 "Missing command after 'run' in /execute");
                     }
-                    return dispatchAll(sender, contexts, join(args, i + 1), stores);
+                    return dispatchAll(sender, contexts, join(args, i + 1));
                 }
                 case "align": {
                     if (i + 1 >= args.length) {
@@ -232,7 +331,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return CommandSupport.error(sender, "Invalid axes: " + args[i + 1]
                                 + " (expected a non-repeating combination of x, y, z)");
                     }
-                    contexts = requirePlayerContexts(sender, contexts, "align");
+                    contexts = requirePositionContexts(sender, contexts, "align");
                     if (contexts == null) {
                         return false;
                     }
@@ -254,7 +353,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         if (axesRaw.indexOf('z') >= 0) {
                             aligned.setZ(Math.floor(aligned.getZ()));
                         }
-                        next.add(new Ctx(ctx.base, aligned, ctx.anchoredEyes, ctx.dimension));
+                        next.add(ctx.withPosition(aligned));
                     }
                     if (next.isEmpty()) {
                         return false;
@@ -264,17 +363,42 @@ public final class ExecuteCommand implements BuiltinCommand {
                     break;
                 }
                 case "store": {
-                    final StoreSpec spec;
-                    final int next;
                     try {
-                        final Object[] parsed = parseStore(args, i + 1);
-                        spec = (StoreSpec) parsed[0];
-                        next = ((Integer) parsed[1]).intValue();
-                    } catch (final IllegalArgumentException ex) {
+                        final ParsedStore parsed = parseStore(args, i + 1);
+                        if (parsed.next == args.length) {
+                            return CommandSupport.error(sender,
+                                    "execute store requires a final run <command> or if/unless <condition>");
+                        }
+                        final List<Ctx> next = new ArrayList<>(contexts.size());
+                        for (final Ctx ctx : contexts) {
+                            next.add(ctx.withStore(bindStore(sender, ctx, parsed.spec)));
+                        }
+                        contexts = next;
+                        i = parsed.next;
+                    } catch (final IllegalArgumentException | ConditionError ex) {
                         return CommandSupport.error(sender, ex.getMessage());
                     }
-                    stores.add(spec);
-                    i = next;
+                    break;
+                }
+                case "on": {
+                    final String relation = i + 1 < args.length ? CommandSupport.lower(args[i + 1]) : "";
+                    final boolean vehicle = "vehicle".equals(relation);
+                    if (!vehicle && !"passengers".equals(relation)) {
+                        return CommandSupport.error(sender, "Expected on vehicle|passengers in /execute");
+                    }
+                    final List<Ctx> next = new ArrayList<>();
+                    for (final Ctx ctx : contexts) {
+                        final List<Player> targets = RideCommand.related(ctx.base, vehicle);
+                        if (!forks.permits(sender, next.size(), targets.size())) {
+                            return CommandSupport.error(sender, "Command fork limit (" + forks.limit + ") exceeded");
+                        }
+                        for (final Player target : targets) next.add(ctx.as(target));
+                    }
+                    if (next.isEmpty()) {
+                        return CommandSupport.error(sender, "No online player for relation " + relation);
+                    }
+                    contexts = next;
+                    i += 2;
                     break;
                 }
                 case "as": {
@@ -284,23 +408,12 @@ public final class ExecuteCommand implements BuiltinCommand {
                     }
                     final String token = args[i + 1];
                     final List<Ctx> next = new ArrayList<>();
-                    if (contexts == null) {
-                        final List<Player> targets = resolve(sender, sender, token);
-                        if (targets == null) {
-                            return false;
-                        }
+                    for (final Ctx ctx : contexts) {
+                        final List<Player> targets = resolve(sender, ctx.resolver(sender, token), token,
+                                next.size(), forks);
+                        if (targets == null) return false;
                         for (final Player target : targets) {
-                            next.add(new Ctx(target, null, false));
-                        }
-                    } else {
-                        for (final Ctx ctx : contexts) {
-                            final List<Player> targets = resolve(sender, ctx.base, token);
-                            if (targets == null) {
-                                return false;
-                            }
-                            for (final Player target : targets) {
-                                next.add(new Ctx(target, ctx.location, ctx.anchoredEyes, ctx.dimension));
-                            }
+                            next.add(ctx.as(target));
                         }
                     }
                     if (next.isEmpty()) {
@@ -317,13 +430,10 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 "Missing target after 'at' in /execute");
                     }
                     final String token = args[i + 1];
-                    contexts = requirePlayerContexts(sender, contexts, "at");
-                    if (contexts == null) {
-                        return false;
-                    }
                     final List<Ctx> next = new ArrayList<>();
                     for (final Ctx ctx : contexts) {
-                        final List<Player> targets = resolve(sender, ctx.base, token);
+                        final List<Player> targets = resolve(sender, ctx.resolver(sender, token), token,
+                                next.size(), forks);
                         if (targets == null) {
                             return false;
                         }
@@ -334,7 +444,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                         + " has no valid location.");
                                 continue;
                             }
-                            next.add(new Ctx(ctx.base, loc.clone(), ctx.anchoredEyes, ctx.dimension));
+                            next.add(ctx.at(target, loc));
                         }
                     }
                     if (next.isEmpty()) {
@@ -350,10 +460,6 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return CommandSupport.error(sender,
                                 "positioned requires <x> <y> <z> or 'as <targets>'");
                     }
-                    contexts = requirePlayerContexts(sender, contexts, "positioned");
-                    if (contexts == null) {
-                        return false;
-                    }
                     if ("as".equals(CommandSupport.lower(args[i + 1]))) {
                         if (i + 2 >= args.length) {
                             return CommandSupport.error(sender,
@@ -362,7 +468,8 @@ public final class ExecuteCommand implements BuiltinCommand {
                         final String token = args[i + 2];
                         final List<Ctx> next = new ArrayList<>();
                         for (final Ctx ctx : contexts) {
-                            final List<Player> targets = resolve(sender, ctx.base, token);
+                            final List<Player> targets = resolve(sender, ctx.resolver(sender, token), token,
+                                next.size(), forks);
                             if (targets == null) {
                                 return false;
                             }
@@ -372,11 +479,14 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 if (targetLoc == null || targetLoc.getWorld() == null) {
                                     continue;
                                 }
-                                final Location placed = new Location(targetLoc.getWorld(),
+                                // positioned as copies only the coordinates. "at" changes the world.
+                                final World world = current != null ? current.getWorld()
+                                        : CommandSupport.inDimension(targetLoc.getWorld(), ctx.dimensionId());
+                                final Location placed = new Location(world,
                                         targetLoc.getX(), targetLoc.getY(), targetLoc.getZ(),
                                         current == null ? 0.0f : current.getYaw(),
                                         current == null ? 0.0f : current.getPitch());
-                                next.add(new Ctx(ctx.base, placed, ctx.anchoredEyes, ctx.dimension));
+                                next.add(ctx.withPosition(placed));
                             }
                         }
                         if (next.isEmpty()) {
@@ -396,16 +506,19 @@ public final class ExecuteCommand implements BuiltinCommand {
                     final String zs = args[i + 3];
                     final List<Ctx> next = new ArrayList<>();
                     for (final Ctx ctx : contexts) {
-                        final Location origin = currentLocation(ctx);
+                        Location origin = currentLocation(ctx);
                         if (origin == null) {
-                            return CommandSupport.error(sender,
-                                    "Cannot resolve positioned coordinates without a source"
-                                            + " position.");
+                            if (relative(xs) || relative(ys) || relative(zs)) {
+                                return CommandSupport.error(sender,
+                                        "Cannot resolve positioned coordinates without a source position.");
+                            }
+                            origin = new Location(CommandSupport.world(sender), 0, 0, 0);
                         }
                         try {
                             final Location resolved = resolvePosition(origin, ctx,
                                     ctx.base == null ? 0.0d : ctx.base.getEyeHeight(), xs, ys, zs);
-                            next.add(new Ctx(ctx.base, resolved, ctx.anchoredEyes, ctx.dimension));
+                            // The local coordinate consumed the prior anchor. The new origin is at feet.
+                            next.add(new Ctx(ctx.base, resolved, false, ctx.dimension, ctx.stores));
                         } catch (ConditionError ex) {
                             return CommandSupport.error(sender, ex.getMessage());
                         }
@@ -419,7 +532,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return CommandSupport.error(sender,
                                 "rotated requires <yaw> <pitch> or 'as <targets>'");
                     }
-                    contexts = requirePlayerContexts(sender, contexts, "rotated");
+                    contexts = requirePositionContexts(sender, contexts, "rotated");
                     if (contexts == null) {
                         return false;
                     }
@@ -431,7 +544,8 @@ public final class ExecuteCommand implements BuiltinCommand {
                         final String token = args[i + 2];
                         final List<Ctx> next = new ArrayList<>();
                         for (final Ctx ctx : contexts) {
-                            final List<Player> targets = resolve(sender, ctx.base, token);
+                            final List<Player> targets = resolve(sender, ctx.resolver(sender, token), token,
+                                next.size(), forks);
                             if (targets == null) {
                                 return false;
                             }
@@ -446,7 +560,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                         : new Location(current.getWorld(), current.getX(),
                                                 current.getY(), current.getZ(),
                                                 targetLoc.getYaw(), targetLoc.getPitch());
-                                next.add(new Ctx(ctx.base, rotated, ctx.anchoredEyes, ctx.dimension));
+                                next.add(ctx.withPosition(rotated));
                             }
                         }
                         if (next.isEmpty()) {
@@ -478,7 +592,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         rotated.setYaw(relativeOrAbsolute(args[i + 1], current.getYaw()));
                         final float pitch = relativeOrAbsolute(args[i + 2], current.getPitch());
                         rotated.setPitch(Math.max(-90.0f, Math.min(90.0f, pitch)));
-                        next.add(new Ctx(ctx.base, rotated, ctx.anchoredEyes, ctx.dimension));
+                        next.add(ctx.withPosition(rotated));
                     }
                     contexts = next;
                     i += 3;
@@ -489,7 +603,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return CommandSupport.error(sender,
                                 "facing requires <x> <y> <z> or 'entity <targets> [feet|eyes]'");
                     }
-                    contexts = requirePlayerContexts(sender, contexts, "facing");
+                    contexts = requirePositionContexts(sender, contexts, "facing");
                     if (contexts == null) {
                         return false;
                     }
@@ -510,7 +624,8 @@ public final class ExecuteCommand implements BuiltinCommand {
                         }
                         final List<Ctx> next = new ArrayList<>();
                         for (final Ctx ctx : contexts) {
-                            final List<Player> targets = resolve(sender, ctx.base, token);
+                            final List<Player> targets = resolve(sender, ctx.resolver(sender, token), token,
+                                next.size(), forks);
                             if (targets == null) {
                                 return false;
                             }
@@ -533,7 +648,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 final Location faced = origin.clone();
                                 faced.setYaw(rot[0]);
                                 faced.setPitch(rot[1]);
-                                next.add(new Ctx(ctx.base, faced, ctx.anchoredEyes, ctx.dimension));
+                                next.add(ctx.withPosition(faced));
                             }
                         }
                         if (next.isEmpty()) {
@@ -569,7 +684,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                             final Location faced = origin.clone();
                             faced.setYaw(rot[0]);
                             faced.setPitch(rot[1]);
-                            next.add(new Ctx(ctx.base, faced, ctx.anchoredEyes, ctx.dimension));
+                            next.add(ctx.withPosition(faced));
                         } catch (ConditionError ex) {
                             return CommandSupport.error(sender, ex.getMessage());
                         }
@@ -587,14 +702,14 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return CommandSupport.error(sender, "Invalid anchor: " + args[i + 1]
                                 + " (expected feet|eyes)");
                     }
-                    contexts = requirePlayerContexts(sender, contexts, "anchored");
+                    contexts = requirePositionContexts(sender, contexts, "anchored");
                     if (contexts == null) {
                         return false;
                     }
                     final boolean eyes = "eyes".equals(anchor);
                     final List<Ctx> next = new ArrayList<>();
                     for (final Ctx ctx : contexts) {
-                        next.add(new Ctx(ctx.base, currentLocation(ctx), eyes, ctx.dimension));
+                        next.add(new Ctx(ctx.base, currentLocation(ctx), eyes, ctx.dimension, ctx.stores));
                     }
                     contexts = next;
                     i += 2;
@@ -611,36 +726,38 @@ public final class ExecuteCommand implements BuiltinCommand {
                     }
                     final Condition condition = parsed.condition;
                     i = parsed.next;
-                    final List<Ctx> eval;
-                    if (contexts == null) {
-                        final Player self = CommandSupport.senderPlayer(sender);
-                        eval = new ArrayList<>();
-                        eval.add(new Ctx(self, self == null ? null : self.getLocation(), false));
-                    } else {
-                        eval = contexts;
-                    }
+                    final boolean terminal = i == args.length;
                     final List<Ctx> kept = new ArrayList<>();
-                    for (final Ctx ctx : eval) {
-                        boolean result;
+                    int total = 0;
+                    boolean stored = true;
+                    for (final Ctx ctx : contexts) {
+                        final int affected;
                         try {
-                            result = condition.test(sender, ctx);
+                            affected = condition.result(sender, ctx);
                         } catch (ConditionError ex) {
                             return CommandSupport.error(sender, ex.getMessage());
                         }
-                        if (negate) {
-                            result = !result;
-                        }
-                        if (result) {
+                        final boolean passed = (affected != NO_MATCH) != negate;
+                        final int result = passed ? (negate ? 1 : affected) : 0;
+                        if (passed) {
                             kept.add(ctx);
+                            total += result;
+                        }
+                        if (terminal || !passed) {
+                            stored &= applyStores(sender, ctx, passed, result);
                         }
                     }
+                    if (!stored) return false;
                     if (kept.isEmpty()) {
                         return CommandSupport.error(sender, "Condition failed: "
                                 + (negate ? "unless " : "if ") + condition.describe());
                     }
-                    if (contexts != null) {
-                        contexts = kept;
+                    if (terminal) {
+                        CommandResults.report(total);
+                        CommandSupport.send(sender, "Test passed, count: " + total);
+                        return true;
                     }
+                    contexts = kept;
                     break;
                 }
                 default:
@@ -648,108 +765,48 @@ public final class ExecuteCommand implements BuiltinCommand {
                             + args[i] + " (supported: " + String.join(", ", KEYWORDS) + ")");
             }
         }
-        if (!stores.isEmpty()) {
-            return CommandSupport.error(sender, "execute store requires a final"
-                    + " run <command> in this runtime (store without run is not modeled;"
-                    + " no output value was stored)");
-        }
         return CommandSupport.error(sender, "Missing 'run <command>' in /execute");
     }
 
     // ---------------------------------------------------------------- contexts
 
-    private static List<Ctx> requirePlayerContexts(final CommandSender sender,
+    private static List<Ctx> requirePositionContexts(final CommandSender sender,
                                                    final List<Ctx> contexts,
                                                    final String what) {
-        if (contexts != null) {
-            return contexts;
-        }
-        final Player self = CommandSupport.senderPlayer(sender);
-        if (self == null) {
+        if (contexts.getFirst().base == null && contexts.getFirst().location == null) {
             CommandSupport.error(sender, "execute " + what + " requires a player executor"
-                    + " (console has no position); use: execute as <player> " + what + " ...");
+                    + " or position source; use execute positioned <x y z> " + what + " ...");
             return null;
         }
-        final List<Ctx> list = new ArrayList<>();
-        list.add(new Ctx(self, self.getLocation(), false));
-        return list;
+        return contexts;
     }
 
     private static Location currentLocation(final Ctx ctx) {
-        if (ctx.location != null) {
-            return ctx.location;
-        }
-        return ctx.base == null ? null : ctx.base.getLocation();
+        final Location location = ctx.location != null ? ctx.location
+                : ctx.base == null ? null : ctx.base.getLocation();
+        if (location == null || ctx.dimension == null) return location;
+        final World mapped = CommandSupport.inDimension(location.getWorld(), ctx.dimensionId());
+        if (mapped == location.getWorld()) return location;
+        final Location copy = location.clone();
+        copy.setWorld(mapped);
+        return copy;
     }
 
     // ---------------------------------------------------------------- conditions
 
-    /** if items 物品谓词（round 137）：* / 物品 id / #物品标签；组件/数量谓词明确不支持。 */
-    private static final class ItemPredicateSpec {
-        private final boolean any;
-        private final String exactId;
-        private final String tagId;
-
-        private ItemPredicateSpec(final boolean any, final String exactId, final String tagId) {
-            this.any = any;
-            this.exactId = exactId;
-            this.tagId = tagId;
-        }
-
-        boolean matches(final String normalizedItemId) throws ConditionError {
-            if (any) {
-                return true;
-            }
-            if (exactId != null) {
-                return exactId.equals(normalizedItemId);
-            }
-            try {
-                return com.mcchajian.rt.NativeBridge.itemTagContains(normalizedItemId, tagId) > 0;
-            } catch (final LinkageError | RuntimeException unavailable) {
-                throw new ConditionError("if items: item tag lookup unavailable (requires a"
-                        + " running host with item tag data): "
-                        + (unavailable.getMessage() == null
-                                ? unavailable.toString() : unavailable.getMessage()));
-            }
-        }
-    }
-
-    private static ItemPredicateSpec parseItemPredicate(final String token)
+    private static CommandItemPredicate.Argument parseItemPredicate(final String[] args, final int index)
             throws ConditionError {
-        if ("*".equals(token)) {
-            return new ItemPredicateSpec(true, null, null);
-        }
-        if (token.indexOf('[') >= 0 || token.indexOf(']') >= 0 || token.indexOf('{') >= 0) {
-            throw new ConditionError("if items: item predicate components/count are not supported"
-                    + " by this runtime (use '*', an item id, or '#tag')");
-        }
-        if (token.startsWith("#")) {
-            final String raw = token.substring(1);
-            if (raw.isEmpty()) {
-                throw new ConditionError("Unknown item tag: " + token);
-            }
-            final String tag = raw.indexOf(':') >= 0 ? raw : "minecraft:" + raw;
-            return new ItemPredicateSpec(false, null, tag.toLowerCase(Locale.ROOT));
-        }
-        String lookup = token;
-        if (lookup.regionMatches(true, 0, "minecraft:", 0, 10)) {
-            lookup = lookup.substring(10);
-        }
-        final Material material;
         try {
-            material = Material.matchMaterial(lookup);
-        } catch (final IllegalArgumentException ex) {
-            throw new ConditionError("Unknown item: " + token);
+            return CommandItemPredicate.parse(args, index);
+        } catch (final IllegalArgumentException invalid) {
+            throw new ConditionError(invalid.getMessage());
         }
-        if (material == null) {
-            throw new ConditionError("Unknown item: " + token);
-        }
-        return new ItemPredicateSpec(false, itemIdOf(material), null);
     }
 
     /** 容器槽位（if items block）：container.N 或裸 0..53。 */
     private static int parseContainerSlot(final String token) throws ConditionError {
         final String t = CommandSupport.lower(token);
+        if ("container.*".equals(t)) return -1;
         String digits = null;
         if (t.startsWith("container.")) {
             digits = t.substring("container.".length());
@@ -764,23 +821,21 @@ public final class ExecuteCommand implements BuiltinCommand {
         return index.intValue();
     }
 
-    private static String normalizeItemId(final String raw) {
-        final String t = raw.toLowerCase(Locale.ROOT);
-        return t.indexOf(':') >= 0 ? t : "minecraft:" + t;
-    }
-
-    private static String itemIdOf(final Material material) {
-        try {
-            final org.bukkit.NamespacedKey key = material.getKey();
-            if (key != null && key.getKey() != null && !key.getKey().isEmpty()) {
-                final String ns = key.getNamespace();
-                return normalizeItemId((ns == null || ns.isEmpty() ? "minecraft" : ns)
-                        + ":" + key.getKey());
+    private static int[] itemSlots(final String token) throws ConditionError {
+        return switch (CommandSupport.lower(token)) {
+            case "weapon.*" -> new int[] {-1, 40};
+            case "armor.*" -> new int[] {36, 37, 38, 39};
+            case "hotbar.*" -> java.util.stream.IntStream.range(0, 9).toArray();
+            case "inventory.*" -> java.util.stream.IntStream.range(9, 36).toArray();
+            case "container.*" -> java.util.stream.IntStream.range(0, 36).toArray();
+            default -> {
+                final Integer slot = ItemCommand.parseSlot(token);
+                if (slot == null) throw new ConditionError("Unknown item slot: " + token
+                        + " (expected mainhand/offhand/head/chest/legs/feet/hotbar.N/inventory.N/"
+                        + "0..40/weapon.mainhand/weapon.offhand/armor.*/container.0..35)");
+                yield new int[]{slot};
             }
-        } catch (final RuntimeException ignored) {
-            // 非注册表 Material（如 legacy）回退到枚举名。
-        }
-        return "minecraft:" + material.name().toLowerCase(Locale.ROOT);
+        };
     }
 
     /** 解析 if data 路径；非法路径按命令语法错误明确报出。 */
@@ -793,8 +848,8 @@ public final class ExecuteCommand implements BuiltinCommand {
         }
     }
 
-    /** if data 单标签语义：路径恰好命中 1 个标签为真（与 /data get 一致）。 */
-    private static boolean dataPathMatches(final Nbt.CompoundTag root,
+    /** if data 返回路径命中的标签数；/data get 仍要求恰好一项。 */
+    private static int dataPathMatches(final Nbt.CompoundTag root,
                                            final List<Snbt.PathNode> path,
                                            final String pathRaw) throws ConditionError {
         final List<Nbt.Tag> tags;
@@ -803,7 +858,7 @@ public final class ExecuteCommand implements BuiltinCommand {
         } catch (final IllegalArgumentException ex) {
             throw new ConditionError("Invalid NBT path: " + ex.getMessage());
         }
-        return tags.size() == 1;
+        return count(tags.size());
     }
 
     private static ParsedCondition parseCondition(final CommandSender sender, final String[] args,
@@ -824,36 +879,30 @@ public final class ExecuteCommand implements BuiltinCommand {
                 final String desc = "block " + xs + " " + ys + " " + zs + " " + blockToken;
                 return new ParsedCondition(new Condition() {
                     @Override
-                    public boolean test(final CommandSender src, final Ctx ctx) throws ConditionError {
+                    public int result(final CommandSender src, final Ctx ctx) throws ConditionError {
                         final Location origin = requireLocation(src, ctx, "if block");
                         final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
                                 xs, ys, zs);
                         final BlockStates.Resolved resolved;
                         try {
-                            resolved = BlockStates.resolve(blockToken);
+                            resolved = BlockStates.resolveFilter(blockToken);
                         } catch (BlockStates.BlockStateException ex) {
                             throw new ConditionError(ex.getMessage());
                         }
-                        final World world = pos.getWorld();
-                        final Block block = world.getBlockAt(pos.getBlockX(), pos.getBlockY(),
-                                pos.getBlockZ());
-                        if (!(block instanceof McBlock)) {
-                            throw new ConditionError(
-                                    "if block: world does not provide McBlock handles");
+                        final int dim = ctx.dimensionId();
+                        final int x = pos.getBlockX(), y = pos.getBlockY(), z = pos.getBlockZ();
+                        if (x < -30000000 || x >= 30000000 || z < -30000000 || z >= 30000000
+                                || y < (dim == 0 ? -64 : 0) || y >= (dim == 0 ? 320 : 256)) {
+                            throw new ConditionError("if block: That position is out of this world!");
                         }
-                        final int rawState = ((McBlock) block).rawStateId();
-                        // 第 34 轮：模组方块（运行时 state）无属性 token 时按方块类型匹配任意变体
-                        // （vanilla `if block` 语义：不带属性 = 匹配该方块的任意 state）；带属性时
-                        // 精确匹配解析出的 state。原版方块保持既有精确 state 比较（逐字不变）。
-                        if (resolved.material == null && resolved.blockId != null
-                                && blockToken.indexOf('[') < 0) {
-                            final String actualId = com.mcchajian.rt.mixin.RealShadowRuntime
-                                    .runtimeBlockIdForState(rawState);
-                            if (actualId != null && actualId.equals(resolved.blockId)) {
-                                return true;
-                            }
+                        final int rawState;
+                        try {
+                            rawState = NativeBridge.worldStateInDimension(dim, x, y, z);
+                        } catch (final LinkageError | RuntimeException unavailable) {
+                            throw new ConditionError("if block: block data source unavailable");
                         }
-                        return rawState == resolved.state;
+                        if (rawState < 0) throw new ConditionError("if block: That position is not loaded");
+                        return match(BlockStates.matches(resolved, rawState));
                     }
 
                     @Override
@@ -887,22 +936,26 @@ public final class ExecuteCommand implements BuiltinCommand {
                         + coordTokens[8] + " " + mode;
                 return new ParsedCondition(new Condition() {
                     @Override
-                    public boolean test(final CommandSender src, final Ctx ctx) throws ConditionError {
+                    public int result(final CommandSender src, final Ctx ctx) throws ConditionError {
                         final Location origin = requireLocation(src, ctx, "if blocks");
                         final int[] c = new int[9];
-                        for (int k = 0; k < 9; k++) {
-                            // 单轴解析：绝对 / ~ 相对当前上下文位置；局部坐标 ^ 不适用于方块坐标。
-                            c[k] = (int) Math.floor(parseSingleCoord(coordTokens[k],
-                                    k % 3 == 0 ? origin.getX()
-                                            : (k % 3 == 1 ? origin.getY() : origin.getZ())));
+                        for (int k = 0; k < c.length; k += 3) {
+                            final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
+                                    coordTokens[k], coordTokens[k + 1], coordTokens[k + 2]);
+                            c[k] = pos.getBlockX();
+                            c[k + 1] = pos.getBlockY();
+                            c[k + 2] = pos.getBlockZ();
                         }
-                        final World world = origin.getWorld();
                         final int minX = Math.min(c[0], c[3]);
                         final int minY = Math.min(c[1], c[4]);
                         final int minZ = Math.min(c[2], c[5]);
                         final int maxX = Math.max(c[0], c[3]);
                         final int maxY = Math.max(c[1], c[4]);
                         final int maxZ = Math.max(c[2], c[5]);
+                        if ((long) maxX - minX >= 32768 || (long) maxY - minY >= 32768
+                                || (long) maxZ - minZ >= 32768) {
+                            throw new ConditionError("if blocks: area too large (maximum 32768)");
+                        }
                         final int sizeX = maxX - minX + 1;
                         final int sizeY = maxY - minY + 1;
                         final int sizeZ = maxZ - minZ + 1;
@@ -911,38 +964,18 @@ public final class ExecuteCommand implements BuiltinCommand {
                             throw new ConditionError("if blocks: area too large (" + volume
                                     + " blocks; maximum 32768)");
                         }
-                        final int dstX = c[6];
-                        final int dstY = c[7];
-                        final int dstZ = c[8];
-                        final String err = BlockStates.positionError(world, minX, minY, minZ);
-                        if (err != null) {
-                            throw new ConditionError("if blocks: " + err);
+                        final int compared;
+                        try {
+                            compared = NativeBridge.worldCompareBlocks(ctx.dimensionId(),
+                                    minX, minY, minZ, c[6], c[7], c[8], sizeX, sizeY, sizeZ, masked);
+                        } catch (final LinkageError | RuntimeException unavailable) {
+                            throw new ConditionError("if blocks: block data source unavailable");
                         }
-                        final String err2 = BlockStates.positionError(world,
-                                dstX + sizeX - 1, dstY + sizeY - 1, dstZ + sizeZ - 1);
-                        if (err2 != null) {
-                            throw new ConditionError("if blocks: " + err2);
-                        }
-                        for (int y = 0; y < sizeY; y++) {
-                            for (int z = 0; z < sizeZ; z++) {
-                                for (int x = 0; x < sizeX; x++) {
-                                    final Block sb = world.getBlockAt(minX + x, minY + y, minZ + z);
-                                    final Block db = world.getBlockAt(dstX + x, dstY + y, dstZ + z);
-                                    if (!(sb instanceof McBlock) || !(db instanceof McBlock)) {
-                                        throw new ConditionError(
-                                                "if blocks: world does not provide McBlock handles");
-                                    }
-                                    final int s = ((McBlock) sb).rawStateId();
-                                    if (masked && BlockStates.isAir(s)) {
-                                        continue;
-                                    }
-                                    if (s != ((McBlock) db).rawStateId()) {
-                                        return false;
-                                    }
-                                }
-                            }
-                        }
-                        return true;
+                        if (compared == -2) throw new ConditionError("if blocks: That position is out of this world!");
+                        if (compared == -3) throw new ConditionError("if blocks: That position is not loaded");
+                        if (compared < NO_MATCH) throw new ConditionError(
+                                "if blocks: Container data unavailable or comparison limit exceeded");
+                        return compared;
                     }
 
                     @Override
@@ -976,7 +1009,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                     compareOp = "matches";
                     desc = "score " + targetToken + " " + objectiveName + " matches " + args[p + 4];
                     return new ParsedCondition(scoreCondition(targetToken, objectiveName, compareOp,
-                            lo, hi, desc), p + 5);
+                            lo, hi, desc, null, null), p + 5);
                 }
                 if (!"<".equals(opToken) && !"<=".equals(opToken) && !"=".equals(opToken)
                         && !">=".equals(opToken) && !">".equals(opToken)) {
@@ -985,6 +1018,13 @@ public final class ExecuteCommand implements BuiltinCommand {
                 }
                 if (p + 4 >= args.length) {
                     throw new ConditionError("Missing score value after '" + opToken + "'");
+                }
+                if (p + 5 < args.length && !KEYWORDS.contains(CommandSupport.lower(args[p + 5]))) {
+                    final String rhs = args[p + 4], rhsObjective = args[p + 5];
+                    final String description = "score " + targetToken + " " + objectiveName
+                            + " " + opToken + " " + rhs + " " + rhsObjective;
+                    return new ParsedCondition(scoreCondition(targetToken, objectiveName, opToken,
+                            0, 0, description, rhs, rhsObjective), p + 6);
                 }
                 final Integer value = CommandSupport.parseInt(args[p + 4]);
                 if (value == null) {
@@ -997,7 +1037,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                 desc = "score " + targetToken + " " + objectiveName + " " + opToken + " "
                         + value;
                 return new ParsedCondition(scoreCondition(targetToken, objectiveName, compareOp,
-                        lo, hi, desc), p + 5);
+                        lo, hi, desc, null, null), p + 5);
             }
             case "entity": {
                 if (p + 1 >= args.length) {
@@ -1007,12 +1047,11 @@ public final class ExecuteCommand implements BuiltinCommand {
                 final String desc = "entity " + token;
                 return new ParsedCondition(new Condition() {
                     @Override
-                    public boolean test(final CommandSender src, final Ctx ctx)
+                    public int result(final CommandSender src, final Ctx ctx)
                             throws ConditionError {
-                        final CommandSender resolver = (ctx != null && ctx.base != null)
-                                ? ctx.base : src;
+                        final CommandSender resolver = ctx.resolver(src, token);
                         try {
-                            return !CommandSupport.playerTargets(resolver, token).isEmpty();
+                            return count(CommandSupport.playerTargets(resolver, token).size());
                         } catch (IllegalArgumentException ex) {
                             throw new ConditionError(ex.getMessage());
                         }
@@ -1025,7 +1064,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                 }, p + 2);
             }
             case "loaded": {
-                if (p + 4 >= args.length) {
+                if (p + 3 >= args.length) {
                     throw new ConditionError("Usage: if|unless loaded <x> <y> <z>");
                 }
                 final String xs = args[p + 1];
@@ -1034,14 +1073,16 @@ public final class ExecuteCommand implements BuiltinCommand {
                 final String desc = "loaded " + xs + " " + ys + " " + zs;
                 return new ParsedCondition(new Condition() {
                     @Override
-                    public boolean test(final CommandSender src, final Ctx ctx)
+                    public int result(final CommandSender src, final Ctx ctx)
                             throws ConditionError {
                         final Location origin = requireLocation(src, ctx, "if loaded");
                         final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
                                 xs, ys, zs);
                         try {
-                            return com.mcchajian.rt.NativeBridge.worldChunkLoaded(
-                                    pos.getBlockX() >> 4, pos.getBlockZ() >> 4);
+                            // Loaded is a chunk predicate. A valid sampling height keeps it independent
+                            // of the requested Y, even in the Nether and the End.
+                            return match(NativeBridge.worldStateInDimension(ctx.dimensionId(),
+                                    pos.getBlockX(), 0, pos.getBlockZ()) >= 0);
                         } catch (final LinkageError | RuntimeException unavailable) {
                             throw new ConditionError("if loaded: chunk loaded query unavailable"
                                     + " (requires a running host with store data): "
@@ -1057,6 +1098,28 @@ public final class ExecuteCommand implements BuiltinCommand {
                     }
                 }, p + 4);
             }
+            case "predicate": {
+                if (p + 1 >= args.length) throw new ConditionError("Usage: if|unless predicate <name>");
+                String id = args[p + 1];
+                final java.util.function.Predicate<CommandSender> predicate;
+                try {
+                    predicate = CommandPredicates.compile(id);
+                } catch (IllegalArgumentException | IllegalStateException ex) {
+                    throw new ConditionError(ex.getMessage());
+                }
+                return new ParsedCondition(new Condition() {
+                    @Override
+                    public int result(CommandSender src, Ctx ctx) throws ConditionError {
+                        try {
+                            return match(CommandPredicates.evaluate(predicate, ctx.sender(src)));
+                        } catch (IllegalArgumentException ex) {
+                            throw new ConditionError(ex.getMessage());
+                        }
+                    }
+
+                    @Override public String describe() { return "predicate " + id; }
+                }, p + 2);
+            }
             case "function": {
                 if (p + 1 >= args.length) {
                     throw new ConditionError("Usage: if|unless function <name>");
@@ -1065,16 +1128,12 @@ public final class ExecuteCommand implements BuiltinCommand {
                 final String desc = "function " + fn;
                 return new ParsedCondition(new Condition() {
                     @Override
-                    public boolean test(final CommandSender src, final Ctx ctx)
+                    public int result(final CommandSender src, final Ctx ctx)
                             throws ConditionError {
                         // 与 run 相同：函数以当前 as 身份 + at/positioned 位置上下文执行。
-                        final CommandSender effective;
-                        if (ctx == null || ctx.base == null) {
-                            effective = src;
-                        } else if (ctx.location == null && !ctx.anchoredEyes) {
-                            effective = ctx.base;
-                        } else {
-                            effective = positionedPlayer(ctx);
+                        final CommandSender effective = ctx.sender(src);
+                        if (!effective.hasPermission("minecraft.command.function")) {
+                            throw new ConditionError(CommandSupport.PERMISSION_DENIED);
                         }
                         final CommandFunctions.Result result;
                         try {
@@ -1084,7 +1143,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                     ? String.valueOf(ex) : ex.getMessage());
                         }
                         // 必须真实 /return 成功：return 0 为真；return fail / 未 return 为假。
-                        return result.returned() && !result.failed();
+                        return match(result.returned() && !result.failed());
                     }
 
                     @Override
@@ -1108,61 +1167,37 @@ public final class ExecuteCommand implements BuiltinCommand {
                         final String ys = args[p + 3];
                         final String zs = args[p + 4];
                         final String slotToken = args[p + 5];
-                        final String predToken = args[p + 6];
                         final int slot = parseContainerSlot(slotToken);
-                        final ItemPredicateSpec predicate = parseItemPredicate(predToken);
+                        final var argument = parseItemPredicate(args, p + 6);
+                        final String predToken = argument.text();
+                        final CommandItemPredicate predicate = argument.filter();
                         final String desc = "items block " + xs + " " + ys + " " + zs + " "
                                 + slotToken + " " + predToken;
                         return new ParsedCondition(new Condition() {
                             @Override
-                            public boolean test(final CommandSender src, final Ctx ctx)
+                            public int result(final CommandSender src, final Ctx ctx)
                                     throws ConditionError {
                                 final Location origin = requireLocation(src, ctx,
                                         "if items block");
                                 final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
                                         xs, ys, zs);
-                                final String[] berr = new String[1];
-                                final Nbt.CompoundTag root = DataCommand.readBlockNbt(
-                                        pos.getBlockX(), pos.getBlockY(), pos.getBlockZ(), berr);
-                                if (root == null) {
-                                    if ("The target block is not a block entity"
-                                            .equals(berr[0])) {
-                                        return false;
+                                try {
+                                    final var block = ContainerItems.open(ctx.dimensionId(),
+                                            pos.getBlockX(), pos.getBlockY(), pos.getBlockZ());
+                                    return count(block.matchingCount(predicate, slot));
+                                } catch (final IllegalArgumentException error) {
+                                    if ("The target block is not a block entity".equals(error.getMessage())) {
+                                        return NO_MATCH;
                                     }
-                                    throw new ConditionError("if items block: " + berr[0]);
+                                    throw new ConditionError("if items block: " + error.getMessage());
                                 }
-                                final Nbt.Tag items = root.get("Items");
-                                if (!(items instanceof Nbt.ListTag)) {
-                                    return false;
-                                }
-                                for (final Nbt.Tag entry : ((Nbt.ListTag) items).values()) {
-                                    if (!(entry instanceof Nbt.CompoundTag)) {
-                                        continue;
-                                    }
-                                    final Nbt.CompoundTag c = (Nbt.CompoundTag) entry;
-                                    final Double slotValue = Snbt.numericValue(c.get("Slot"));
-                                    if (slotValue == null
-                                            || slotValue.intValue() != slot) {
-                                        continue;
-                                    }
-                                    final Nbt.Tag idTag = c.get("id");
-                                    final String id = idTag instanceof Nbt.StringTag
-                                            ? ((Nbt.StringTag) idTag).value() : null;
-                                    if (id == null || id.isEmpty()) {
-                                        continue;
-                                    }
-                                    if (predicate.matches(normalizeItemId(id))) {
-                                        return true;
-                                    }
-                                }
-                                return false;
                             }
 
                             @Override
                             public String describe() {
                                 return desc;
                             }
-                        }, p + 7);
+                        }, argument.next());
                     }
                     case "entity": {
                         if (p + 4 >= args.length) {
@@ -1171,54 +1206,48 @@ public final class ExecuteCommand implements BuiltinCommand {
                         }
                         final String token = args[p + 2];
                         final String slotToken = args[p + 3];
-                        final String predToken = args[p + 4];
-                        final Integer slot = ItemCommand.parseSlot(slotToken);
-                        if (slot == null) {
-                            throw new ConditionError("Unknown item slot: " + slotToken
-                                    + " (expected mainhand/offhand/head/chest/legs/feet/hotbar.N/"
-                                    + "inventory.N/0..40/weapon.mainhand/weapon.offhand/armor.*/"
-                                    + "container.0..35)");
-                        }
-                        final ItemPredicateSpec predicate = parseItemPredicate(predToken);
-                        final int slotIndex = slot.intValue();
+                        final int[] slots = itemSlots(slotToken);
+                        final var argument = parseItemPredicate(args, p + 4);
+                        final String predToken = argument.text();
+                        final CommandItemPredicate predicate = argument.filter();
                         final String desc = "items entity " + token + " " + slotToken + " "
                                 + predToken;
                         return new ParsedCondition(new Condition() {
                             @Override
-                            public boolean test(final CommandSender src, final Ctx ctx)
+                            public int result(final CommandSender src, final Ctx ctx)
                                     throws ConditionError {
-                                final CommandSender resolver = (ctx != null && ctx.base != null)
-                                        ? ctx.base : src;
+                                final CommandSender resolver = ctx.resolver(src, token);
                                 final List<Player> found;
                                 try {
                                     found = CommandSupport.playerTargets(resolver, token);
                                 } catch (IllegalArgumentException ex) {
                                     throw new ConditionError(ex.getMessage());
                                 }
+                                int matched = 0;
                                 for (final Player target : found) {
-                                    final ItemStack stack;
                                     try {
-                                        stack = ItemCommand.getSlot(target, slotIndex);
+                                        for (final int slot : slots) {
+                                            final var stack = ItemCommand.viewSlot(target, slot);
+                                            if (stack != null && predicate.accepts(stack.id())
+                                                    && predicate.test(stack.count(), predicate.needsComponents()
+                                                            ? ItemCommand.copySlot(target, slot) : null)) {
+                                                matched += stack.count();
+                                            }
+                                        }
                                     } catch (RuntimeException ex) {
                                         throw new ConditionError("if items entity: inventory"
                                                 + " unavailable for " + target.getName() + ": "
                                                 + ex.getMessage());
                                     }
-                                    if (stack == null || stack.getType() == Material.AIR) {
-                                        continue;
-                                    }
-                                    if (predicate.matches(itemIdOf(stack.getType()))) {
-                                        return true;
-                                    }
                                 }
-                                return false;
+                                return count(matched);
                             }
 
                             @Override
                             public String describe() {
                                 return desc;
                             }
-                        }, p + 5);
+                        }, argument.next());
                     }
                     default:
                         throw new ConditionError("Unsupported execute items source: "
@@ -1245,19 +1274,19 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 + pathRaw;
                         return new ParsedCondition(new Condition() {
                             @Override
-                            public boolean test(final CommandSender src, final Ctx ctx)
+                            public int result(final CommandSender src, final Ctx ctx)
                                     throws ConditionError {
                                 final Location origin = requireLocation(src, ctx,
                                         "if data block");
                                 final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
                                         xs, ys, zs);
                                 final String[] berr = new String[1];
-                                final Nbt.CompoundTag root = DataCommand.readBlockNbt(
+                                final Nbt.CompoundTag root = DataCommand.readBlockNbt(ctx.dimensionId(),
                                         pos.getBlockX(), pos.getBlockY(), pos.getBlockZ(), berr);
                                 if (root == null) {
                                     if ("The target block is not a block entity"
                                             .equals(berr[0])) {
-                                        return false;
+                                        return NO_MATCH;
                                     }
                                     throw new ConditionError("if data block: " + berr[0]);
                                 }
@@ -1281,10 +1310,9 @@ public final class ExecuteCommand implements BuiltinCommand {
                         final String desc = "data entity " + token + " " + pathRaw;
                         return new ParsedCondition(new Condition() {
                             @Override
-                            public boolean test(final CommandSender src, final Ctx ctx)
+                            public int result(final CommandSender src, final Ctx ctx)
                                     throws ConditionError {
-                                final CommandSender resolver = (ctx != null && ctx.base != null)
-                                        ? ctx.base : src;
+                                final CommandSender resolver = ctx.resolver(src, token);
                                 final List<Player> found;
                                 try {
                                     found = CommandSupport.playerTargets(resolver, token);
@@ -1298,11 +1326,14 @@ public final class ExecuteCommand implements BuiltinCommand {
                                     throw new ConditionError("Only one entity is allowed, but the"
                                             + " provided selector allows more than one");
                                 }
-                                if (!(found.get(0) instanceof McPlayer)) {
-                                    throw new ConditionError("No entity was found: " + token);
+                                final McPlayer selected = DataCommand.entityPlayer(found.getFirst());
+                                if (selected == null) throw new ConditionError("No entity was found: " + token);
+                                final Nbt.CompoundTag root;
+                                try {
+                                    root = DataCommand.playerNbt(selected, path.getFirst().key);
+                                } catch (final IllegalArgumentException ex) {
+                                    throw new ConditionError(ex.getMessage());
                                 }
-                                final Nbt.CompoundTag root = DataCommand.playerNbt(
-                                        (McPlayer) found.get(0));
                                 return dataPathMatches(root, path, pathRaw);
                             }
 
@@ -1323,7 +1354,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         final String desc = "data storage " + id + " " + pathRaw;
                         return new ParsedCondition(new Condition() {
                             @Override
-                            public boolean test(final CommandSender src, final Ctx ctx)
+                            public int result(final CommandSender src, final Ctx ctx)
                                     throws ConditionError {
                                 final Nbt.CompoundTag root;
                                 try {
@@ -1358,29 +1389,25 @@ public final class ExecuteCommand implements BuiltinCommand {
                 final String ys = args[p + 2];
                 final String zs = args[p + 3];
                 final String biomeToken = args[p + 4];
-                final String targetKey;
-                try {
-                    final Biome registryProbe = Biome.PLAINS;
-                    if (registryProbe == null || McBiomeRegistry.lookup(biomeToken) == null) {
-                        throw new ConditionError("Unknown biome: " + biomeToken);
-                    }
-                    targetKey = McBiomeRegistry.getBiome(biomeToken).getKey().asString();
-                } catch (IllegalArgumentException ex) {
-                    throw new ConditionError("Unknown biome: " + biomeToken);
-                }
+                final BiomeSelection selection = BiomeSelection.parse(biomeToken);
+                if (selection == null) throw new ConditionError("Unknown biome: " + biomeToken);
                 final String desc = "biome " + xs + " " + ys + " " + zs + " " + biomeToken;
                 return new ParsedCondition(new Condition() {
                     @Override
-                    public boolean test(final CommandSender src, final Ctx ctx) throws ConditionError {
+                    public int result(final CommandSender src, final Ctx ctx) throws ConditionError {
                         final Location origin = requireLocation(src, ctx, "if biome");
                         final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
                                 xs, ys, zs);
                         try {
-                            final Biome here = pos.getWorld().getBiome(pos.getBlockX(),
-                                    pos.getBlockY(), pos.getBlockZ());
-                            return here != null
-                                    && targetKey.equals(here.getKey().asString());
-                        } catch (RuntimeException ex) {
+                            final int wire = NativeBridge.worldBiomeWireAt(ctx.dimensionId(),
+                                    pos.getBlockX(), pos.getBlockY(), pos.getBlockZ());
+                            final String key = wire < 0 ? null : NativeBridge.worldBiomeWireKey(wire);
+                            if (key == null) {
+                                throw new ConditionError("Biome data source unavailable at "
+                                        + pos.getBlockX() + ", " + pos.getBlockY() + ", " + pos.getBlockZ());
+                            }
+                            return match(selection.members().contains(key));
+                        } catch (final LinkageError | RuntimeException ex) {
                             throw new ConditionError("Biome data source unavailable: "
                                     + ex.getMessage());
                         }
@@ -1397,30 +1424,16 @@ public final class ExecuteCommand implements BuiltinCommand {
                     throw new ConditionError("Usage: if|unless dimension <dimension>");
                 }
                 final String token = args[p + 1];
-                final String normalized = CommandSupport.lower(token).indexOf(':') >= 0
-                        ? CommandSupport.lower(token) : "minecraft:" + CommandSupport.lower(token);
+                final String normalized = normalizeDimension(token);
+                if (normalized == null) throw new ConditionError("Unknown dimension: " + token);
                 final String desc = "dimension " + token;
                 return new ParsedCondition(new Condition() {
                     @Override
-                    public boolean test(final CommandSender src, final Ctx ctx) {
-                        // B2：显式 /execute in → 用上下文维度；否则查询在线玩家真实维度。
-                        final String actual;
-                        if (ctx.dimension != null) {
-                            actual = ctx.dimension;
-                        } else if (ctx.base != null) {
-                            int d = 0;
-                            try {
-                                d = com.mcchajian.rt.NativeBridge.playerDimension(
-                                        ctx.base.getEntityId());
-                            } catch (final RuntimeException | LinkageError unavailable) {
-                                d = 0;  // 纯 Java 自测/未接 native：按 overworld 处理
-                            }
-                            actual = d == 1 ? "minecraft:the_nether"
-                                    : (d == 2 ? "minecraft:the_end" : "minecraft:overworld");
-                        } else {
-                            actual = "minecraft:overworld";
-                        }
-                        return normalized.equals(actual);
+                    public int result(final CommandSender src, final Ctx ctx) {
+                        final int dim = ctx.dimensionId();
+                        final String actual = dim == 1 ? "minecraft:the_nether"
+                                : dim == 2 ? "minecraft:the_end" : "minecraft:overworld";
+                        return match(normalized.equals(actual));
                     }
 
                     @Override
@@ -1431,16 +1444,17 @@ public final class ExecuteCommand implements BuiltinCommand {
             }
             default:
                 throw new ConditionError("Unsupported execute condition: " + args[p]
-                        + " (supported: block, blocks, score, entity, biome, dimension)");
+                        + " (supported: block, blocks, score, entity, biome, dimension, loaded, function, predicate, items, data)");
         }
     }
 
     private static Condition scoreCondition(final String targetToken, final String objectiveName,
                                             final String compareOp, final int lo, final int hi,
-                                            final String desc) {
+                                            final String desc, final String rhs,
+                                            final String rhsObjective) {
         return new Condition() {
             @Override
-            public boolean test(final CommandSender src, final Ctx ctx) throws ConditionError {
+            public int result(final CommandSender src, final Ctx ctx) throws ConditionError {
                 final Server server = CommandSupport.server(src);
                 if (server == null || server.getScoreboardManager() == null) {
                     throw new ConditionError("Scoreboard is unavailable.");
@@ -1449,45 +1463,20 @@ public final class ExecuteCommand implements BuiltinCommand {
                 if (board == null) {
                     throw new ConditionError("Main scoreboard is unavailable.");
                 }
-                final Objective objective = board.getObjective(objectiveName);
-                if (objective == null) {
-                    throw new ConditionError("Unknown scoreboard objective: " + objectiveName);
-                }
-                final String entry;
-                if (targetToken.startsWith("@")) {
-                    final CommandSender resolver = (ctx != null && ctx.base != null)
-                            ? ctx.base : src;
-                    final List<Player> targets;
-                    try {
-                        targets = CommandSupport.playerTargets(resolver, targetToken);
-                    } catch (IllegalArgumentException ex) {
-                        throw new ConditionError(ex.getMessage());
-                    }
-                    if (targets.isEmpty()) {
-                        return false;
-                    }
-                    entry = targets.get(0).getName();
-                } else {
-                    entry = targetToken;
-                }
-                final Score score = objective.getScore(entry);
-                final int value = score.isScoreSet() ? score.getScore() : 0;
-                switch (compareOp) {
-                    case "matches":
-                        return value >= lo && value <= hi;
-                    case "<":
-                        return value < lo;
-                    case "<=":
-                        return value <= lo;
-                    case "=":
-                        return value == lo;
-                    case ">=":
-                        return value >= lo;
-                    case ">":
-                        return value > lo;
-                    default:
-                        throw new ConditionError("Unsupported score comparison: " + compareOp);
-                }
+                final CommandSender resolver = ctx.sender(src);
+                final Integer value = readScore(board, resolver, targetToken, objectiveName);
+                final Integer other = rhs == null ? Integer.valueOf(lo)
+                        : readScore(board, resolver, rhs, rhsObjective);
+                if (value == null || other == null) return NO_MATCH;
+                return match(switch (compareOp) {
+                    case "matches" -> value >= lo && value <= hi;
+                    case "<" -> value < other;
+                    case "<=" -> value <= other;
+                    case "=" -> value.intValue() == other.intValue();
+                    case ">=" -> value >= other;
+                    case ">" -> value > other;
+                    default -> throw new ConditionError("Unsupported score comparison: " + compareOp);
+                });
             }
 
             @Override
@@ -1497,7 +1486,30 @@ public final class ExecuteCommand implements BuiltinCommand {
         };
     }
 
-    private static int[] parseScoreRange(final String raw) {
+    private static Integer readScore(final Scoreboard board, final CommandSender resolver,
+                                     final String token, final String objectiveName)
+            throws ConditionError {
+        final Objective objective = board.getObjective(objectiveName);
+        if (objective == null) {
+            throw new ConditionError("Unknown scoreboard objective: " + objectiveName);
+        }
+        String entry = token;
+        if (token.startsWith("@")) {
+            final List<Player> targets;
+            try {
+                targets = CommandSupport.playerTargets(resolver, token);
+            } catch (final IllegalArgumentException ex) {
+                throw new ConditionError(ex.getMessage());
+            }
+            if (targets.isEmpty()) return null;
+            if (targets.size() != 1) throw new ConditionError("Only one score holder is allowed");
+            entry = targets.getFirst().getName();
+        }
+        final Score score = objective.getScore(entry);
+        return score.isScoreSet() ? score.getScore() : null;
+    }
+
+    static int[] parseScoreRange(final String raw) {
         if (raw == null || raw.isEmpty()) {
             return null;
         }
@@ -1506,9 +1518,12 @@ public final class ExecuteCommand implements BuiltinCommand {
             final Integer single = CommandSupport.parseInt(raw);
             return single == null ? null : new int[] {single.intValue(), single.intValue()};
         }
-        final Integer lo = CommandSupport.parseInt(raw.substring(0, dots));
-        final Integer hi = CommandSupport.parseInt(raw.substring(dots + 2));
-        return (lo == null || hi == null) ? null : new int[] {lo.intValue(), hi.intValue()};
+        if (raw.length() == 2) return null;
+        final Integer lo = dots == 0 ? Integer.valueOf(Integer.MIN_VALUE)
+                : CommandSupport.parseInt(raw.substring(0, dots));
+        final Integer hi = dots + 2 == raw.length() ? Integer.valueOf(Integer.MAX_VALUE)
+                : CommandSupport.parseInt(raw.substring(dots + 2));
+        return lo == null || hi == null || lo > hi ? null : new int[] {lo, hi};
     }
 
     private static double eyeHeight(final Ctx ctx) {
@@ -1554,9 +1569,9 @@ public final class ExecuteCommand implements BuiltinCommand {
             final double fz = Math.cos(yaw) * Math.cos(pitch);
             final double leftX = Math.cos(yaw);
             final double leftZ = Math.sin(yaw);
-            final double upX = Math.sin(yaw) * Math.sin(pitch);
+            final double upX = -Math.sin(yaw) * Math.sin(pitch);
             final double upY = Math.cos(pitch);
-            final double upZ = -Math.cos(yaw) * Math.sin(pitch);
+            final double upZ = Math.cos(yaw) * Math.sin(pitch);
             final double x = eye.getX() + leftX * a + upX * b + fx * c;
             final double y = eye.getY() + upY * b + fy * c;
             final double z = eye.getZ() + leftZ * a + upZ * b + fz * c;
@@ -1566,6 +1581,32 @@ public final class ExecuteCommand implements BuiltinCommand {
         final double y = parseSingleCoord(ys, origin.getY());
         final double z = parseSingleCoord(zs, origin.getZ());
         return new Location(origin.getWorld(), x, y, z, origin.getYaw(), origin.getPitch());
+    }
+
+    static boolean anchoredEyes(final Player source) {
+        return source instanceof Cursor cursor && cursor.context().anchoredEyes;
+    }
+
+    static boolean relative(final String token) {
+        return token.startsWith("~") || token.startsWith("^");
+    }
+
+    /** Resolve a command argument relative to the execution cursor, not to every selected target. */
+    static Location commandPosition(final Player source, final Location origin, final String[] args, final int offset) {
+        if (origin == null) {
+            for (int i = offset; i < offset + 3; ++i) {
+                if (relative(args[i])) {
+                    throw new IllegalArgumentException("Relative coordinates require a position source.");
+                }
+            }
+        }
+        final Ctx ctx = new Ctx(source, origin, anchoredEyes(source), null, List.of());
+        try {
+            return resolvePosition(origin == null ? new Location(null, 0, 0, 0) : origin, ctx,
+                    ctx.anchoredEyes ? eyeHeight(ctx) : 0, args[offset], args[offset + 1], args[offset + 2]);
+        } catch (ConditionError bad) {
+            throw new IllegalArgumentException(bad.getMessage());
+        }
     }
 
     private static double parseSingleCoord(final String token, final double base)
@@ -1636,7 +1677,7 @@ public final class ExecuteCommand implements BuiltinCommand {
     }
 
     /** 从 origin（可选眼高偏移）看向目标点的 yaw/pitch。 */
-    private static float[] lookAngles(final Location origin, final double eyeOffset,
+    static float[] lookAngles(final Location origin, final double eyeOffset,
                                       final double tx, final double ty, final double tz) {
         final double ox = origin.getX();
         final double oy = origin.getY() + eyeOffset;
@@ -1659,109 +1700,122 @@ public final class ExecuteCommand implements BuiltinCommand {
 
     // ---------------------------------------------------------------- dispatch
 
+    private static final class ForkBudget {
+        int limit = -1;
+
+        boolean permits(final CommandSender sender, final int produced, final int requested) {
+            if (limit < 0 && produced == 0 && requested <= 1) return true;
+            if (limit < 0) limit = CommandSupport.commandLimit(sender, "max_command_forks", 65_536);
+            return CommandResults.reserveForks(requested, limit) && requested <= limit - produced;
+        }
+    }
+
     private static List<Player> resolve(final CommandSender reporter, final CommandSender resolver,
-                                        final String token) {
+                                        final String token, final int produced, final ForkBudget forks) {
         try {
-            return CommandSupport.playerTargets(resolver, token);
+            final List<Player> targets = CommandSupport.playerTargets(resolver, token);
+            if (!forks.permits(reporter, produced, targets.size())) {
+                CommandSupport.error(reporter, "Command fork limit (" + forks.limit + ") exceeded");
+                return null;
+            }
+            return targets;
         } catch (IllegalArgumentException ex) {
             CommandSupport.error(reporter, ex.getMessage());
             return null;
         }
     }
 
-    /** 实际递归分发（每个上下文一次；stores 非空时按分支应用 /execute store）。 */
     private static boolean dispatchAll(final CommandSender sender, final List<Ctx> contexts,
-                                       final String commandLine, final List<StoreSpec> stores) {
-        final boolean hasStores = stores != null && !stores.isEmpty();
-        if (contexts == null) {
-            boolean ok;
+                                       final String commandLine) {
+        boolean succeeded = false;
+        boolean stored = true;
+        int total = 0;
+        for (final Ctx ctx : contexts) {
+            final CommandSender effective = ctx.sender(sender);
+            boolean ok = false;
             try {
-                ok = CommandRegistry.dispatch(sender, commandLine);
-            } catch (RuntimeException ex) {
+                ok = dispatchNested(effective, commandLine);
+                ok &= CommandResults.lastSuccess();
+            } catch (final RuntimeException ex) {
                 CommandSupport.error(sender, "Command failed: " + ex.getMessage());
                 ok = false;
             }
-            final int result = ok ? Math.max(0, CommandResults.lastOrDefault(true)) : 0;
-            boolean storeOk = true;
-            if (hasStores) {
-                for (final StoreSpec spec : stores) {
-                    final String err = applyStore(sender, spec, ok, result);
-                    if (err != null) {
-                        CommandSupport.error(sender, err);
-                        storeOk = false;
-                    }
-                }
+            final int result = ok ? CommandResults.lastOrDefault(true) : 0;
+            succeeded |= ok;
+            total += result;
+            stored &= applyStores(sender, ctx, ok, result);
+            if (contexts.size() > 1 && CommandResults.forksExhausted()) {
+                CommandResults.report(0);
+                return false;
             }
-            // 输出值：始终报告本分支和（无 store 时供外层 store/嵌套 execute 使用）。
-            CommandResults.report(ok && storeOk ? result : 0);
-            return ok && storeOk;
+        }
+        CommandResults.report(stored ? total : 0);
+        return succeeded && stored;
+    }
+
+    // Keep admission, adapter identity checks, and the help message in one registry.
+    // Never bypass a plugin override or a built-in command's permission check.
+    private static final Map<String, Class<? extends BuiltinCommand>> DIMENSION_COMMANDS;
+    private static final String DIMENSION_HELP;
+    static {
+        final Map<String, Class<? extends BuiltinCommand>> commands = new LinkedHashMap<>();
+        commands.put("tp", TeleportCommand.class);
+        commands.put("teleport", TeleportCommand.class);
+        commands.put("locate", LocateCommand.class);
+        commands.put("fillbiome", FillBiomeCommand.class);
+        commands.put("spawnpoint", SpawnPointCommand.class);
+        commands.put("setblock", SetBlockCommand.class);
+        commands.put("fill", FillCommand.class);
+        commands.put("clone", CloneCommand.class);
+        commands.put("data", DataCommand.class);
+        commands.put("item", ItemCommand.class);
+        commands.put("loot", LootCommand.class);
+        commands.put("place", PlaceCommand.class);
+        commands.put("summon", SummonCommand.class);
+        commands.put("spreadplayers", SpreadPlayersCommand.class);
+        commands.put("execute", ExecuteCommand.class);
+        commands.put("function", FunctionCommand.class);
+        commands.put("return", ReturnCommand.class);
+        commands.put("scoreboard", ScoreboardCommand.class);
+        commands.put("tag", TagCommand.class);
+        commands.put("team", TeamCommand.class);
+        commands.put("random", RandomCommand.class);
+        commands.put("say", SayCommand.class);
+        commands.put("ride", RideCommand.class);
+        commands.put("forceload", ForceloadCommand.class);
+        commands.put("particle", ParticleCommand.class);
+        commands.put("playsound", PlaysoundCommand.class);
+        commands.put("stopsound", StopsoundCommand.class);
+        DIMENSION_HELP = String.join(", ", commands.keySet());
+        DIMENSION_COMMANDS = Map.copyOf(commands);
+    }
+
+    /**
+     * Shared by execute run, function lines and return run. An explicit dimension must
+     * survive every nested dispatch, including macros and function conditions. Keep the
+     * ordinary registry path for senders without a dimension override.
+     */
+    public static boolean dispatchNested(final CommandSender sender, final String commandLine) {
+        if (!(sender instanceof Cursor cursor)) return CommandRegistry.dispatch(sender, commandLine);
+        final Ctx ctx = cursor.context();
+        if (ctx.dimension == null) return CommandRegistry.dispatch(sender, commandLine);
+        String line = commandLine.strip();
+        if (line.startsWith("/")) line = line.substring(1);
+        int split = 0;
+        while (split < line.length() && !Character.isWhitespace(line.charAt(split))) ++split;
+        final String label = CommandSupport.lower(line.substring(0, split));
+        final String name = label.startsWith("minecraft:") ? label.substring(10) : label;
+        if (ctx.dimensionId() == 0 && !DIMENSION_COMMANDS.containsKey(name)) {
+            return CommandRegistry.dispatch(sender, commandLine);
         }
         boolean handled = false;
-        boolean failed = false;
-        int summed = 0;
-        for (final Ctx ctx : contexts) {
-            if (ctx.base == null) {
-                failed = true;
-                continue;
-            }
-            if (ctx.dimension != null) {
-                final String trimmed = commandLine.trim();
-                final int sp = trimmed.indexOf(' ');
-                final String firstWord = CommandSupport.lower(
-                        sp < 0 ? trimmed : trimmed.substring(0, sp));
-                // 显式维度上下文：tp/teleport 一律走 native 维度切换（含回到 overworld，
-                // 否则 Java 单世界 /tp 只会改坐标不切维度）；非 overworld 的其它命令
-                // 明确拒绝；`in overworld` 的其它命令仍走既有 Java overworld 世界。
-                if ("tp".equals(firstWord) || "teleport".equals(firstWord) ||
-                    !"minecraft:overworld".equals(ctx.dimension)) {
-                    final boolean ok = dispatchInDimension(sender, ctx, commandLine);
-                    handled |= ok;
-                    if (!ok) {
-                        failed = true;
-                    }
-                    final int res = ok ? 1 : 0;
-                    summed += res;
-                    if (hasStores) {
-                        for (final StoreSpec spec : stores) {
-                            final String err = applyStore(ctx.base, spec, ok, res);
-                            if (err != null) {
-                                CommandSupport.error(sender, err);
-                                failed = true;
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            final CommandSender effective = (ctx.location == null && !ctx.anchoredEyes)
-                    ? ctx.base : positionedPlayer(ctx);
-            boolean ok = false;
-            try {
-                ok = CommandRegistry.dispatch(effective, commandLine);
-            } catch (RuntimeException ex) {
-                CommandSupport.error(sender, "Command failed for " + ctx.base.getName() + ": "
-                        + ex.getMessage());
-                failed = true;
-            }
-            handled |= ok;
-            if (!ok) {
-                failed = true;
-            }
-            final int branchResult = ok ? Math.max(0, CommandResults.lastOrDefault(true)) : 0;
-            summed += branchResult;
-            if (hasStores) {
-                for (final StoreSpec spec : stores) {
-                    final String err = applyStore(ctx.base, spec, ok, branchResult);
-                    if (err != null) {
-                        CommandSupport.error(sender, err);
-                        failed = true;
-                    }
-                }
-            }
+        CommandResults.begin();
+        try {
+            handled = dispatchInDimension(sender, ctx, label, name, line, split);
+            return handled;
+        } finally {
+            CommandResults.end(handled);
         }
-        // 输出值：分支 result 之和（任何分支/store 失败则 result=0）。
-        CommandResults.report(failed ? 0 : summed);
-        return handled && !failed;
     }
 
     // ---------------------------------------------------------------- align / store（round 141）
@@ -1776,9 +1830,7 @@ public final class ExecuteCommand implements BuiltinCommand {
         List<Snbt.PathNode> pathNodes;
         String type;
         double scale = 1.0d;
-        int bx;
-        int by;
-        int bz;
+        String bx, by, bz;
     }
 
     private static boolean validAlignAxes(final String raw) {
@@ -1838,8 +1890,9 @@ public final class ExecuteCommand implements BuiltinCommand {
         }
     }
 
-    /** 解析 store 子命令；返回 {StoreSpec, nextIndex}；语法/参数错误抛 IllegalArgumentException。 */
-    private static Object[] parseStore(final String[] args, int idx) {
+    private record ParsedStore(StoreSpec spec, int next) {}
+
+    private static ParsedStore parseStore(final String[] args, int idx) {
         if (idx + 1 >= args.length) {
             throw new IllegalArgumentException("store requires (result|success) <target> ...");
         }
@@ -1899,16 +1952,9 @@ public final class ExecuteCommand implements BuiltinCommand {
                     throw new IllegalArgumentException("store block requires <x> <y> <z>"
                             + " <path> <type> <scale>");
                 }
-                final Integer bx = CommandSupport.parseInt(args[idx++]);
-                final Integer by = CommandSupport.parseInt(args[idx++]);
-                final Integer bz = CommandSupport.parseInt(args[idx++]);
-                if (bx == null || by == null || bz == null) {
-                    throw new IllegalArgumentException(
-                            "Invalid coordinates: expected integer x y z.");
-                }
-                spec.bx = bx.intValue();
-                spec.by = by.intValue();
-                spec.bz = bz.intValue();
+                spec.bx = args[idx++];
+                spec.by = args[idx++];
+                spec.bz = args[idx++];
                 spec.pathRaw = args[idx++];
                 spec.pathNodes = parseStorePath(spec.pathRaw);
                 spec.type = parseStoreType(args[idx++]);
@@ -1929,51 +1975,141 @@ public final class ExecuteCommand implements BuiltinCommand {
                 throw new IllegalArgumentException("Unknown store target: " + args[idx - 1]
                         + " (expected block, bossbar, entity, score, or storage)");
         }
-        return new Object[] {spec, Integer.valueOf(idx)};
+        return new ParsedStore(spec, idx);
     }
 
-    /** 应用一条 store；成功返回 null，失败返回错误文本（不发送聊天）。 */
-    private static String applyStore(final CommandSender resolver, final StoreSpec spec,
-                                     final boolean success, final int result) {
-        final int value = spec.success ? (success ? 1 : 0) : (success ? result : 0);
-        switch (spec.kind) {
-            case "score":
-                return ScoreboardCommand.storeScore(resolver, spec.targets, spec.objective, value);
-            case "bossbar":
-                return BossBarCommand.storeBossBar(spec.targets, spec.bossbarMax, value);
-            case "storage": {
-                final String id;
-                try {
-                    id = CommandStorage.normalizeId(spec.targets);
-                } catch (final IllegalArgumentException ex) {
-                    return ex.getMessage();
+    @FunctionalInterface
+    private interface StoreWriter {
+        String write(int value);
+    }
+
+    private record BoundStore(boolean success, StoreWriter writer) {}
+
+    /** Resolve selectors, coordinates and the dimension at store declaration, before later forks. */
+    private static BoundStore bindStore(final CommandSender sender, final Ctx ctx,
+                                        final StoreSpec spec) throws ConditionError {
+        final StoreWriter writer = switch (spec.kind) {
+            case "score" -> {
+                final CommandSender resolver = ctx.sender(sender);
+                final List<String> holders;
+                if (spec.targets.startsWith("@")) {
+                    holders = CommandSupport.playerTargets(resolver, spec.targets)
+                            .stream().map(Player::getName).toList();
+                    if (holders.isEmpty()) {
+                        throw new ConditionError("No player was found matching " + spec.targets);
+                    }
+                } else {
+                    holders = List.of(spec.targets);
                 }
-                final Nbt.Tag tag;
-                try {
-                    tag = storageNumericTag(spec.type, value, spec.scale);
-                } catch (final IllegalArgumentException ex) {
-                    return ex.getMessage();
-                }
-                try {
-                    final Nbt.CompoundTag root = CommandStorage.open(id);
-                    DataCommand.setAt(root, spec.pathNodes, tag, spec.pathRaw);
-                    CommandStorage.save(id);
-                } catch (final IllegalArgumentException ex) {
-                    return ex.getMessage();
-                } catch (final RuntimeException ex) {
-                    return "Failed to store into command storage " + id + ": "
-                            + ex.getMessage();
-                }
-                return null;
+                yield value -> {
+                    for (final String holder : holders) {
+                        final String error = ScoreboardCommand.storeScore(resolver, holder,
+                                spec.objective, value);
+                        if (error != null) return error;
+                    }
+                    return null;
+                };
             }
-            case "block":
-                return "execute store block is not supported by this runtime (block-entity NBT"
-                        + " writes are limited to container Items via /data ... block)";
-            case "entity":
-                return "Unable to modify player data";
-            default:
-                return "Unknown store target: " + spec.kind;
+            case "bossbar" -> value -> BossBarCommand.storeBossBar(spec.targets,
+                    spec.bossbarMax, value);
+            case "storage" -> {
+                final String id = CommandStorage.normalizeId(spec.targets);
+                yield value -> {
+                    final Nbt.Tag tag = storageNumericTag(spec.type, value, spec.scale);
+                    try {
+                        DataCommand.setAt(CommandStorage.open(id), spec.pathNodes, tag, spec.pathRaw);
+                        CommandStorage.save(id);
+                    } catch (final RuntimeException ex) {
+                        CommandStorage.reload(id);
+                        throw ex;
+                    }
+                    return null;
+                };
+            }
+            case "block" -> {
+                final List<Snbt.PathNode> path = spec.pathNodes;
+                if (path.size() != 3 || !"Items".equals(path.get(0).key)
+                        || path.get(1).key != null
+                        || !("count".equals(path.get(2).key) || "Slot".equals(path.get(2).key))) {
+                    throw new ConditionError("store block requires Items[index].count or Items[index].Slot");
+                }
+                if ("float".equals(spec.type) || "double".equals(spec.type)) {
+                    throw new ConditionError("store block Items requires an integral type");
+                }
+                final int dimension = ctx.dimensionId();
+                final Location pos = resolveBlockTarget(ctx, spec.bx, spec.by, spec.bz);
+                final int x = pos.getBlockX(), y = pos.getBlockY(), z = pos.getBlockZ();
+                yield value -> {
+                    final Nbt.Tag tag = storageNumericTag(spec.type, value, spec.scale);
+                    final ContainerItems block = ContainerItems.open(dimension, x, y, z);
+                    DataCommand.setAt(block.root, path, tag, spec.pathRaw);
+                    block.commitNbt();
+                    return null;
+                };
+            }
+            case "entity" -> {
+                final List<Player> targets = CommandSupport.playerTargets(ctx.sender(sender), spec.targets);
+                if (targets.isEmpty()) throw new ConditionError("No entity was found: " + spec.targets);
+                if (targets.size() != 1) throw new ConditionError("Only one entity is allowed");
+                throw new ConditionError("Unable to modify player data");
+            }
+            default -> throw new ConditionError("Unknown store target: " + spec.kind);
+        };
+        return new BoundStore(spec.success, writer);
+    }
+
+    static Location containerPosition(final CommandSender sender, final String[] args, final int index) {
+        final Ctx source = initialContext(sender);
+        final int dimension = source.dimensionId();
+        if (dimension < 0 || dimension > 2) throw new IllegalArgumentException("Unknown command dimension");
+        final Ctx ctx = new Ctx(source.base, source.location, source.anchoredEyes,
+                dimensionName(dimension), List.of());
+        try {
+            return resolveBlockTarget(ctx, args[index], args[index + 1], args[index + 2]);
+        } catch (final ConditionError ex) {
+            throw new IllegalArgumentException(ex.getMessage());
         }
+    }
+
+    private static Location resolveBlockTarget(final Ctx ctx, final String bx,
+                                                final String by, final String bz)
+            throws ConditionError {
+        final Location origin = currentLocation(ctx);
+        for (final String token : List.of(bx, by, bz)) {
+            if (relative(token)) {
+                if (origin == null) throw new ConditionError("Block coordinates require a position source");
+            } else if (CommandSupport.parseInt(token) == null) {
+                throw new ConditionError("Invalid coordinate: " + token);
+            }
+        }
+        final Location pos = resolvePosition(origin != null ? origin : new Location(null, 0, 0, 0),
+                ctx, eyeHeight(ctx), bx, by, bz);
+        if (!Double.isFinite(pos.getX()) || !Double.isFinite(pos.getY()) || !Double.isFinite(pos.getZ())
+                || pos.getX() < -30_000_000 || pos.getX() >= 30_000_000
+                || pos.getZ() < -30_000_000 || pos.getZ() >= 30_000_000
+                || pos.getY() < (ctx.dimensionId() == 0 ? -64 : 0)
+                || pos.getY() >= (ctx.dimensionId() == 0 ? 320 : 256)) {
+            throw new ConditionError("That position is out of this world!");
+        }
+        return pos;
+    }
+
+    private static boolean applyStores(final CommandSender sender, final Ctx ctx,
+                                       final boolean success, final int result) {
+        boolean ok = true;
+        for (final BoundStore store : ctx.stores) {
+            try {
+                final String error = store.writer.write(!success ? 0 : store.success ? 1 : result);
+                if (error != null) {
+                    CommandSupport.error(sender, error);
+                    ok = false;
+                }
+            } catch (final RuntimeException ex) {
+                CommandSupport.error(sender, ex.getMessage());
+                ok = false;
+            }
+        }
+        return ok;
     }
 
     /**
@@ -1983,6 +2119,11 @@ public final class ExecuteCommand implements BuiltinCommand {
     private static Nbt.Tag storageNumericTag(final String type, final int value,
                                              final double scale) {
         final double scaled = (double) value * scale;
+        if (!Double.isFinite(scaled) || ("float".equals(type) && !Float.isFinite((float) scaled))
+                || ("long".equals(type) && (scaled < -0x1p63 || scaled >= 0x1p63))) {
+            throw new IllegalArgumentException("Scaled value " + scaled
+                    + " is out of range for type " + type);
+        }
         switch (type) {
             case "byte": {
                 final long v = (long) Math.floor(scaled);
@@ -2042,76 +2183,54 @@ public final class ExecuteCommand implements BuiltinCommand {
         return 0;
     }
 
-    /**
-     * B2：非 overworld 维度上下文里的 {@code run}。本运行时 Java World 仍绑定 overworld
-     * （方块/容器命令暂只支持 overworld）；跨维度仅支持 {@code tp/teleport <target> x y z}
-     * → native Respawn + 新区块 + Sync Position。
-     */
+    /** World-changing commands must explicitly support the selected native dimension. */
     private static boolean dispatchInDimension(final CommandSender sender, final Ctx ctx,
-                                               final String commandLine) {
-        final String[] parts = commandLine.trim().split("\\s+");
-        final String cmd = parts.length == 0 ? "" : CommandSupport.lower(parts[0]);
-        if (!"tp".equals(cmd) && !"teleport".equals(cmd)) {
-            return CommandSupport.error(sender,
-                    "/execute in " + ctx.dimension + " only supports 'run tp <target> <x> <y> <z>' "
-                    + "in this runtime (block/entity commands in non-overworld dimensions are not wired yet)");
+                                               final String label, final String cmd,
+                                               final String line, final int split) {
+        final Class<? extends BuiltinCommand> expected = DIMENSION_COMMANDS.get(cmd);
+        if (expected == null) {
+            return CommandSupport.error(sender, "/execute in " + ctx.dimension
+                    + " supports only " + DIMENSION_HELP + " in this runtime");
         }
-        if (parts.length < 5) {
-            return CommandSupport.error(sender,
-                    "Usage: /execute in <dimension> run tp <target> <x> <y> <z>");
+        if (!(CommandRegistry.commandMap().getCommand(label) instanceof BuiltinCommandAdapter adapter)
+                || !expected.isInstance(adapter.builtin())) {
+            return CommandSupport.error(sender, "Dimension command unavailable: " + cmd);
         }
-        final CommandSender resolver = ctx.base != null ? ctx.base : sender;
-        final List<Player> targets;
-        try {
-            targets = CommandSupport.playerTargets(resolver, parts[1]);
-        } catch (IllegalArgumentException ex) {
-            return CommandSupport.error(sender, ex.getMessage());
+        if (!sender.hasPermission(adapter.builtin().permission())) {
+            return CommandSupport.error(sender, CommandSupport.PERMISSION_DENIED);
         }
-        if (targets == null || targets.isEmpty()) {
-            return CommandSupport.error(sender, "Player not found: " + parts[1]);
-        }
-        final double x;
-        final double y;
-        final double z;
-        try {
-            x = Double.parseDouble(parts[2]);
-            y = Double.parseDouble(parts[3]);
-            z = Double.parseDouble(parts[4]);
-        } catch (NumberFormatException ex) {
-            return CommandSupport.error(sender, "Invalid coordinates for dimension teleport");
-        }
-        final int dimId = dimensionId(ctx.dimension);
-        int accepted = 0;
-        for (final Player target : targets) {
-            try {
-                if (com.mcchajian.rt.NativeBridge.dimensionTeleport(target.getEntityId(),
-                        dimId, x, y, z)) {
-                    accepted++;
-                }
-            } catch (final RuntimeException | LinkageError unavailable) {
-                return CommandSupport.error(sender,
-                        "Dimension teleport unavailable (native bridge not ready)");
-            }
-        }
-        if (accepted == 0) {
-            return CommandSupport.error(sender,
-                    "Dimension teleport rejected (player offline or dimension store unavailable)");
-        }
-        CommandSupport.send(sender, "Teleported " + accepted + " player(s) to " + ctx.dimension
-                + " at " + x + ", " + y + ", " + z);
-        return true;
+        final String[] args = split == line.length()
+                ? new String[0] : line.substring(split).stripLeading().split("\\s+");
+        final int dimension = ctx.dimensionId();
+        final BuiltinCommand command = adapter.builtin();
+        if (command instanceof BlockEditCommand edit) return edit.executeInDimension(sender, args, dimension);
+        if (command instanceof TeleportCommand tp) return tp.executeInDimension(sender, args, dimension);
+        if (command instanceof LocateCommand) return LocateCommand.executeInDimension(sender, args, dimension);
+        if (command instanceof FillBiomeCommand) return FillBiomeCommand.executeInDimension(sender, args, dimension);
+        if (command instanceof SpawnPointCommand) return SpawnPointCommand.executeInDimension(sender, args, dimension);
+        return command.execute(sender, cmd, args);
     }
 
     /**
-     * 以 {@code ctx.base} 为底、覆盖位置/朝向读取的 Player 代理。
-     * 内层命令的 {@code getLocation/getWorld/getX/Y/Z/getYaw/getPitch} 读到的就是
-     * {@code at/positioned/rotated/facing} 的上下文。
+     * Snapshot the execution origin once for the whole nested dispatch, including function lines.
+     * A cursor never inherits stores: only the declaring branch writes its final result.
+     * Flatten prior cursors but retain the original reply-capturing sender and its permissions.
      */
-    private static Player positionedPlayer(final Ctx ctx) {
+    private static CommandSender positionedSender(final CommandSender original, final Ctx ctx) {
         final Player base = ctx.base;
-        final Location location = (ctx.location != null) ? ctx.location : base.getLocation();
+        final CommandSender delegate = base != null ? base
+                : original instanceof Cursor prior ? prior.delegate() : original;
+        final Location location = currentLocation(ctx);
+        final Ctx nested = new Ctx(base, location, ctx.anchoredEyes, ctx.dimension, List.of());
         final InvocationHandler handler = (proxy, method, methodArgs) -> {
             final String name = method.getName();
+            if (method.getDeclaringClass() == Cursor.class) {
+                return switch (name) {
+                    case "context" -> nested;
+                    case "delegate" -> delegate;
+                    default -> throw new UnsupportedOperationException(name);
+                };
+            }
             if (method.getDeclaringClass() == Object.class) {
                 switch (name) {
                     case "equals":
@@ -2119,6 +2238,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                     case "hashCode":
                         return Integer.valueOf(System.identityHashCode(proxy));
                     case "toString":
+                        if (base == null || location == null) return "ExecuteContext(" + delegate.getName() + ")";
                         return "ExecuteContext(" + base.getName() + " @ "
                                 + location.getBlockX() + "," + location.getBlockY() + ","
                                 + location.getBlockZ() + " yaw=" + location.getYaw()
@@ -2128,7 +2248,19 @@ public final class ExecuteCommand implements BuiltinCommand {
                 }
             }
             final boolean noArgs = methodArgs == null || methodArgs.length == 0;
-            if (noArgs) {
+            if (base != null && location != null && !noArgs && methodArgs.length == 1
+                    && "getLocation".equals(name)) {
+                if (methodArgs[0] == null) return null;
+                final Location target = (Location) methodArgs[0];
+                target.setWorld(location.getWorld());
+                target.setX(location.getX());
+                target.setY(location.getY());
+                target.setZ(location.getZ());
+                target.setYaw(location.getYaw());
+                target.setPitch(location.getPitch());
+                return target;
+            }
+            if (base != null && location != null && noArgs) {
                 switch (name) {
                     case "getLocation":
                         return location.clone();
@@ -2157,7 +2289,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                 }
             }
             try {
-                return method.invoke(base, methodArgs);
+                return method.invoke(delegate, methodArgs);
             } catch (InvocationTargetException ex) {
                 final Throwable cause = ex.getCause();
                 if (cause instanceof RuntimeException) {
@@ -2169,8 +2301,11 @@ public final class ExecuteCommand implements BuiltinCommand {
                 throw new RuntimeException(cause);
             }
         };
-        return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(),
-                new Class<?>[] {Player.class}, handler);
+        final Class<?> type = base != null ? Player.class
+                : delegate instanceof org.bukkit.command.ConsoleCommandSender
+                        ? org.bukkit.command.ConsoleCommandSender.class : CommandSender.class;
+        return (CommandSender) Proxy.newProxyInstance(ExecuteCommand.class.getClassLoader(),
+                new Class<?>[] {type, Cursor.class}, handler);
     }
 
     private static String join(final String[] args, final int from) {
@@ -2193,6 +2328,15 @@ public final class ExecuteCommand implements BuiltinCommand {
             return KEYWORDS;
         }
         final String previous = CommandSupport.lower(args[args.length - 2]);
+        if ("on".equals(previous)) return List.of("vehicle", "passengers");
+        if ("store".equals(previous)) return List.of("result", "success");
+        if ("result".equals(previous) || "success".equals(previous)) {
+            return List.of("score", "storage", "block", "bossbar");
+        }
+        if ("in".equals(previous) || "dimension".equals(previous)) {
+            return List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end");
+        }
+        if ("align".equals(previous)) return List.of("x", "y", "z", "xy", "xz", "yz", "xyz");
         if ("as".equals(previous) || "at".equals(previous)) {
             return CommandSupport.tabPlayerTargets(sender);
         }
@@ -2210,7 +2354,7 @@ public final class ExecuteCommand implements BuiltinCommand {
         }
         if ("if".equals(previous) || "unless".equals(previous)) {
             return List.of("block", "blocks", "score", "entity", "biome", "dimension",
-                    "loaded", "function", "data", "items");
+                    "loaded", "function", "predicate", "data", "items");
         }
         if ("data".equals(previous)) {
             return List.of("block", "entity", "storage");
@@ -2218,13 +2362,13 @@ public final class ExecuteCommand implements BuiltinCommand {
         if ("items".equals(previous)) {
             return List.of("block", "entity");
         }
+        if ("predicate".equals(previous)) return CommandPredicates.ids();
         if ("function".equals(previous)) {
             return CommandFunctions.listDatapackFunctions(args[args.length - 1]);
         }
         final String first = CommandSupport.lower(args[0]);
         if (!"run".equals(first) && args.length >= 2 && !"positioned".equals(previous)) {
-            return List.of("as", "at", "positioned", "rotated", "facing", "anchored", "if",
-                    "unless", "run");
+            return KEYWORDS;
         }
         return List.of();
     }

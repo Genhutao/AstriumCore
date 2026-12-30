@@ -222,6 +222,7 @@ public final class InventoryBridge {
     private static final int STACKABLE = 0x100;
     private static final int EMPTY_BUCKET = 0x200;
     private static final int CUSTOM_PICKUP = 0x400;
+    static final int GRINDABLE = 0x4000;
     private static final int BINDING_CURSE = 0x800;
     private static final int UNRELIABLE_SLOT = 0x1000;
     private static final int HAS_RAW_PATCH = 0x2000;
@@ -243,22 +244,30 @@ public final class InventoryBridge {
             if (inventoryOf(entityId) != inventory) {
                 return false;
             }
-            final int playerLimit = inventory.getMaxStackSize();
-            final ItemStack[] originals = new ItemStack[InventoryLayout.SIZE];
-            final int[] descriptors = describeContainerItems(inventory, originals);
-            final int[] edits = new int[InventoryLayout.SIZE * CONTAINER_EDIT_WIDTH];
-            if (!prepareContainerClick(transaction, inventory.getHeldItemSlot(), playerLimit,
-                                       descriptors, edits)) {
-                return false;
+            final ItemStack[] borrowed = inventory.snapshotContainerAliases();
+            long committed = 0;
+            try {
+                final int playerLimit = inventory.getMaxStackSize();
+                final ItemStack[] originals = new ItemStack[InventoryLayout.SIZE];
+                final int[] descriptors = describeContainerItems(inventory, originals);
+                final int[] edits = new int[InventoryLayout.SIZE * CONTAINER_EDIT_WIDTH];
+                if (!prepareContainerClick(transaction, inventory.getHeldItemSlot(), playerLimit,
+                                           descriptors, edits)) {
+                    return false;
+                }
+                final ItemStack[] after = new ItemStack[InventoryLayout.SIZE];
+                final long changed = prepareContainerItems(transaction, descriptors, originals, edits, after, playerLimit);
+                if (changed < 0 || !inventory.unchangedContainerAliases(borrowed, changed)
+                        || !commitContainerClick(transaction)) {
+                    return false;
+                }
+                // CAS has published the native side. Only prevalidated reference stores remain.
+                inventory.publishContainerItems(after, changed);
+                committed = changed;
+                return true;
+            } finally {
+                inventory.restoreContainerAliases(borrowed, committed);
             }
-            final ItemStack[] after = new ItemStack[InventoryLayout.SIZE];
-            final long changed = prepareContainerItems(transaction, descriptors, originals, edits, after, playerLimit);
-            if (changed < 0 || !commitContainerClick(transaction)) {
-                return false;
-            }
-            // CAS has published the native side. Only prevalidated reference stores remain.
-            inventory.publishContainerItems(after, changed);
-            return true;
         }
     }
 
@@ -422,6 +431,7 @@ public final class InventoryBridge {
             descriptors[row + 2] = max;
             descriptors[row + 3] = COMPONENT_PROTOTYPE;
             int flags = containerEquipment(material, prototype);
+            if (ItemComponentDefaults.has(prototype, ItemComponentCodec.MAX_DAMAGE)) flags |= GRINDABLE;
             if (max > 1 && (!ItemComponentDefaults.has(prototype, ItemComponentCodec.MAX_DAMAGE)
                     || stack.getDurability() == 0)) {
                 flags |= STACKABLE;
@@ -435,6 +445,8 @@ public final class InventoryBridge {
             if (stack.hasItemMeta()) {
                 flags |= HAS_RAW_PATCH;
                 final ItemMetaImpl normalized = (ItemMetaImpl) stack.getItemMeta();
+                if (normalized.isUnbreakable()) flags &= ~GRINDABLE;
+                if (normalized.hasEnchants() || normalized.storedEnchantments != null) flags |= GRINDABLE;
                 if (normalized.hasEnchant(Enchantment.BINDING_CURSE)) {
                     flags |= BINDING_CURSE;
                 }
@@ -475,7 +487,7 @@ public final class InventoryBridge {
         ItemComponentCodec.UNBREAKABLE, ItemComponentCodec.CUSTOM_NAME, ItemComponentCodec.ITEM_NAME,
         ItemComponentCodec.LORE, ItemComponentCodec.ENCHANTMENTS, ItemComponentCodec.CUSTOM_MODEL_DATA,
         ItemComponentCodec.REPAIR_COST, ItemComponentCodec.ENCHANTMENT_GLINT_OVERRIDE,
-        ItemComponentCodec.POTION_CONTENTS
+        ItemComponentCodec.STORED_ENCHANTMENTS, ItemComponentCodec.POTION_CONTENTS
     };
 
     private static void normalizeContainerPatch(final ItemMetaImpl patch, final int prototype) {
@@ -627,11 +639,6 @@ public final class InventoryBridge {
                     replacement = new ItemStack(original.getType(), count);
                     if (original.hasItemMeta()) {
                         final ItemMetaImpl meta = (ItemMetaImpl) original.getItemMeta();
-                        if (meta.customData != null) {
-                            // The ordinary meta copy shares nested PDC nodes. A split must
-                            // remain independent when Bukkit later exposes either slot.
-                            meta.customData = (Nbt.CompoundTag) Nbt.fromBytes(Nbt.toBytes(meta.customData));
-                        }
                         replacement.setItemMeta(meta);
                     }
                 }
@@ -778,6 +785,18 @@ public final class InventoryBridge {
         }
     }
 
+    /** Header cost holds the sum of removed enchantment costs, never a level debit. */
+    public static byte[] grindstoneEvaluate(final int leftId, final byte[] leftPayload,
+                                            final int rightId, final byte[] rightPayload,
+                                            final int rightCount) {
+        try {
+            return GrindstoneRules.evaluate(leftId, leftPayload, rightId, rightPayload, rightCount);
+        } catch (final RuntimeException | LinkageError failure) {
+            System.err.println("[grindstone] evaluate failed: " + failure);
+            return null;
+        }
+    }
+
     /** 铁砧取走结果前的等级检查（创造或 level >= cost）。 */
     public static boolean anvilCanTake(final int entityId, final int cost) {
         try {
@@ -828,17 +847,26 @@ public final class InventoryBridge {
      * @return 方块 default state（&gt;0）；0 = 不能放置/该玩家背包未登记
      */
     public static int heldItemBlockState(final int entityId) {
+        return placementState(entityId, false);
+    }
+
+    private static int offhandBlockState(int entityId) {
+        return placementState(entityId, true);
+    }
+
+    private static int placementState(int entityId, boolean offhand) {
         final PlayerInventoryImpl inventory = inventoryOf(entityId);
         if (inventory == null) {
             return 0;
         }
         // 审计 #2：主手槽的真实引用在锁外读 type/amount 同样有竞态；读快照必须在同一把锁内。
         synchronized (inventory) {
-            final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
+            final ItemStack stack = inventory.internalItem(offhand ? InventoryLayout.SLOT_OFFHAND : inventory.getHeldItemSlot());
             if (stack == null || stack.isEmpty()) {
                 return 0;
             }
             if (stack.isModItem()) {
+                if (offhand) return 0;
                 // 模组方块物品：主手可放置的 state 来自运行时方块表（镜像时记录的 default state；
                 // 模组方块目前无属性，统一 default state）。
                 return com.mcchajian.rt.mixin.RealShadowRuntime
@@ -1211,12 +1239,40 @@ public final class InventoryBridge {
                                       final float playerYaw, final boolean instabuild,
                                       final int tx, final int ty, final int tz,
                                       final float clickOffsetY) {
+        return resolveHeldBlock(entityId, clickedFace, playerYaw, instabuild, tx, ty, tz, clickOffsetY, false, 0, 0, false, false);
+    }
+
+    // Fields 0..49 retain the frozen placement layout. Only hosts that request this entry can see bit 50.
+    private static final long CHECK_SUPPORT = 1L << 50;
+
+    private static long prepareCheckedPlacement(int entityId, int clickedFace, float playerYaw,
+                                                 boolean instabuild, int x, int y, int z, float offsetY) {
+        return resolveHeldBlock(entityId, clickedFace, playerYaw, instabuild, x, y, z, offsetY, true, 0, 0, false, false);
+    }
+
+    /** The host has already computed an orientation in the protocol's palette. Re-check the hand under lock. */
+    private static long prepareResolvedPlacement(int entityId, int expected, int resolved,
+                                                  boolean instabuild, boolean combined) {
+        if (resolved <= 0 || resolved >= BlockRegistry.STATE_COUNT) return 0L;
+        return resolveHeldBlock(entityId, -1, 0, instabuild, 0, 0, 0, 0, true, expected, resolved, combined, false);
+    }
+
+    // A secondary-hand request always waits for the tick. The item must still match the
+    // material observed by the packet reader, even when no directional profile was needed.
+    private static long previewOffhandPlacement(int entityId, int expected, int resolved, int face, float yaw) {
+        if (expected <= 0 || resolved < 0) return 0;
+        return resolveHeldBlock(entityId, face, yaw, true, 0, 0, 0, 0, true, expected, resolved, false, true);
+    }
+
+    private static long resolveHeldBlock(int entityId, int clickedFace, float playerYaw, boolean instabuild,
+                                         int tx, int ty, int tz, float clickOffsetY, boolean checkSupport,
+                                         int expected, int resolved, boolean combined, boolean offhand) {
         final PlayerInventoryImpl inventory = inventoryOf(entityId);
         if (inventory == null) {
             return 0L;
         }
         synchronized (inventory) {
-            final int held = inventory.getHeldItemSlot();
+            final int held = offhand ? InventoryLayout.SLOT_OFFHAND : inventory.getHeldItemSlot();
             final ItemStack stack = inventory.internalItem(held);
             if (stack == null || stack.isEmpty()) {
                 return 0L;
@@ -1224,6 +1280,7 @@ public final class InventoryBridge {
             int state;
             int itemId;
             if (stack.isModItem()) {
+                if (offhand || resolved != 0) return 0L;
                 final String modId = stack.getModItemId();
                 final int modDefault = com.mcchajian.rt.mixin.RealShadowRuntime
                         .runtimeBlockDefaultState(modId);
@@ -1248,7 +1305,11 @@ public final class InventoryBridge {
                     return 0L;
                 }
                 state = BlockRegistry.defaultState(blockIndex);
-                if (clickedFace >= 0) {
+                if ((offhand || resolved != 0) && expected != state) return 0L;
+                if (resolved != 0) {
+                    if (BlockRegistry.blockOfState(resolved) != blockIndex) return 0L;
+                    state = resolved;
+                } else if (clickedFace >= 0) {
                     final int rule = PlacementStateTable.stateFor(
                             type, clickedFace, PlacementStateTable.yawBucket(playerYaw));
                     if (rule == PlacementStateTable.NOT_PLACEABLE) {
@@ -1266,8 +1327,15 @@ public final class InventoryBridge {
                 }
                 itemId = ItemRegistryIds.idOf(type);
             }
+            // Event listeners need the original stack and a cancellable preview, including for
+            // otherwise self-supporting profiles. HandlerList returns a cached volatile array.
+            boolean preview = checkSupport && !stack.isModItem()
+                    && (offhand || combined || com.mcchajian.rt.bukkit.BlockPlacementSupport.requiresCheck(state)
+                    || resolved != 0 && (org.bukkit.event.player.PlayerInteractEvent.getHandlerList()
+                            .getRegisteredListeners().length != 0 || org.bukkit.event.block.BlockPlaceEvent
+                            .getHandlerList().getRegisteredListeners().length != 0));
             final int left;
-            if (instabuild) {
+            if (instabuild || preview) {
                 left = stack.getAmount();
             } else {
                 final int consumed = inventory.consumeMainHand(1);
@@ -1278,7 +1346,7 @@ public final class InventoryBridge {
             }
             final int packedRemaining = Math.min(left, PLACE_REMAINING_MASK);
             final int packedItemId = (itemId < 0) ? PLACE_ITEM_ID_UNKNOWN : itemId;
-            return ((long) state & 0xFFFFL)
+            return (preview ? CHECK_SUPPORT : 0L) | ((long) state & 0xFFFFL)
                     | (((long) packedRemaining & PLACE_REMAINING_MASK) << PLACE_REMAINING_SHIFT)
                     | (((long) held & PLACE_SLOT_MASK) << PLACE_SLOT_SHIFT)
                     | (((long) packedItemId & PLACE_ITEM_ID_MASK) << PLACE_ITEM_ID_SHIFT);
@@ -1302,6 +1370,42 @@ public final class InventoryBridge {
         }
     }
 
+    /** Called only on the server tick, before the native compare-and-set of an openable block. */
+    private static boolean allowBlockOpen(int entityId, int dimension, int x, int y, int z,
+                                          int face, int hand, float hitX, float hitY, float hitZ) {
+        var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        var world = com.mcchajian.rt.bukkit.BukkitBridge.world(dimension);
+        if (player == null || world == null || !player.isOnline() || player.getWorld() != world
+                || player.getGameMode() == org.bukkit.GameMode.SPECTATOR || player.isDead()) return false;
+        if (org.bukkit.event.player.PlayerInteractEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            return true;
+        }
+        var manager = com.mcchajian.rt.bukkit.BukkitBridge.pluginManager();
+        if (manager == null) return false;
+        var direction = switch (face) {
+            case 0 -> org.bukkit.block.BlockFace.DOWN;
+            case 1 -> org.bukkit.block.BlockFace.UP;
+            case 2 -> org.bukkit.block.BlockFace.NORTH;
+            case 3 -> org.bukkit.block.BlockFace.SOUTH;
+            case 4 -> org.bukkit.block.BlockFace.WEST;
+            case 5 -> org.bukkit.block.BlockFace.EAST;
+            default -> null;
+        };
+        if (direction == null || (hand != 0 && hand != 1)) return false;
+        var inventory = player.getInventory();
+        var stack = hand == 0 ? inventory.getItemInMainHand() : inventory.getItemInOffHand();
+        var event = new org.bukkit.event.player.PlayerInteractEvent(player,
+                org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK,
+                stack == null || stack.isEmpty() ? null : stack.clone(), world.getBlockAt(x, y, z), direction,
+                hand == 0 ? org.bukkit.inventory.EquipmentSlot.HAND : org.bukkit.inventory.EquipmentSlot.OFF_HAND,
+                new org.bukkit.util.Vector(hitX, hitY, hitZ));
+        manager.call(event);
+        // Denying just the held item still permits activation of the clicked block.
+        return event.useInteractedBlock() != org.bukkit.event.Event.Result.DENY
+                && player.isOnline() && !player.isDead() && player.getWorld() == world
+                && player.getGameMode() != org.bukkit.GameMode.SPECTATOR;
+    }
+
     // The preview uses the same placement rules without consuming the held item.
     private static long previewManagedPlacement(final int entityId, final int face,
                                                 final float yaw) {
@@ -1311,6 +1415,18 @@ public final class InventoryBridge {
     // 第 147 轮（round 109）：仅测试注入——首次 commit 强制失败一次（验证 native 侧
     // "事件已通过但 commit 失败 → 延迟重试一次" 路径；正常 host 不设该 env 时无影响）。
     private static boolean testManagedCommitFailUsed = false;
+
+    // Re-read support after listeners, also on a retry where callbacks must not be repeated.
+    private static boolean commitCheckedPlacement(int entityId, long preview, boolean creative, long token,
+                                                   int x, int y, int z) {
+        var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if ((preview & CHECK_SUPPORT) == 0 || player == null
+                || !(player.getWorld() instanceof com.mcchajian.rt.bukkit.McWorld world)
+                || !com.mcchajian.rt.bukkit.BlockPlacementSupport.mayPlace(placeState(preview), world, x, y, z)) {
+            return false;
+        }
+        return commitManagedPlacement(entityId, preview, creative, token);
+    }
 
     private static boolean commitManagedPlacement(final int entityId, final long preview,
                                                   final boolean creative, final long token) {
@@ -1328,7 +1444,9 @@ public final class InventoryBridge {
         }
         synchronized (inventory) {
             final int slot = placeSlot(preview);
-            if (inventoryOf(entityId) != inventory || inventory.getHeldItemSlot() != slot) {
+            final boolean offhand = slot == InventoryLayout.SLOT_OFFHAND;
+            if (inventoryOf(entityId) != inventory || (!offhand && inventory.getHeldItemSlot() != slot)
+                    || (offhand && inventory.handSlot(slot) == null)) {
                 System.out.printf("[managed] commit rejected: slot/held changed want=%d "
                         + "held=%d entity=%d%n", slot, inventory.getHeldItemSlot(), entityId);
                 return false;
@@ -1357,7 +1475,7 @@ public final class InventoryBridge {
                         + "entity=%d pos=%d%n", entityId, token);
                 return false;
             }
-            if (!creative) inventory.consumeMainHand(1);
+            if (!creative) inventory.consumeHandSlot(slot, 1);
             return true;
         }
     }
@@ -1523,6 +1641,13 @@ public final class InventoryBridge {
     /** itemId → maxStackSize 表（懒构建；0 = 未填充）。 */
     private static volatile int[] itemMaxStacks;
 
+    /** Look up the held item, whose material can differ from the resulting block (e.g. wall torch). */
+    public static Material placementMaterial(int itemId) {
+        if (itemId <= 0 || itemId >= ItemRegistryIds.COUNT) return null;
+        if (itemMaterials == null) ensureItemTables();
+        return itemMaterials[itemId];
+    }
+
     /**
      * 构建 itemId → Material / maxStackSize 反查表。
      *
@@ -1663,22 +1788,26 @@ public final class InventoryBridge {
             return -2;
         }
         synchronized (inventory) {
-            final ItemStack stack = inventory.internalItem(slot);
-            if (stack == null || stack.isEmpty()) {
-                return 0;
-            }
-            if (stack.isModItem()) {
-                final int runtimeId = stack.getModItemRuntimeId() > 0
-                        ? stack.getModItemRuntimeId()
-                        : ModItemRegistry.runtimeIdFor(stack.getModItemId());
-                return runtimeId > 0 ? runtimeId : -1;
-            }
-            final Material type = stack.getType();
-            if (type == null || type == Material.AIR) {
-                return 0;
-            }
-            return ItemRegistryIds.idOf(type);
+            return itemWireId(inventory.internalItem(slot));
         }
+    }
+
+    static int itemWireId(final ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return 0;
+        if (stack.isModItem()) {
+            final int runtimeId = stack.getModItemRuntimeId() > 0
+                    ? stack.getModItemRuntimeId() : ModItemRegistry.runtimeIdFor(stack.getModItemId());
+            return runtimeId > 0 ? runtimeId : -1;
+        }
+        final Material type = stack.getType();
+        return type == null || type == Material.AIR ? 0 : ItemRegistryIds.idOf(type);
+    }
+
+    /** Null until registration, zero bytes for an acknowledged unchanged frame. */
+    public static byte[] equipmentSnapshot(int entityId, long acknowledged) {
+        if (entityId <= 0) return null;
+        final var inventory = inventoryOf(entityId);
+        return inventory == null ? null : inventory.equipmentSnapshot(acknowledged);
     }
 
     /**
@@ -1891,6 +2020,25 @@ public final class InventoryBridge {
         } catch (final RuntimeException | LinkageError ex) {
             return null;
         }
+    }
+
+    /** Pose and scale determine the eye level at which the native connection samples fluid. */
+    public static double breakEyeHeight(int entityId) {
+        var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        return player == null ? -1 : player.getEyeHeight();
+    }
+
+    /** No thread-bound world JNI calls are made by the connection-thread animation path. */
+    public static int breakTicks(int blockState, int entityId, boolean grounded,
+                                 double eyeY, int eyeState, int aboveState) {
+        if (entityId > 0 && blockState >= 0 && blockState < BlockRegistry.STATE_COUNT && BlockRegistry.hasTable()) {
+            var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+            if (player != null) {
+                return com.mcchajian.rt.bukkit.BlockMining.expectedTicks(
+                        blockState, player, grounded, eyeY, eyeState, aboveState);
+            }
+        }
+        return breakTicks(blockState, entityId);
     }
 
     /**

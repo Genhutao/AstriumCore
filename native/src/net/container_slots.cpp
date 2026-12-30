@@ -28,6 +28,7 @@ bool valid_top_count(const Snapshot& snapshot) noexcept {
         // B1b：附魔台 = 2 容器槽（物品 + 青金石）+ 36 玩家槽。
         case MenuKind::enchanting: return snapshot.top_count == 2;
         // B1b：铁砧 = 3 容器槽（左/右输入 + 派生结果）+ 36 玩家槽。
+        case MenuKind::grindstone:
         case MenuKind::anvil: return snapshot.top_count == 3;
         case MenuKind::furnace: return snapshot.top_count == 3;
         case MenuKind::brewing: return snapshot.top_count == BREWING_SLOT_COUNT;
@@ -124,7 +125,7 @@ private:
     void quick_move(int slot, SlotAddress address) noexcept;
     void take_stonecutter_result(Click click) noexcept;
     void take_smithing_result(Click click) noexcept;
-    void take_anvil_result(Click click) noexcept;
+    void take_repair_result(Click click) noexcept;
     void swap(SlotAddress address, int hotbar) noexcept;
     void return_to_inventory(Value& displaced) noexcept;
     bool crafting_result(SlotAddress address) const noexcept;
@@ -150,6 +151,9 @@ bool Planner::may_take(SlotAddress address, const Stack& stack) const noexcept {
 bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept {
     if (crafting_result(address)) return false;
     if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) return false;
+    if (snapshot_.menu == MenuKind::grindstone && address.owner == Owner::top) {
+        return address.index < 2 && stack.grindable;
+    }
     // B1b 铁砧：左/右输入任意物品；槽 2 是派生结果，不可放置。
     if (snapshot_.menu == MenuKind::anvil && address.owner == Owner::top) {
         return address.index != 2;
@@ -353,6 +357,7 @@ void Planner::quick_move(int slot, SlotAddress address) noexcept {
             else if (!mc::stonecutting::for_input(from.stack.item_id).empty()) move_range(from, 0, 1, false);
             else between_player_rows();
             return;
+        case MenuKind::grindstone:
         case MenuKind::anvil:
             // 铁砧：输入槽 → 玩家；玩家物品 → 第一个可放输入槽（结果槽由 click() 单独处理）。
             if (slot < main_begin) {
@@ -499,30 +504,42 @@ void Planner::take_stonecutter_result(Click click) noexcept {
     }
 }
 
-// 铁砧结果槽是派生预览（不入库存）：取走后扣左槽 1 件、右槽 1 件；材料修理多耗由
-// native 依据 Java 返回的 consumeRight 在提交后修正右槽剩余数量。
-void Planner::take_anvil_result(Click click) noexcept {
+// A preview is not inventory. In particular, a two-item result must never
+// partially merge into a nearly-full inventory and regenerate on the next click.
+void Planner::take_repair_result(Click click) noexcept {
     auto& output = top_[2];
     if (output.stack.empty()) return;
     const auto& left = top_[0].stack;
     const auto& right = top_[1].stack;
-    if (left.empty() || left.count > 99 || !known(left) || !known(output.stack) ||
-        !may_take(top(0), left) || !may_take(top(2), output.stack) ||
-        (!right.empty() && (!known(right) || !may_take(top(1), right)))) {
+    const bool grind = snapshot_.menu == MenuKind::grindstone;
+    const int consume = right.empty() ? 0 : snapshot_.repair_consume_right;
+    if (consume < 0 || consume > right.count || (grind && consume != right.count) ||
+        (left.empty() && (!grind || right.empty())) ||
+        (!left.empty() && (left.count != 1 || !known(left) || !may_take(top(0), left))) ||
+        (!right.empty() && (!known(right) || !may_take(top(1), right))) ||
+        (grind && (right.count > 1 || (!left.empty() && !left.grindable) ||
+                   (!right.empty() && !right.grindable))) ||
+        !known(output.stack) || !may_take(top(2), output.stack)) {
         rejection_ = Rejection::invalid_snapshot;
         return;
     }
+    const int original = output.stack.count;
     if (click.type == ClickType::quick_move) {
         move_range(output, snapshot_.top_count, menu_size(snapshot_), true);
     } else if (click.type == ClickType::pickup) {
-        pickup(top(2), click.button);
+        pickup(top(2), 0);
     } else {
         swap(top(2), click.button);
     }
-    if (rejection_ != Rejection::none || !output.stack.empty()) return;
-    if (--top_[0].stack.count == 0) top_[0] = {};
-    if (!top_[1].stack.empty()) {
-        if (--top_[1].stack.count == 0) top_[1] = {};
+    if (rejection_ != Rejection::none) return;
+    if (!output.stack.empty()) {
+        if (output.stack.count != original) rejection_ = Rejection::invalid_click;
+        return;
+    }
+    top_[0] = {};
+    if (consume) {
+        top_[1].stack.count -= consume;
+        if (top_[1].stack.empty()) top_[1] = {};
     }
 }
 
@@ -596,8 +613,9 @@ void Planner::click(Click click) noexcept {
         take_smithing_result(click);
         return;
     }
-    if (snapshot_.menu == MenuKind::anvil && address == top(2)) {
-        take_anvil_result(click);
+    if ((snapshot_.menu == MenuKind::anvil || snapshot_.menu == MenuKind::grindstone) &&
+        address == top(2)) {
+        take_repair_result(click);
         return;
     }
     if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) {

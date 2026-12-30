@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes as C
+import gzip
 from pathlib import Path
+import struct
+import tempfile
 
 
 def main() -> int:
@@ -31,8 +34,13 @@ def main() -> int:
 
     p = C.c_void_p
     init = bind('mc_worldtime_init', None, [p, p])
+    init_file = bind('mc_worldtime_init_from_file', C.c_int, [p, C.c_char_p, p, C.c_size_t])
+    apply_weather = bind('mc_worldtime_apply_weather', C.c_int,
+                         [p, C.c_int32, C.c_int64, C.c_int64, C.c_int64])
     tick = bind('mc_worldtime_tick', None, [p])
     tick_n = bind('mc_worldtime_tick_n', None, [p, C.c_int64])
+    approval = C.CFUNCTYPE(C.c_int, p, C.c_int32)
+    guarded = bind('mc_worldtime_tick_guarded', None, [p, approval, p])
     set_weather = bind('mc_worldtime_set_weather', None,
                        [p, C.c_int, C.c_int, C.c_int64, C.c_int64])
     clear_weather = bind('mc_worldtime_clear_weather', None, [p])
@@ -132,6 +140,87 @@ def main() -> int:
     set_cycle(None, 0)
     init(None, None)
     ck('null pointer safety', get_cycle(None) == 0 and get_day(None) == 0)
+
+    def state():
+        return (raining(wt), thundering(wt), clear_time(wt), rain_time(wt), thunder_time(wt))
+
+    ck('publish both flags and distinct delays', apply_weather(wt, 3, 0, 27, 11) == 1
+       and state() == (1, 1, 0, 27, 11), state())
+    for change in ((2, 0, 1, 1), (1, 2, 3, 4), (0, -1, 5, 6), (3, 0, -5, 9),
+                   (0, 8, 10, -1), (3, 0, 2**31, 50), (0, 0, 1, 2**31), (0, 2**31, 1, 1)):
+        before = state()
+        ck(f'invalid {change} leaves weather untouched',
+           apply_weather(wt, *change) == 0 and before == state(), state())
+    ck('null weather publish rejected', apply_weather(None, 0, 0, 0, 0) == 0)
+
+    # A saved world can be dry but still have delays set explicitly by a plugin.
+    # Use the public parser to avoid depending on private C struct layout.
+    with tempfile.TemporaryDirectory(prefix='worldtime-') as tmp:
+        path = Path(tmp) / 'level.dat'
+        for clear in (0, 768):
+            nbt = bytearray(b'\x0a\x00\x00\x0a\x00\x04Data')
+            for key, value in ((b'clearWeatherTime', clear), (b'rainTime', 391), (b'thunderTime', 124)):
+                nbt.extend(b'\x03' + struct.pack('>H', len(key)) + key + struct.pack('>i', value))
+            nbt.extend(b'\x00\x00')
+            path.write_bytes(gzip.compress(nbt))
+            error = C.create_string_buffer(256)
+            rc = init_file(wt, str(path).encode('utf8'), error, len(error))
+            ck(f'dry save parsed clear={clear}', rc == 0, error.value)
+            ck(f'dry timers restored clear={clear}', state() == (0, 0, clear, 391, 124), state())
+            set_cycle(wt, 0)
+            tick_n(wt, 50)
+            ck(f'dry timers remain frozen clear={clear}', state() == (0, 0, clear, 391, 124), state())
+
+    events = []
+    policy = 'cancel'
+
+    @approval
+    def gate(context, flags):
+        events.append((state(), flags))
+        if policy == 'retime':
+            apply_weather(wt, 1, 0, 129, 55)
+        if policy == 'freeze':
+            set_cycle(wt, 0)
+        return int(policy != 'cancel')
+
+    init(wt, None)
+    cmd_weather(wt, 1, 2)
+    guarded(wt, gate, None)
+    ck('no call before rain changes', not events and state() == (1, 0, 0, 1, 1), events)
+    guarded(wt, gate, None)
+    ck('gate sees old weather and projected flags', events == [((1, 0, 0, 1, 1), 0)], events)
+    ck('veto reschedules rain and thunder clocks', state() == (1, 0, 0, 12000, 168000), state())
+    for _ in range(10):
+        guarded(wt, gate, None)
+    ck('veto does not fire every tick', len(events) == 1 and state() == (1, 0, 0, 11990, 167990), state())
+
+    events.clear()
+    apply_weather(wt, 3, 0, 8, 1)
+    guarded(wt, gate, None)
+    ck('thunder veto leaves rain countdown active', state() == (1, 1, 0, 7, 12000)
+       and events == [((1, 1, 0, 8, 1), 1)], (events, state()))
+
+    policy = 'accept'
+    apply_weather(wt, 3, 0, 8, 1)
+    guarded(wt, gate, None)
+    ck('thunder accepted', state() == (1, 0, 0, 7, 168000), state())
+    events.clear()
+    apply_weather(wt, 0, 0, 1, 1)
+    guarded(wt, gate, None)
+    ck('simultaneous start is one proposal', state() == (1, 1, 0, 12000, 12000)
+       and events == [((0, 0, 0, 1, 1), 3)], (events, state()))
+
+    policy = 'retime'
+    apply_weather(wt, 1, 0, 1, 2)
+    guarded(wt, gate, None)
+    ck('listener retime supersedes proposal', state() == (1, 0, 0, 129, 55), state())
+    events.clear()
+    policy = 'freeze'
+    apply_weather(wt, 1, 0, 1, 2)
+    guarded(wt, gate, None)
+    guarded(wt, gate, None)
+    ck('listener freeze supersedes proposal and suppresses callbacks', state() == (1, 0, 0, 1, 2)
+       and len(events) == 1 and get_cycle(wt) == 0, (events, state()))
 
     passed = sum(1 for _, ok, _ in checks if ok)
     for name, ok, detail in checks:

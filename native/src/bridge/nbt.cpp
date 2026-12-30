@@ -965,6 +965,15 @@ extern "C" int mc_nbt_set_int(mc_nbt_tag* t, std::int64_t value) {
 // ============================================================================
 namespace mc_nbt {
 
+mc_nbt_tag* clone(const mc_nbt_tag* source) {
+    if (!source) return nullptr;
+    try {
+        return new mc_nbt_tag(*source);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 bool serialize_to(const mc_nbt_tag* root, std::vector<std::uint8_t>& out) {
     out.clear();
     if (root == nullptr) {

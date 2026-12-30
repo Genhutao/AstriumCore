@@ -29,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
+#include <unordered_map>
 
 #include "layout.h"
 #include "store.h"
@@ -84,8 +85,12 @@ constexpr std::uint64_t kJavaGraceEpochs = 2ULL;
 // QSBR：共享读者 epoch 槽位。0 = 不活跃；否则 = 读者进入读区时发布的 epoch。
 constexpr int kMaxReaders = 64;
 alignas(64) std::atomic<std::uint64_t> g_reader_slots[kMaxReaders];
-std::atomic<int> g_reader_next{0};
-thread_local int t_reader_slot = -1;
+std::atomic<unsigned> g_reader_next{0};
+// A thread remembers where to start its next search, not a permanent slot.
+// Keep the outer epoch published throughout nested read sections.
+thread_local unsigned t_reader_hint = 0;
+thread_local unsigned t_reader_depth = 0;
+thread_local bool t_reader_initialized = false;
 
 // 全局代际（单调递增，恒 >= 1）：任何指针表结构变更（段分配/失效/视图重建）都 ++。
 std::atomic<std::uint64_t> g_epoch{1};
@@ -101,8 +106,17 @@ std::atomic<std::uint64_t> g_retired_pending{0};
 std::atomic<std::uint64_t> g_retired_freed{0};
 
 // v2 当前视图基址（由宿主在 build_ptr 成功后登记；nullptr = 未启用）。
-// 仅单线程（宿主 tick 内）使用，无需原子。
+// The host attaches/detaches at a quiescent boundary. There is only one Java
+// view, but the other dimension stores use the same load and mutation APIs.
+// Remember the association outside the frozen 128-byte shared header.
 void* g_ptr_view_base = nullptr;
+std::atomic<mc_chunk_store*> g_view_owner{nullptr};
+struct ViewAllocation {
+    std::uint64_t bytes;
+    mc_chunk_store* staged_owner;
+};
+std::mutex g_views_mu;
+std::unordered_map<void*, ViewAllocation> g_views;
 
 std::uint64_t now_epoch() noexcept {
     return g_epoch.load(std::memory_order_acquire);
@@ -117,10 +131,13 @@ void publish_view_epoch(void* base, std::uint64_t epoch) noexcept {
     if (hdr[0] != kPtrMagic || hdr[1] != kPtrAbi) {
         return;
     }
-    std::atomic_ref<std::uint64_t>(hdr[8]).store(epoch, std::memory_order_release);
+    // Concurrent cold loads can complete between fetch_add and publication.
+    // Never allow a late writer to roll the visible epoch backwards.
+    auto value = std::atomic_ref<std::uint64_t>(hdr[8]);
+    auto seen = value.load(std::memory_order_relaxed);
+    while (seen < epoch && !value.compare_exchange_weak(seen, epoch,
+            std::memory_order_release, std::memory_order_relaxed)) {}
 }
-
-void flush_retired_locked() noexcept; // 定义在 alloc 工具之后
 
 void set_error(mc_store_view_stats* out, const char* msg) {
     if (out != nullptr) {
@@ -144,28 +161,39 @@ void* alloc_zero(std::uint64_t bytes) {
 #endif
 }
 
-void alloc_free(void* p) {
+void alloc_free(void* p, [[maybe_unused]] std::uint64_t length) {
     if (p == nullptr) {
         return;
     }
 #if defined(_WIN32)
     ::VirtualFree(p, 0, MEM_RELEASE);
 #else
-    ::munmap(p, 0); // 本进程内仅用于失败回滚，长度忽略
+    ::munmap(p, static_cast<std::size_t>(length));
 #endif
 }
 
-// ---------------------------------------------------------------- R3：回收实现
-bool no_active_reader_before(std::uint64_t epoch) noexcept {
-    // true = 不存在"进入读区时发布的 epoch <= epoch"的活跃读者（即没有旧读者可能
-    // 持有 retire_epoch 之前的指针）。
-    for (int i = 0; i < kMaxReaders; ++i) {
-        const std::uint64_t v = g_reader_slots[i].load(std::memory_order_acquire);
-        if (v != 0ULL && v <= epoch) {
-            return false;
-        }
+bool register_view(void* base, std::uint64_t bytes, mc_chunk_store* store,
+                   mc_store_view_stats* out) noexcept {
+    try {
+        std::lock_guard guard(g_views_mu);
+        if (g_views.emplace(base, ViewAllocation{bytes, store}).second) return true;
+    } catch (...) {
+        // Never expose an allocation we cannot later detach and release.
     }
-    return true;
+    alloc_free(base, bytes);
+    set_error(out, "cannot associate store view");
+    return false;
+}
+
+// ---------------------------------------------------------------- R3：回收实现
+std::uint64_t oldest_reader() noexcept {
+    std::uint64_t oldest = UINT64_MAX;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (auto& slot : g_reader_slots) {
+        const auto epoch = slot.load(std::memory_order_acquire);
+        if (epoch && epoch < oldest) oldest = epoch;
+    }
+    return oldest;
 }
 
 void sync_pending_to_view() noexcept {
@@ -180,30 +208,27 @@ void sync_pending_to_view() noexcept {
         g_retired_pending.load(std::memory_order_relaxed), std::memory_order_release);
 }
 
-void flush_retired_locked() noexcept { // 调用方必须持有 g_retire_mu
-    if (g_retired.empty()) {
-        return;
+void flush_retired_locked(bool skip_grace = false) noexcept { // g_retire_mu held
+    if (g_retired.empty()) return;
+    const auto epoch = now_epoch();
+    const bool grace = !skip_grace && g_ptr_view_base;
+    const auto ready = [=](std::uint64_t retired) {
+        return !grace || (epoch >= retired && epoch - retired >= kJavaGraceEpochs);
+    };
+    // Appends take the epoch under this same lock. Only a prefix can be
+    // reclaimable. Most unloads park many thousands of sections at one epoch.
+    if (!ready(g_retired.front().retire_epoch)) return;
+    const auto oldest = oldest_reader();
+    std::size_t count = 0;
+    for (const auto& seg : g_retired) {
+        if (oldest <= seg.retire_epoch || !ready(seg.retire_epoch)) break;
+        delete[] static_cast<std::uint16_t*>(seg.ptr);
+        ++count;
     }
-    const std::uint64_t e = now_epoch();
-    const bool no_view = (g_ptr_view_base == nullptr); // 无 v2 视图 = 无 Java 读者
-    std::size_t kept = 0;
-    std::size_t freed = 0;
-    for (std::size_t i = 0; i < g_retired.size(); ++i) {
-        const retired_seg& r = g_retired[i];
-        const bool ok = no_view ||
-                        (e >= r.retire_epoch + kJavaGraceEpochs &&
-                         no_active_reader_before(r.retire_epoch));
-        if (ok) {
-            delete[] static_cast<std::uint16_t*>(r.ptr);
-            ++freed;
-        } else {
-            g_retired[kept++] = r;
-        }
-    }
-    g_retired.resize(kept);
-    g_retired_pending.store(static_cast<std::uint64_t>(kept), std::memory_order_relaxed);
-    if (freed != 0) {
-        g_retired_freed.fetch_add(freed, std::memory_order_relaxed);
+    if (count) {
+        g_retired.erase(g_retired.begin(), g_retired.begin() + count);
+        g_retired_pending.store(g_retired.size(), std::memory_order_relaxed);
+        g_retired_freed.fetch_add(count, std::memory_order_relaxed);
     }
 }
 
@@ -259,7 +284,7 @@ extern "C" void* mc_store_view_build(mc_chunk_store* s, int cx0, int cz0, int cx
         return nullptr;
     }
     if ((reinterpret_cast<std::uintptr_t>(base) & 63ULL) != 0ULL) {
-        alloc_free(base);
+        alloc_free(base, total_bytes);
         set_error(out, "mirror not 64B aligned");
         return nullptr;
     }
@@ -318,6 +343,7 @@ extern "C" void* mc_store_view_build(mc_chunk_store* s, int cx0, int cz0, int cx
         }
     }
 
+    if (!register_view(base, total_bytes, s, out)) return nullptr;
     if (out != nullptr) {
         out->chunks = chunks;
         out->bytes  = payload_bytes;
@@ -378,7 +404,7 @@ extern "C" void* mc_store_view_build_ptr(mc_chunk_store* s, int cx0, int cz0, in
         return nullptr;
     }
     if ((reinterpret_cast<std::uintptr_t>(base) & 63ULL) != 0ULL) {
-        alloc_free(base);
+        alloc_free(base, total_bytes);
         set_error(out, "pointer table not 64B aligned");
         return nullptr;
     }
@@ -440,6 +466,7 @@ extern "C" void* mc_store_view_build_ptr(mc_chunk_store* s, int cx0, int cz0, in
         }
     }
 
+    if (!register_view(base, total_bytes, s, out)) return nullptr;
     if (out != nullptr) {
         out->chunks = chunks;
         out->bytes  = payload_bytes;
@@ -492,10 +519,32 @@ extern "C" void mc_store_view_set_current_ptr(void* base) {
         }
         return;
     }
+    mc_chunk_store* owner = nullptr;
+    if (base) {
+        std::lock_guard guard(g_views_mu);
+        const auto it = g_views.find(base);
+        // Stale, detached or unrecognised addresses cannot displace the live
+        // table. Never dereference them to decide whether they are valid.
+        if (it == g_views.end() || !it->second.staged_owner) return;
+        owner = it->second.staged_owner;
+        it->second.staged_owner = nullptr;
+    }
     detach_view(g_ptr_view_base);
     g_ptr_view_base = base;
+    g_view_owner.store(owner, std::memory_order_release);
+    if (!base) mc_store_view_retire_flush();
     // 视图重建 -> 清单必须重注册（B2：旧 base/bytes 不能留在清单里）。
     mc_layout_reregister_after_rebuild();
+}
+
+extern "C" int mc_store_view_release(void* base) {
+    if (!base) return 0;
+    std::lock_guard guard(g_views_mu);
+    const auto it = g_views.find(base);
+    if (it == g_views.end() || base == g_ptr_view_base || oldest_reader() != UINT64_MAX) return 0;
+    alloc_free(base, it->second.bytes);
+    g_views.erase(it);
+    return 1;
 }
 
 // ============================================================================
@@ -525,7 +574,7 @@ extern "C" std::uint64_t mc_store_view_bytes(void) {
 }
 
 extern "C" void mc_store_view_refresh_slot(mc_chunk_store* s, int cx, int cz, int section) {
-    if (s == nullptr || g_ptr_view_base == nullptr) {
+    if (s == nullptr || s != g_view_owner.load(std::memory_order_acquire) || !g_ptr_view_base) {
         return;
     }
     if (section < 0 || section >= 24) {
@@ -568,7 +617,7 @@ extern "C" void mc_store_view_refresh_slot(mc_chunk_store* s, int cx, int cz, in
     publish_view_epoch(g_ptr_view_base, e);
 }
 extern "C" void mc_store_view_refresh_ptrs(mc_chunk_store* s) {
-    if (s == nullptr || g_ptr_view_base == nullptr) {
+    if (s == nullptr || s != g_view_owner.load(std::memory_order_acquire) || !g_ptr_view_base) {
         return;
     }
     auto* bytes = static_cast<std::uint8_t*>(g_ptr_view_base);
@@ -629,31 +678,49 @@ extern "C" std::uint64_t mc_store_view_epoch(void) {
 }
 
 extern "C" int mc_store_view_reader_enter(void) {
-    if (t_reader_slot < 0) {
-        const int idx = g_reader_next.fetch_add(1, std::memory_order_acq_rel);
-        if (idx < 0 || idx >= kMaxReaders) {
-            return -1;
-        }
-        t_reader_slot = idx;
+    if (t_reader_depth != 0) {
+        if (t_reader_depth == UINT32_MAX) return -1;
+        ++t_reader_depth;
+        return static_cast<int>(t_reader_hint);
     }
-    g_reader_slots[t_reader_slot].store(now_epoch(), std::memory_order_release);
-    return t_reader_slot;
+    if (!t_reader_initialized) {
+        t_reader_hint = g_reader_next.fetch_add(1, std::memory_order_relaxed) % kMaxReaders;
+        t_reader_initialized = true;
+    }
+    const auto epoch = now_epoch();
+    for (unsigned n = 0; n < kMaxReaders; ++n) {
+        const unsigned candidate = (t_reader_hint + n) % kMaxReaders;
+        std::uint64_t idle = 0;
+        // Publish before any subsequent load of a section pointer. A reader
+        // starting during invalidation can conservatively pin an older epoch.
+        if (g_reader_slots[candidate].compare_exchange_strong(
+                idle, epoch, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+            t_reader_hint = candidate;
+            t_reader_depth = 1;
+            return static_cast<int>(candidate);
+        }
+    }
+    return -1;
 }
 
 extern "C" void mc_store_view_reader_leave(int slot) {
-    if (slot < 0 || slot >= kMaxReaders) {
-        return;
-    }
+    if (!t_reader_depth || slot != static_cast<int>(t_reader_hint)) return;
+    if (--t_reader_depth) return;
     g_reader_slots[slot].store(0ULL, std::memory_order_release);
-    mc_store_view_retire_flush(); // 最后一个旧读者离开后即可回收
+    if (g_retired_pending.load(std::memory_order_acquire)) mc_store_view_retire_flush();
 }
 
 extern "C" void mc_store_view_invalidate_all(mc_chunk_store* s) {
-    // 单 store / 单视图 1:1（契约）；参数保留给未来多 store 过滤。
-    (void)s;
-    if (g_ptr_view_base == nullptr) {
-        return;
+    {
+        std::lock_guard guard(g_views_mu);
+        for (auto& [base, allocation] : g_views) {
+            if (s && allocation.staged_owner == s) {
+                detach_view(base);
+                allocation.staged_owner = nullptr;
+            }
+        }
     }
+    if (!s || s != g_view_owner.load(std::memory_order_acquire) || !g_ptr_view_base) return;
     auto* hdr = static_cast<std::uint64_t*>(g_ptr_view_base);
     if (hdr[0] != kPtrMagic || hdr[1] != kPtrAbi) {
         return; // v1 镜像 / 已失效视图：没有指针槽可失效
@@ -671,12 +738,23 @@ extern "C" void mc_store_view_invalidate_all(mc_chunk_store* s) {
     sync_pending_to_view();
 }
 
+void mc::store_detail::forget_view_owner(mc_chunk_store* store) {
+    // Called after invalidating this store and retiring its own sections. An
+    // unrelated store being destroyed does not imply quiescence of Java readers.
+    if (g_view_owner.load(std::memory_order_acquire) == store) {
+        mc_store_view_set_current_ptr(nullptr);
+    } else {
+        mc_store_view_retire_flush();
+    }
+}
+
 extern "C" void mc_store_view_retire_section(void* ptr) {
     if (ptr == nullptr) {
         return;
     }
-    if (g_ptr_view_base == nullptr) {
-        // 无 v2 视图 = 无 Java 读者：保持旧行为（立即释放，避免非挂载路径/bench-rounds 泄漏）。
+    if (g_ptr_view_base == nullptr &&
+        (g_reader_next.load(std::memory_order_relaxed) == 0 || oldest_reader() == UINT64_MAX)) {
+        // No Java view and no active native lease.
         delete[] static_cast<std::uint16_t*>(ptr);
         g_retired_freed.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -686,15 +764,15 @@ extern "C" void mc_store_view_retire_section(void* ptr) {
         try {
             g_retired.push_back(retired_seg{ptr, now_epoch()});
         } catch (...) {
-            // OOM：宁可回收也不能让指针悬空（此时没有读者能再拿到它）。
-            delete[] static_cast<std::uint16_t*>(ptr);
-            g_retired_freed.fetch_add(1, std::memory_order_relaxed);
+            // Never turn allocation failure into a dangling published pointer.
+            // No readers are left in the unmounted case handled above.
+            std::fputs("[storeview] out of memory queuing retired section; kept alive\n", stderr);
             return;
         }
-        g_retired_pending.store(static_cast<std::uint64_t>(g_retired.size()),
-                                std::memory_order_relaxed);
+        g_retired_pending.store(g_retired.size(), std::memory_order_release);
+        flush_retired_locked();
     }
-    mc_store_view_retire_flush();
+    sync_pending_to_view();
 }
 
 extern "C" void mc_store_view_retire_flush(void) {
@@ -706,18 +784,9 @@ extern "C" void mc_store_view_retire_flush(void) {
 }
 
 extern "C" void mc_store_view_retire_flush_force(void) {
-    std::size_t freed = 0;
     {
         std::lock_guard<std::mutex> lk(g_retire_mu);
-        for (const retired_seg& r : g_retired) {
-            delete[] static_cast<std::uint16_t*>(r.ptr);
-            ++freed;
-        }
-        g_retired.clear();
-        g_retired_pending.store(0ULL, std::memory_order_relaxed);
-    }
-    if (freed != 0) {
-        g_retired_freed.fetch_add(freed, std::memory_order_relaxed);
+        flush_retired_locked(true);
     }
     sync_pending_to_view();
 }

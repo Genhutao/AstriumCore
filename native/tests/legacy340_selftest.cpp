@@ -1,4 +1,6 @@
 #include "legacy340.h"
+#include "legacy_preview_cache.h"
+#include "legacy_preview_schedule.h"
 
 #include <algorithm>
 #include <array>
@@ -96,6 +98,254 @@ void test_login() {
     matches(out, "encryption");
 }
 
+void test_terrain_schedule() {
+    using namespace std::chrono_literals;
+    using Schedule = v340::TerrainSchedule;
+    Schedule schedule;
+    const auto stamp = Schedule::Clock::time_point{} + 20s;
+    check(schedule.ready(stamp) && schedule.quota() == 8, "initial preview delivery quota");
+    schedule.sent(stamp);
+    check(!schedule.ready(stamp + 49ms) && schedule.ready(stamp + 50ms) &&
+          schedule.wait_ms(stamp + 10500us, 200) == 40 &&
+          schedule.wait_ms(stamp + 50ms, 200) == 1, "bounded polling without active spinning");
+    check(schedule.acknowledge(20.0f) && schedule.quota() == 8 &&
+          schedule.wait_ms(stamp, 200) == 50, "large advertised rates never exceed the host budget");
+    check(schedule.acknowledge(2.5f) && schedule.quota() == 3 &&
+          schedule.wait_ms(stamp, 200) == 60, "space fractional batches by their wire count");
+    check(schedule.acknowledge(0.25f) && schedule.quota() == 1 &&
+          !schedule.ready(stamp + 199ms) && schedule.ready(stamp + 200ms),
+          "sub-chunk rates must not starve or flood the receiver");
+    check(schedule.acknowledge(std::numeric_limits<float>::min()) &&
+          schedule.wait_ms(stamp + 1s, 200) == 200 && !schedule.ready(stamp + 4999ms) &&
+          schedule.ready(stamp + 5s), "very low rates retain shutdown checks and bounded delay");
+    for (const float value : {0.0f, -1.0f, std::numeric_limits<float>::infinity(),
+                              std::numeric_limits<float>::quiet_NaN()}) {
+        check(!schedule.acknowledge(value) && schedule.quota() == 1 && !schedule.ready(stamp + 4s),
+              "invalid rate must leave the last pacing decision intact");
+    }
+    schedule.sent(stamp + 5s);
+    check(schedule.wait_ms(stamp + 5s, 200) == 50, "an empty terrain scan does not incur a batch delay");
+}
+
+void test_preview_client_information() {
+    int protocols = 0;
+    for (int p = 340; p <= 778; ++p) {
+        const auto profile = v340::protocol_profile(p);
+        if (!profile.format) continue;
+        ++protocols;
+        const auto& format = *profile.format;
+        const int id = p <= 404 ? 4 : p <= 758 ? 5 : (p == 759 || p == 761) ? 7 :
+                       p <= 763 ? 8 : p <= 765 ? 9 : p <= 767 ? 10 :
+                       p <= 770 ? 12 : p <= 774 ? 13 : 14;
+        check(format.client_information() == id, "PLAY Client Information packet ID");
+        WriteBuffer body;
+        body.append_string("en_us");
+        const auto start = body.size();
+        body.append_u8(4);
+        body.append_varint(2);
+        body.append_u8(1);
+        body.append_u8(0x7f);
+        body.append_varint(1);
+        if (p >= 755) body.append_u8(0);
+        if (p >= 757) body.append_u8(1);
+        if (p >= 768) body.append_varint(2);
+        std::int32_t result = -33;
+        bool listed = false, chat = false;
+        const auto parse = [&](int packet_id, bool configuration = false) {
+            return v340::parse_client_information({packet_id, body.data(), body.size()},
+                                                   result, format, configuration, &listed, &chat);
+        };
+        for (std::size_t n = 0; n < body.size(); ++n) {
+            check(v340::parse_client_information({id, body.data(), n}, result, format) != CodecError::none &&
+                  result == -33, "truncated settings cannot alter the active view");
+        }
+        check(parse(0) == CodecError::invalid && parse(id, true) == CodecError::invalid &&
+              result == -33, "Client Information is phase-specific");
+        check((parse(0, true) == CodecError::none) == (p >= 764) &&
+              result == (p >= 764 ? 4 : -33), "configuration settings only after 1.20.1");
+        body.raw()[start] = 0xff;
+        check(parse(id) == CodecError::none && result == -1, "signed client distance");
+        body.raw()[start] = 5;
+        for (std::size_t i = start + 1; i < body.size(); ++i) {
+            if (i == start + 3) continue;  // skin mask accepts arbitrary bytes
+            const auto old = body.raw()[i];
+            body.raw()[i] = 3;
+            check(parse(id) != CodecError::none && result == -1, "reject invalid option or flag");
+            body.raw()[i] = old;
+        }
+        check(parse(id) == CodecError::none && result == 5, "valid PLAY client settings");
+        check(listed && !chat, "hidden chat must remain independent from listing");
+        body.raw()[start + 1] = 0;
+        check(parse(id) == CodecError::none && listed && chat, "full chat and listing");
+        if (p >= 755) {
+            body.raw()[start + 5] = 1;
+            check(parse(id) == CodecError::none && listed && !chat, "filtered chat cannot relay plain text");
+            body.raw()[start + 5] = 0;
+        }
+        if (p >= 757) {
+            body.raw()[start + 6] = 0;
+            check(parse(id) == CodecError::none && !listed && chat, "listing withdrawn");
+            body.raw()[start + 6] = 1;
+        }
+        listed = chat = false;
+        body.append_u8(1);
+        body.raw()[start] = 6;
+        check(parse(id) == CodecError::invalid && result == 5 && !listed && !chat, "reject trailing client settings");
+    }
+    check(protocols == 41, "Client Information covers every flat projection");
+}
+
+void test_preview_login_and_commands() {
+    for (const auto p : {339, 392, 402, 734, 737, 752, 779, 780}) {
+        const auto profile = v340::protocol_profile(p);
+        check(!profile.format && !profile.version, "unknown protocols cannot select a projection");
+    }
+    for (int protocol = 759; protocol <= 778; ++protocol) {
+        const auto profile = v340::protocol_profile(protocol);
+        check(profile.version && profile.format, "required 1.19+ profile");
+        const auto& format = *profile.format;
+        std::array<std::uint8_t, 16> profile_id{}, session{};
+        session[0] = 7;
+        WriteBuffer success;
+        if (protocol >= 776) {
+            check(!v340::append_login_success(success, profile_id, "Spectator", format) && success.empty(),
+                  "login needs a server session ID from 26.2");
+            check(v340::append_login_success(success, profile_id, "Spectator", format, session),
+                  "login carries a separate server session ID");
+            const auto response = packet(success.raw());
+            check(response.id == 2 && response.length == (protocol == 778 ? 44U : 43U) &&
+                  std::equal(session.begin(), session.end(), response.payload + 27), "session ID bytes");
+            if (protocol == 778) {
+                check(response.payload[43] == 0, "uncompressed 26.4 options");
+                success.clear();
+                check(v340::append_login_success(success, profile_id, "Spectator", format, session, true) &&
+                      packet(success.raw()).payload[43] == 2, "26.4 deferred compression option");
+            }
+        } else {
+            check(!v340::append_login_success(success, profile_id, "Spectator", format, session) && success.empty(),
+                  "no trailing server session bytes on older revisions");
+        }
+        WriteBuffer hello;
+        hello.append_string("Spectator");
+        const auto flags = hello.size();
+        if (protocol <= 760) {
+            hello.append_u8(1);
+            hello.append_i64(123);
+            for (int i = 0; i < 2; ++i) {
+                hello.append_varint(4);
+                hello.append_i32(0x01020304);
+            }
+        }
+        if (protocol >= 760) {
+            if (protocol < 764) hello.append_u8(1);
+            hello.append_i64(1);
+            hello.append_i64(2);
+        }
+        std::string parsed = "unchanged";
+        for (std::size_t n = 0; n < hello.size(); ++n) {
+            check(v340::parse_login_start({0, hello.data(), n}, parsed, format) != CodecError::none &&
+                  parsed == "unchanged", "truncated optional login data cannot change a name");
+        }
+        check(v340::parse_login_start({0, hello.data(), hello.size()}, parsed, format) == CodecError::none &&
+              parsed == "Spectator", "consume optional fields without substituting a different name");
+        if (protocol < 764) {
+            hello.raw()[flags] = 2;
+            check(v340::parse_login_start({0, hello.data(), hello.size()}, parsed, format) == CodecError::invalid,
+                  "reject invalid optional field marker");
+        } else {
+            hello.append_u8(1);
+            check(v340::parse_login_start({0, hello.data(), hello.size()}, parsed, format) == CodecError::invalid,
+                  "reject excess data after mandatory UUID");
+        }
+        if (protocol <= 760) {
+            hello.raw().resize(flags);
+            hello.append_u8(1);
+            hello.append_i64(0);
+            hello.append_varint(4097);
+            check(v340::parse_login_start({0, hello.data(), hello.size()}, parsed, format) == CodecError::invalid,
+                  "bounded login key length");
+        }
+        WriteBuffer command;
+        command.append_string("preview back");
+        if (protocol < 766) {
+            command.append_i64(123);
+            command.append_i64(456);
+            const auto count = protocol == 759 ? 2 : protocol == 760 ? 4 : 5;
+            for (int i = 0; i < count; ++i) command.append_u8(0);
+        }
+        const auto parse = [&](std::size_t n) {
+            const PacketView view{format.serverbound_chat, command.data(), n};
+            return v340::parse_preview_command(view, parsed, format);
+        };
+        for (std::size_t n = 0; n < command.size(); ++n) {
+            check(parse(n) != CodecError::none && parsed == "Spectator",
+                  "truncated command cannot trigger a preview action");
+        }
+        check(parse(command.size()) == CodecError::none && parsed == "preview back",
+              "decode unsigned 1.19+ command metadata");
+        parsed = "unchanged";
+        if (protocol < 766) {
+            command.raw().back() = 1;
+            check(parse(command.size()) == CodecError::invalid && parsed == "unchanged",
+                  "refuse references to nonexistent player messages");
+            command.raw().back() = 0;
+        }
+        command.append_u8(0);
+        check(parse(command.size()) == CodecError::invalid && parsed == "unchanged",
+              "refuse trailing command data");
+        if (protocol >= 768) {
+            const std::uint8_t collision = 2;
+            v340::PlayerMove move;
+            check(v340::parse_player_move({v340::kServerboundPlayerGround, &collision, 1}, move, format)
+                      == CodecError::none && !move.on_ground && move.horizontal_collision,
+                  "horizontal collision must not imply ground contact");
+            const std::uint8_t reserved = 4;
+            check(v340::parse_player_move({v340::kServerboundPlayerGround, &reserved, 1}, move, format)
+                      == CodecError::invalid && !move.on_ground && move.horizontal_collision,
+                  "reject reserved movement flags atomically");
+        }
+    }
+}
+
+void test_frame_cache() {
+    using Cache = v340::FrameCache;
+    auto source = std::make_shared<const Cache::Bytes>(32, std::uint8_t{1});
+    auto replacement = std::make_shared<const Cache::Bytes>(32, std::uint8_t{2});
+    auto encoded = std::make_shared<const Cache::Bytes>(8, std::uint8_t{77});
+    Cache off(0);
+    off.put({1, -2}, source, encoded);
+    check(!off.find({1, -2}, source) && off.stats().bytes == 0, "disabled projection cache");
+    Cache cache(2 * encoded->capacity());
+    cache.put({0, 0}, source, encoded);
+    cache.put({1, 0}, source, encoded);
+    check(cache.find({0, 0}, source) == encoded, "frame hit requires identical region lease");
+    cache.put({2, 0}, source, encoded);
+    check(!cache.find({1, 0}, source) && cache.stats().evicted == 1 &&
+          cache.stats().bytes <= cache.stats().limit, "evict least recent encoded frame");
+    check(!cache.find({0, 0}, replacement) && cache.stats().stale == 1,
+          "region replacement must invalidate a frame");
+    std::weak_ptr<const Cache::Bytes> observed = source;
+    source.reset();
+    check(observed.expired() && !cache.find({2, 0}, {}) && cache.stats().entries == 0,
+          "cached frames never pin evicted region images");
+    cache.put({0, 0}, replacement, std::make_shared<const Cache::Bytes>(64, std::uint8_t{0}));
+    check(cache.stats().bytes == 0, "oversize frames are not retained");
+    Cache bounded(1024 * 1024);
+    for (int i = 0; i < 300; ++i) bounded.put({i, 1}, replacement, encoded);
+    check(bounded.stats().entries == Cache::max_entries && bounded.stats().evicted == 300 - Cache::max_entries,
+          "entry count is bounded independently of payload size");
+    auto image = std::make_shared<const std::array<int, 4>>();
+    auto modern = std::make_shared<const Cache::Bytes>(8, std::uint8_t{88});
+    Cache mixed(encoded->capacity() + modern->capacity());
+    mixed.put({-2, -3}, image, encoded, 340);
+    mixed.put({-2, -3}, image, modern, 778);
+    check(mixed.find({-2, -3}, image, 340) == encoded && mixed.find({-2, -3}, image, 778) == modern &&
+          !mixed.find({-2, -3}, image, 774), "frozen frames are protocol-specific");
+    mixed.put({-2, -3}, image, encoded, 774);
+    check(!mixed.find({-2, -3}, image, 340) && mixed.stats().entries == 2 && mixed.stats().evicted == 1,
+          "all protocol renderers share one room budget");
+}
+
 void test_players() {
     WriteBuffer out;
     check(v340::append_join_game(out, {0x12345678, 3, true, -1, 2, 200, "flat", true}),
@@ -115,6 +365,21 @@ void test_players() {
     check(v340::parse_teleport_confirm({0, trailing.data(), trailing.size()}, teleport) ==
               CodecError::invalid && teleport == 300,
           "reject trailing Teleport Confirm bytes atomically");
+
+    WriteBuffer ack;
+    ack.append_varint(300);
+    for (const auto coordinate : {1.25, 255.5, -100.125}) ack.append_i64(std::bit_cast<std::int64_t>(coordinate));
+    for (const auto angle : {-45.5F, 89.25F}) ack.append_i32(std::bit_cast<std::int32_t>(angle));
+    v340::PlayerPosition applied{};
+    for (std::size_t n = 0; n < ack.size(); ++n)
+        check(v340::parse_applied_teleport({0, ack.data(), n}, applied) != CodecError::none &&
+              applied.teleport_id == 0 && applied.x == 0, "incomplete applied pose cannot confirm teleport");
+    check(v340::parse_applied_teleport({0, ack.data(), ack.size()}, applied) == CodecError::none &&
+          applied.teleport_id == 300 && applied.x == 1.25 && applied.y == 255.5 && applied.z == -100.125 &&
+          applied.yaw == -45.5F && applied.pitch == 89.25F, "decode 26.3 applied teleport pose");
+    ack.append_u8(0);
+    check(v340::parse_applied_teleport({0, ack.data(), ack.size()}, applied) == CodecError::invalid &&
+          applied.teleport_id == 300, "reject trailing applied teleport bytes atomically");
 
     out.clear();
     v340::append_keepalive(out, kKeepalive);
@@ -209,6 +474,165 @@ struct Section {
     }
 };
 
+void test_flattened_preview() {
+    const std::array<std::uint16_t, 4> states{0, 112, 48, 32};
+    Section section(0, states);
+    const std::array sections{section.view(0, true)};
+    std::array<std::uint8_t, v340::kChunkBiomeBytes> biomes{};
+    biomes.fill(1);
+    v340::ChunkData chunk{-2, -3, true, true, sections, biomes};
+    WriteBuffer out;
+    check(v340::append_chunk_data(out, chunk, v340::kFlattenedPlay), "encode 1.13 flat preview");
+    check(packet(out.raw()).id == 0x22, "1.13 chunk packet ID");
+    const auto existing = out.raw();
+    const auto rejected = [&] {
+        for (const auto* format : {&v340::kFlattenedPlay, &v340::kPlay114, &v340::kPlay115,
+                                   &v340::kPlay116, &v340::kPlay1162, &v340::kPlay117,
+                                   &v340::kPlay118, &v340::kPlay1182, &v340::kPlay119,
+                                   &v340::kPlay1191, &v340::kPlay1193, &v340::kPlay1194,
+                                   &v340::kPlay120, &v340::kPlay1202, &v340::kPlay1203,
+                                   &v340::kPlay1205, &v340::kPlay121,
+                                   &v340::kPlay1212, &v340::kPlay1214,
+                                   &v340::kPlay1215, &v340::kPlay1216,
+                                   &v340::kPlay1219, &v340::kPlay12111,
+                                   &v340::kPlay261, &v340::kPlay262, &v340::kPlay263, &v340::kPlay264}) {
+            if (v340::append_chunk_data(out, chunk, *format) || out.raw() != existing) return false;
+        }
+        return true;
+    };
+    section.states.back() = 16;  // Valid in 340, outside the verified flat preset.
+    check(rejected(), "unsupported 1.13 state must not silently become air");
+    section.states.back() = 32;
+    biomes.back() = 2;
+    check(rejected(), "reject non-plains biome for the narrow 1.13 preview");
+    biomes.back() = 1;
+    const std::array<std::uint8_t, 4> compound{10, 0, 0, 0};
+    const std::array<v340::BlockEntityNbt, 1> entities{compound};
+    chunk.block_entities = entities;
+    check(rejected(), "never reinterpret legacy block entity data as 1.13");
+    chunk.block_entities = {};
+    chunk.full_chunk = false;
+    chunk.biomes = {};
+    check(rejected(), "reject unverified partial 1.13 projections");
+}
+
+void test_projection_light() {
+    constexpr std::array<std::uint16_t, 4> states{0, 112, 48, 32};
+    Section first(0, states);
+    Section second(1, states);
+    second.block.fill(0);
+    const std::array sections{second.view(1, true), first.view(0, true)};
+    const std::array hole{second.view(2, true), first.view(0, true)};
+    std::array<std::uint8_t, v340::kChunkBiomeBytes> biomes{};
+    biomes.fill(1);
+    for (const auto* format : {&v340::kPlay114, &v340::kPlay115,
+                               &v340::kPlay116, &v340::kPlay1162, &v340::kPlay117,
+                               &v340::kPlay118, &v340::kPlay1182, &v340::kPlay119,
+                               &v340::kPlay1191, &v340::kPlay1193, &v340::kPlay1194,
+                               &v340::kPlay120, &v340::kPlay1202, &v340::kPlay1203,
+                               &v340::kPlay1205, &v340::kPlay121,
+                               &v340::kPlay1212, &v340::kPlay1214,
+                               &v340::kPlay1215, &v340::kPlay1216,
+                               &v340::kPlay1219, &v340::kPlay12111,
+                               &v340::kPlay261, &v340::kPlay262, &v340::kPlay263, &v340::kPlay264}) {
+        WriteBuffer out;
+        v340::ChunkData chunk{-2, -3, true, true, hole, biomes};
+        check(!v340::append_chunk_data(out, chunk, *format) && out.empty(),
+              "never synthesize sky through an interior section gap");
+        chunk.sections = sections;
+        check(v340::append_chunk_data(out, chunk, *format), "encode two saved projected sections");
+        Reader stream(out.raw());
+        PacketView terrain;
+        check(mc::net::packet_next(stream, terrain) == FrameStatus::ok && terrain.id == format->chunk_data,
+              "projected terrain packet");
+        Reader data(terrain.payload, terrain.length);
+        if (format->combined_light()) {
+            std::int32_t size{}, entities{};
+            // Two populated block containers plus sixteen biome containers and
+            // fourteen empty blocks. Typed maps carry three sets of 37 words.
+            const std::size_t heights = format->implicit_words() ? 895 : format->configuration() ? 636 : 638;
+            const int populated = format->fluid_count() ? 2060 : format->implicit_words() ? 2058 : 2061;
+            const int empty = format->implicit_words() && !format->fluid_count() ? 6 : 8;
+            check(stream.empty() && data.advance(8 + heights) && data.read_varint(size) == CodecError::none &&
+                  size == 2 * populated + 14 * empty &&
+                  data.advance(static_cast<std::size_t>(size)) &&
+                  data.read_varint(entities) == CodecError::none && entities == 0,
+                  "combined projection carries all sixteen sections before light");
+        } else {
+            PacketView light;
+            check(mc::net::packet_next(stream, light) == FrameStatus::ok && stream.empty() &&
+                  light.id == format->light_update, "exactly one matching light frame");
+            data.reset(light.payload, light.length);
+            for (const auto expected : {-2, -3}) {
+                std::int32_t value = 0;
+                check(data.read_varint(value) == CodecError::none && value == expected,
+                      "signed projected light coordinates");
+            }
+        }
+        if (format->trust_edges()) {
+            std::uint8_t trust = 0;
+            check(data.read_u8(trust) == CodecError::none && trust == 1,
+                  "1.16 trust light edges");
+        }
+        for (const auto expected : {0x3fffe, 2, 1, 0x3fffd}) {
+            std::int32_t value = 0;
+            if (format->byte_light_masks()) {
+                const auto bytes = expected > 255 ? 3 : 1;
+                check(data.read_varint(value) == CodecError::none && value == bytes,
+                      "26.3 short light masks");
+                for (int i = 0; i < bytes; ++i) {
+                    std::uint8_t octet{};
+                    check(data.read_u8(octet) == CodecError::none && octet == ((expected >> (i * 8)) & 255),
+                          "26.3 little-endian light mask bytes");
+                }
+            } else if (format->variable_height()) {
+                std::int64_t mask = 0;
+                check(data.read_varint(value) == CodecError::none && value == 1 &&
+                      data.read_i64(mask) == CodecError::none && mask == expected,
+                      "1.17 long-array light masks");
+            } else {
+                check(data.read_varint(value) == CodecError::none && value == expected,
+                      "mutually exclusive light masks");
+            }
+        }
+        const auto expect_count = [&](std::int32_t count) {
+            if (!format->variable_height()) return;
+            std::int32_t actual = 0;
+            check(data.read_varint(actual) == CodecError::none && actual == count,
+                  "1.17 explicit light array count");
+        };
+        const auto expect_array = [&](const auto& expected) {
+            std::int32_t bytes = 0;
+            const std::uint8_t* raw = nullptr;
+            check(data.read_varint(bytes) == CodecError::none && bytes == 2048 &&
+                  data.read_bytes(2048, raw) == CodecError::none &&
+                  std::equal(expected.begin(), expected.end(), raw), "wrong projected light array");
+        };
+        expect_count(17);
+        expect_array(first.sky);
+        expect_array(second.sky);
+        std::array<std::uint8_t, v340::kSectionLightBytes> daylight{};
+        daylight.fill(0xff);
+        for (int i = 2; i <= 16; ++i) expect_array(daylight);
+        expect_count(1);
+        expect_array(first.block);
+        check(data.empty(), "empty block-light section must have no array");
+        out.clear();
+        for (const auto radius : {0, 9}) {
+            check(!v340::append_join_game(out, {1, 3, false, 0, 0, 1, "flat", false, radius}, *format)
+                  && out.empty(), "invalid Join Game view distance");
+        }
+        if (format->dimension_codec()) {
+            check(!v340::append_join_game(out, {1, 3, false, -1, 0, 1, "flat", false, 2}, *format)
+                  && out.empty(), "no unregistered preview dimensions");
+            check(!v340::append_join_game(out, {1, 3, false, 0, 0, 1, "default", false, 2}, *format)
+                  && out.empty(), "do not label normal terrain as the preview biome");
+            check(v340::append_join_game(out, {1, 3, false, 0, 0, 1, "flat", false, 2}, *format)
+                  && packet(out.raw()).id == format->join_game, "encode single Overworld registry");
+        }
+    }
+}
+
 void test_world() {
     const auto metadata_masks = load("metadata-masks");
     Reader masks(metadata_masks);
@@ -294,8 +718,14 @@ int main(int argc, char** argv) {
     fixtures = argv[1];
     check(v340::kProtocolVersion == 340, "protocol version");
     test_login();
+    test_terrain_schedule();
+    test_preview_client_information();
+    test_preview_login_and_commands();
+    test_frame_cache();
     test_players();
     test_plugin();
     test_world();
+    test_flattened_preview();
+    test_projection_light();
     std::cout << "Protocol 340 passed 17 pinned Mojang packet fixtures and boundary checks\n";
 }

@@ -14,10 +14,7 @@
 //    * Block#isSolid()：= BlockState.blocksMotion()（**逐 state**，NMS 导出）。
 //    * Block#isReplaceable()：= BlockState.canBeReplaced()（**逐 state**，NMS 导出）。
 //    * Block#isPassable()：= 该 state 的碰撞形状是否为空（逐 state 分类）。
-//    * Block#getCollisionShape()：FULL_BLOCK / EMPTY 精确（逐 state 分类）；
-//      PARTIAL（楼梯/台阶/栅栏/告示牌等）**明确否决**并抛 UOE（需要完整 shape 系统）。
-//    * Block#getBoundingBox()：形状（BlockState.getShape）为 FULL/EMPTY 时精确
-//      （Paper 语义：EMPTY → 全零 BoundingBox，FULL → 方块整格），PARTIAL → UOE。
+//    * Block#getCollisionShape() 与 Block#getBoundingBox() 通过逐状态几何表还原多盒形状和位置偏移。
 //
 //  明确否决（抛 UOE 并在消息里点名缺什么，绝不返回半对结果）：
 //    * 工具影响：精准采集（silk_touch）、时运（fortune）、剪刀、正确工具门槛
@@ -42,6 +39,7 @@ package org.bukkit.block;
 import com.mcchajian.rt.BlockRegistry;
 import com.mcchajian.rt.WorldView;
 import com.mcchajian.rt.bukkit.BukkitBridge;
+import com.mcchajian.rt.bukkit.BlockShapes;
 import com.mcchajian.rt.store.StoreView;
 
 import java.util.ArrayList;
@@ -166,46 +164,31 @@ public final class BlockBehavior {
         return (BlockBehaviorData.STATE_BOUNDING[s >> 2] >>> ((s & 3) << 1)) & 3;
     }
 
-    /**
-     * {@code Block#getCollisionShape()}：仅精确支持 FULL_BLOCK / EMPTY（逐 state）。
-     *
-     * @throws UnsupportedOperationException 该 state 为部分/动态形状（逐 shape 系统明确否决）
-     */
-    public static VoxelShape collisionShape(final int state) {
-        final int kind = collisionClass(state);
-        if (kind == CLASS_EMPTY) {
-            return EmptyShape.INSTANCE;
-        }
-        if (kind == CLASS_FULL) {
-            return FullShape.INSTANCE;
-        }
-        throw new UnsupportedOperationException(
-                "not implemented: Block.getCollisionShape（" + describeState(state)
-                + " 为部分/动态碰撞形状。本运行时只精确实现 FULL_BLOCK/EMPTY；"
-                + "楼梯/台阶/栅栏/告示牌等逐 shape 系统明确否决（需要完整 VoxelShape 系统））");
+    public static VoxelShape collisionShape(int state) {
+        return collisionShape(state, 0, 0);
     }
 
-    /**
-     * {@code Block#getBoundingBox()}：形状（{@code getShape}）为 FULL/EMPTY 时精确。
-     *
-     * <p>Paper 语义：形状为空 → 返回全零 {@link BoundingBox}；否则返回
-     * 形状 AABB 平移到世界坐标（{@code x+minX .. x+maxX}）。
-     *
-     * @throws UnsupportedOperationException 该 state 为非整格描边形状（明确否决）
-     */
-    public static BoundingBox boundingBox(final int x, final int y, final int z,
-                                          final int state) {
-        final int kind = boundingClass(state);
-        if (kind == CLASS_EMPTY) {
-            return new BoundingBox();
+    public static VoxelShape collisionShape(int state, org.bukkit.Location location) {
+        if (location == null || location.getWorld() == null) {
+            throw new IllegalArgumentException("Location and its world must be set");
         }
-        if (kind == CLASS_FULL) {
-            return new BoundingBox(x, y, z, x + 1.0d, y + 1.0d, z + 1.0d);
-        }
-        throw new UnsupportedOperationException(
-                "not implemented: Block.getBoundingBox（" + describeState(state)
-                + " 为非整格描边形状。本运行时只精确实现 FULL_BLOCK/EMPTY；"
-                + "楼梯/台阶/栅栏/告示牌等逐 shape 系统明确否决）");
+        return collisionShape(state, location.getBlockX(), location.getBlockZ());
+    }
+
+    public static VoxelShape collisionShape(int state, int x, int z) {
+        return switch (collisionClass(state)) {
+            case CLASS_EMPTY -> EmptyShape.INSTANCE;
+            case CLASS_FULL -> FullShape.INSTANCE;
+            default -> BlockShapes.collision(safeState(state), x, z);
+        };
+    }
+
+    public static BoundingBox boundingBox(int x, int y, int z, int state) {
+        return switch (boundingClass(state)) {
+            case CLASS_EMPTY -> new BoundingBox();
+            case CLASS_FULL -> new BoundingBox(x, y, z, x + 1.0d, y + 1.0d, z + 1.0d);
+            default -> BlockShapes.boundingBox(safeState(state), x, y, z);
+        };
     }
 
     // ==================================================================
@@ -611,11 +594,11 @@ public final class BlockBehavior {
         check(collisionCheck("stone=FULL", Material.STONE, "FULL"));
         check(collisionCheck("air=EMPTY", Material.AIR, "EMPTY"));
         check(collisionCheck("short_grass=EMPTY", Material.SHORT_GRASS, "EMPTY"));
-        check(collisionCheck("oak_stairs=UOE", Material.OAK_STAIRS, "UOE"));
-        check(collisionCheck("oak_slab=UOE", Material.OAK_SLAB, "UOE"));
+        check(collisionCheck("oak_stairs=PARTIAL", Material.OAK_STAIRS, "PARTIAL"));
+        check(collisionCheck("oak_slab=PARTIAL", Material.OAK_SLAB, "PARTIAL"));
         check(boundingBoxCheck("stone", Material.STONE, "FULL"));
         check(boundingBoxCheck("air", Material.AIR, "EMPTY"));
-        check(boundingBoxCheck("oak_fence", Material.OAK_FENCE, "UOE"));
+        check(boundingBoxCheck("oak_fence", Material.OAK_FENCE, "PARTIAL"));
         check(passableCheck("air", Material.AIR, true));
         check(passableCheck("short_grass", Material.SHORT_GRASS, true));
         check(passableCheck("torch", Material.TORCH, true));
@@ -758,12 +741,9 @@ public final class BlockBehavior {
             } else if (collisionClass(state) == CLASS_EMPTY) {
                 got = "EMPTY";
             } else {
-                try {
-                    collisionShape(state);
-                    got = "PARTIAL(no throw)";
-                } catch (UnsupportedOperationException uoe) {
-                    got = "UOE";
-                }
+                Collection<BoundingBox> boxes = collisionShape(state).getBoundingBoxes();
+                got = !boxes.isEmpty() && boxes.stream().allMatch(box -> box.getVolume() > 0)
+                        ? "PARTIAL" : "PARTIAL_BAD";
             }
             if (got.equals(expected)) {
                 System.out.println("[blockbehavior] collision " + label.replace("=", "")
@@ -786,12 +766,15 @@ public final class BlockBehavior {
             final int x = 3;
             final int y = 4;
             final int z = 5;
-            final BoundingBox box = boundingBox(x, y, z, state); // PARTIAL 在此抛 UOE
+            final BoundingBox box = boundingBox(x, y, z, state);
             final String got;
             if (boundingClass(state) == CLASS_FULL) {
                 got = box.getMinX() == x && box.getMinY() == y && box.getMinZ() == z
                         && box.getMaxX() == x + 1 && box.getMaxY() == y + 1
                         && box.getMaxZ() == z + 1 ? "FULL" : "FULL_BAD";
+            } else if (boundingClass(state) == CLASS_PARTIAL) {
+                got = box.getVolume() > 0 && box.contains(x + 0.5, y + 0.5, z + 0.5)
+                        ? "PARTIAL" : "PARTIAL_BAD";
             } else {
                 got = box.getVolume() == 0 ? "EMPTY" : "EMPTY_BAD";
             }
@@ -801,13 +784,6 @@ public final class BlockBehavior {
             }
             System.out.println("[blockbehavior] boundingBox FAIL " + label + "=" + got
                     + " expect=" + expected);
-            return 0;
-        } catch (UnsupportedOperationException uoe) {
-            if ("UOE".equals(expected)) {
-                System.out.println("[blockbehavior] boundingBox " + label + "=UOE");
-                return 1;
-            }
-            System.out.println("[blockbehavior] boundingBox FAIL " + label + " unexpected UOE");
             return 0;
         } catch (Throwable t) {
             System.out.println("[blockbehavior] boundingBox FAIL " + label + " threw " + t);

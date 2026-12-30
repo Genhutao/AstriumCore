@@ -2,13 +2,10 @@ package com.mcchajian.rt.command.builtin;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -16,6 +13,7 @@ import org.bukkit.World;
 import org.bukkit.inventory.ItemStack;
 
 import com.mcchajian.rt.BlockRegistry;
+import com.mcchajian.rt.BlockStateCatalog;
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.McWorld;
 import com.mcchajian.rt.inventory.ItemRegistryIds;
@@ -32,7 +30,7 @@ import com.mcchajian.rt.store.StoreView;
  *   <li>{@code [prop=val,...]} 属性：用宿主已注册的 {@link NativeBridge#blockStateString(int)}
  *       枚举该方块 state 区间内的规范字符串，建立"属性组合 → stateId"目录；
  *       属性是否存在/取值是否合法、合并默认值后的 state 全部来自注册表真实数据。
- *       因此不新增 JNI，也不从外部数据文件硬编码属性表。</li>
+ *       标签用原生方块标签注册表判断。</li>
  * </ul>
  *
  * <p><b>属性语义</b>：与 vanilla {@code BlockStateArgument} 一致 —— 未写出的属性取该方块的
@@ -81,45 +79,6 @@ public final class BlockStates {
         }
     }
 
-    /** 某方块 state 区间内的一条真实状态。 */
-    private static final class StateEntry {
-        final int state;
-        final Map<String, String> props;
-
-        StateEntry(final int state, final Map<String, String> props) {
-            this.state = state;
-            this.props = props;
-        }
-    }
-
-    /** 某方块的状态目录（按需构建一次，之后 O(1) 查询）。 */
-    private static final class Catalog {
-        final int blockIndex;
-        final String blockId;
-        final List<StateEntry> entries;
-        final Map<Integer, StateEntry> byState;
-        final Map<String, LinkedHashSet<String>> valuesByProp;
-
-        Catalog(final int blockIndex, final String blockId, final List<StateEntry> entries) {
-            this.blockIndex = blockIndex;
-            this.blockId = blockId;
-            this.entries = entries;
-            this.byState = new HashMap<>(entries.size() * 2 + 1);
-            this.valuesByProp = new LinkedHashMap<>();
-            for (final StateEntry entry : entries) {
-                byState.put(entry.state, entry);
-                for (final Map.Entry<String, String> p : entry.props.entrySet()) {
-                    valuesByProp.computeIfAbsent(p.getKey(), k -> new LinkedHashSet<>())
-                            .add(p.getValue());
-                }
-            }
-        }
-    }
-
-    private static final Object LOCK = new Object();
-    private static int[] minStateOfBlock;
-    private static int[] maxStateOfBlock;
-    private static final Map<Integer, Catalog> CATALOGS = new HashMap<>();
     private static volatile List<String> blockNamesCache;
 
     // ==================================================================
@@ -161,17 +120,8 @@ public final class BlockStates {
         return resolveInternal(token, false);
     }
 
-    /**
-     * 解析 {@code /fill ... replace <filter>} 的过滤方块（支持 {@code <block>[props]}；
-     * 标签 {@code #tag} 与 NBT 谓词在本运行时没有数据源，明确拒绝）。
-     */
+    /** Single block or registered block tag with an optional state-property subset. */
     public static Resolved resolveFilter(final String token) {
-        final String raw = (token == null) ? "" : token.trim();
-        if (raw.startsWith("#")) {
-            throw new BlockStateException(
-                    "Block tag predicates are not supported in this runtime (no block tag data source); "
-                            + "specify a block id instead of '" + raw + "'");
-        }
         return resolveInternal(token, true);
     }
 
@@ -194,6 +144,24 @@ public final class BlockStates {
             }
         } else {
             blockToken = raw;
+        }
+        if (filter && blockToken.startsWith("#")) {
+            if (raw.indexOf('{') >= 0) {
+                throw new BlockStateException("Block predicate NBT is not supported in this runtime");
+            }
+            String tag = blockToken.substring(1);
+            if (tag.indexOf(':') < 0) tag = "minecraft:" + tag;
+            if (!tag.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) {
+                throw new BlockStateException("Invalid block tag '" + blockToken + "'");
+            }
+            try {
+                if (NativeBridge.blockTagKnown(tag) != 1) {
+                    throw new BlockStateException("Unknown block tag '" + blockToken + "'");
+                }
+            } catch (LinkageError unavailable) {
+                throw new BlockStateException("Block tag registry is unavailable");
+            }
+            return new Resolved(-1, -1, null, "#" + tag, parseProps(propsToken, blockToken));
         }
         if (blockToken.startsWith("#")) {
             throw new BlockStateException(
@@ -233,8 +201,8 @@ public final class BlockStates {
                         .runtimeBlockStatePropsMap(state);
                 // material 只能是 null：运行时 state 无法反查 Bukkit Material，伪造一个 AIR
                 // 会让 isAir() 之类误判。SetBlockCommand 只用 state，不读 material。
-                return new Resolved(state, runtimeIndex, null, lower,
-                        actual != null ? actual : Collections.<String, String>emptyMap());
+                return new Resolved(state, runtimeIndex, null, lower, filter ? requested :
+                        (actual != null ? actual : Collections.<String, String>emptyMap()));
             }
             throw new BlockStateException("Unknown block type '" + blockToken + "'");
         }
@@ -268,12 +236,12 @@ public final class BlockStates {
             return new Resolved(state, blockIndex, material, blockId,
                     Collections.<String, String>emptyMap());
         }
-        final Catalog catalog = catalog(blockIndex, blockId);
+        final var catalog = catalog(blockIndex);
         for (final Map.Entry<String, String> req : requested.entrySet()) {
             final String key = req.getKey();
             final String value = req.getValue();
-            final LinkedHashSet<String> allowed = catalog.valuesByProp.get(key);
-            if (allowed == null) {
+            final var allowed = catalog.choices(key);
+            if (allowed.isEmpty()) {
                 throw new BlockStateException("Block " + blockId + " does not have property '" + key + "'");
             }
             if (!allowed.contains(value)) {
@@ -282,24 +250,13 @@ public final class BlockStates {
             }
         }
         // 默认 state 的属性为基准，再覆盖显式属性（vanilla BlockStateArgument 语义）。
-        final int defaultState = BlockRegistry.defaultState(blockIndex);
-        StateEntry base = catalog.byState.get(defaultState);
-        if (base == null && !catalog.entries.isEmpty()) {
-            base = catalog.entries.get(0);
+        try {
+            int state = catalog.with(BlockRegistry.defaultState(blockIndex), requested);
+            return new Resolved(state, blockIndex, material, blockId,
+                    Collections.unmodifiableMap(new LinkedHashMap<>(requested)));
+        } catch (IllegalArgumentException invalid) {
+            throw new BlockStateException("Block " + blockId + " does not accept the requested property values");
         }
-        final Map<String, String> merged = new LinkedHashMap<>();
-        if (base != null) {
-            merged.putAll(base.props);
-        }
-        merged.putAll(requested);
-        for (final StateEntry entry : catalog.entries) {
-            if (entry.props.equals(merged)) {
-                return new Resolved(entry.state, blockIndex, material, blockId,
-                        Collections.unmodifiableMap(new LinkedHashMap<>(requested)));
-            }
-        }
-        throw new BlockStateException("Block " + blockId
-                + " does not accept the requested property values");
     }
 
     /** 属性表 → 规范 token（按 key 排序；供模组方块 state 查找）。 */
@@ -340,10 +297,7 @@ public final class BlockStates {
             if (blockIndex < 0) {
                 return Collections.emptyMap();
             }
-            final String blockId = material.name().toLowerCase(Locale.ROOT);
-            final Catalog catalog = catalog(blockIndex, blockId);
-            final StateEntry entry = catalog.byState.get(state);
-            return entry == null ? Collections.emptyMap() : entry.props;
+            return catalog(blockIndex).properties(state);
         } catch (final RuntimeException | LinkageError ignored) {
             return Collections.emptyMap();
         }
@@ -378,8 +332,7 @@ public final class BlockStates {
             if (blockIndex < 0) {
                 return false;
             }
-            final Catalog catalog = catalog(blockIndex, material.name().toLowerCase(Locale.ROOT));
-            return catalog.byState.containsKey(state);
+            return catalog(blockIndex).contains(state);
         } catch (final RuntimeException | LinkageError ignored) {
             return false;
         }
@@ -424,106 +377,12 @@ public final class BlockStates {
     //  state 目录（属性组合 → state；来自 blockStateString 真实注册表）
     // ==================================================================
 
-    private static void ensureRanges() {
-        if (minStateOfBlock != null) {
-            return;
-        }
-        final int blockCount;
-        final int stateCount;
+    private static BlockStateCatalog.Definition catalog(int blockIndex) {
         try {
-            blockCount = BlockRegistry.BLOCK_COUNT;
-            stateCount = BlockRegistry.STATE_COUNT;
-        } catch (final RuntimeException | LinkageError broken) {
-            throw new BlockStateException("Block registry is not usable: " + broken.getMessage());
+            return BlockStateCatalog.definition(blockIndex);
+        } catch (RuntimeException | LinkageError broken) {
+            throw new BlockStateException("Block state registry read failed: " + broken.getMessage());
         }
-        final int[] mins = new int[blockCount];
-        final int[] maxs = new int[blockCount];
-        java.util.Arrays.fill(mins, -1);
-        java.util.Arrays.fill(maxs, -1);
-        for (int state = 0; state < stateCount; state++) {
-            final int block = BlockRegistry.blockOfState(state);
-            if (block < 0 || block >= blockCount) {
-                continue;
-            }
-            if (mins[block] < 0) {
-                mins[block] = state;
-            }
-            maxs[block] = state;
-        }
-        minStateOfBlock = mins;
-        maxStateOfBlock = maxs;
-    }
-
-    private static Catalog catalog(final int blockIndex, final String blockId) {
-        synchronized (LOCK) {
-            final Catalog cached = CATALOGS.get(blockIndex);
-            if (cached != null) {
-                return cached;
-            }
-            ensureRanges();
-            final int min = minStateOfBlock[blockIndex];
-            final int max = maxStateOfBlock[blockIndex];
-            if (min < 0 || max < min) {
-                throw new BlockStateException("Block " + blockId
-                        + " has no registered states (block registry table mismatch)");
-            }
-            final List<StateEntry> entries = new ArrayList<>(max - min + 1);
-            for (int state = min; state <= max; state++) {
-                final String canonical = stateString(state);
-                if (canonical == null) {
-                    continue;
-                }
-                entries.add(new StateEntry(state, parseCanonicalProps(canonical)));
-            }
-            if (entries.isEmpty()) {
-                throw new BlockStateException("Block " + blockId
-                        + " has no readable block states (blockStateString returned no data)");
-            }
-            final Catalog created = new Catalog(blockIndex, blockId, entries);
-            CATALOGS.put(blockIndex, created);
-            return created;
-        }
-    }
-
-    /** 读某 state 的规范字符串（真实注册表）；宿主未绑定时明确报错。 */
-    private static String stateString(final int state) {
-        try {
-            return NativeBridge.blockStateString(state);
-        } catch (final UnsatisfiedLinkError unbound) {
-            throw new BlockStateException(
-                    "Block state property resolution requires a running host "
-                            + "(native blockStateString is not bound)");
-        } catch (final RuntimeException failed) {
-            throw new BlockStateException("Block state registry read failed: " + failed.getMessage());
-        }
-    }
-
-    /**
-     * 解析规范字符串 {@code minecraft:name[k=v,...]} 的属性部分。
-     * 与 native {@code mc_reg_state_string} 的输出格式一一对应。
-     */
-    private static Map<String, String> parseCanonicalProps(final String canonical) {
-        final int open = canonical.indexOf('[');
-        if (open < 0) {
-            return Collections.emptyMap();
-        }
-        int close = canonical.lastIndexOf(']');
-        if (close < open) {
-            close = canonical.length();
-        }
-        final String body = canonical.substring(open + 1, close);
-        if (body.trim().isEmpty()) {
-            return Collections.emptyMap();
-        }
-        final Map<String, String> out = new LinkedHashMap<>();
-        for (final String part : body.split(",")) {
-            final int eq = part.indexOf('=');
-            if (eq <= 0) {
-                continue;
-            }
-            out.put(part.substring(0, eq).trim(), part.substring(eq + 1).trim());
-        }
-        return Collections.unmodifiableMap(out);
     }
 
     /**
@@ -535,29 +394,23 @@ public final class BlockStates {
         if (filter == null) {
             return true;
         }
+        if (filter.material == null) {
+            if (filter.blockId.startsWith("#")) {
+                if (NativeBridge.blockTagContains(currentState, filter.blockId.substring(1)) != 1) return false;
+            } else if (!filter.blockId.equals(com.mcchajian.rt.mixin.RealShadowRuntime
+                    .runtimeBlockIdForState(currentState))) {
+                return false;
+            }
+            return filter.requestedProps.isEmpty()
+                    || statePropsOf(currentState).entrySet().containsAll(filter.requestedProps.entrySet());
+        }
         if (BlockRegistry.blockOfState(currentState) != filter.blockIndex) {
             return false;
         }
         if (filter.requestedProps.isEmpty()) {
             return true;
         }
-        final Catalog catalog;
-        synchronized (LOCK) {
-            catalog = CATALOGS.get(filter.blockIndex);
-        }
-        if (catalog == null) {
-            return false;
-        }
-        final StateEntry entry = catalog.byState.get(currentState);
-        if (entry == null) {
-            return false;
-        }
-        for (final Map.Entry<String, String> req : filter.requestedProps.entrySet()) {
-            if (!Objects.equals(entry.props.get(req.getKey()), req.getValue())) {
-                return false;
-            }
-        }
-        return true;
+        return catalog(filter.blockIndex).matches(currentState, filter.requestedProps);
     }
 
     // ==================================================================
@@ -706,6 +559,11 @@ public final class BlockStates {
      */
     public static boolean dropBlock(final World world, final int x, final int y, final int z,
                                     final int oldState, final String blockId) {
+        return dropBlock(world, x, y, z, oldState, blockId, 0);
+    }
+
+    static boolean dropBlock(final World world, final int x, final int y, final int z,
+                             final int oldState, final String blockId, final int dimension) {
         if (blockId != null && !blockId.isEmpty()) {
             final String id = blockId.indexOf(':') >= 0 ? blockId : "minecraft:" + blockId;
             try {
@@ -722,21 +580,28 @@ public final class BlockStates {
                         if (stack == null || stack.isEmpty()) {
                             continue;
                         }
-                        world.dropItemNaturally(
-                                new Location(world, x + 0.5d, y + 0.5d, z + 0.5d), stack);
+                        spawnDrop(world, x, y, z, dimension, stack);
                         spawned++;
                     }
                     return spawned > 0;
                 }
+            } catch (BlockStateException failed) {
+                // An alternate fallback could duplicate stacks already published by this table.
+                throw failed;
             } catch (final RuntimeException | LinkageError ignored) {
                 // 表存在但含不支持字段（如 block_state_property/table_bonus）：回退自身物品。
             }
         }
-        return dropBlock(world, x, y, z, oldState);
+        return fallbackDrop(world, x, y, z, oldState, dimension);
     }
 
     public static boolean dropBlock(final World world, final int x, final int y, final int z,
                                     final int oldState) {
+        return fallbackDrop(world, x, y, z, oldState, 0);
+    }
+
+    private static boolean fallbackDrop(final World world, final int x, final int y, final int z,
+                                        final int oldState, final int dimension) {
         // 运行时模组方块：无表/表不支持时的自身物品回退（同名模组物品；无物品则不产出）。
         try {
             final String modId = com.mcchajian.rt.mixin.RealShadowRuntime
@@ -745,13 +610,13 @@ public final class BlockStates {
                 final int runtimeItem = com.mcchajian.rt.inventory.ModItemRegistry
                         .runtimeIdFor(modId);
                 if (runtimeItem > 0) {
-                    world.dropItemNaturally(
-                            new Location(world, x + 0.5d, y + 0.5d, z + 0.5d),
-                            org.bukkit.inventory.ItemStack.modItem(modId, runtimeItem, 1));
+                    spawnDrop(world, x, y, z, dimension, ItemStack.modItem(modId, runtimeItem, 1));
                     return true;
                 }
                 return false;
             }
+        } catch (BlockStateException failed) {
+            throw failed;
         } catch (final RuntimeException | LinkageError ignored) {
             // 运行时映射/物品表不可用：继续原版路径
         }
@@ -776,10 +641,13 @@ public final class BlockStates {
         if (itemId <= 0) {
             return false;
         }
+        spawnDrop(world, x, y, z, dimension, new ItemStack(material, 1));
+        return true;
+    }
+
+    private static void spawnDrop(World world, int x, int y, int z, int dimension, ItemStack stack) {
         try {
-            world.dropItemNaturally(new Location(world, x + 0.5d, y + 0.5d, z + 0.5d),
-                    new ItemStack(material, 1));
-            return true;
+            McWorld.dropForDimension(world, new Location(world, x + 0.5d, y + 0.5d, z + 0.5d), stack, dimension);
         } catch (final RuntimeException | LinkageError failed) {
             throw new BlockStateException("could not spawn item drop: " + failed.getMessage());
         }

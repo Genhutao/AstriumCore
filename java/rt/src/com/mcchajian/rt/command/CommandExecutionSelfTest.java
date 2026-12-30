@@ -35,6 +35,7 @@ import com.mcchajian.rt.command.builtin.BuiltinCommandRegistry;
 import com.mcchajian.rt.command.builtin.UnimplementedCommand;
 import com.mcchajian.rt.permission.OpsJsonSource;
 import com.mcchajian.rt.permission.PermissionService;
+import com.mcchajian.rt.inventory.Nbt;
 import com.mcchajian.rt.playerdata.PlayerBans;
 
 /**
@@ -111,6 +112,36 @@ public final class CommandExecutionSelfTest {
     private static final Command BENCH_COMMAND = new NoopCommand("benchcmd");
 
     private CommandExecutionSelfTest() {
+    }
+
+    private static final class StorageSandbox implements AutoCloseable {
+        private static final String PROPERTY = "mcchajian.storage.dir";
+        private final String previous = System.getProperty(PROPERTY);
+        private final Path directory;
+
+        StorageSandbox() {
+            try {
+                directory = Files.createTempDirectory("mcchajian-data-selftest");
+            } catch (final java.io.IOException ex) {
+                throw new IllegalStateException("cannot create data selftest temp dir", ex);
+            }
+            System.setProperty(PROPERTY, directory.toString());
+            CommandStorage.resetForTest();
+        }
+
+        @Override
+        public void close() {
+            if (previous == null) System.clearProperty(PROPERTY);
+            else System.setProperty(PROPERTY, previous);
+            CommandStorage.resetForTest();
+            try (var walk = Files.walk(directory)) {
+                for (final Path file : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(file);
+                }
+            } catch (final java.io.IOException ex) {
+                System.err.println("[command] cannot remove temporary data directory: " + ex);
+            }
+        }
     }
 
     /** 跑一遍自检；失败返回非 0（main 用它作 exit code）。 */
@@ -410,8 +441,35 @@ public final class CommandExecutionSelfTest {
                 "No player was found matching Nobody");
         expectContains(allowed, "execute.unsupported subcommand", "/execute bogus",
                 "Unsupported execute subcommand: bogus");
-        expectContains(allowed, "execute.positioned console rejected", "/execute positioned 1 2 3 run tps",
-                "requires a player executor");
+        expectContains(allowed, "execute.positioned console", "/execute positioned 1 2 3 run tps",
+                "TPS");
+        expectContains(allowed, "execute.positioned console relative without source",
+                "/execute positioned ~ 2 3 run tps", "without a source position");
+        expectContains(allowed, "execute.positioned no fabricated player",
+                "/execute positioned 1 2 3 run tp ~ ~ ~", "You must specify a player");
+        expectContains(allowed, "execute.positioned missing target",
+                "/execute positioned as Nobody run tps", "No player was found matching Nobody");
+        expectContains(allowed, "execute.at missing target", "/execute at Nobody run tps",
+                "No player was found matching Nobody");
+        expectContains(allowed, "execute.positioned inherited end dimension",
+                "/execute in the_end positioned 0 256 0 run execute run data get block ~ ~ ~",
+                "That position is out of this world!");
+        expectContains(allowed, "execute.positioned scaled nether boundary",
+                "/execute in the_nether positioned 3750000 20 12 run execute in overworld run data get block ~ ~ ~",
+                "That position is out of this world!");
+        expectContains(allowed, "execute.positioned scale no double application",
+                "/execute in the_nether positioned 3749999 20 12 run execute in overworld run data get block ~ ~ ~",
+                "Block-entity NBT data source unavailable");
+        expectContains(allowed, "execute.positioned nested local coordinates",
+                "/execute in the_nether positioned 3 254.9 1 align y rotated 0 -90 run execute run data get block ^ ^ ^2",
+                "That position is out of this world!");
+        expectContains(allowed, "execute.positioned nested fillbiome",
+                "/execute positioned 1 4 3 rotated 90 0 run fillbiome ^ ^ ^ ~ ~ ~ minecraft:desert",
+                "Biome registry is unavailable");
+        expectContains(allowed, "execute.positioned no leaked position",
+                "/execute in the_nether run data get block ~ ~ ~", "require a position source");
+        expectContains(allowed, "execute.dimension nested unsupported",
+                "/execute in the_nether run execute run weather clear", "supports only");
 
         expectContains(allowed, "random.value single", "/random value 5",
                 "The random value is 5 (range 5..5)");
@@ -431,10 +489,23 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "locate.structure unknown", "/locate structure village",
                 "Unknown structure: village");
         expectContains(allowed, "locate.structure known unindexed",
-                "/locate structure minecraft:stronghold",
-                "Structure minecraft:stronghold is known but not indexed");
-        expectContains(allowed, "locate.structure tag unsupported",
-                "/locate structure #mineshaft", "Structure tags are not supported");
+                "/locate structure minecraft:mineshaft_mesa",
+                "Structure minecraft:mineshaft_mesa is known but not indexed");
+        expectContains(allowed, "locate.structure unknown tag",
+                "/locate structure #unknown_tag", "Unknown structure tag");
+        expectContains(allowed, "locate.structure known unindexed tag",
+                "/locate structure #on_taiga_village_maps", "known but not indexed");
+        for (String key : java.util.List.of("mineshaft", "stronghold", "trial_chambers",
+                "ancient_city", "fortress", "bastion_remnant", "nether_fossil", "end_city",
+                "nether_fortress", "jungle_temple", "woodland_mansion", "ocean_monument")) {
+            expectContains(allowed, "locate.structure no world " + key,
+                    "/locate structure minecraft:" + key, "No world is available.");
+        }
+        for (String tag : java.util.List.of("village", "dolphin_located", "eye_of_ender_located",
+                "on_ocean_explorer_maps", "mineshaft", "ruined_portal", "on_trial_chambers_maps")) {
+            expectContains(allowed, "locate.structure tag no world " + tag,
+                    "/locate structure #minecraft:" + tag, "No world is available.");
+        }
         expectContains(allowed, "locate.usage", "/locate", "Usage: /locate");
 
         expectContains(allowed, "spreadplayers.invalid respectTeams",
@@ -442,9 +513,36 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "spreadplayers.spread > range",
                 "/spreadplayers 0 0 5 1 true Nobody",
                 "Spread distance (5.0) must not be greater than max range (1.0)");
+        expectContains(allowed, "spreadplayers.under missing targets",
+                "/spreadplayers 0 0 1 5 under 30 true", "Usage: /spreadplayers");
+        expectContains(allowed, "spreadplayers.under invalid height",
+                "/spreadplayers 0 0 1 5 under 3.5 true Nobody", "Invalid maximum height: 3.5");
+        expectContains(allowed, "spreadplayers.under below build floor",
+                "/spreadplayers 0 0 1 5 under -64 true Nobody", "Invalid maximum height: -64");
+        expectContains(allowed, "spreadplayers.under valid height",
+                "/spreadplayers 0 0 1 5 under -63 true Nobody", "Player not found: Nobody");
+        expectContains(allowed, "spreadplayers.under invalid respectTeams",
+                "/spreadplayers 0 0 1 5 under 120 maybe Nobody", "Invalid respectTeams value: maybe");
+        expectContains(allowed, "spreadplayers.non-finite range",
+                "/spreadplayers 0 0 1 Infinity false Nobody", "Invalid max range: Infinity");
+        expectContains(allowed, "spreadplayers.non-finite center",
+                "/spreadplayers 0 NaN 1 20 false Nobody", "Invalid center coordinate: NaN");
+        expectContains(allowed, "spreadplayers.center at border",
+                "/spreadplayers 30000000 0 1 20 false Nobody", "Invalid center coordinate: 30000000");
+        expectContains(allowed, "spreadplayers.relative center needs an origin",
+                "/spreadplayers ~ ~ 1 20 false Nobody", "Invalid center coordinate: ~");
+        final var spread = new com.mcchajian.rt.command.builtin.SpreadPlayersCommand();
+        check("spreadplayers.under completion",
+                spread.tabComplete(allowed, new String[]{"0", "0", "1", "5", ""}).contains("under"),
+                "missing under");
+        check("spreadplayers.under team completion", spread.tabComplete(allowed,
+                new String[]{"0", "0", "1", "5", "under", "120", ""}).equals(List.of("true", "false")),
+                "missing team options");
         expectContains(allowed, "spreadplayers.missing player",
                 "/spreadplayers 0 0 1 5 true Nobody", "Player not found: Nobody");
 
+        checkSoundRegistry(server);
+        checkPlayerSelectors(server);
         expectContains(allowed, "item.unknown action", "/item bogus", "Unknown item action: bogus");
         expectContains(allowed, "item.give missing player", "/item give Nobody stone",
                 "Player not found: Nobody");
@@ -452,6 +550,35 @@ public final class CommandExecutionSelfTest {
                 "/item replace entity Nobody mainhand with stone", "Player not found: Nobody");
         expectContains(allowed, "item.clear missing player", "/item clear Nobody",
                 "Player not found: Nobody");
+        expectContains(allowed, "item.replace block no world",
+                "/item replace block 1 2 3 container.0 with apple 4", "No world is available.");
+        expectContains(allowed, "item.replace block invalid position",
+                "/item replace block 1 invalid 3 container.0 with stone", "Invalid coordinate: invalid");
+        expectContains(allowed, "item.replace block relative without context",
+                "/item replace block ~ ~ ~ container.2 with stone", "Block coordinates require a position source");
+        expectContains(allowed, "item.replace block invalid slot",
+                "/item replace block 1 2 3 weapon.mainhand with stone", "Unknown container slot");
+        expectContains(allowed, "item.replace block negative slot",
+                "/item replace block 1 2 3 container.-1 with stone", "Unknown container slot");
+        expectContains(allowed, "item.replace block partial position",
+                "/item replace block 1 2 container.0 with stone", "Usage: /item");
+        expectContains(allowed, "item.replace block missing material",
+                "/item replace block 1 2 3 container.2 with", "Usage: /item");
+        expectContains(allowed, "item.replace unbound self",
+                "/item replace entity @s mainhand from block 1 2 3 container.0",
+                "No player was found matching @s");
+        final var itemTab = new com.mcchajian.rt.command.builtin.ItemCommand();
+        check("item.target completion", itemTab.tabComplete(allowed, new String[]{"replace", ""})
+                .containsAll(List.of("entity", "block")), "entity/block");
+        check("item.block slot completion", itemTab.tabComplete(allowed,
+                new String[]{"replace", "block", "~", "~", "~", ""})
+                .containsAll(List.of("container.0", "container.26")), "container.0..26");
+        check("item.source completion", itemTab.tabComplete(allowed,
+                new String[]{"replace", "entity", "@s", "mainhand", "from", ""})
+                .containsAll(List.of("entity", "block")), "entity/block");
+        check("item.source entity completion", itemTab.tabComplete(allowed,
+                new String[]{"replace", "block", "~", "~", "~", "container.0", "from", "entity", "@s", ""})
+                .containsAll(List.of("weapon.mainhand", "armor.head")), "equipment");
 
         // ---------------- 7a-3 第五批（execute 条件/朝向扩展 + playsound + ride） ----------------
         expectContains(allowed, "execute.if entity false -> condition failed",
@@ -486,148 +613,334 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "execute.if data entity not found",
                 "/execute if data entity Nobody Health run tps",
                 "No entity was found: Nobody");
-        // 幂等性（round 135 修复）：本段在第 13j 的临时 storage 目录隔离之前运行，
-        // 默认持久化存储可能残留上次运行的 exec:cond；先静默清掉 a/b，保证 merge 必为 Modified。
-        dispatch(allowed, "/data remove storage exec:cond a");
-        dispatch(allowed, "/data remove storage exec:cond b");
-        expectContains(allowed, "execute.if data storage setup",
-                "/data merge storage exec:cond {a:1,b:[1,2]}", "Modified storage exec:cond");
-        clear(allowed);
-        dispatch(allowed, "/execute if data storage exec:cond a run tps");
-        check("execute.if data storage hit -> inner runs",
-                allowed.last() != null && allowed.last().contains("TPS"),
-                String.valueOf(allowed.last()));
-        expectContains(allowed, "execute.if data storage missing -> condition failed",
-                "/execute if data storage exec:cond nope run tps",
-                "Condition failed: if data storage exec:cond nope");
-        expectContains(allowed, "execute.if data storage multi-match -> condition failed",
-                "/execute if data storage exec:cond b[] run tps",
-                "Condition failed: if data storage exec:cond b[]");
-        expectContains(allowed, "execute.if data storage invalid path",
-                "/execute if data storage exec:cond bad[ run tps", "Invalid NBT path:");
-        expectContains(allowed, "execute.if biome unknown", "/execute if biome 0 0 0 notabiome run tps",
-                "Unknown biome: notabiome");
-        expectContains(allowed, "execute.if score unknown objective",
-                "/execute if score Fake missingobj matches 1 run tps",
-                "Unknown scoreboard objective: missingobj");
-        expectContains(allowed, "scoreboard setup for execute.if score",
-                "/scoreboard objectives add exscores dummy", "Added objective 'exscores'");
-        expectContains(allowed, "scoreboard set Fake exscores 7",
-                "/scoreboard players set Fake exscores 7", "Set Fake's score on 'exscores' to 7");
-        clear(allowed);
-        dispatch(allowed, "/execute if score Fake exscores matches 5..9 run tps");
-        check("execute.if score matches range true",
-                allowed.last() != null && allowed.last().contains("TPS"),
-                String.valueOf(allowed.last()));
-        expectContains(allowed, "execute.if score >= 8 false",
-                "/execute if score Fake exscores >= 8 run tps",
-                "Condition failed: if score Fake exscores >= 8");
-        clear(allowed);
-        dispatch(allowed, "/execute unless score Fake exscores < 5 run tps");
-        check("execute.unless score < 5 true -> inner runs",
-                allowed.last() != null && allowed.last().contains("TPS"),
-                String.valueOf(allowed.last()));
-        expectContains(allowed, "execute.if score = 7 true",
-                "/execute if score Fake exscores = 7 run tps", "TPS");
-        expectContains(allowed, "scoreboard cleanup exscores",
-                "/scoreboard objectives remove exscores", "Removed objective 'exscores'");
+        {
+            final var inventory = new com.mcchajian.rt.inventory.PlayerInventoryImpl(null);
+            final var stack = new org.bukkit.inventory.ItemStack(org.bukkit.Material.STONE, 7);
+            inventory.replaceCommandSlots(2, 2, List.of(stack));
+            stack.setAmount(1);
+            inventory.setHeldItemSlot(2);
+            check("execute.items.command snapshot retains independent ownership",
+                    inventory.commandItem(-1).count() == 7 && inventory.commandItem(3) == null
+                            && inventory.isContainerItemReliable(2), String.valueOf(inventory.commandItem(2)));
+            inventory.copyForCommand(-1).setAmount(3);
+            check("item.command copy does not mutate slot",
+                    inventory.commandItem(2).count() == 7 && inventory.isContainerItemReliable(2),
+                    String.valueOf(inventory.commandItem(2)));
+            boolean rejected = false;
+            try {
+                inventory.replaceCommandSlots(2, 2, List.of(stack,
+                        new org.bukkit.inventory.ItemStack(org.bukkit.Material.STONE, 65)));
+            } catch (final IllegalArgumentException expected) {
+                rejected = true;
+            }
+            check("loot.replace.entity invalid tail leaves all slots untouched",
+                    rejected && inventory.commandItem(2).count() == 7 && inventory.commandItem(3) == null,
+                    String.valueOf(inventory.commandItem(2)));
+            inventory.setLoadedOpaqueItem(4, "missing:preserved", null, 5);
+            check("execute.items.opaque disk identity",
+                    inventory.commandItem(4).id().equals("missing:preserved")
+                            && inventory.commandItem(4).count() == 5, String.valueOf(inventory.commandItem(4)));
+            rejected = false;
+            try {
+                inventory.copyForCommand(4);
+            } catch (final IllegalArgumentException expected) {
+                rejected = true;
+            }
+            check("item.command rejects lossy opaque copies", rejected, String.valueOf(inventory.commandItem(4)));
+            inventory.getItem(2);
+            check("item.command keeps Bukkit exposure contract", !inventory.isContainerItemReliable(2), "");
+            final boolean handled = CommandRegistry.dispatch(denied, "/data get storage no:permission");
+            check("execute.results.denied handled but unsuccessful",
+                    handled && !CommandResults.lastSuccess() && CommandResults.lastOrDefault(true) == 0,
+                    String.valueOf(CommandResults.last()));
+        }
+        // All command-storage tests must be detached from any live world, even without -D flags.
+        try (final StorageSandbox storage = new StorageSandbox()) {
+            expectContains(allowed, "execute.if data storage setup",
+                    "/data merge storage exec:cond {a:1,b:[1,2]}", "Modified storage exec:cond");
+            clear(allowed);
+            dispatch(allowed, "/execute if data storage exec:cond a run tps");
+            check("execute.if data storage hit -> inner runs",
+                    allowed.last() != null && allowed.last().contains("TPS"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "execute.if data storage missing -> condition failed",
+                    "/execute if data storage exec:cond nope run tps",
+                    "Condition failed: if data storage exec:cond nope");
+            expectContains(allowed, "execute.if data storage multi-match runs",
+                    "/execute if data storage exec:cond b[] run tps", "TPS");
+            expectContains(allowed, "execute.if data storage multi-match terminal count",
+                    "/execute if data storage exec:cond b[]", "Test passed, count: 2");
+            expectContains(allowed, "execute.unless no target terminal",
+                    "/execute unless entity Nobody", "Test passed, count: 1");
+            expectContains(allowed, "execute.if loaded terminal parses",
+                    "/execute if loaded 0 60 0", "requires a position source");
+            expectContains(allowed, "execute.in locate reaches dimension command",
+                    "/execute in the_nether run locate", "Usage: /locate");
+            expectContains(allowed, "execute.in fillbiome reaches dimension command",
+                    "/execute in the_end run fillbiome", "Usage: /fillbiome");
+            expectContains(allowed, "execute.if biome known tag needs origin",
+                    "/execute if biome 0 0 0 #minecraft:is_forest", "requires a position source");
+            expectContains(allowed, "execute.if biome unknown tag",
+                    "/execute if biome 0 0 0 #minecraft:bogus", "Unknown biome: #minecraft:bogus");
+            expectContains(allowed, "execute.in block requires position",
+                    "/execute in the_end if block 0 0 0 stone", "requires a position source");
+            expectContains(allowed, "execute.in blocks requires position",
+                    "/execute in the_nether if blocks 0 0 0 1 1 1 10 0 0 masked", "requires a position source");
+            expectContains(allowed, "execute.in container requires position",
+                    "/execute in the_end if items block 0 80 0 container.0 *", "requires a position source");
+            expectContains(allowed, "execute.in setblock usage",
+                    "/execute in the_nether run setblock", "Usage: /setblock");
+            expectContains(allowed, "execute.in fill usage",
+                    "/execute in the_end run fill", "Usage: /fill");
+            expectContains(allowed, "execute.in clone usage",
+                    "/execute in the_nether run clone", "Usage: /clone");
+            expectContains(allowed, "execute.in clone filtered missing",
+                    "/execute in the_nether run clone 0 0 0 1 1 1 2 2 2 filtered", "Usage: /clone");
+            expectContains(allowed, "execute.in clone unknown behavior",
+                    "/execute in the_nether run clone 0 0 0 1 1 1 2 2 2 masked bad", "Unknown clone behavior: bad");
+            expectContains(allowed, "execute.in setblock no relative origin",
+                    "/execute in the_end run setblock ~ ~ ~ glass", "Relative coordinates require a position source");
+            expectContains(allowed, "execute.in fill no relative origin",
+                    "/execute in the_end run fill 0 0 0 ^ ^ ^ glass", "Relative coordinates require a position source");
+            expectContains(allowed, "execute.in data source dimension upper bound",
+                    "/execute in the_nether run data get block 0 256 0", "That position is out of this world!");
+            expectContains(allowed, "execute.in data source dimension lower bound",
+                    "/execute in the_end run data get block 0 -1 0", "That position is out of this world!");
+            expectContains(allowed, "execute.in data no host",
+                    "/execute in the_end run data get block 0 255 0", "Block-entity NBT data source unavailable");
+            expectContains(allowed, "execute.in item command explicit",
+                    "/execute in the_nether run item replace block 0 -1 0 container.0 with stone",
+                    "That position is out of this world!");
+            expectContains(allowed, "execute.in loot command explicit",
+                    "/execute in the_end run loot insert 0 256 0 missing", "That position is out of this world!");
+            expectContains(allowed, "execute.if dimension rejects invalid id",
+                    "/execute unless dimension nowhere", "Unknown dimension: nowhere");
+            expectContains(allowed, "execute.in dimension terminal",
+                    "/execute in the_end if dimension minecraft:the_end", "Test passed, count: 1");
+            expectContains(allowed, "execute.if data storage invalid path",
+                    "/execute if data storage exec:cond bad[ run tps", "Invalid NBT path:");
+            expectContains(allowed, "execute.if biome unknown", "/execute if biome 0 0 0 notabiome run tps",
+                    "Unknown biome: notabiome");
+            expectContains(allowed, "execute.if score unknown objective",
+                    "/execute if score Fake missingobj matches 1 run tps",
+                    "Unknown scoreboard objective: missingobj");
+            expectContains(allowed, "scoreboard setup for execute.if score",
+                    "/scoreboard objectives add exscores dummy", "Added objective 'exscores'");
+            expectContains(allowed, "scoreboard set Fake exscores 7",
+                    "/scoreboard players set Fake exscores 7", "Set Fake's score on 'exscores' to 7");
+            clear(allowed);
+            dispatch(allowed, "/execute if score Fake exscores matches 5..9 run tps");
+            check("execute.if score matches range true",
+                    allowed.last() != null && allowed.last().contains("TPS"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "execute.if score >= 8 false",
+                    "/execute if score Fake exscores >= 8 run tps",
+                    "Condition failed: if score Fake exscores >= 8");
+            clear(allowed);
+            dispatch(allowed, "/execute unless score Fake exscores < 5 run tps");
+            check("execute.unless score < 5 true -> inner runs",
+                    allowed.last() != null && allowed.last().contains("TPS"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "execute.if score = 7 true",
+                    "/execute if score Fake exscores = 7 run tps", "TPS");
+            expectContains(allowed, "execute.score upper range",
+                    "/execute if score Fake exscores matches ..7", "Test passed, count: 1");
+            expectContains(allowed, "execute.score lower range",
+                    "/execute if score Fake exscores matches 7..", "Test passed, count: 1");
+            expectContains(allowed, "execute.score empty range",
+                    "/execute if score Fake exscores matches ..", "Invalid score range");
+            expectContains(allowed, "execute.score reversed range",
+                    "/execute if score Fake exscores matches 9..7", "Invalid score range");
+            expectContains(allowed, "execute.score unset distinct from zero",
+                    "/execute if score Unknown exscores matches 0", "Condition failed");
+            expectContains(allowed, "execute.score rhs real score",
+                    "/execute if score Fake exscores = Fake exscores", "Test passed, count: 1");
+            expectContains(allowed, "execute.score rhs unset",
+                    "/execute if score Fake exscores > Unknown exscores", "Condition failed");
+            expectContains(allowed, "scoreboard cleanup exscores",
+                    "/scoreboard objectives remove exscores", "Removed objective 'exscores'");
 
-        // ---------------- round 141: /execute align + store ----------------
-        expectContains(allowed, "execute.align invalid axes", "/execute align xx run tps",
-                "Invalid axes: xx (expected a non-repeating combination of x, y, z)");
-        expectContains(allowed, "execute.align invalid axis char", "/execute align q run tps",
-                "Invalid axes: q");
-        expectContains(allowed, "execute.align missing axes", "/execute align",
-                "align requires <axes>");
-        expectContains(allowed, "execute.align needs player", "/execute align xyz run tps",
-                "execute align requires a player executor");
-        expectContains(allowed, "execute.store unknown mode",
-                "/execute store bogus score Fake exstore run random value 1",
-                "Unknown store mode: bogus");
-        expectContains(allowed, "execute.store unknown target",
-                "/execute store result bogus x run random value 1",
-                "Unknown store target: bogus");
-        expectContains(allowed, "execute.store invalid type",
-                "/execute store result storage r141:store a bogus 1 run random value 1",
-                "Invalid store type: bogus");
-        expectContains(allowed, "execute.store invalid scale",
-                "/execute store result storage r141:store a int abc run random value 1",
-                "Invalid scale: abc");
-        expectContains(allowed, "execute.store block unsupported",
-                "/execute store result block 0 100 0 X int 1 run random value 1",
-                "execute store block is not supported");
-        expectContains(allowed, "execute.store entity unsupported",
-                "/execute store result entity Fake Pos int 1 run random value 1",
-                "Unable to modify player data");
-        expectContains(allowed, "execute.store storage setup",
-                "/data merge storage r141:store {a:1,b:2,c:3,ok:0,nested:{x:1}}",
-                "Modified storage r141:store");
-        expectContains(allowed, "execute.store without run",
-                "/execute store result score Fake exstore",
-                "execute store requires a final run <command> in this runtime");
-        expectContains(allowed, "execute.store score setup",
-                "/scoreboard objectives add exstore dummy", "Added objective 'exstore'");
-        expectContains(allowed, "execute.store result score random 7",
-                "/execute store result score Fake exstore run random value 7",
-                "The random value is 7 (range 7..7)");
-        expectContains(allowed, "execute.store score readback 7",
-                "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 7");
-        expectContains(allowed, "execute.store success score random",
-                "/execute store success score Fake exstore run random value 7",
-                "The random value is 7 (range 7..7)");
-        expectContains(allowed, "execute.store score readback 1",
-                "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 1");
-        expectContains(allowed, "execute.store result fail command",
-                "/execute store result score Fake exstore run random value",
-                "Usage: /random");
-        expectContains(allowed, "execute.store score readback 0 (failed result)",
-                "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 0");
-        expectContains(allowed, "execute.store success fail command",
-                "/execute store success score Fake exstore run random value",
-                "Usage: /random");
-        expectContains(allowed, "execute.store score readback 0 (failed success)",
-                "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 0");
-        expectContains(allowed, "execute.store score cleanup",
-                "/scoreboard objectives remove exstore", "Removed objective 'exstore'");
-        expectContains(allowed, "execute.store storage int scale",
-                "/execute store result storage r141:store a int 3 run random value 4",
-                "The random value is 4 (range 4..4)");
-        expectContains(allowed, "execute.store storage readback a",
-                "/data get storage r141:store a",
-                "Storage r141:store has the following contents: 12");
-        expectContains(allowed, "execute.store storage double scale",
-                "/execute store result storage r141:store b double 0.5 run random value 6",
-                "The random value is 6 (range 6..6)");
-        expectContains(allowed, "execute.store storage readback b",
-                "/data get storage r141:store b",
-                "Storage r141:store has the following contents: 3.0d");
-        expectContains(allowed, "execute.store success storage byte",
-                "/execute store success storage r141:store ok byte 1 run random value 1",
-                "The random value is 1 (range 1..1)");
-        expectContains(allowed, "execute.store storage readback ok",
-                "/data get storage r141:store ok",
-                "Storage r141:store has the following contents: 1b");
-        expectContains(allowed, "execute.store storage nested long",
-                "/execute store result storage r141:store nested.x long 2 run random value 3",
-                "The random value is 3 (range 3..3)");
-        expectContains(allowed, "execute.store storage readback nested",
-                "/data get storage r141:store nested",
-                "Storage r141:store has the following contents: {x:6L}");
-        expectContains(allowed, "execute.store storage byte range",
-                "/execute store result storage r141:store a byte 100 run random value 2",
-                "Scaled value 200.0 is out of range for type byte (-128..127)");
-        expectContains(allowed, "execute.store storage invalid path",
-                "/execute store result storage r141:store a[ int 1 run random value 1",
-                "Invalid NBT path:");
+            // ---------------- round 141: /execute align + store ----------------
+            expectContains(allowed, "execute.align invalid axes", "/execute align xx run tps",
+                    "Invalid axes: xx (expected a non-repeating combination of x, y, z)");
+            expectContains(allowed, "execute.align invalid axis char", "/execute align q run tps",
+                    "Invalid axes: q");
+            expectContains(allowed, "execute.align missing axes", "/execute align",
+                    "align requires <axes>");
+            expectContains(allowed, "execute.align needs player", "/execute align xyz run tps",
+                    "execute align requires a player executor");
+            expectContains(allowed, "execute.store unknown mode",
+                    "/execute store bogus score Fake exstore run random value 1",
+                    "Unknown store mode: bogus");
+            expectContains(allowed, "execute.store unknown target",
+                    "/execute store result bogus x run random value 1",
+                    "Unknown store target: bogus");
+            expectContains(allowed, "execute.store invalid type",
+                    "/execute store result storage r141:store a bogus 1 run random value 1",
+                    "Invalid store type: bogus");
+            expectContains(allowed, "execute.store invalid scale",
+                    "/execute store result storage r141:store a int abc run random value 1",
+                    "Invalid scale: abc");
+            expectContains(allowed, "execute.store block disallows unrelated fields",
+                    "/execute store result block 0 100 0 X int 1 run random value 1",
+                    "store block requires Items[index].count or Items[index].Slot");
+            expectContains(allowed, "execute.store block no host",
+                    "/execute store result block 0 100 0 Items[0].count int 1 if dimension overworld",
+                    "Block-entity NBT data source unavailable");
+            expectContains(allowed, "execute.store block requires integral type",
+                    "/execute store result block 0 100 0 Items[0].Slot double 1 if dimension overworld",
+                    "store block Items requires an integral type");
+            expectContains(allowed, "execute.store block cannot alias overworld",
+                    "/execute in the_end store result block 0 100 0 Items[0].count int 1 if dimension the_end",
+                    "Block-entity NBT data source unavailable");
+            expectContains(allowed, "execute.store block height validated when bound",
+                    "/execute in the_nether store result block 0 -1 0 Items[0].count int 1 in overworld if dimension overworld",
+                    "That position is out of this world!");
+            expectContains(allowed, "execute.store entity unsupported",
+                    "/execute store result entity Fake Pos int 1 run random value 1",
+                    "No entity was found: Fake");
+            expectContains(allowed, "execute.store storage setup",
+                    "/data merge storage r141:store {a:1,b:2,c:3,ok:0,nested:{x:1}}",
+                    "Modified storage r141:store");
+            expectContains(allowed, "execute.store without run",
+                    "/execute store result score Fake exstore",
+                    "execute store requires a final run <command> or if/unless <condition>");
+            expectContains(allowed, "execute.store score setup",
+                    "/scoreboard objectives add exstore dummy", "Added objective 'exstore'");
+            expectContains(allowed, "execute.store result score random 7",
+                    "/execute store result score Fake exstore run random value 7",
+                    "The random value is 7 (range 7..7)");
+            expectContains(allowed, "execute.store score readback 7",
+                    "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 7");
+            expectContains(allowed, "execute.store success score random",
+                    "/execute store success score Fake exstore run random value 7",
+                    "The random value is 7 (range 7..7)");
+            expectContains(allowed, "execute.store score readback 1",
+                    "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 1");
+            expectContains(allowed, "execute.store result fail command",
+                    "/execute store result score Fake exstore run random value",
+                    "Usage: /random");
+            expectContains(allowed, "execute.store score readback 0 (failed result)",
+                    "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 0");
+            expectContains(allowed, "execute.store success fail command",
+                    "/execute store success score Fake exstore run random value",
+                    "Usage: /random");
+            expectContains(allowed, "execute.store score readback 0 (failed success)",
+                    "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 0");
+            expectContains(allowed, "execute.store terminal chained conditions",
+                    "/execute store result score Fake exstore store success score Flag exstore"
+                            + " if dimension overworld if data storage exec:cond b[]", "Test passed, count: 2");
+            expectContains(allowed, "execute.store terminal count",
+                    "/scoreboard players get Fake exstore", "is 2");
+            expectContains(allowed, "execute.store terminal success",
+                    "/scoreboard players get Flag exstore", "is 1");
+            expectContains(allowed, "execute.store terminal failed invalid path",
+                    "/execute store result score Fake exstore if data storage exec:cond b[", "Invalid NBT path");
+            expectContains(allowed, "execute.store invalid condition preserved score",
+                    "/scoreboard players get Fake exstore", "is 2");
+            expectContains(allowed, "execute.store terminal negated failure",
+                    "/execute store result score Fake exstore store success score Flag exstore"
+                            + " unless data storage exec:cond b[]", "Condition failed");
+            expectContains(allowed, "execute.store terminal failure count",
+                    "/scoreboard players get Fake exstore", "is 0");
+            expectContains(allowed, "execute.store terminal failure flag",
+                    "/scoreboard players get Flag exstore", "is 0");
+            expectContains(allowed, "execute.store setup signed and path results",
+                    "/data modify storage exec:cond results set value {neg:-0.2d,min:-2147483648,"
+                            + "zero:0,text:hello,seq:[1,2,3],obj:{a:1,b:2},ints:[I;5,6,7,8]}",
+                    "Modified storage exec:cond");
+            for (final String[] sample : new String[][] {
+                    {"neg", "-1"}, {"min", "-2147483648"}, {"zero", "0"}, {"text", "5"},
+                    {"seq", "3"}, {"obj", "2"}, {"ints", "4"}, {"neg 6", "-2"}}) {
+                dispatch(allowed, "/execute store result score Fake exstore store success score Flag exstore"
+                        + " run execute run data get storage exec:cond results." + sample[0]);
+                check("execute.store signed result " + sample[0], CommandResults.lastSuccess()
+                        && CommandResults.lastOrDefault(false) == Integer.parseInt(sample[1]),
+                        "reported=" + CommandResults.last() + " got=" + allowed.last());
+                expectEquals(allowed, "execute.store scoreboard result " + sample[0],
+                        "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is " + sample[1]);
+                expectEquals(allowed, "execute.store scoreboard success " + sample[0],
+                        "/scoreboard players get Flag exstore", "Score for Flag on 'exstore' is 1");
+            }
+            expectContains(allowed, "execute.store score cleanup",
+                    "/scoreboard objectives remove exstore", "Removed objective 'exstore'");
+            expectContains(allowed, "execute.store storage int scale",
+                    "/execute store result storage r141:store a int 3 run random value 4",
+                    "The random value is 4 (range 4..4)");
+            expectContains(allowed, "execute.store storage readback a",
+                    "/data get storage r141:store a",
+                    "Storage r141:store has the following contents: 12");
+            expectContains(allowed, "execute.store storage double scale",
+                    "/execute store result storage r141:store b double 0.5 run random value 6",
+                    "The random value is 6 (range 6..6)");
+            expectContains(allowed, "execute.store storage readback b",
+                    "/data get storage r141:store b",
+                    "Storage r141:store has the following contents: 3.0d");
+            expectContains(allowed, "execute.store success storage byte",
+                    "/execute store success storage r141:store ok byte 1 run random value 1",
+                    "The random value is 1 (range 1..1)");
+            expectContains(allowed, "execute.store storage readback ok",
+                    "/data get storage r141:store ok",
+                    "Storage r141:store has the following contents: 1b");
+            expectContains(allowed, "execute.store storage nested long",
+                    "/execute store result storage r141:store nested.x long 2 run random value 3",
+                    "The random value is 3 (range 3..3)");
+            expectContains(allowed, "execute.store storage readback nested",
+                    "/data get storage r141:store nested",
+                    "Storage r141:store has the following contents: {x:6L}");
+            expectContains(allowed, "execute.store storage byte range",
+                    "/execute store result storage r141:store a byte 100 run random value 2",
+                    "Scaled value 200.0 is out of range for type byte (-128..127)");
+            expectContains(allowed, "execute.store float overflow",
+                    "/execute store result storage r141:store a float 1e40 if dimension overworld",
+                    "out of range for type float");
+            expectContains(allowed, "execute.store long overflow",
+                    "/execute store result storage r141:store a long 1e20 if dimension overworld",
+                    "out of range for type long");
+            expectContains(allowed, "execute.store double overflow",
+                    "/execute store result storage r141:store a double 1e308 if data storage exec:cond b[]",
+                    "out of range for type double");
+            expectContains(allowed, "execute.store rollback invalid ancestor creation",
+                    "/execute store result storage r141:store missing[0] int 1 if dimension overworld",
+                    "missing[0]");
+            expectContains(allowed, "execute.store no partial parent",
+                    "/data get storage r141:store missing", "tag doesn't exist");
+            expectContains(allowed, "execute.store unchanged after overflow",
+                    "/data get storage r141:store a", "contents: 12");
+            expectContains(allowed, "execute.store storage invalid path",
+                    "/execute store result storage r141:store a[ int 1 run random value 1",
+                    "Invalid NBT path:");
+        }
 
         expectContains(allowed, "playsound.usage", "/playsound", "Usage: /playsound");
-        expectContains(allowed, "playsound.unknown sound", "/playsound not_a_sound block ProbeA",
-                "Unknown sound: not_a_sound");
+        expectContains(allowed, "playsound.implicit target requires player", "/playsound block.chest.open",
+                "An implicit sound target requires a player");
+        expectContains(allowed, "playsound.implicit source and custom sound", "/playsound pack:fx/menu record",
+                "An implicit sound target requires a player");
+        expectContains(allowed, "playsound.default namespace inline key", "/playsound custom_sfx block Nobody",
+                "Player not found: Nobody");
+        expectContains(allowed, "playsound.resource pack namespace", "/playsound pack:fx/menu block Nobody",
+                "Player not found: Nobody");
+        expectContains(allowed, "playsound.invalid identifier", "/playsound BadName block ProbeA",
+                "Invalid sound identifier: BadName");
+        expectContains(allowed, "playsound.empty path", "/playsound minecraft: master ProbeA",
+                "Invalid sound identifier: minecraft:");
+        expectContains(allowed, "playsound.repeated namespace", "/playsound demo:x:y master ProbeA",
+                "Invalid sound identifier: demo:x:y");
         expectContains(allowed, "playsound.unknown source",
                 "/playsound block.chest.open bogus ProbeA", "Unknown sound source: bogus");
         expectContains(allowed, "playsound.missing player",
                 "/playsound block.chest.open block Nobody", "Player not found: Nobody");
         expectContains(allowed, "playsound.empty @a", "/playsound block.chest.open block @a",
+                "No player was found matching @a");
+        expectContains(allowed, "playsound.overflow", "/playsound block.chest.open block @a 0 0 0 1e50",
+                "Invalid volume: 1e50");
+        expectContains(allowed, "playsound.pitch", "/playsound block.chest.open block @a 0 0 0 1 2.01",
+                "Invalid pitch: 2.01");
+        expectContains(allowed, "playsound.minimum", "/playsound block.chest.open block @a 0 0 0 1 1 1.001",
+                "Invalid minVolume: 1.001");
+        expectContains(allowed, "playsound.positioned local",
+                "/execute positioned 1 2 3 rotated 90 30 run playsound block.chest.open block @a ^1 ^ ^",
                 "No player was found matching @a");
         expectContains(allowed, "playsound.invalid volume",
                 "/playsound block.chest.open block ProbeA 0 0 0 -1",
@@ -677,20 +990,30 @@ public final class CommandExecutionSelfTest {
                 "/stopsound ProbeA block minecraft:block.chest.open", "Player not found: ProbeA");
 
         expectContains(allowed, "particle.usage", "/particle", "Usage: /particle <name>");
+        checkParticleOptions(allowed);
+        checkBlockPresentation();
         expectContains(allowed, "particle.partial pos -> usage", "/particle flame 0 100",
                 "Usage: /particle");
         expectContains(allowed, "particle.unknown name", "/particle not_a_particle",
                 "Unknown particle: not_a_particle");
-        expectContains(allowed, "particle.complex type rejected explicitly", "/particle dust",
-                "Particle 'dust' requires options; complex particle option encoding is not implemented");
+        expectContains(allowed, "particle.missing dust options rejected", "/particle dust",
+                "Particle 'dust' requires options");
         expectContains(allowed, "particle.console requires position", "/particle flame",
                 "You must specify a position when running /particle from the console.");
         expectContains(allowed, "particle.invalid coordinate", "/particle flame abc 100 0",
                 "Invalid coordinate: abc");
-        expectContains(allowed, "particle.local coordinates rejected", "/particle flame ^ ^ ^",
-                "Local coordinates (^) are not supported by /particle: ^");
+        expectContains(allowed, "particle.console local requires position", "/particle flame ^ ^ ^",
+                "Relative coordinates require a position source.");
         expectContains(allowed, "particle.console relative rejected", "/particle flame ~ ~ ~",
-                "Cannot resolve relative coordinates (~) without a command source position");
+                "Relative coordinates require a position source.");
+        expectContains(allowed, "particle.positioned local",
+                "/execute positioned 1 2 3 rotated 90 30 run particle flame ^ ^1 ^2",
+                "The particle was not visible for anybody (no online players)");
+        expectContains(allowed, "particle.mixed axes",
+                "/execute positioned 1 2 3 run particle flame ^ ^ ~",
+                "Local coordinates (^) must be used for all three axes");
+        expectContains(allowed, "particle.offset overflow",
+                "/particle flame 0 1 2 0 1e50 0 1 1", "Particle offset is outside the float range");
         expectContains(allowed, "particle.invalid speed", "/particle flame 0 100 0 0 0 0 -1 1",
                 "Invalid speed: -1");
         expectContains(allowed, "particle.invalid count", "/particle flame 0 100 0 0 0 0 0 -1",
@@ -1000,8 +1323,8 @@ public final class CommandExecutionSelfTest {
                 "No player was found");
 
         // 参数补全（命令表查找 → 执行器 tabComplete；与 /help 同源）
-        check("tab.gamerule rule [advance_time]",
-                list("advance_time").equals(
+        check("tab.gamerule rules [advance_time, advance_weather]",
+                list("advance_time", "advance_weather").equals(
                         CommandRegistry.tabComplete(allowed, "/gamerule adv", null)),
                 String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule adv", null)));
         check("tab.gamerule advance_time value [true]",
@@ -1036,12 +1359,21 @@ public final class CommandExecutionSelfTest {
                         CommandRegistry.tabComplete(allowed, "/gamerule doFireTick t", null)),
                 String.valueOf(CommandRegistry.tabComplete(allowed,
                         "/gamerule doFireTick t", null)));
-        check("tab.gamerule rule [randomTickSpeed]",
-                list("randomTickSpeed").equals(
+        check("tab.gamerule rules [random_tick_speed, randomTickSpeed]",
+                list("random_tick_speed", "randomTickSpeed").equals(
                         CommandRegistry.tabComplete(allowed, "/gamerule rand", null)),
                 String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule rand", null)));
-        check("tab.gamerule rule [pvp]",
-                list("pvp").equals(
+        check("tab.gamerule namespaced fire radius",
+                list("minecraft:fire_spread_radius_around_player").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule minecraft:fire_s", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule minecraft:fire_s", null)));
+        check("tab.gamerule fire radius has no boolean options",
+                CommandRegistry.tabComplete(allowed, "/gamerule fire_spread_radius_around_player ", null).isEmpty(),
+                String.valueOf(CommandRegistry.tabComplete(allowed,
+                        "/gamerule fire_spread_radius_around_player ", null)));
+        check("tab.gamerule rules [players_nether_portal_*, players_sleeping_percentage, pvp]",
+                list("players_nether_portal_creative_delay", "players_nether_portal_default_delay",
+                        "players_sleeping_percentage", "pvp").equals(
                         CommandRegistry.tabComplete(allowed, "/gamerule p", null)),
                 String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule p", null)));
         check("tab.gamerule pvp value [true]",
@@ -1104,8 +1436,17 @@ public final class CommandExecutionSelfTest {
                         CommandRegistry.tabComplete(allowed, "/stopsound ProbeA block block.chest", null)),
                 String.valueOf(CommandRegistry.tabComplete(
                         allowed, "/stopsound ProbeA block block.chest", null)));
-        check("tab.particle name [flame]",
-                list("flame").equals(CommandRegistry.tabComplete(allowed, "/particle fla", null)),
+        check("tab.playsound qualified name",
+                list("minecraft:block.chest.open").equals(CommandRegistry.tabComplete(allowed, "/playsound minecraft:block.chest.op", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/playsound minecraft:block.chest.op", null)));
+        check("tab.particle qualified prefix",
+                list("minecraft:flame", "minecraft:flash").equals(CommandRegistry.tabComplete(allowed, "/particle minecraft:fla", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/particle minecraft:fla", null)));
+        check("tab.particle all options",
+                CommandRegistry.tabComplete(allowed, "/particle ", null).size() == 115,
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/particle ", null).size()));
+        check("tab.particle name [flame, flash]",
+                list("flame", "flash").equals(CommandRegistry.tabComplete(allowed, "/particle fla", null)),
                 String.valueOf(CommandRegistry.tabComplete(allowed, "/particle fla", null)));
         check("tab.particle mode [force]",
                 list("force").equals(CommandRegistry.tabComplete(
@@ -1563,9 +1904,17 @@ public final class CommandExecutionSelfTest {
         final String oldDatapacks = System.getProperty("mcchajian.datapacks.dir");
         System.setProperty("mcchajian.datapacks.dir", fnRoot.toString());
         CommandFunctions.resetForTest();
-        try {
+        try (final StorageSandbox functionStorage = new StorageSandbox()) {
           try {
             final Path pack = fnRoot.resolve("pack");
+            checkItemModifiers(pack);
+            writeText(pack.resolve("data/r19test/worldgen/configured_feature/test/nested.json"),
+                    "{\"type\":\"minecraft:simple_block\",\"config\":{\"to_place\":"
+                    + "{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:stone\"}}}}");
+            final PlaceCommand featureCommand = new PlaceCommand();
+            final String[] featureArgs = {"feature", "r19test:"};
+            check("place.feature enabled pack completion", featureCommand.tabComplete(allowed, featureArgs)
+                    .contains("r19test:test/nested"), "r19test:test/nested");
             writeText(pack.resolve("data/r19test/function/hello.mcfunction"),
                     "say r19test-hello\nsetblock 15 100 12 stone\n");
             writeText(pack.resolve("data/r19test/function/returner.mcfunction"),
@@ -1575,7 +1924,22 @@ public final class CommandExecutionSelfTest {
             writeText(pack.resolve("data/r19test/function/failer.mcfunction"), "return fail\n");
             writeText(pack.resolve("data/r19test/function/chainer.mcfunction"),
                     "return run function r19test:returner\n");
+            writeText(pack.resolve("data/r19test/function/context.mcfunction"),
+                    "return run execute if dimension the_nether run function r19test:context_child\n");
+            writeText(pack.resolve("data/r19test/function/context_child.mcfunction"),
+                    "return run execute in the_end if dimension the_end run random value -13\n");
+            writeText(pack.resolve("data/r19test/function/context_store.mcfunction"),
+                    "execute if dimension the_nether run random value 44\n"
+                    + "return run scoreboard players get Out fnresults\n");
+            writeText(pack.resolve("data/r19test/function/context_reject.mcfunction"),
+                    "return run weather clear\n");
+            writeText(pack.resolve("data/r19test/function/context_pos.mcfunction"),
+                    "return run execute positioned ~ ~1 ~ run data get block ~ ~ ~\n");
             writeText(pack.resolve("data/r19test/function/cond_ok.mcfunction"), "return 0\n");
+            writeText(pack.resolve("data/r19test/function/signed.mcfunction"),
+                    "return run scoreboard players get Signed fnresults\nreturn 99\n");
+            writeText(pack.resolve("data/r19test/function/failed_run.mcfunction"),
+                    "return run execute if entity Nobody\nreturn 99\n");
             writeText(pack.resolve("data/r19test/function/cond_fail.mcfunction"), "return fail\n");
             writeText(pack.resolve("data/r19test/function/cond_none.mcfunction"),
                     "say r19test-if-func-none\n");
@@ -1743,6 +2107,85 @@ public final class CommandExecutionSelfTest {
                             "Function r19test:chainer returned 7 (3 commands, 1 nested function calls)"),
                     String.valueOf(allowed.last()));
             clear(allowed);
+            {
+                final ClassLoader loader = CommandExecutionSelfTest.class.getClassLoader();
+                final var limitedWorld = (org.bukkit.World) java.lang.reflect.Proxy.newProxyInstance(loader,
+                        new Class<?>[]{org.bukkit.World.class}, (proxy, method, args0) -> switch (method.getName()) {
+                            case "getGameRuleValue" -> "1";
+                            default -> throw new UnsupportedOperationException(method.getName());
+                        });
+                final var bystander = (org.bukkit.entity.Player) java.lang.reflect.Proxy.newProxyInstance(loader,
+                        new Class<?>[]{org.bukkit.entity.Player.class}, (proxy, method, args0) -> {
+                            throw new AssertionError("Unexpected player access: " + method.getName());
+                        });
+                final var limitedServer = (Server) java.lang.reflect.Proxy.newProxyInstance(loader,
+                        new Class<?>[]{Server.class}, (proxy, method, args0) -> switch (method.getName()) {
+                            case "getWorlds" -> List.of(limitedWorld);
+                            case "getOnlinePlayers" -> List.of(bystander, bystander);
+                            default -> throw new UnsupportedOperationException(method.getName());
+                        });
+                final TestSender limited = new TestSender("Limited", true, limitedServer);
+                expectContains(limited, "execute.fork budget preflight",
+                        "/execute as @a run say should_not_run", "Command fork limit (1) exceeded");
+                expectContains(limited, "function.shared sequence budget",
+                        "/function r19test:chainer", "Command chain limit (1) exceeded");
+                expectContains(limited, "function.new chain has fresh budget",
+                        "/function r19test:cond_ok", "returned 0 (1 commands");
+            }
+            expectContains(allowed, "execute.function result setup",
+                    "/scoreboard objectives add fnresults dummy", "Added objective 'fnresults'");
+            expectContains(allowed, "execute.function signed setup",
+                    "/scoreboard players set Signed fnresults -1", "to -1");
+            for (final String[] expected : new String[][] {
+                    {"signed", "-1", "1"}, {"cond_ok", "0", "1"}, {"failed_run", "0", "0"},
+                    {"failer", "0", "0"}, {"chainer", "7", "1"}}) {
+                dispatch(allowed, "/execute store result score Out fnresults store success score Flag"
+                        + " fnresults run function r19test:" + expected[0]);
+                expectEquals(allowed, "execute.function result " + expected[0],
+                        "/scoreboard players get Out fnresults", "Score for Out on 'fnresults' is " + expected[1]);
+                expectEquals(allowed, "execute.function success " + expected[0],
+                        "/scoreboard players get Flag fnresults", "Score for Flag on 'fnresults' is " + expected[2]);
+            }
+            expectContains(allowed, "execute.function nested dimensions",
+                    "/execute in the_nether run function r19test:context", "returned -13");
+            expectContains(allowed, "execute.function nested dimension failure",
+                    "/execute in the_end run function r19test:context", "returned fail");
+            expectContains(allowed, "execute.function nested condition",
+                    "/execute in the_nether if function r19test:context", "Test passed, count: 1");
+            expectContains(allowed, "execute.function reversed nested condition",
+                    "/execute in the_end unless function r19test:context", "Test passed");
+            expectContains(allowed, "execute.function dimension switch inside return",
+                    "/execute in the_nether run function r19test:context_child", "returned -13");
+            expectContains(allowed, "execute.function unsupported command rejected in return",
+                    "/execute in the_nether run function r19test:context_reject", "returned fail");
+            check("execute.function unsupported command did not bypass admission",
+                    allowed.containsMatching("supports only"), String.valueOf(allowed.messages));
+            expectContains(allowed, "execute.function positioned context",
+                    "/execute positioned 2 255 7 in the_end run function r19test:context_pos", "returned fail");
+            check("execute.function console relative source reached coordinate check",
+                    allowed.containsMatching("out of this world"), String.valueOf(allowed.messages));
+            dispatch(allowed, "/execute in the_nether store result score Out fnresults"
+                    + " store success score Flag fnresults run function r19test:context");
+            expectEquals(allowed, "execute.function nether result",
+                    "/scoreboard players get Out fnresults", "Score for Out on 'fnresults' is -13");
+            expectEquals(allowed, "execute.function nether success",
+                    "/scoreboard players get Flag fnresults", "Score for Flag on 'fnresults' is 1");
+            dispatch(allowed, "/execute in the_nether store result score Out fnresults"
+                    + " run function r19test:context_store");
+            expectEquals(allowed, "execute.function inner score sees original value",
+                    "/scoreboard players get Out fnresults", "Score for Out on 'fnresults' is -13");
+            final TestSender noRandom = new TestSender("Restricted", true, server) {
+                @Override public boolean hasPermission(String permission) {
+                    return !"minecraft.command.random".equals(permission);
+                }
+            };
+            expectContains(noRandom, "execute.function preserves command permission",
+                    "/execute in the_nether run function r19test:context", "returned fail");
+            check("execute.function permission denied",
+                    noRandom.containsMatching("do not have permission"), String.valueOf(noRandom.messages));
+            expectContains(allowed, "execute.function result cleanup",
+                    "/scoreboard objectives remove fnresults", "Removed objective 'fnresults'");
+            clear(allowed);
             dispatch(allowed, "/execute if function r19test:cond_ok run tps");
             check("execute.if function return 0 -> inner runs",
                     allowed.last() != null && allowed.last().contains("TPS"),
@@ -1789,10 +2232,10 @@ public final class CommandExecutionSelfTest {
             expectContains(allowed, "execute.if items entity unknown item",
                     "/execute if items entity Nobody weapon.mainhand notaitem run tps",
                     "Unknown item: notaitem");
-            expectContains(allowed, "execute.if items components unsupported",
+            expectContains(allowed, "execute.if items count still requires a target",
                     "/execute if items entity Nobody weapon.mainhand minecraft:stone[count=1]"
                             + " run tps",
-                    "item predicate components/count are not supported");
+                    "Condition failed: if items entity Nobody");
             expectContains(allowed, "execute.if items block needs position",
                     "/execute if items block 0 100 0 container.0 minecraft:stone run tps",
                     "requires a position source");
@@ -1804,10 +2247,11 @@ public final class CommandExecutionSelfTest {
                     "Unsupported execute items source: bogus (supported: block, entity)");
             expectContains(allowed, "function.unknown explicit",
                     "/function r19test:nope", "Unknown function: r19test:nope");
-            expectContains(allowed, "function.macro rejected explicitly",
-                    "/function r19test:macro", "macro arguments are not supported");
+            expectContains(allowed, "function.invalid macro line rejected",
+                    "/function r19test:macro", "Missing macro placeholder");
             expectContains(allowed, "function.args rejected explicitly",
-                    "/function r19test:hello extra", "Function arguments are not supported");
+                    "/function r19test:hello extra", "Expected function arguments as a compound tag");
+            checkFunctionMacros(allowed, pack);
             expectContains(allowed, "return.outside function explicit",
                     "/return 5", "You can only use /return inside a function.");
             clear(allowed);
@@ -1882,6 +2326,8 @@ public final class CommandExecutionSelfTest {
                     String.valueOf(allowed.last()));
             clear(allowed);
             dispatch(allowed, "/datapack disable pack");
+            check("place.feature disabled pack hidden", !featureCommand.tabComplete(allowed, featureArgs)
+                    .contains("r19test:test/nested"), "r19test:test/nested");
             check("datapack.disable acknowledged",
                     allowed.last() != null && allowed.last().contains("Disabled data pack pack"),
                     String.valueOf(allowed.last()));
@@ -1899,6 +2345,8 @@ public final class CommandExecutionSelfTest {
                     String.valueOf(allowed.last()));
             clear(allowed);
             dispatch(allowed, "/datapack enable pack first");
+            check("place.feature re-enabled pack completion", featureCommand.tabComplete(allowed, featureArgs)
+                    .contains("r19test:test/nested"), "r19test:test/nested");
             check("datapack.enable first acknowledged",
                     allowed.last() != null && allowed.last().contains("Enabled data pack pack")
                             && allowed.last().contains("position: first"),
@@ -2115,7 +2563,18 @@ public final class CommandExecutionSelfTest {
                     "Invalid coordinates: expected integer x y z.");
             expectContains(allowed, "loot.insert unknown table explicit",
                     "/loot insert 0 0 0 r19test:nope", "Unknown loot table: r19test:nope");
+            expectContains(allowed, "loot.replace block range invalid count",
+                    "/loot replace block 0 0 0 container.1 0 loot r19test:test", "Invalid slot count");
+            expectContains(allowed, "loot.replace block no world",
+                    "/loot replace block 0 0 0 container.1 loot r19test:test", "No world is available.");
+            expectContains(allowed, "loot.replace entity invalid slot",
+                    "/loot replace entity Nobody hotbar.99 loot r19test:test", "Unknown item slot");
+            expectContains(allowed, "loot.replace entity no player",
+                    "/loot replace entity Nobody weapon.offhand 1 loot r19test:test", "Player not found");
+            expectContains(allowed, "loot.give canonical syntax unknown table",
+                    "/loot give Nobody loot r19test:nope", "Unknown loot table: r19test:nope");
             expectContains(allowed, "loot.insert usage", "/loot insert 0 0 0", "Usage: /loot");
+            checkSchedules(allowed, pack);
           } catch (final java.io.IOException ioEx) {
             check("function.io-exception", false, String.valueOf(ioEx));
           }
@@ -2265,8 +2724,8 @@ public final class CommandExecutionSelfTest {
                         new org.bukkit.attribute.AttributeModifier(
                                 org.bukkit.NamespacedKey.fromString("minecraft:total"),
                                 0.2, org.bukkit.attribute.AttributeModifier.Operation.MULTIPLY_SCALAR_1));
-        check("attribute vanilla formula: (20+5+20*0.5)*(1+0.2) = 42.0",
-                AttributeInstanceImpl.computeValue(20.0, mods) == 42.0,
+        check("attribute vanilla formula (20+5)*(1+0.5)*(1+0.2) = 45.0",
+                AttributeInstanceImpl.computeValue(20.0, mods) == 45.0,
                 "value=" + AttributeInstanceImpl.computeValue(20.0, mods));
         check("attribute modifier key normalization (namespaced key string)",
                 "minecraft:add".equals(AttributeInstanceImpl.modifierKeyString(mods.get(0))),
@@ -2314,13 +2773,21 @@ public final class CommandExecutionSelfTest {
                 String.valueOf(CommandRegistry.tabComplete(allowed, "/locate biome pla", null)));
         final java.util.List<String> locStructures =
                 CommandRegistry.tabComplete(allowed, "/locate structure ", null);
-        check("tab.locate structure ids (13 supported, namespaced)",
-                locStructures.size() == 13
+        check("tab.locate structure ids (21 supported, namespaced)",
+                locStructures.size() == 21
                         && locStructures.contains("minecraft:village_plains")
                         && locStructures.contains("minecraft:desert_pyramid")
-                        && locStructures.contains("minecraft:ocean_monument")
+                        && locStructures.contains("minecraft:monument")
+                        && locStructures.contains("minecraft:fortress")
+                        && locStructures.contains("minecraft:end_city")
+                        && locStructures.contains("minecraft:stronghold")
                         && locStructures.contains("minecraft:buried_treasure"),
                 String.valueOf(locStructures));
+        final java.util.List<String> locTags =
+                CommandRegistry.tabComplete(allowed, "/locate structure #", null);
+        check("tab.locate indexed tags", locTags.size() == 16
+                && locTags.contains("#minecraft:dolphin_located")
+                && !locTags.contains("#minecraft:on_taiga_village_maps"), String.valueOf(locTags));
         check("tab.locate structure prefix minecraft:des",
                 list("minecraft:desert_pyramid").equals(
                         CommandRegistry.tabComplete(allowed, "/locate structure minecraft:des",
@@ -2377,7 +2844,20 @@ public final class CommandExecutionSelfTest {
                         && !tagTab.contains("#minecraft:is_beach")
                         && !tagTab.contains("minecraft:forest"),
                 String.valueOf(tagTab));
-        expectContains(allowed, "fillbiome.replace filter unsupported explicit",
+        expectContains(allowed, "fillbiome.replace filter missing",
+                "/fillbiome 0 0 0 15 15 15 desert replace", "Usage: /fillbiome");
+        expectContains(allowed, "fillbiome.replace filter invalid",
+                "/fillbiome 0 0 0 15 15 15 desert replace #nope", "Unknown biome: #nope");
+        expectContains(allowed, "fillbiome.replace filter tag resolves",
+                "/fillbiome 0 0 0 15 15 15 #is_nether replace #is_forest", "Biome registry is unavailable");
+        final var replaceTab = CommandRegistry.tabComplete(allowed,
+                "/fillbiome 0 0 0 15 15 15 desert rep", null);
+        final var filterTab = CommandRegistry.tabComplete(allowed,
+                "/fillbiome 0 0 0 15 15 15 desert replace #minecraft:is_f", null);
+        check("tab.fillbiome replace and tag filter",
+                replaceTab.contains("replace") && filterTab.contains("#minecraft:is_forest"),
+                replaceTab + " / " + filterTab);
+        expectContains(allowed, "fillbiome.replace target missing",
                 "/fillbiome 0 0 0 15 15 15 replace minecraft:desert",
                 "Biome filter replacement");
         expectContains(allowed, "fillbiome.out of world explicit",
@@ -2407,16 +2887,8 @@ public final class CommandExecutionSelfTest {
                         + FillBiomeCommand.quantize(-49));
 
         // ---------------- 13j NBT 数据：/data（命令存储全量 + 玩家实体只读子集边界） ----------------
-        final Path storageTmp;
-        try {
-            storageTmp = Files.createTempDirectory("mcchajian-data-selftest");
-        } catch (final java.io.IOException ex) {
-            throw new IllegalStateException("cannot create data selftest temp dir", ex);
-        }
-        final String oldStorageDir = System.getProperty("mcchajian.storage.dir");
-        System.setProperty("mcchajian.storage.dir", storageTmp.toString());
-        CommandStorage.resetForTest();
-        try {
+        try (final StorageSandbox storage = new StorageSandbox()) {
+            final Path storageTmp = storage.directory;
             clear(allowed);
             dispatch(allowed, "/data");
             check("data.usage", allowed.last() != null
@@ -2527,15 +2999,107 @@ public final class CommandExecutionSelfTest {
             expectContains(allowed, "data.storage invalid nbt",
                     "/data merge storage probe:test [1,2]",
                     "Invalid NBT: Expected a compound tag, got list");
-            expectContains(allowed, "data.storage string source explicit unsupported",
-                    "/data modify storage probe:test a set string abc",
-                    "The 'string' source of /data modify is not implemented");
+            expectContains(allowed, "data.storage string source incomplete",
+                    "/data modify storage probe:test a set string abc", "Usage: /data");
+            expectContains(allowed, "data.string setup",
+                    "/data modify storage probe:test s set value \"planet\"", "Modified storage");
+            expectContains(allowed, "data.string substring negative bounds",
+                    "/data modify storage probe:test dst set string storage probe:test s 1 -1",
+                    "Modified storage");
+            expectContains(allowed, "data.string substring read",
+                    "/data get storage probe:test dst", "contents: lane");
+            expectContains(allowed, "data.string substring negative start",
+                    "/data modify storage probe:test dst set string storage probe:test s -3",
+                    "Modified storage");
+            expectContains(allowed, "data.string invalid range",
+                    "/data modify storage probe:test dst set string storage probe:test s 2 1",
+                    "Invalid substring range");
+            expectContains(allowed, "data.string invalid index",
+                    "/data modify storage probe:test dst set string storage probe:test s x",
+                    "Invalid substring index");
+            expectContains(allowed, "data.string rejects compound",
+                    "/data modify storage probe:test dst set string storage probe:test d",
+                    "Expected a string or numeric value");
+            expectContains(allowed, "data.string unchanged after failure",
+                    "/data get storage probe:test dst", "contents: net");
+            expectContains(allowed, "data.string numeric",
+                    "/data modify storage probe:test dst set string storage probe:test a",
+                    "Modified storage");
+            expectContains(allowed, "data.string numeric read",
+                    "/data get storage probe:test dst", "contents: \"1\"");
+            expectContains(allowed, "data.storage negative insert setup",
+                    "/data modify storage probe:test ins set value [1,3]", "Modified storage");
+            expectContains(allowed, "data.storage negative insert",
+                    "/data modify storage probe:test ins insert -2 value 2", "Modified storage");
+            expectContains(allowed, "data.storage negative insert read",
+                    "/data get storage probe:test ins", "contents: [1,2,3]");
+            expectContains(allowed, "data.storage invalid negative insert",
+                    "/data modify storage probe:test ins insert -9 value 7", "Invalid list index");
+            expectContains(allowed, "data.block.relative.no_origin",
+                    "/data get block ~ ~ ~ Items", "require a position source");
             expectContains(allowed, "data.storage modify set scalar",
                     "/data modify storage probe:test a set value 5",
                     "Modified storage probe:test");
             expectContains(allowed, "data.storage a=5",
                     "/data get storage probe:test a",
                     "Storage probe:test has the following contents: 5");
+            expectContains(allowed, "data.path.setup",
+                    "/data modify storage probe:paths rows set value [{Slot:0b,n:2,meta:{tags:[1,2]}},"
+                            + "{Slot:9b,n:5,meta:{tags:[2,3]}}]", "Modified storage probe:paths");
+            expectContains(allowed, "data.path.filtered",
+                    "/data get storage probe:paths rows[{Slot:9b}].n", "contents: 5");
+            expectContains(allowed, "data.path.filtered typed",
+                    "/data get storage probe:paths rows[{Slot:9}].n", "tag doesn't exist");
+            expectContains(allowed, "data.path.filtered nested",
+                    "/execute if data storage probe:paths rows[{meta:{tags:[2]}}].n",
+                    "Test passed, count: 2");
+            expectContains(allowed, "data.path.filtered rejects missing match",
+                    "/execute store result storage probe:paths rows[{Slot:1b}].n int 5 if dimension overworld",
+                    "tag doesn't exist");
+            expectContains(allowed, "data.path.filtered write",
+                    "/execute store result storage probe:paths rows[{Slot:9b}].n int 9 if dimension overworld",
+                    "Test passed, count: 1");
+            expectContains(allowed, "data.path.negative index",
+                    "/data get storage probe:paths rows[-1].n", "contents: 9");
+            expectContains(allowed, "data.path.negative index out of bounds",
+                    "/data get storage probe:paths rows[-3].n", "tag doesn't exist");
+            expectContains(allowed, "data.path.negative index lower bound",
+                    "/data get storage probe:paths rows[-2147483648].n", "tag doesn't exist");
+            expectContains(allowed, "data.path.wildcard assignment",
+                    "/data modify storage probe:paths rows[].extra set value {nested:1}",
+                    "Modified storage probe:paths");
+            check("data.path.wildcard assignment reports both", CommandResults.lastOrDefault(false) == 2,
+                    String.valueOf(CommandResults.last()));
+            expectContains(allowed, "data.path.wildcard copies",
+                    "/data modify storage probe:paths rows[0].extra.nested set value 2",
+                    "Modified storage probe:paths");
+            expectContains(allowed, "data.path.wildcard no aliases",
+                    "/data get storage probe:paths rows[1].extra.nested", "contents: 1");
+            expectContains(allowed, "data.path.self parent snapshot",
+                    "/data modify storage probe:paths rows[0].meta.copy set from storage probe:paths rows[0].meta",
+                    "Modified storage probe:paths");
+            expectContains(allowed, "data.path.no cycle",
+                    "/data get storage probe:paths rows[0].meta.copy", "contents: {tags:[1,2]}");
+            expectContains(allowed, "data.path.quoted key",
+                    "/data modify storage probe:paths \"literal.dot\" set value [I;1,2,3]",
+                    "Modified storage probe:paths");
+            expectContains(allowed, "data.path.quoted key array element",
+                    "/data get storage probe:paths \"literal.dot\"[-1]", "contents: 3");
+            expectContains(allowed, "data.path.quoted key array count",
+                    "/execute if data storage probe:paths \"literal.dot\"[]", "Test passed, count: 3");
+            for (final String invalid : List.of(".rows", "rows..n", "rows[0]n", "rows.[0]",
+                    "rows[{Slot:0b]", "rows[{Slot:0b}x]", "rows[", "rows.", "\"missing")) {
+                expectContains(allowed, "data.path.invalid " + invalid,
+                        "/data get storage probe:paths " + invalid, "Invalid NBT path");
+            }
+            expectContains(allowed, "data.path.filter remove",
+                    "/data remove storage probe:paths rows[{Slot:9b}]", "Modified storage probe:paths");
+            expectContains(allowed, "data.path.remaining row",
+                    "/data get storage probe:paths rows[-1].n", "contents: 2");
+            expectContains(allowed, "data.path.remove all",
+                    "/data remove storage probe:paths rows[]", "Modified storage probe:paths");
+            expectContains(allowed, "data.path.empty",
+                    "/data get storage probe:paths rows", "contents: []");
             final Path storeFile = storageTmp.resolve("data").resolve("command_storage_probe.dat");
             final boolean storeOk;
             try {
@@ -2551,24 +3115,6 @@ public final class CommandExecutionSelfTest {
                     "Storage probe:test has the following contents: [0,11,2,3,4]");
         } catch (final java.io.IOException ioEx) {
             check("data.io-exception", false, String.valueOf(ioEx));
-        } finally {
-            if (oldStorageDir == null) {
-                System.clearProperty("mcchajian.storage.dir");
-            } else {
-                System.setProperty("mcchajian.storage.dir", oldStorageDir);
-            }
-            CommandStorage.resetForTest();
-            try (java.util.stream.Stream<Path> walk = Files.walk(storageTmp)) {
-                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
-                    try {
-                        Files.deleteIfExists(p);
-                    } catch (final java.io.IOException ignored) {
-                        // 清理尽力而为
-                    }
-                });
-            } catch (final java.io.IOException ignored) {
-                // 同上
-            }
         }
 
         // ---------------- 13k 配方书：/recipe（Paper 抓包 display 元数据 + RecipeBook 状态机） ----------------
@@ -2689,7 +3235,8 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "recipe.@e selector explicit",
                 "/recipe give @e minecraft:melon", "Unsupported player selector @e");
 
-        // ---------------- 13l 结构放置：/place（template + jigsaw + structure 真实；feature 明确未实现） ----------------
+        // ---------------- 13l 结构放置：/place（template + jigsaw + structure + feature） ----------------
+        checkBoundedNbt();
         final PlaceCommand placeCmd = new PlaceCommand();
         check("place.usage exact", ("/place <template <id> [pos] [rotation] [mirror]"
                         + " [integrity] [seed] [strict]|jigsaw <pool> <target> <max_depth>"
@@ -2704,8 +3251,23 @@ public final class CommandExecutionSelfTest {
                         && allowed.last().contains("Usage: /place"), String.valueOf(allowed.last()));
         expectContains(allowed, "place.unknown action explicit", "/place bogus",
                 "Unknown place action: bogus");
-        expectContains(allowed, "place.feature not implemented",
-                "/place feature minecraft:oak", "Feature placement is not implemented");
+        expectContains(allowed, "place.feature no world",
+                "/place feature minecraft:oak", "No world is available.");
+        expectContains(allowed, "place.feature explicit position no world",
+                "/place feature birch 1 2 3", "No world is available.");
+        expectContains(allowed, "place.feature missing id", "/place feature", "Usage: /place");
+        expectContains(allowed, "place.feature partial position", "/place feature oak 1 2", "Usage: /place");
+        expectContains(allowed, "place.feature extra argument", "/place feature oak 1 2 3 4", "Usage: /place");
+        expectContains(allowed, "place.feature invalid position", "/place feature oak 1 nope 3",
+                "Invalid position: 1 nope 3");
+        for (String bad : List.of("foo:../bad", "foo:x//y", "foo:./x", "..:escape", "foo:/abs", "zz:hi:bad")) {
+            expectContains(allowed, "place.feature rejects " + bad, "/place feature " + bad,
+                    "Invalid feature id");
+        }
+        check("place.feature preset completion", placeCmd.tabComplete(allowed,
+                new String[]{"feature", "minecraft:oa"}).contains("minecraft:oak"), "oak");
+        check("place.feature unqualified completion", placeCmd.tabComplete(allowed,
+                new String[]{"feature", "ore_iro"}).contains("minecraft:ore_iron"), "ore_iron");
         // 第 37 轮：jigsaw/structure 真实实现；独立 JVM 无世界/无模组时先报参数/世界错误。
         expectContains(allowed, "place.jigsaw omitted pos no world",
                 "/place jigsaw a b 1", "No world is available.");
@@ -2783,7 +3345,1141 @@ public final class CommandExecutionSelfTest {
 
     // ------------------------------------------------------------ 工具
 
-    /** 自测辅助：写一个 UTF-8 文本文件（自动建父目录）。 */
+    private static void checkBoundedNbt() {
+        final Nbt.ListTag size = new Nbt.ListTag(Nbt.TAG_INT, List.of(
+                new Nbt.IntTag(1), new Nbt.IntTag(1), new Nbt.IntTag(1)));
+        final Nbt.ListTag pos = new Nbt.ListTag(Nbt.TAG_INT, List.of(
+                new Nbt.IntTag(0), new Nbt.IntTag(0), new Nbt.IntTag(0)));
+        final Nbt.CompoundTag template = new Nbt.CompoundTag().put("size", size)
+                .put("palette", new Nbt.ListTag(Nbt.TAG_COMPOUND, List.of(
+                        new Nbt.CompoundTag().putString("Name", "minecraft:stone"))))
+                .put("blocks", new Nbt.ListTag(Nbt.TAG_COMPOUND, List.of(
+                        new Nbt.CompoundTag().put("pos", pos).putInt("state", 0))));
+        final byte[] raw = Nbt.toBytes(template);
+        final byte[] named = new byte[raw.length + 2];
+        named[0] = raw[0];
+        System.arraycopy(raw, 1, named, 3, raw.length - 1);
+        check("place.nbt exact budget named template", java.util.Arrays.equals(raw, Nbt.toBytes(
+                Nbt.fromBoundedBytes(named, true, named.length, 5, 15))), "length=" + named.length);
+        check("place.nbt legacy and bounded unnamed template", java.util.Arrays.equals(
+                Nbt.toBytes(Nbt.fromBytes(raw)), Nbt.toBytes(Nbt.fromBoundedBytes(raw, false,
+                raw.length, 5, 15))), "length=" + raw.length);
+        final Nbt.BoundedReader group = new Nbt.BoundedReader(1024, 5, 15, 30);
+        boolean formatRejected = false;
+        try {
+            group.read(named, false);
+        } catch (IllegalArgumentException expected) {
+            formatRejected = true;
+        }
+        check("place.nbt shared quota exact and format fallback", formatRejected
+                && group.read(named, true) instanceof Nbt.CompoundTag
+                && group.read(raw, false) instanceof Nbt.CompoundTag, "two templates");
+        boolean exhausted = false;
+        try {
+            group.read(new byte[]{10, 0}, false);
+        } catch (IllegalArgumentException expected) {
+            exhausted = true;
+        }
+        check("place.nbt shared quota exhausted before a third template", exhausted, "quota=30");
+        final Nbt.BoundedReader limited = new Nbt.BoundedReader(1024, 5, 15, 29);
+        limited.read(raw, false);
+        boolean limitedGroup = false;
+        try {
+            limited.read(named, true);
+        } catch (IllegalArgumentException expected) {
+            limitedGroup = true;
+        }
+        check("place.nbt shared quota restricts next document", limitedGroup, "quota=29");
+        rejectNbt("bytes", named, named.length - 1, 5, 15);
+        rejectNbt("depth", named, named.length, 4, 15);
+        rejectNbt("tags", named, named.length, 5, 14);
+        rejectNbt("truncated", java.util.Arrays.copyOf(named, named.length - 1), 1024, 64, 256);
+        rejectNbt("trailing bytes", java.util.Arrays.copyOf(named, named.length + 1), 1024, 64, 256);
+        for (final byte array : new byte[]{Nbt.TAG_BYTE_ARRAY, Nbt.TAG_INT_ARRAY, Nbt.TAG_LONG_ARRAY}) {
+            rejectNbt("array size " + array, new byte[]{10, 0, 0, array, 0, 1, 'a', 127, -1, -1, -1, 0},
+                    1024, 64, 256);
+        }
+        rejectNbt("list size", new byte[]{9, 0, 0, 10, 127, -1, -1, -1}, 1024, 64, 256);
+        rejectNbt("negative size", new byte[]{9, 0, 0, 10, -1, -1, -1, -1}, 1024, 64, 256);
+        rejectNbt("list of end", new byte[]{9, 0, 0, 0, 0, 0, 0, 1, 0}, 1024, 64, 256);
+        rejectNbt("unknown element", new byte[]{9, 0, 0, 13, 0, 0, 0, 0}, 1024, 64, 256);
+        rejectNbt("duplicate key", new byte[]{10, 0, 0, 1, 0, 1, 'a', 1, 1, 0, 1, 'a', 2, 0},
+                1024, 64, 256);
+    }
+
+    private static void rejectNbt(final String label, final byte[] bytes, final int limit,
+                                  final int depth, final int tags) {
+        boolean rejected = false;
+        try {
+            Nbt.fromBoundedBytes(bytes, true, limit, depth, tags);
+        } catch (IllegalArgumentException expected) {
+            rejected = true;
+        }
+        check("place.nbt rejects " + label, rejected, "bytes=" + bytes.length);
+    }
+
+    private static void checkBlockPresentation() {
+        int live = 0;
+        for (var effect : org.bukkit.Effect.values()) {
+            if (org.bukkit.Effect.getById(effect.getId()) == effect) ++live;
+        }
+        check("effect.registry active and historical aliases", org.bukkit.Effect.values().length == 95
+                && live == 82 && org.bukkit.Effect.getById(1011) == org.bukkit.Effect.SOUND_STOP_JUKEBOX_SONG
+                && org.bukkit.Effect.getById(1005) == null && org.bukkit.Effect.getById(-1) == null,
+                "live=" + live);
+        check("effect.typed values", org.bukkit.Effect.SMOKE.isApplicable(org.bukkit.block.BlockFace.UP)
+                && org.bukkit.Effect.STEP_SOUND.isApplicable(org.bukkit.Material.STONE)
+                && org.bukkit.Effect.STEP_SOUND.getData() == org.bukkit.block.data.BlockData.class
+                && org.bukkit.Effect.POTION_BREAK.isApplicable(org.bukkit.Color.LIME)
+                && !org.bukkit.Effect.ELECTRIC_SPARK.isApplicable(1)
+                && org.bukkit.Effect.VAULT_ACTIVATE.isApplicable(Boolean.TRUE), "774 level event data");
+        check("effect.disc categories", org.bukkit.Material.MUSIC_DISC_13.isRecord()
+                && !org.bukkit.Material.APPLE.isRecord(), "typed record event");
+        var empty = net.kyori.adventure.text.Component.empty();
+        byte[] blank = com.mcchajian.rt.chat.MessageWire.signTextNbt(
+                java.util.List.of(empty, empty, empty, empty), "black", false);
+        String sign = java.util.HexFormat.of().formatHex(blank);
+        check("preview.sign exact unnamed compound",
+                ("0a0a000a66726f6e745f746578740900086d6573736167657308000000040000000000000000"
+                    + "080005636f6c6f720005626c61636b0100106861735f676c6f77696e675f74657874000000").equals(sign), sign);
+        boolean rejected = false;
+        try {
+            com.mcchajian.rt.chat.MessageWire.signTextNbt(java.util.List.of(empty), "black", false);
+        } catch (IllegalArgumentException expected) {
+            rejected = true;
+        }
+        check("preview.sign incomplete lines rejected", rejected, "expected four lines");
+        rejected = false;
+        try {
+            var huge = net.kyori.adventure.text.Component.text("a".repeat(65536),
+                    net.kyori.adventure.text.format.NamedTextColor.RED);
+            com.mcchajian.rt.chat.MessageWire.signTextNbt(java.util.List.of(empty, empty, empty, huge), "blue", true);
+        } catch (IllegalArgumentException expected) {
+            rejected = true;
+        }
+        check("preview.sign styled line over NBT u16 rejected", rejected, "bounded text");
+    }
+
+    private static void checkParticleOptions(final TestSender allowed) {
+        final var names = new java.util.HashSet<Integer>();
+        boolean valid = true;
+        int simple = 0;
+        for (var type : org.bukkit.Particle.values()) {
+            final int id = com.mcchajian.rt.command.builtin.ParticleRegistryIds.id(type);
+            String key = type.getKey().toString();
+            valid &= names.add(id) && id >= 0 && id < 115
+                    && com.mcchajian.rt.command.builtin.ParticleRegistryIds.type(key) == type
+                    && org.bukkit.Registry.PARTICLE_TYPE.get(type.getKey()) == type;
+            if (type.getDataType() == Void.class) simple++;
+        }
+        check("particle.registry ids and typed keys", valid && names.size() == 115 && simple == 97,
+                "ids=" + names.size() + " simple=" + simple);
+        var at = new org.bukkit.Location(null, -7, 212, 19);
+        var dest = new org.bukkit.Vibration.Destination.BlockDestination(at);
+        var vibration = new org.bukkit.Vibration(dest, 135);
+        var initial = org.bukkit.Particle.DUST.builder().location(at).color(16, 32, 48);
+        var copy = initial.clone().count(7).force(false).color(org.bukkit.Color.RED, 1.25f);
+        at.setX(42);
+        check("particle.builder defaults and clone", initial.count() == 1 && initial.force()
+                && initial.extra() == 1 && !initial.hasReceivers() && copy.count() == 7 && !copy.force()
+                && initial.location().getX() == -7 && copy.location().getX() == -7
+                && initial.<org.bukkit.Particle.DustOptions>data().getColor().asRGB() == 0x102030
+                && copy.<org.bukkit.Particle.DustOptions>data().getSize() == 1.25f, "builder data");
+        check("particle.vibration destination snapshot", dest.getLocation().getX() == -7
+                && vibration.getArrivalTime() == 135 && vibration.getDestination() == dest, "destination");
+        for (String options : List.of("dust{color: [1.0, 0.5, 0.0], scale: 1.25}",
+                "dust_color_transition{from_color:123,to_color:456,scale:0.01}",
+                "entity_effect{color:[0.0,0.5,1.0,0.25]}", "flash{color:-1}", "tinted_leaves{color:1}",
+                "effect", "instant_effect{power:0}", "dragon_breath", "sculk_charge{roll:-1.5}",
+                "shriek{delay:130}", "trail{target:[-7.25,212.5,19.75],color:1056816,duration:140}",
+                "vibration{destination:{type:block,pos:[-7,212,19]},arrival_in_ticks:135}",
+                "item{item:{id:\"minecraft:apple\",count:2}}")) {
+            expectContains(allowed, "particle.options " + options, "/particle " + options + " 0 100 0",
+                    "The particle was not visible for anybody (no online players)");
+        }
+        for (String[] bad : new String[][] {
+                {"dust{color:1,scale:0.001}", "scale outside"},
+                {"dust{color:1,scale:5}", "scale outside"},
+                {"dust{color:[1,2],scale:1}", "expected 3 numbers"},
+                {"effect{power:-2}", "negative spell power"},
+                {"sculk_charge{roll:1e100}", "float overflow"},
+                {"shriek{delay:1.25}", "expected integer"},
+                {"flame{count:5}", "unknown field"},
+                {"trail{target:[1,2,3],color:0,duration:0}", "duration must be positive"},
+                {"vibration{destination:{type:block,pos:[1,2]},arrival_in_ticks:5}", "expected 3 numbers"},
+                {"item{item:{id:apple,count:0}}", "empty particle item"},
+                {"dust{", "unterminated options"}}) {
+            expectContains(allowed, "particle.reject " + bad[0], "/particle " + bad[0] + " 0 100 0", bad[1]);
+        }
+    }
+
+    private static void checkSoundRegistry(final Server server) {
+        final var registry = org.bukkit.Registry.SOUND_EVENT;
+        final var access = io.papermc.paper.registry.RegistryAccess.registryAccess();
+        final var sounds = org.bukkit.Sound.values();
+        check("sound.registry shared access", registry != null && registry == org.bukkit.Registry.SOUNDS
+                && access.getRegistry(org.bukkit.Sound.class) == registry
+                && access.getRegistry(io.papermc.paper.registry.RegistryKey.SOUND_EVENT) == registry
+                && server.getRegistry(org.bukkit.Sound.class) == registry, "Bukkit and Paper accessors");
+        check("sound.registry all holders", registry.size() == 1838 && sounds.length == registry.size(),
+                "sounds=" + sounds.length);
+        try {
+            int matched = 0;
+            for (var sound : sounds) {
+                final int id = com.mcchajian.rt.command.builtin.SoundRegistryIds.id(sound.getKey().toString());
+                if (id != matched || sound.ordinal() != id || sound.key() != sound.getKey()
+                        || registry.get(sound.getKey()) != sound || !sound.getKey().equals(registry.getKey(sound))
+                        || org.bukkit.Sound.valueOf(sound.name()) != sound
+                        || org.bukkit.Sound.getSound(sound.getKey().getKey()) != sound
+                        || org.bukkit.Sound.class.getField(sound.name()).get(null) != sound) break;
+                matched++;
+            }
+            check("sound.registry all field identities and wire ids", matched == sounds.length, "matched=" + matched);
+        } catch (ReflectiveOperationException | NullPointerException ex) {
+            check("sound.registry all field identities and wire ids", false, ex.toString());
+        }
+        sounds[0] = null;
+        check("sound.registry values cloned", org.bukkit.Sound.values()[0] != null, "values");
+        check("sound.registry chest and player death", org.bukkit.Sound.BLOCK_CHEST_OPEN.ordinal() == 329
+                && org.bukkit.Sound.getSound("minecraft:block.chest.open") == org.bukkit.Sound.BLOCK_CHEST_OPEN
+                && org.bukkit.Sound.ENTITY_PLAYER_DEATH == com.mcchajian.rt.bukkit.DeathSound.forEntity("player")
+                && org.bukkit.Sound.ENTITY_GENERIC_DEATH == com.mcchajian.rt.bukkit.DeathSound.forEntity("unknown"),
+                "canonical holders");
+        boolean rejected = false;
+        try {
+            org.bukkit.Sound.valueOf("NO_SUCH_SOUND");
+        } catch (IllegalArgumentException expected) {
+            rejected = true;
+        }
+        check("sound.registry unknown", rejected && org.bukkit.Sound.getSound("mod:unknown") == null,
+                "unknown sound");
+    }
+
+    private static void checkPlayerSelectors(final Server server) {
+        final ClassLoader loader = CommandExecutionSelfTest.class.getClassLoader();
+        final List<org.bukkit.entity.Player> players = new ArrayList<>();
+        final List<com.mcchajian.rt.inventory.PlayerInventoryImpl> inventories = new ArrayList<>();
+        final var entityIdLookups = new java.util.concurrent.atomic.AtomicInteger();
+        final var moves = new java.util.concurrent.atomic.AtomicInteger();
+        final List<org.bukkit.Location> positions = new ArrayList<>();
+        final var forkLimit = new java.util.concurrent.atomic.AtomicReference<String>();
+        final org.bukkit.World mockWorld = (org.bukkit.World) java.lang.reflect.Proxy.newProxyInstance(loader,
+                new Class<?>[]{org.bukkit.World.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getName" -> "selector_world";
+                    case "getGameRuleValue" -> forkLimit.get();
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        final Server filtered = (Server) java.lang.reflect.Proxy.newProxyInstance(loader,
+                new Class<?>[]{Server.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getOnlinePlayers" -> players;
+                    case "getWorlds" -> forkLimit.get() == null ? List.of() : List.of(mockWorld);
+                    case "getScoreboardManager" -> server.getScoreboardManager();
+                    case "getPlayer" -> players.stream().filter(p -> p.getName().equals(args[0])
+                            || p.getUniqueId().equals(args[0])).findFirst().orElse(null);
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        for (int i = 0; i < 3; ++i) {
+            final int index = i;
+            final String name = List.of("Alpha", "Beta", "Gamma").get(i);
+            final double x = 2 + 4 * i;
+            positions.add(new org.bukkit.Location(mockWorld, x, 70, 3, 170 - 160 * index, -20));
+            final var inv = new com.mcchajian.rt.inventory.PlayerInventoryImpl(null);
+            inventories.add(inv);
+            players.add((org.bukkit.entity.Player) java.lang.reflect.Proxy.newProxyInstance(loader,
+                    new Class<?>[]{org.bukkit.entity.Player.class}, (proxy, method, args) -> switch (method.getName()) {
+                        case "getName" -> name;
+                        case "getUniqueId" -> new UUID(1, index + 1);
+                        case "getEntityId" -> { entityIdLookups.incrementAndGet(); yield 100 + index; }
+                        case "getEyeHeight" -> 1.62d;
+                        case "getWorld" -> mockWorld;
+                        case "isOnline" -> true;
+                        case "getVehicle" -> index == 1 ? null : players.get(1);
+                        case "getPassengers" -> index == 1 ? List.of(players.get(0), players.get(2)) : List.of();
+                        case "getLocation" -> positions.get(index).clone();
+                        case "getYaw" -> positions.get(index).getYaw();
+                        case "getPitch" -> positions.get(index).getPitch();
+                        case "teleport" -> {
+                            positions.set(index, ((org.bukkit.Location) args[0]).clone());
+                            moves.incrementAndGet();
+                            yield true;
+                        }
+                        case "getBoundingBox" -> new org.bukkit.util.BoundingBox(x - 0.3, 70, 2.7, x + 0.3, 71.8, 3.3);
+                        case "getInventory" -> inv;
+                        case "getLevel" -> 2 + index;
+                        case "getGameMode" -> index == 2 ? GameMode.SURVIVAL : GameMode.CREATIVE;
+                        case "getScoreboardTags" -> index == 1 ? Set.of("sky", "blue")
+                                : index == 0 ? Set.of("sky") : Set.of();
+                        case "isDead" -> false;
+                        case "getServer" -> filtered;
+                        case "hasPermission" -> true;
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    }));
+        }
+        final var alpha = players.getFirst();
+        final var capture = CapturingCommandSender.of(alpha);
+        final var wrapped = (org.bukkit.entity.Player) capture.proxy();
+        check("network.unwrap only our own proxy", CapturingCommandSender.unwrapPlayer(wrapped) == alpha
+                && CapturingCommandSender.unwrapPlayer(alpha) == alpha, "mock player retained");
+        dispatch(wrapped, "/execute if dimension overworld");
+        check("network.dimension uses network entity id", entityIdLookups.get() > 0
+                && capture.reply().contains("Test passed, count: 1"), capture.reply());
+        final int beforePositioned = entityIdLookups.get();
+        final var nested = CapturingCommandSender.of(wrapped);
+        dispatch(nested.proxy(), "/execute positioned 0 72 2 as @s run execute if dimension overworld");
+        check("network.positioned @s preserves actor and reply channel", entityIdLookups.get() > beforePositioned
+                && nested.reply().contains("Test passed, count: 1") && capture.lines().size() == 1, nested.reply());
+        final TestSender op = new TestSender("SelectorTest", true, filtered);
+        expectContains(op, "execute.ride vehicle chooses carrier",
+                "/execute as Alpha on vehicle if entity @s[name=Beta]", "Test passed, count: 1");
+        expectContains(op, "execute.ride passengers fan out",
+                "/execute as Beta on passengers if entity @s[name=!Beta]", "Test passed, count: 2");
+        expectContains(op, "execute.ride chained relation preserves origin",
+                "/execute positioned 6 70 3 as Alpha on vehicle on passengers if entity @s[distance=4]",
+                "Test passed, count: 2");
+        expectContains(op, "execute.ride skips empty branches",
+                "/execute as @a on vehicle if entity @s[name=Beta]", "Test passed, count: 2");
+        expectContains(op, "execute.ride no carrier",
+                "/execute as Beta on vehicle run random value 1", "No online player for relation vehicle");
+        expectContains(op, "execute.ride no actor",
+                "/execute on passengers run random value 1", "No online player for relation passengers");
+        expectContains(op, "execute.ride unsupported relation",
+                "/execute as Beta on controller run random value 1", "Expected on vehicle|passengers");
+        expectContains(op, "execute.ride missing relation",
+                "/execute as Beta on", "Expected on vehicle|passengers");
+        final var relations = new com.mcchajian.rt.command.builtin.ExecuteCommand()
+                .tabComplete(op, new String[] {"as", "Beta", "on", ""});
+        check("execute.ride completions", relations.equals(List.of("vehicle", "passengers")), relations.toString());
+        forkLimit.set("1");
+        expectContains(op, "execute.ride fork guard",
+                "/execute as Beta on passengers if entity @s", "Command fork limit (1) exceeded");
+        forkLimit.set(null);
+        expectContains(op, "execute.nested depth guard",
+                "/execute in the_end run " + "execute run ".repeat(155) + "random value 1",
+                "Command dispatch depth limit (128) exceeded");
+        expectContains(op, "execute.positioned console selector uses explicit origin",
+                "/execute positioned 6 70 3 run execute if entity @a[distance=..0]", "Test passed, count: 1");
+        expectContains(op, "execute.positioned console selector respects dimension",
+                "/execute in the_end positioned 6 70 3 run execute unless entity @a[distance=..0]",
+                "Test passed, count: 1");
+        expectContains(op, "execute.at console nearest and source",
+                "/execute at Beta run execute if entity @p[name=Beta,distance=..0]", "Test passed, count: 1");
+        forkLimit.set("3");
+        final String forked = "/execute at @a run execute at @a run random value 8";
+        expectContains(op, "execute.nested fork guard", forked, "Command fork limit (3) exceeded");
+        check("execute.nested fork guard stops sibling branches",
+                op.messages.size() == 1 && !CommandResults.lastSuccess(), op.messages.toString());
+        forkLimit.set("9");
+        expectContains(op, "execute.nested fork fresh budget", forked, "The random value is 8");
+        check("execute.nested exact fork budget", op.messages.size() == 9 && CommandResults.last() == 72,
+                op.messages.toString());
+        forkLimit.set(null);
+        final String select = "/execute if entity ";
+        for (String[] test : new String[][] {
+                {"@a[name=!Alpha]", "2"}, {"@a[name=\"Beta\"]", "1"},
+                {"@a[tag=sky,tag=!blue]", "1"}, {"@a[tag=!]", "2"}, {"@a[tag=]", "1"},
+                {"@a[gamemode=creative,level=2..]", "2"}, {"@a[gamemode=!survival,level=..2]", "1"},
+                {"@e[type=minecraft:player,limit=2]", "2"}, {"@r[tag=sky]", "1"},
+                {"@a[x=2,y=70,z=3,distance=4..8]", "2"}, {"@a[x=2,y=70,z=3,distance=..0]", "1"},
+                {"@a[x=6,y=71,z=3,dx=-4]", "2"}, {"@a[x=6,y=72,z=3,dy=-2]", "1"},
+                {"@a[y_rotation=165..-120,x_rotation=-20]", "2"},
+                {"@a[x=1,y=70,z=3,sort=nearest,limit=2]", "2"}}) {
+            expectContains(op, "selector.filtered " + test[0], select + test[0], "Test passed, count: " + test[1]);
+        }
+        expectContains(op, "selector.no score defaults", "/execute unless entity @a[scores={missing=0}]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.limit nearest", "/item replace entity @p[x=7,y=70,z=3] mainhand with apple 5",
+                "Replaced mainhand of Beta with 5 apple");
+        expectContains(op, "selector.limit furthest",
+                "/item replace entity @a[x=7,y=70,z=3,sort=furthest,limit=1] mainhand with bread",
+                "Replaced mainhand of Alpha with 1 bread");
+        expectContains(op, "selector.limit nearest entity",
+                "/item replace entity @n[type=player,x=10,y=70,z=3] mainhand with stick",
+                "Replaced mainhand of Gamma with 1 stick");
+        for (String bad : List.of("@a[name=X,name=Y]", "@a[tag=sky,]", "@a[distance=-1]",
+                "@a[level=-1..]", "@a[distance=..]", "@a[distance=NaN]", "@a[limit=0]",
+                "@s[limit=1]", "@a[scores={a=1,a=2}]", "@a[scores={a=2..1}]", "@a[gamemode=nope]",
+                "@p[sort=reversed]", "@a[bad=option]", "@a[name=\"hi]", "@a[dx=1e60]",
+                "@e[limit=1]", "@e[type=zombie]", "@a[distance=5..4]", "@a[x=0,x=1]")) {
+            expectContains(op, "selector.reject " + bad, "/item clear " + bad, "Invalid player selector");
+        }
+        check("selector.invalid commands did not write",
+                inventories.get(0).commandItem(0).id().equals("minecraft:bread")
+                        && inventories.get(1).commandItem(0).count() == 5
+                        && inventories.get(2).commandItem(0).id().equals("minecraft:stick"), "initial items");
+        expectContains(op, "selector.multiple clear", "/item clear @a[tag=sky] mainhand", "Cleared mainhand of 2 players");
+        expectContains(op, "selector.multiple give",
+                "/give @a[tag=sky] apple[custom_name=\"A red apple\", custom_data={v: 2}] 4",
+                "Gave 8 apple to 2 players");
+        check("selector.shared give detached", inventories.get(0).commandItem(0).count() == 4
+                && inventories.get(1).commandItem(0).count() == 4, "4 each");
+        expectContains(op, "selector.item give", "/item give @a[gamemode=survival] stick 3", "Gave 3 stick to Gamma");
+        expectContains(op, "selector.replace spaced",
+                "/item replace entity @a[name=Beta] mainhand with stone[custom_name='Blue Stone'] 7",
+                "Replaced mainhand of Beta with 7 stone");
+        check("selector.space inside component retained", new String(
+                inventories.get(1).getSavedItem(0).payload(), java.nio.charset.StandardCharsets.ISO_8859_1)
+                .contains("Blue Stone"), "Blue Stone");
+        expectContains(op, "selector.per item give safety cap",
+                "/give Alpha diamond_sword 101", "Invalid amount: 101 (expected 1..100)");
+        final String items = "/execute if items entity @a container.* ";
+        for (String[] test : new String[][] {
+                {"apple[count=4]", "4"},
+                {"*[count~{min:4,max:6}]", "8"},
+                {"*[count=7|count=3]", "7"},
+                {"apple[custom_name='A red apple', custom_data={v:2}]", "4"},
+                {"apple[minecraft:custom_data~{v:2},!custom_data~{v:2b}]", "4"},
+                {"apple[food,item_name,lore=[],enchantments={},!damage]", "4"},
+                {"apple[item_name={translate:'item.minecraft.apple'}]", "4"},
+                {"stone[item_name={translate:'block.minecraft.stone'}]", "7"},
+                {"stone[custom_name={text:'Blue Stone'},max_stack_size=64]", "7"},
+                {"stick[!custom_name,!food,!damage]", "4"},
+                {"*[count=3|count=7,!custom_data]", "7"}}) {
+            expectContains(op, "predicate.match " + test[0], items + test[0], "Test passed, count: " + test[1]);
+        }
+        for (String test : List.of("apple[!custom_name]", "apple[custom_data={v:2b}]",
+                "apple[custom_data={v:2,x:3}]", "apple[custom_name='A RED APPLE']",
+                "stone[count=7,!count=7]", "*[count~{min:8}]", "*[damage~{damage:0}]")) {
+            expectContains(op, "predicate.reject " + test, items + test, "Condition failed: if items entity");
+        }
+        expectContains(op, "predicate.prepare",
+                "/item replace entity Gamma offhand with diamond_sword[damage=80,repair_cost=7,"
+                        + "lore=['Sword line','Second line'],enchantments={sharpness:2,unbreaking:1}]",
+                "Replaced offhand of Gamma with 1 diamond_sword");
+        final String sword = "/execute if items entity Gamma offhand diamond_sword";
+        for (String test : List.of("lore=['Sword line','Second line']", "damage=80,repair_cost=7,max_damage=1561",
+                "damage~{damage:{min:80},durability:{min:1481,max:1481}}",
+                "enchantments={unbreaking:1,sharpness:2}",
+                "enchantments~[{enchantments:['minecraft:smite','sharpness'],levels:{min:2}},"
+                        + "{enchantments:'minecraft:unbreaking',levels:1}]")) {
+            expectContains(op, "predicate.equipment " + test, sword + "[" + test + "]", "Test passed, count: 1");
+        }
+        for (String test : List.of("lore=['Second line','Sword line']", "damage~{durability:{min:1482}}",
+                "enchantments={sharpness:2}", "enchantments~[{enchantments:'sharpness',levels:1}]")) {
+            expectContains(op, "predicate.equipment.reject " + test, sword + "[" + test + "]",
+                    "Condition failed: if items entity");
+        }
+        for (String test : List.of("count=-1", "count~{min:8,max:7}", "count~{unexpected:1}",
+                "count=1,", "count=1||count=2", "count=1b", "missing_component", "custom_data~'text'",
+                "custom_name=4", "lore=[7]", "damage~{bad:1}", "enchantments~[{levels:-1}]",
+                "enchantments~[{enchantments:'no_such_enchantment'}]", "item_name~'name'",
+                "count=1,".repeat(64) + "custom_name")) {
+            expectContains(op, "predicate.invalid " + test, "/clear @a *[" + test + "]", "Invalid item predicate");
+        }
+        expectContains(op, "clear.invalid max", "/clear @a apple -1", "Invalid maximum item count");
+        expectContains(op, "clear.no matching", "/clear @a *[count=5] 2", "No matching items found on 3 players");
+        expectContains(op, "clear.query total with offhand", "/clear @a * 0", "Found 16 matching item(s) on 3 players");
+        expectContains(op, "clear.query", "/clear @a apple[custom_data~{v:2}] 0", "Found 4 matching item(s)");
+        expectContains(op, "clear.partial", "/clear @a apple[custom_name='A red apple'] 2",
+                "Cleared 2 item(s) from 3 players");
+        expectContains(op, "clear.preserved", items + "apple[count=2,custom_name='A red apple',custom_data={v:2}]",
+                "Test passed, count: 2");
+        expectContains(op, "clear.cap per player", "/clear @a * 1", "Cleared 3 item(s) from 3 players");
+        expectContains(op, "clear.cap remaining", "/clear @a * 0", "Found 11 matching item(s) on 3 players");
+        expectContains(op, "clear.offhand", "/clear @a *[damage~{damage:80}]", "Cleared 1 item(s)");
+        expectContains(op, "clear.verified", "/execute unless items entity Gamma offhand *", "Test passed, count: 1");
+        final var inv = inventories.get(0);
+        inv.setLoadedOpaqueItem(0, "minecraft:stone", org.bukkit.Material.STONE, 13);
+        expectContains(op, "selector.storage full and no world", "/give Alpha stone 2304",
+                "2240 stored, 0 dropped for owner, 64 undelivered");
+        check("selector.opaque and equipment untouched", inv.commandItem(0).count() == 13
+                && inv.commandItem(35).count() == 64 && inv.commandItem(36) == null && inv.commandItem(40) == null,
+                "35 normal storage slots");
+        expectContains(op, "clear.opaque count query", "/clear Alpha stone 0", "Found 2253 matching item(s)");
+        expectContains(op, "clear.opaque split rejected", "/clear Alpha stone 4", "Cannot copy opaque item");
+        expectContains(op, "clear.opaque metadata rejected", "/clear Alpha stone[!custom_data]", "Cannot copy opaque item");
+        expectContains(op, "clear.opaque unchanged", "/clear Alpha stone 0", "Found 2253 matching item(s)");
+        expectContains(op, "selector.give cannot silently report success on overflow", "/give Alpha stone",
+                "0 stored, 0 dropped for owner, 1 undelivered");
+        final var teleport = CapturingCommandSender.of(alpha);
+        dispatch(teleport.proxy(), "/execute positioned 10 90 20 rotated 0 30 run tp @a[tag=sky] ^ ^2 ^2 ~120 ~20");
+        final var position = positions.get(0);
+        check("tp.selector local axes orthogonal at nonzero pitch", moves.get() == 2
+                && teleport.reply().contains("Teleported 2 player(s)")
+                && Math.abs(position.getY() - (89 + Math.sqrt(3))) < 1e-8
+                && Math.abs(position.getZ() - (21 + Math.sqrt(3))) < 1e-8
+                && positions.get(1).getZ() == position.getZ()
+                && position.getYaw() == 120 && position.getPitch() == 50, teleport.reply());
+        dispatch(teleport.proxy(), "/execute positioned 1 72 0 run teleport @s ~1 ~-2 ~3 facing 2 70 8");
+        check("tp.relative origin + facing", moves.get() == 3 && positions.get(0).getX() == 2
+                && positions.get(0).getY() == 70 && positions.get(0).getZ() == 3
+                && positions.get(0).getYaw() == 0 && positions.get(0).getPitch() == 0, teleport.reply());
+        dispatch(teleport.proxy(), "/tp @s 2 70 3 facing entity @a[name=Gamma] eyes");
+        check("tp.entity eye anchor", moves.get() == 4 && positions.get(0).getYaw() == -90
+                && positions.get(0).getPitch() < -10 && positions.get(0).getPitch() > -12, teleport.reply());
+        expectContains(op, "tp.target destination", "/tp Alpha @a[name=Gamma]", "Teleported Alpha to Gamma");
+        check("tp.destination carries rotation", moves.get() == 5 && positions.get(0).getX() == 10
+                && positions.get(0).getYaw() == -150 && positions.get(0).getPitch() == -20, "Gamma");
+        for (String[] test : new String[][] {
+                {"@a @a", "Only one destination player"}, {"Alpha 1 2 3 facing entity @a", "Only one destination"},
+                {"Alpha 1 2 3 facing entity Gamma shoulder", "Unknown anchor"}, {"Alpha ~ ~ ~", "Relative coordinates"},
+                {"Alpha 1 2 3 ~1 2", "Relative rotation"}, {"Alpha 30000000 12 0", "Invalid position"},
+                {"Alpha 0 400.1 0", "Invalid position"}, {"@a 1 NaN 3", "Invalid coordinate"},
+                {"@a 1 2 3 1 infinity", "Invalid rotation"}, {"@a 1 2 3 facing entity Nobody", "Player not found"}}) {
+            expectContains(op, "tp.reject " + test[0], "/tp " + test[0], test[1]);
+        }
+        check("tp.invalid no writes", moves.get() == 5, "moves=" + moves.get());
+    }
+
+    private static void checkPredicates(final TestSender sender, final Path pack) throws java.io.IOException {
+        final Path root = pack.resolve("data/r19test/predicate");
+        final String prefix = "/execute if predicate r19test:";
+        writeText(root.resolve("true.json"), """
+                {"condition":"minecraft:random_chance","chance":1}
+                """);
+        writeText(root.resolve("false.json"), """
+                {"condition":"minecraft:inverted","term":{"condition":"minecraft:reference","name":"r19test:true"}}
+                """);
+        writeText(root.resolve("combined.json"), """
+                [{"condition":"minecraft:all_of","terms":[{"condition":"reference","name":"r19test:true"},
+                  {"condition":"minecraft:value_check","value":4,"range":{"min":4,"max":9}}]},
+                 {"condition":"minecraft:any_of","terms":[{"condition":"reference","name":"r19test:false"},
+                  {"condition":"minecraft:reference","name":"r19test:true"}]}]
+                """);
+        writeText(root.resolve("unreachable.json"), """
+                {"condition":"any_of","terms":[{"condition":"random_chance","chance":1},{"condition":"bad"}]}
+                """);
+        writeText(root.resolve("cycle.json"), """
+                {"condition":"minecraft:reference","name":"r19test:cycle"}
+                """);
+        writeText(root.resolve("place.json"), """
+                {"condition":"minecraft:location_check","offsetX":2,"offsetZ":-1,"predicate":{
+                 "dimension":"minecraft:the_nether","position":{"x":4.5,"y":{"min":80,"max":100},"z":2}}}
+                """);
+        writeText(root.resolve("unavailable.json"), """
+                {"condition":"location_check","predicate":{"position":{"x":0}}}
+                """);
+        writeText(root.resolve("who.json"), """
+                {"condition":"entity_properties","entity":"this","predicate":{"type":"minecraft:player"}}
+                """);
+        writeText(root.resolve("badfields.json"), """
+                {"condition":"weather_check","snowing":true}
+                """);
+        writeText(root.resolve("time.json"), """
+                {"condition":"time_check","period":0,"value":1}
+                """);
+        writeText(root.resolve("range.json"), """
+                {"condition":"value_check","range":{"min":5,"max":4},"value":1}
+                """);
+        writeText(root.resolve("recursive.json"), "{\"condition\":\"inverted\",\"term\":".repeat(20)
+                + "{\"condition\":\"random_chance\",\"chance\":0}" + "}".repeat(20));
+        writeText(root.resolve("large.json"), " ".repeat(131073));
+        writeText(root.resolve("truncated.json"), "{\"condition\":");
+        writeText(pack.resolve("data/r19test/predicates/legacy.json"), """
+                {"condition":"minecraft:reference","name":"r19test:combined"}
+                """);
+        expectContains(sender, "predicate.usage", "/execute if predicate", "Usage: if|unless predicate");
+        expectContains(sender, "predicate.composition", prefix + "combined", "Test passed, count: 1");
+        expectContains(sender, "predicate.legacy", prefix + "legacy", "Test passed, count: 1");
+        expectContains(sender, "predicate.false", prefix + "false", "Condition failed: if predicate r19test:false");
+        expectContains(sender, "predicate.invert", "/execute unless predicate r19test:false", "Test passed");
+        expectContains(sender, "predicate.no skipped validation", prefix + "unreachable", "Unsupported predicate condition");
+        expectContains(sender, "predicate.console is not a player", "/execute unless predicate r19test:who", "Test passed");
+        expectContains(sender, "predicate.coordinates", "/execute positioned 20 90 24 in the_nether"
+                + " if predicate r19test:place", "Test passed, count: 1");
+        expectContains(sender, "predicate.dimension", "/execute positioned 2.5 90 3 unless predicate r19test:place",
+                "Test passed, count: 1");
+        expectContains(sender, "predicate.coordinates missing", "/execute unless predicate r19test:unavailable",
+                "requires a position source");
+        for (String[] test : new String[][]{
+                {"badfields","unsupported field snowing"}, {"cycle","Cyclic predicate reference"},
+                {"recursive","expansion limit exceeded"}, {"large","resource size limit exceeded"},
+                {"missing","Unknown predicate"}, {"time","period must be positive"},
+                {"range","minimum exceeds maximum"}, {"truncated","Malformed predicate JSON"},
+                {"../bad","Invalid predicate id"}}) {
+            expectContains(sender, "predicate.invalid." + test[0], prefix + test[0], test[1]);
+        }
+        final var command = new com.mcchajian.rt.command.builtin.ExecuteCommand();
+        check("predicate.tab suggest",
+                command.tabComplete(sender, new String[]{"if","predicate","r19test:"}).contains("r19test:combined"),
+                "r19test:combined");
+        expectContains(sender, "predicate.store rejected result",
+                "/execute store success storage mactest:state pred int 1 if predicate r19test:false", "Condition failed");
+        expectContains(sender, "predicate.store rejected value", "/data get storage mactest:state pred", "contents: 0");
+        checkSelectorPredicates(root);
+    }
+
+    private static void checkSelectorPredicates(Path root) throws java.io.IOException {
+        writeText(root.resolve("left.json"), """
+                {"condition":"location_check","predicate":{"position":{"x":{"max":0}}}}
+                """);
+        final ClassLoader loader = CommandExecutionSelfTest.class.getClassLoader();
+        final List<org.bukkit.entity.Player> actors = new ArrayList<>();
+        final var server = (Server) java.lang.reflect.Proxy.newProxyInstance(loader,
+                new Class<?>[]{Server.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getOnlinePlayers" -> actors;
+                    case "getWorlds" -> List.of();
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        for (int x : new int[]{-8, 2, 3}) {
+            final var inventory = new com.mcchajian.rt.inventory.PlayerInventoryImpl(null);
+            actors.add((org.bukkit.entity.Player) java.lang.reflect.Proxy.newProxyInstance(loader,
+                    new Class<?>[]{org.bukkit.entity.Player.class}, (proxy, method, args) -> switch (method.getName()) {
+                        case "getName" -> "Actor" + x;
+                        case "getWorld" -> null;
+                        case "hasPermission" -> true;
+                        case "sendMessage" -> null;
+                        case "getInventory" -> inventory;
+                        case "getLocation" -> new org.bukkit.Location(null, x, 70, 0);
+                        case "getEntityId" -> x + 20;
+                        case "getServer" -> server;
+                        case "isDead" -> false;
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    }));
+        }
+        final TestSender op = new TestSender("SelectorPredicateTest", true, server);
+        checkEquipmentPredicates(op, root);
+        checkForkedSelectors(op, actors, root);
+        checkForkedModifiers(op, root.getParent().resolve("item_modifier"));
+        final String filter = "/execute positioned 30 70 0 if entity @a[";
+        expectContains(op, "predicate.selector candidates", filter + "predicate=r19test:who]", "Test passed, count: 3");
+        expectContains(op, "predicate.selector source", filter + "predicate=r19test:left]", "Test passed, count: 1");
+        expectContains(op, "predicate.selector repeated", filter + "predicate=!r19test:left,predicate=r19test:who]",
+                "Test passed, count: 2");
+        expectContains(op, "predicate.selector negation", filter + "predicate=!r19test:true]", "Condition failed");
+        expectContains(op, "predicate.selector unknown even when empty", filter + "name=Nobody,predicate=!r19test:nope]",
+                "Unknown predicate");
+        expectContains(op, "predicate.selector cycle", filter + "predicate=r19test:false,predicate=r19test:cycle]",
+                "Cyclic predicate reference");
+        expectContains(op, "predicate.selector invalid path", filter + "predicate=!r19test:../escape]",
+                "Invalid predicate id");
+        expectContains(op, "predicate.selector empty", filter + "predicate=!]", "Invalid predicate id");
+        expectContains(op, "predicate.selector single budget",
+                filter + "predicate=r19test:combined,".repeat(16) + "predicate=r19test:true]",
+                "expansion limit exceeded");
+    }
+
+    private static void checkForkedSelectors(TestSender op, List<org.bukkit.entity.Player> actors, Path root)
+            throws java.io.IOException {
+        expectContains(op, "predicate.fork count", "/execute as @a if entity @a[predicate=r19test:who]",
+                "Test passed, count: 9");
+        dispatch(op, "/execute as @a run execute if entity @a[predicate=r19test:left]");
+        check("predicate.nested fork count", CommandResults.lastSuccess() && CommandResults.last() == 3,
+                String.valueOf(CommandResults.last()));
+        final Path gate = root.resolve("fork.json");
+        final String select = "/execute if entity @a[predicate=r19test:fork]";
+        final String yes = "{\"condition\":\"random_chance\",\"chance\":1}";
+        final String no = "{\"condition\":\"random_chance\",\"chance\":0}";
+        writeText(gate, yes);
+        CommandResults.begin();
+        try {
+            check("predicate.unforked no cache", CommandResults.forkLocal(StringBuilder.class, StringBuilder::new) == null,
+                    "unforked");
+            check("predicate.enter fork", CommandResults.reserveForks(2, 64), "fork");
+            expectContains(op, "predicate.fork snapshot", select, "Test passed, count: 3");
+            writeText(gate, no);
+            var last = actors.removeLast();
+            try {
+                expectContains(op, "predicate.fork retains plan but reads live players", select, "Test passed, count: 2");
+            } finally {
+                actors.add(last);
+            }
+            CommandFunctions.invalidateTagCache();
+            expectContains(op, "predicate.fork reload", select, "Condition failed");
+            writeText(gate, yes);
+        } finally {
+            CommandResults.end(true);
+        }
+        expectContains(op, "predicate.next dispatch reloads manual files", select, "Test passed, count: 3");
+        check("predicate.no cache after dispatch", CommandResults.forkLocal(StringBuilder.class, StringBuilder::new) == null,
+                "dispatch ended");
+    }
+
+    private static void checkForkedModifiers(TestSender op, Path root) throws java.io.IOException {
+        final Path modifier = root.resolve("left.json");
+        final String run = "/execute as @a run item modify entity @s mainhand r19test:left";
+        writeText(modifier, """
+                {"function":"sequence","functions":[
+                   {"function":"set_count","count":1,"add":true,
+                    "conditions":[{"condition":"reference","name":"r19test:left"}]}]}
+                """);
+        expectContains(op, "modifier.fork setup", "/item replace entity @a mainhand with apple", "Replaced mainhand");
+        CommandResults.begin();
+        try {
+            CommandResults.reserveForks(2, 64);
+            expectContains(op, "modifier.predicate same id", "/execute positioned -2 70 0 if predicate r19test:left",
+                    "Test passed");
+            dispatch(op, run);
+            check("modifier.fork binds each actor", CommandResults.lastSuccess() && CommandResults.last() == 1,
+                    String.valueOf(CommandResults.last()));
+            expectContains(op, "modifier.fork matching player",
+                    "/execute if items entity @a[name=Actor-8] mainhand apple[count=2]", "Test passed, count: 2");
+            expectContains(op, "modifier.fork other players",
+                    "/execute if items entity @a[name=!Actor-8] mainhand apple[count=1]", "Test passed, count: 2");
+            writeText(modifier, "{\"function\":\"set_count\",\"count\":6}");
+            CommandFunctions.invalidateTagCache();
+            dispatch(op, run);
+            check("modifier.fork reload", CommandResults.lastSuccess() && CommandResults.last() == 3,
+                    String.valueOf(CommandResults.last()));
+        } finally {
+            CommandResults.end(true);
+        }
+        expectContains(op, "modifier.fork reloaded totals",
+                "/execute if items entity @a mainhand apple[count=6]", "Test passed, count: 18");
+        writeText(modifier, "{\"function\":\"bad_modifier\"}");
+        expectContains(op, "modifier.fork release", "/item modify entity @a mainhand r19test:left",
+                "Unsupported item modifier function");
+        expectContains(op, "modifier.fork bad command no write",
+                "/execute if items entity @a mainhand apple[count=6]", "Test passed, count: 18");
+    }
+
+    private static void checkEquipmentPredicates(TestSender op, Path root) throws java.io.IOException {
+        final String prefix = "{\"condition\":\"entity_properties\",\"entity\":\"this\",\"predicate\":{\"equipment\":";
+        final String update = "/item replace entity @a[name=Actor-8] ";
+        final String query = "/execute if entity @a[predicate=r19test:";
+        expectContains(op, "predicate.equipment held", update
+                + "mainhand with apple[custom_name='Shared',custom_data={kind:2,extra:7}] 3", "Replaced mainhand");
+        expectContains(op, "predicate.equipment book", update + "offhand with enchanted_book[stored_enchantments={mending:2}]",
+                "Replaced offhand");
+        expectContains(op, "predicate.equipment armor", update + "head with diamond_helmet[damage=13]", "Replaced head");
+        writeText(root.resolve("outfit.json"), prefix + """
+                {"mainhand":{"items":["stone","minecraft:apple"],"count":{"min":3,"max":4},
+                    "components":{"custom_name":"Shared"},"predicates":{"minecraft:custom_data":{"kind":2}}},
+                 "offhand":{"items":"enchanted_book","predicates":{"stored_enchantments":[
+                    {"enchantments":"minecraft:mending","levels":{"min":2}}]}},
+                 "head":{"predicates":{"damage":{"damage":13}}},
+                 "feet":{"items":"minecraft:air","count":0}}}}
+                """);
+        writeText(root.resolve("unarmed.json"), prefix + """
+                {"mainhand":{"items":"minecraft:air","count":0}}}}
+                """);
+        expectContains(op, "predicate.equipment combined", query + "outfit]", "Test passed, count: 1");
+        expectContains(op, "predicate.equipment empty", query + "unarmed]", "Test passed, count: 2");
+        expectContains(op, "predicate.equipment target", "/item replace entity @a[predicate=r19test:outfit] feet with leather_boots", "Replaced feet of Actor-8");
+        expectContains(op, "predicate.equipment live", query + "outfit]", "Condition failed");
+        for (String[] invalid : new String[][]{
+                {"{\"saddle\":{}}", "unsupported field saddle"},
+                {"{\"head\":{\"items\":[]}}", "expected 1..64"},
+                {"{\"head\":{\"items\":\"missing_item\"}}", "Unknown item"},
+                {"{\"head\":{\"count\":-1}}", "negative item count"},
+                {"{\"head\":{\"components\":{\"damage\":3,\"minecraft:damage\":1}}}", "duplicate component"},
+                {"{\"head\":{\"predicates\":{\"damage\":{\"bogus\":1}}}}", "damage requires"},
+                {"{\"head\":{\"components\":{\"damage\":18446744073709551617}}}", "integer out of range"},
+                {"{\"head\":{\"components\":{\"custom_name\":null}}}", "null component value"}}) {
+            writeText(root.resolve("invalid_gear.json"), prefix + invalid[0] + "}}");
+            expectContains(op, "predicate.invalid gear " + invalid[0], query + "invalid_gear]", invalid[1]);
+        }
+    }
+
+    private static void checkFunctionMacros(final TestSender sender, final Path pack) throws java.io.IOException {
+        checkPredicates(sender, pack);
+        final Path root = pack.resolve("data/r19test");
+        final Path functions = root.resolve("function");
+        writeText(functions.resolve("args.mcfunction"), "$return $(value)\n");
+        writeText(functions.resolve("nested_args.mcfunction"),
+                "$return run function r19test:args \\\n   {value:$(other)}\n");
+        writeText(functions.resolve("capture.mcfunction"),
+                "$data modify storage mactest:state result set value {a:$(value),b:$(value),obj:$(nested)}\n"
+                + "$return $(value)\n");
+        writeText(functions.resolve("side_effect.mcfunction"),
+                "data modify storage mactest:state untouched set value 99\nreturn 1\n");
+        writeText(functions.resolve("preflight.mcfunction"),
+                "data modify storage mactest:state untouched set value 99\n$return $(need)\n");
+        writeText(functions.resolve("unclosed.mcfunction"), "$return $(n\n");
+        writeText(functions.resolve("invalid_name.mcfunction"), "$return $(invalid-name)\n");
+        writeText(functions.resolve("bad_continuation.mcfunction"), "return \\\n");
+        writeText(root.resolve("tags/function/args.json"), """
+                {"values":["r19test:side_effect","r19test:args"]}
+                """);
+        final String source = "/function r19test:args with storage mactest:state";
+        expectContains(sender, "macro.scalar int", "/function r19test:args {value:-2147483648}", "returned -2147483648");
+        expectContains(sender, "macro.scalar long", "/function r19test:args {value:37L}", "returned 37");
+        expectContains(sender, "macro.scalar decimal", "/function r19test:args {value:2.0d}", "returned 2");
+        expectContains(sender, "macro.scalar string", "/function r19test:args {value:'-6'}", "returned -6");
+        expectContains(sender, "macro.forward + dimension",
+                "/execute in the_end run function r19test:nested_args {other:-19b}", "returned -19 (2 commands");
+        expectContains(sender, "macro.forward + continuation",
+                "/function r19test:nested_args {other:19b}", "returned 19 (2 commands, 1 nested");
+        expectContains(sender, "macro.same variable",
+                "/function r19test:capture {value:4s, nested:{num:3b, label:'two words'}}", "returned 4");
+        expectContains(sender, "macro.typed nested copy", "/data get storage mactest:state result",
+                "{a:4,b:4,obj:{num:3b,label:\"two words\"}}");
+        expectContains(sender, "macro.prepare", "/data merge storage mactest:state "
+                + "{value:11,choices:[{value:6},{value:13}],untouched:1,ticks:[]}", "Modified storage");
+        expectContains(sender, "macro.root source", source, "returned 11");
+        expectContains(sender, "macro.child source", source + " choices[-1]", "returned 13");
+        expectContains(sender, "macro.selector source", source + " choices[{value:6}]", "returned 6");
+        expectContains(sender, "macro.no source", source + " unset", "tag doesn't exist");
+        expectContains(sender, "macro.multi source", source + " choices[]", "accepts a single NBT value");
+        expectContains(sender, "macro.numeric source", source + " value", "Expected a compound tag");
+        expectContains(sender, "macro.long source", source + " choices[1] extra", "Expected a single NBT path");
+        expectContains(sender, "macro.invalid source", "/function r19test:args with something x", "Unknown data target");
+        expectContains(sender, "macro.entity absent", "/function r19test:args with entity Nobody", "No entity was found");
+        expectContains(sender, "macro.block unavailable", "/function r19test:args with block 0 0 0", "Block-entity NBT data source unavailable");
+        expectContains(sender, "macro.missing before side effects", "/function r19test:preflight {value:1}",
+                "Missing macro argument 'need'");
+        expectContains(sender, "macro.tag missing before side effects", "/function #r19test:args {other:5}",
+                "Missing macro argument 'value'");
+        expectContains(sender, "macro.preflight unchanged", "/data get storage mactest:state untouched", "contents: 1");
+        expectContains(sender, "macro.tag supplied", "/function #r19test:args {value:2}", "returned 3");
+        expectContains(sender, "macro.tag executed", "/data get storage mactest:state untouched", "contents: 99");
+        expectContains(sender, "macro.newline rejected", "/function r19test:args {value:'5\\nreturn 7'}",
+                "invalid control character");
+        expectContains(sender, "macro.unclosed", "/function r19test:unclosed {n:5}", "Unclosed macro placeholder");
+        expectContains(sender, "macro.invalid name", "/function r19test:invalid_name {}", "Invalid macro parameter name");
+        expectContains(sender, "macro.unterminated continuation", "/function r19test:bad_continuation",
+                "Unterminated function line continuation");
+        expectContains(sender, "macro.schedule missing arguments", "/schedule function r19test:args 1t",
+                "Missing macro argument 'value'");
+        check("macro.failed schedule no queue entry", CommandFunctions.pendingCount() == 0, "0");
+        final FunctionMacros literal = new FunctionMacros(new Nbt.CompoundTag()
+                .putString("n", "$(literal)").put("long", new Nbt.LongTag(Long.MAX_VALUE)));
+        check("macro.no recursive interpolation", literal.expand("r19test:args", "$say $(n) $(long)")
+                .equals("say $(literal) 9223372036854775807"), "literal");
+        boolean blocked = false;
+        try {
+            new FunctionMacros(new Nbt.CompoundTag().putString("large", "x".repeat(16384)))
+                    .expand("r19test:args", "$say $(large)$(large)");
+        } catch (IllegalArgumentException ex) {
+            blocked = ex.getMessage().contains("expansion limit");
+        }
+        check("macro.length bounded", blocked, "limited");
+        blocked = false;
+        try {
+            Snbt.stringify(new Nbt.IntArrayTag(new int[20000]), 32767);
+        } catch (IllegalArgumentException ex) {
+            blocked = ex.getMessage().contains("length limit");
+        }
+        check("macro.NBT serializer bounded", blocked, "limited");
+
+        final Path tick = functions.resolve("on_tick.mcfunction");
+        final String original = Files.readString(tick);
+        try {
+            CommandFunctions.resetForTest();
+            final Path child = functions.resolve("nested_tick.mcfunction");
+            final Path gate = root.resolve("predicate/gate.json");
+            writeText(gate, "{\"condition\":\"random_chance\",\"chance\":1}");
+            final String gated = "execute if predicate r19test:gate run data modify storage"
+                    + " mactest:state passed append value 1\n";
+            expectContains(sender, "tick.predicate setup",
+                    "/data modify storage mactest:state passed set value []", "Modified");
+            expectContains(sender, "tick.nested setup", "/data merge storage mactest:state {child:[],n:1}", "Modified");
+            writeText(tick, "data modify storage mactest:state ticks append value 1\n"
+                    + "function r19test:nested_tick with storage mactest:state\n" + gated);
+            writeText(child, "$data modify storage mactest:state child append value $(n)\n");
+            CommandFunctions.onTick(0);
+            writeText(tick, "data modify storage mactest:state ticks append value 2\n"
+                    + "function r19test:nested_tick with storage mactest:state\n" + gated);
+            writeText(child, "data modify storage mactest:state child append value 42\n");
+            writeText(gate, "{\"condition\":\"random_chance\",\"chance\":0}");
+            expectContains(sender, "tick.change arguments", "/data modify storage mactest:state n set value 2", "Modified");
+            CommandFunctions.onTick(0);
+            CommandFunctions.onTick(1);
+            expectContains(sender, "tick.automatic predicate cached", "/data get storage mactest:state passed",
+                    "contents: [1,1]");
+            expectContains(sender, "tick.manual predicate current", "/execute unless predicate r19test:gate",
+                    "Test passed");
+            expectContains(sender, "tick.cached body + freeze", "/data get storage mactest:state ticks",
+                    "contents: [1,1]");
+            expectContains(sender, "tick.cached template reads fresh args", "/data get storage mactest:state child",
+                    "contents: [1,2]");
+            expectContains(sender, "tick.manual invocation reads current source", "/function r19test:nested_tick",
+                    "Executed function r19test:nested_tick");
+            CommandFunctions.invalidateTagCache();
+            CommandFunctions.onTick(2);
+            expectContains(sender, "tick.reload predicate current", "/data get storage mactest:state passed",
+                    "contents: [1,1]");
+            expectContains(sender, "tick.nested reread after invalidation", "/data get storage mactest:state child",
+                    "contents: [1,2,42,42]");
+            expectContains(sender, "tick.reread after invalidation", "/data get storage mactest:state ticks",
+                    "contents: [1,1,2]");
+            CommandFunctions.disableDatapack("pack");
+            expectContains(sender, "tick.disabled predicates absent",
+                    "/execute if predicate r19test:gate", "Unknown predicate");
+            CommandFunctions.onTick(3);
+            CommandFunctions.enableDatapack("pack", "first");
+            CommandFunctions.onTick(4);
+            expectContains(sender, "tick.disable then reenable", "/data get storage mactest:state ticks",
+                    "contents: [1,1,2,2]");
+        } finally {
+            writeText(tick, original);
+            CommandFunctions.resetForTest();
+        }
+    }
+
+    private static void checkSchedules(final TestSender sender, final Path pack) throws java.io.IOException {
+        final Path root = pack.resolve("data/r19test");
+        final Path lower = pack.resolveSibling("zz_low").resolve("data/r19test");
+        writeText(root.resolve("function/five.mcfunction"), "return 5\nreturn 99\n");
+        writeText(root.resolve("function/minus.mcfunction"), "return -2\n");
+        writeText(root.resolve("tags/function/child.json"),
+                "{\"values\":[\"r19test:five\",{\"id\":\"r19test:nope\",\"required\":false}]}");
+        writeText(root.resolve("tags/function/group.json"),
+                "{\"values\":[\"#r19test:child\",\"r19test:minus\",\"r19test:five\"]}");
+        writeText(lower.resolve("tags/function/group.json"), "{\"values\":[\"r19test:returner\"]}");
+        writeText(root.resolve("tags/function/replace.json"),
+                "{\"replace\":true,\"values\":[\"r19test:minus\"]}");
+        writeText(lower.resolve("tags/function/replace.json"), "{\"values\":[\"r19test:five\"]}");
+        writeText(root.resolve("tags/function/loop.json"), "{\"values\":[\"#r19test:loop\"]}");
+        writeText(root.resolve("tags/function/missing.json"), "{\"values\":[\"r19test:nope\"]}");
+        CommandFunctions.resetForTest();
+        expectContains(sender, "function.tag merge, dedup and independent return frames",
+                "/function #r19test:group", "Function #r19test:group returned 10 (4 commands");
+        expectContains(sender, "function.tag replace discards lower layer",
+                "/function #r19test:replace", "Function #r19test:replace returned -2 (1 commands");
+        writeText(root.resolve("tags/function/no_success.json"),
+                "{\"values\":[\"r19test:failer\",\"r19test:cond_none\"]}");
+        expectContains(sender, "function.tag failure with a missing return", "/function #r19test:no_success",
+                "returned fail");
+        expectContains(sender, "execute.tag no successful return", "/execute if function #r19test:no_success",
+                "Condition failed");
+        expectContains(sender, "function.tag cycle", "/function #r19test:loop", "Cyclic function tag");
+        expectContains(sender, "function.tag unknown", "/function #r19test:none", "Unknown function tag");
+        check("function.tag completion", CommandFunctions.listDatapackFunctions("#r19test:g")
+                .equals(List.of("#r19test:group")), "#r19test:group");
+        expectContains(sender, "schedule.group missing member", "/schedule function #r19test:missing 2",
+                "Unknown function: r19test:nope");
+        expectContains(sender, "schedule.bad fifth argument",
+                "/schedule function r19test:five 3t append extra", "Usage: /schedule");
+        expectContains(sender, "schedule.zero", "/schedule function r19test:five 0t",
+                "Cannot schedule a function for the same tick");
+        expectContains(sender, "schedule.fraction rounds to zero", "/schedule function r19test:five .01s",
+                "Cannot schedule a function for the same tick");
+        expectContains(sender, "schedule.overflow", "/schedule function r19test:five 999999d", "Invalid time");
+        check("schedule.invalid leaves empty", CommandFunctions.pendingCount() == 0, "0");
+        CommandFunctions.onTick(100);
+        expectContains(sender, "schedule.fraction to nearest tick", "/schedule function #r19test:group .225s",
+                "5 ticks (replace; at tick 105)");
+        expectContains(sender, "schedule.same deadline dedup", "/schedule function #r19test:group 5 append",
+                "5 ticks (append; at tick 105)");
+        check("schedule.deduplicated count", CommandFunctions.pendingCount() == 1, "1");
+        expectContains(sender, "schedule.second deadline", "/schedule function #r19test:group 9 append",
+                "9 ticks (append; at tick 109)");
+        check("schedule.name completion unique", CommandFunctions.scheduledNames().equals(List.of("#r19test:group")),
+                CommandFunctions.scheduledNames().toString());
+        CommandFunctions.shutdown();
+        CommandFunctions.onTick(45);
+        check("schedule.restart earlier game time", CommandFunctions.pendingCount() == 2
+                && CommandFunctions.lastScheduledRuns() == 0, "2 pending");
+        CommandFunctions.onTick(104);
+        check("schedule.restart waits to deadline", CommandFunctions.lastScheduledRuns() == 0, "0");
+        CommandFunctions.onTick(105);
+        check("schedule.single due after restart", CommandFunctions.pendingCount() == 1
+                && CommandFunctions.lastScheduledRuns() == 1, "1 due");
+        CommandFunctions.onTick(50);
+        CommandFunctions.onTick(105);
+        check("schedule.rewind no replay", CommandFunctions.pendingCount() == 1
+                && CommandFunctions.lastScheduledRuns() == 0, "1 pending, 0 due");
+        expectContains(sender, "schedule.replace pending", "/schedule function #r19test:group 2d replace",
+                "48000 ticks (replace; at tick 48105)");
+        check("schedule.replace removed old", CommandFunctions.pendingCount() == 1, "1");
+        expectContains(sender, "schedule.append bare ticks", "/schedule function #r19test:group 3 append",
+                "3 ticks (append; at tick 108)");
+        expectContains(sender, "schedule.clear multiple", "/schedule clear #r19test:group",
+                "Cleared 2 scheduled function(s)");
+        CommandFunctions.shutdown();
+        CommandFunctions.onTick(99999);
+        check("schedule.clear persisted", CommandFunctions.pendingCount() == 0
+                && CommandFunctions.lastScheduledRuns() == 0, "0");
+        CommandFunctions.onTick(Long.MAX_VALUE - 1);
+        expectContains(sender, "schedule.deadline overflow", "/schedule function r19test:five 2t",
+                "Scheduled game time is out of range");
+        CommandFunctions.resetForTest();
+
+        final FunctionSchedule index = new FunctionSchedule(null);
+        index.schedule("demo:later", 12, true);
+        index.schedule("demo:second", 9, true);
+        index.schedule("demo:first", 9, true);
+        index.schedule("demo:early", 4, true);
+        check("schedule.deadline then insertion order", index.due(10)
+                .equals(List.of("demo:early", "demo:second", "demo:first")) && index.size() == 1, "stable");
+        final Path storage = CommandStorage.dataDir();
+        final Path bulk = storage.resolve("test_bulk.tsv");
+        new FunctionSchedule(bulk).schedule("demo:one", 100, false);
+        final String original = Files.readString(bulk);
+        final int split = original.indexOf('\n') + 1;
+        Files.writeString(bulk, original.substring(0, split) + original.substring(split).repeat(1024));
+        final FunctionSchedule queue = new FunctionSchedule(bulk);
+        queue.schedule("demo:two", 90, true);
+        check("schedule.compacted after high churn", Files.readAllLines(bulk).size() == 3
+                && new FunctionSchedule(bulk).due(100).equals(List.of("demo:two", "demo:one")), "2 live records");
+        final Path damaged = storage.resolve("test_damaged.tsv");
+        for (String bad : List.of("unknown header\n", original.substring(0, original.length() - 1),
+                original.replace("demo:one", "demo:two"), original + "A\t999\tbroken\n")) {
+            Files.writeString(damaged, bad);
+            FunctionSchedule invalid = new FunctionSchedule(damaged);
+            boolean rejected = false;
+            try {
+                invalid.schedule("demo:three", 3, false);
+            } catch (IllegalStateException expected) {
+                rejected = expected.getMessage().contains("scheduling disabled");
+            }
+            check("schedule.damaged journal not overwritten", rejected && !invalid.hasPending()
+                    && Files.readString(damaged).equals(bad), "unchanged");
+        }
+        Files.writeString(damaged, original);
+        final FunctionSchedule running = new FunctionSchedule(damaged);
+        Files.writeString(damaged, original + "external edit\n");
+        boolean rejected = false;
+        try {
+            running.clear("demo:one");
+        } catch (IllegalStateException expected) {
+            rejected = expected.getMessage().contains("scheduling disabled");
+        }
+        check("schedule.external edit protected", rejected && Files.readString(damaged).equals(original + "external edit\n"),
+                "unchanged");
+    }
+
+    private static void checkItemModifiers(final Path pack) throws java.io.IOException {
+        final Path root = pack.resolve("data/r19test/item_modifier");
+        writeText(root.resolve("add.json"), """
+                {"function":"minecraft:set_count","count":3,"add":true}
+                """);
+        writeText(root.resolve("cap.json"), """
+                [{"function":"minecraft:reference","name":"r19test:add"},
+                 {"function":"minecraft:limit_count","limit":{"min":1,"max":8}}]
+                """);
+        writeText(root.resolve("book.json"), """
+                {"function":"minecraft:set_enchantments","add":true,"enchantments":{"minecraft:mending":1}}
+                """);
+        writeText(root.resolve("book_clear.json"), """
+                {"function":"minecraft:set_enchantments","enchantments":{"mending":0}}
+                """);
+        writeText(root.resolve("gear.json"), """
+                {"function":"minecraft:sequence","functions":[
+                    {"function":"minecraft:set_damage","damage":0.5},
+                    {"function":"minecraft:set_enchantments","add":true,
+                     "enchantments":{"minecraft:sharpness":2,"minecraft:unbreaking":1}},
+                    {"function":"minecraft:set_name","name":"Forged"},
+                    {"function":"minecraft:set_lore","lore":["First line"],"mode":"replace_all"},
+                    {"function":"minecraft:set_lore","lore":["Second line"],"mode":"append"},
+                    {"function":"minecraft:set_custom_data","tag":{"key":42,"nested":{"a":1}}},
+                    {"function":"minecraft:set_custom_data","tag":"{nested:{b:2}}"},
+                    {"function":"minecraft:set_components","components":{"minecraft:repair_cost":7}}
+                ]}
+                """);
+        writeText(root.resolve("rename.json"), """
+                {"function":"minecraft:set_name","name":"New name"}
+                """);
+        writeText(root.resolve("broken.json"), """
+                [{"function":"minecraft:set_count","count":1},
+                 {"function":"minecraft:set_components","components":{"unknown:not_supported":true}}]
+                """);
+        writeText(root.resolve("cycle.json"), """
+                {"function":"minecraft:reference","name":"r19test:cycle"}
+                """);
+        writeText(root.resolve("zero.json"), """
+                {"function":"minecraft:set_count","count":0}
+                """);
+        final var inventory = new com.mcchajian.rt.inventory.PlayerInventoryImpl(null);
+        final ClassLoader loader = CommandExecutionSelfTest.class.getClassLoader();
+        final var player = (org.bukkit.entity.Player) java.lang.reflect.Proxy.newProxyInstance(loader,
+                new Class<?>[]{org.bukkit.entity.Player.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getName" -> "ModTest";
+                    case "getInventory" -> inventory;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        final var server = (Server) java.lang.reflect.Proxy.newProxyInstance(loader,
+                new Class<?>[]{Server.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getPlayer" -> "ModTest".equals(args[0]) ? player : null;
+                    case "getOnlinePlayers" -> List.of(player);
+                    case "getWorlds" -> List.of();
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        final TestSender op = new TestSender("ModifierTester", true, server);
+        final var command = new com.mcchajian.rt.command.builtin.ItemCommand();
+        check("item.modify tab completion", command.tabComplete(op,
+                new String[]{"modify", "entity", "ModTest", "mainhand", ""}).contains("r19test:gear"),
+                "r19test:gear");
+        expectContains(op, "item.modify empty", "/item modify entity ModTest mainhand r19test:add",
+                "No items were modified");
+        expectContains(op, "item.modify prepare", "/item replace entity ModTest mainhand with apple 7",
+                "Replaced mainhand of ModTest with 7 apple");
+        expectContains(op, "item.modify sequence and reference",
+                "/item modify entity ModTest mainhand r19test:cap", "Modified 1 item(s)");
+        check("item.modify capped", inventory.commandItem(0).count() == 8, "8");
+        expectContains(op, "item.modify unchanged", "/item modify entity ModTest mainhand r19test:cap",
+                "No items were modified");
+        expectContains(op, "item.modify copy",
+                "/item replace entity ModTest offhand from entity ModTest mainhand r19test:add",
+                "Replaced offhand of ModTest with mainhand of ModTest");
+        check("item.modify detached result", inventory.commandItem(0).count() == 8
+                && inventory.commandItem(40).count() == 11, "8,11");
+        expectContains(op, "item.modify rejects unsupported components",
+                "/item modify entity ModTest mainhand r19test:broken", "Invalid or unsupported item components");
+        check("item.modify component rollback", inventory.commandItem(0).count() == 8, "8");
+        expectContains(op, "item.modify cycle", "/item modify entity ModTest mainhand r19test:cycle",
+                "Cyclic item modifier reference");
+        expectContains(op, "item.modify path traversal", "/item modify entity ModTest mainhand r19test:../bad",
+                "Invalid item modifier id");
+        expectContains(op, "item.modify duplicate component",
+                "/item replace entity ModTest mainhand with apple[custom_name='a',minecraft:custom_name='b']",
+                "Duplicate item component");
+        expectContains(op, "item.modify invalid bracket",
+                "/item replace entity ModTest mainhand with apple[custom_data={a:1]", "Invalid item components");
+        expectContains(op, "item.modify zero", "/item modify entity ModTest offhand r19test:zero",
+                "Modified 1 item(s)");
+        check("item.modify zero clears", inventory.commandItem(40) == null, "empty");
+        final String book = "/item replace entity ModTest mainhand with ";
+        final String read = "/execute if items entity ModTest mainhand ";
+        final String edit = "/item modify entity ModTest mainhand r19test:book";
+        expectContains(op, "item.book plain", book + "book", "Replaced mainhand");
+        expectContains(op, "item.book convert", edit, "Modified 1 item(s)");
+        expectContains(op, "item.book stored", read + "enchanted_book[stored_enchantments={mending:1}]",
+                "Test passed, count: 1");
+        expectContains(op, "item.book has component", read + "*[stored_enchantments]", "Test passed");
+        expectContains(op, "item.book inactive", read + "*[enchantments~[{enchantments:mending}]]",
+                "Condition failed");
+        expectContains(op, "item.book stored list", read
+                + "*[stored_enchantments~[{enchantments:[mending,unbreaking],levels:{min:1,max:1}}]]", "Test passed");
+        expectContains(op, "item.book malformed stored predicate", read + "*[stored_enchantments~{mending:1}]",
+                "expected a list of enchantment tests");
+        expectContains(op, "item.book reject malformed level", read + "*[stored_enchantments={mending:256}]",
+                "invalid enchantment level");
+        expectContains(op, "item.book stored input", book
+                + "enchanted_book[stored_enchantments={\"minecraft:mending\":4},custom_data={page:21}]",
+                "Replaced mainhand");
+        expectContains(op, "item.book stored add", edit, "Modified 1 item(s)");
+        expectContains(op, "item.book stored and custom", read
+                + "enchanted_book[stored_enchantments={mending:5},custom_data~{page:21}]", "Test passed");
+        expectContains(op, "item.book stored clear", edit + "_clear", "Modified 1 item(s)");
+        expectContains(op, "item.book stored removed", read + "*[stored_enchantments~[{enchantments:mending}]]",
+                "Condition failed");
+        expectContains(op, "item.book legacy input", book
+                + "enchanted_book[enchantments={\"minecraft:mending\":1}]", "Replaced mainhand");
+        expectContains(op, "item.book legacy read", read + "*[stored_enchantments={mending:1}]", "Test passed");
+        expectContains(op, "item.book legacy add", edit, "Modified 1 item(s)");
+        expectContains(op, "item.book migrated", read
+                + "enchanted_book[stored_enchantments={mending:2},!enchantments~[{enchantments:mending}]]",
+                "Test passed");
+        expectContains(op, "item.book dual input", book
+                + "enchanted_book[enchantments={\"minecraft:mending\":3},stored_enchantments={\"minecraft:mending\":6}]",
+                "Replaced mainhand");
+        expectContains(op, "item.book dual add", edit, "Modified 1 item(s)");
+        expectContains(op, "item.book active and stored distinct", read
+                + "enchanted_book[stored_enchantments={mending:7},enchantments={mending:3}]", "Test passed");
+        expectContains(op, "item.book stack prepare", book + "book 2", "Replaced mainhand");
+        expectContains(op, "item.book no truncation", edit, "requires a single book");
+        expectContains(op, "item.book stack intact", read + "book[count=2]", "Test passed, count: 2");
+        expectContains(op, "item.components inline sword", "/item replace entity ModTest mainhand"
+                + " with diamond_sword[enchantments={\"minecraft:sharpness\":1},damage=10]",
+                "Replaced mainhand of ModTest with 1 diamond_sword");
+        expectContains(op, "item.modify metadata", "/item modify entity ModTest mainhand r19test:gear",
+                "Modified 1 item(s)");
+        final var item = inventory.copyForCommand(0);
+        final var encoded = com.mcchajian.rt.inventory.ContainerStackCodec.encodeDiskStack(item);
+        final var tree = (Nbt.CompoundTag) Nbt.fromNamedBytes(encoded);
+        final var components = (Nbt.CompoundTag) tree.get("components");
+        final var enchantments = (Nbt.CompoundTag) components.get("minecraft:enchantments");
+        check("item.modify enchants", enchantments != null
+                && enchantments.get("minecraft:sharpness") instanceof Nbt.IntTag sharpness && sharpness.value() == 3
+                && enchantments.get("minecraft:unbreaking") instanceof Nbt.IntTag unbreaking && unbreaking.value() == 1,
+                Snbt.stringify(components));
+        check("item.modify damage", components.get("minecraft:damage") instanceof Nbt.IntTag damage
+                && damage.value() == 780, Snbt.stringify(components));
+        check("item.modify name/lore", components.get("minecraft:custom_name") != null
+                && components.get("minecraft:lore") instanceof Nbt.ListTag lore && lore.values().size() == 2,
+                Snbt.stringify(components));
+        check("item.modify custom data merge", components.get("minecraft:custom_data") instanceof Nbt.CompoundTag custom
+                && custom.get("nested") instanceof Nbt.CompoundTag nested && nested.entries().size() == 2
+                && components.get("minecraft:repair_cost") instanceof Nbt.IntTag repair && repair.value() == 7,
+                Snbt.stringify(components));
+        expectContains(op, "item.modify copy metadata",
+                "/item replace entity ModTest offhand from entity ModTest mainhand r19test:rename",
+                "Replaced offhand of ModTest");
+        check("item.modify metadata independent", !inventory.copyForCommand(0).isSimilar(inventory.copyForCommand(40)),
+                "separate source and copy");
+    }
+
     private static void writeText(final Path file, final String content) throws java.io.IOException {
         final Path parent = file.getParent();
         if (parent != null) {

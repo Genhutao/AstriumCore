@@ -96,6 +96,8 @@ int mc_redstone_install(struct mc_chunk_store* store);
 
 // 是否已安装（诊断）。
 int mc_redstone_is_ready(void);
+// Main-thread read of the supplied dimension. No rule registration or chunk creation.
+int mc_redstone_has_neighbor_signal(struct mc_chunk_store* store, int x, int y, int z);
 
 // 右键交互（连接线程调用）：
 //   拉杆 → powered 取反；按钮 → 若未按下则按下并登记 20(stone)/30(wood) tick 复位；

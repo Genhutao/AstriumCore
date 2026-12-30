@@ -8,7 +8,6 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.logging.Logger;
 
 import org.bukkit.Location;
@@ -59,14 +58,28 @@ public final class BukkitBridge {
     /** P6b：当前进程的 Player 代理（BlockPlaceEvent 的玩家上下文）。 */
     private static volatile Player runtimePlayer;
 
-    /**
-     * P5：当前进程的 {@link McWorld} 句柄（{@link #createPlayer(McWorld)} 时注入）。
-     *
-     * <p>用途：{@link #createBlock(int, int, int)} 的调用点（{@code Bootstrap}/{@code DemoPlugin}）
-     * 只传坐标、不传世界，但 {@link McBlock#getWorld()}/{@link McBlock#getLocation()} 需要真实
-     * 世界句柄。这里存的是 {@code Bootstrap} 创建的唯一 {@link McWorld} 单例（绝不新造世界）。
-     */
-    private static volatile McWorld runtimeWorld;
+    // One immutable publication per runtime. A missing native store must not
+    // produce a placeholder world or silently redirect accesses to the primary.
+    private record Worlds(McWorld primary, McWorld nether, McWorld end,
+                          java.util.List<org.bukkit.World> all) {
+        static Worlds of(McWorld primary) {
+            if (primary == null) return new Worlds(null, null, null, java.util.List.of());
+            int mask = 1;
+            try {
+                mask = com.mcchajian.rt.NativeBridge.worldDimensionMask();
+            } catch (UnsatisfiedLinkError standalone) {
+                // The Java-only harness has just its supplied world.
+            }
+            final McWorld nether = (mask & 2) != 0 ? new McWorld(1) : null;
+            final McWorld end = (mask & 4) != 0 ? new McWorld(2) : null;
+            var handles = new java.util.ArrayList<org.bukkit.World>(3);
+            handles.add(primary);
+            if (nether != null) handles.add(nether);
+            if (end != null) handles.add(end);
+            return new Worlds(primary, nether, end, java.util.List.copyOf(handles));
+        }
+    }
+    private static volatile Worlds runtimeWorlds = Worlds.of(null);
 
     /**
      * P6b：由 {@code Bootstrap.start} 在创建好插件管理器与 Player 代理后注入。
@@ -90,13 +103,20 @@ public final class BukkitBridge {
         return runtimePlayer;
     }
 
-    /**
-     * P5：当前世界句柄（{@code Bootstrap} 创建的唯一 {@link McWorld} 单例；未启动时 {@code null}）。
-     *
-     * <p>{@link #createPlayer(McWorld)} 时注入，供 {@link #createBlock(int, int, int)} 使用。
-     */
-    public static McWorld world() {
-        return runtimeWorld;
+    public static McWorld world() { return runtimeWorlds.primary(); }
+
+    public static McWorld world(int dimension) {
+        final Worlds handles = runtimeWorlds;
+        return switch (dimension) {
+            case 0 -> handles.primary();
+            case 1 -> handles.nether();
+            case 2 -> handles.end();
+            default -> null;
+        };
+    }
+
+    public static java.util.List<org.bukkit.World> worlds() {
+        return runtimeWorlds.all();
     }
 
     /** Player 代理所在地坐标（契约 v3：对应世界坐标 (3,5,5)）。 */
@@ -113,7 +133,7 @@ public final class BukkitBridge {
      */
     public static Block createBlock(final int x, final int y, final int z) {
         // P5：带世界上下文——getWorld()/getLocation() 不再返回 null（世界句柄来自 Bootstrap 单例）。
-        return new McBlock(runtimeWorld, x, y, z);
+        return new McBlock(world(), x, y, z);
     }
 
     /** 创建一个 {@link Server} <b>真实类</b> {@link McServer}；{@code getPluginManager()} 返回给定实例。 */
@@ -133,7 +153,7 @@ public final class BukkitBridge {
      */
     public static McPlayer createPlayer(final McWorld world) {
         // P5：注入世界句柄（仅记录 Bootstrap 传入的 McWorld 单例，不新造世界）。
-        runtimeWorld = world;
+        if (runtimeWorlds.primary() != world) runtimeWorlds = Worlds.of(world);
         return new McPlayer(world);
     }
 
@@ -325,36 +345,11 @@ public final class BukkitBridge {
     // ------------------------------------------------------------------
 
     // ------------------------------------------------------------------
-    // P5：最小只读 BlockData 壳（Block.getBlockData / World.getBlockData）
+    // Each view owns a mutable state id. The immutable palette is shared with commands.
     // ------------------------------------------------------------------
 
-    /** Read-only Bukkit view of the exact registered block state. */
     public static BlockData blockDataOf(final int stateId) {
-        return (BlockData) Proxy.newProxyInstance(
-                BlockData.class.getClassLoader(),
-                new Class<?>[] {BlockData.class},
-                new BlockDataHandler(stateId, materialOfState(stateId)));
-    }
-
-    // Constructed only when a plugin requests serialization. The native registry is immutable.
-    private static final class BlockStateStrings {
-        private static final AtomicReferenceArray<String> CACHE =
-                new AtomicReferenceArray<>(BlockRegistry.STATE_COUNT);
-
-        private static String get(final int stateId) {
-            if (stateId < 0 || stateId >= CACHE.length()) {
-                return get(0); // Same out-of-range AIR fallback as BlockRegistry.
-            }
-            final String cached = CACHE.get(stateId);
-            if (cached != null) {
-                return cached;
-            }
-            final String text = NativeBridge.blockStateString(stateId);
-            if (text == null) {
-                throw new IllegalStateException("Cannot serialize registered block state " + stateId);
-            }
-            return CACHE.compareAndSet(stateId, null, text) ? text : CACHE.get(stateId);
-        }
+        return RegistryBlockData.snapshot(stateId);
     }
 
     /** Existing write-side compatibility: foreign BlockData is read through its Bukkit API. */
@@ -365,36 +360,11 @@ public final class BukkitBridge {
         return data.getMaterial();
     }
 
-    private static final class BlockDataHandler implements InvocationHandler {
-
-        private final int stateId;
-        private final Material material;
-
-        BlockDataHandler(final int stateId, final Material material) {
-            this.stateId = stateId;
-            this.material = material;
-        }
-
-        @Override
-        public Object invoke(final Object proxy, final Method method, final Object[] args) {
-            switch (method.getName()) {
-                case "getMaterial":
-                    return material;
-                case "clone":
-                    return blockDataOf(stateId);
-                case "getAsString":
-                    // World states are complete snapshots, not partially specified text parses.
-                    return BlockStateStrings.get(stateId);
-                case "toString":
-                    return "McBlockData{" + material + "}";
-                case "hashCode":
-                    return Integer.valueOf(material.hashCode());
-                case "equals":
-                    return Boolean.valueOf(proxy == (args != null && args.length == 1 ? args[0] : null));
-                default:
-                    throw new UnsupportedOperationException("not implemented: BlockData." + method.getName());
-            }
-        }
+    // Preserve properties (orientation, age, waterlogging, etc.) through
+    // snapshot -> BlockData -> Block/BlockState. External implementations
+    // continue to be interpreted through the public material interface.
+    static int stateOfData(final BlockData data) {
+        return RegistryBlockData.stateOf(data);
     }
 
     // ------------------------------------------------------------------

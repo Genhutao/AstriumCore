@@ -59,8 +59,8 @@
 #include "nbt.h"
 // 方块注册表（heightmap 谓词按方块分类，见下方 BlockKind 表）。
 #include "mcchajian/registry/api.h"
-// biome 注册表线缆顺序（wire biome id = 注册表下标；plains=40）。
-#include "tags_data.h"
+#include "mcchajian/registry/state.h"
+#include "biome_palette.h"
 
 namespace {
 
@@ -353,6 +353,17 @@ constexpr std::uint32_t kStateIdCount = 65536u; // store 段内是 u16 stateId
 constexpr std::uint8_t kKindNotAir = 1u;
 constexpr std::uint8_t kKindBlocking = 2u;
 constexpr std::uint8_t kKindLeaves = 4u;
+constexpr std::uint8_t kKindFloor = 8u;
+
+bool contains_water(std::uint32_t state) noexcept {
+    const char* names[16]{};
+    const char* values[16]{};
+    const auto count = mc_reg_state_props(state, names, values, 16);
+    for (std::uint32_t i = 0; i < count && i < 16; ++i) {
+        if (name_is(names[i], "waterlogged")) return name_is(values[i], "true");
+    }
+    return false;
+}
 
 const std::uint8_t* block_kind_flags() noexcept {
     static const std::vector<std::uint8_t> flags = [] {
@@ -367,7 +378,8 @@ const std::uint8_t* block_kind_flags() noexcept {
             if (!kind.air_like) {
                 f |= kKindNotAir;
             }
-            if (kind.blocks_motion || kind.fluid) {
+            if (kind.blocks_motion) f |= kKindFloor;
+            if (kind.blocks_motion || kind.fluid || contains_water(st)) {
                 f |= kKindBlocking;
             }
             if (kind.leaves) {
@@ -579,47 +591,11 @@ std::uint32_t block_entity_type_id(const char* id) noexcept {
     return kNoBlockEntityTypeId;
 }
 
-// --------------------------------------------------------------- biome 注册表
-struct BiomeWireRegistry {
-    const char* const* entries = nullptr;
-    std::size_t count = 0;
-};
-
-const BiomeWireRegistry& biome_wire_registry() {
-    static const BiomeWireRegistry registry = [] {
-        BiomeWireRegistry out{};
-        const std::size_t count = mc::net::tags_generated_core_registry_count();
-        const mc::net::GeneratedRegistry* registries =
-            mc::net::tags_generated_core_registries();
-        for (std::size_t i = 0; i < count; ++i) {
-            if (std::strcmp(registries[i].key, "minecraft:worldgen/biome") == 0) {
-                out.entries = registries[i].entries;
-                out.count = registries[i].entry_count;
-                break;
-            }
-        }
-        return out;
-    }();
-    return registry;
-}
-
-// biome key（如 "minecraft:plains"）-> 线缆 biome id；未知返回 0xFFFFFFFF。
-std::uint32_t biome_wire_id(const std::string& key) {
-    const BiomeWireRegistry& registry = biome_wire_registry();
-    for (std::size_t i = 0; i < registry.count; ++i) {
-        if (key == registry.entries[i]) {
-            return static_cast<std::uint32_t>(i);
-        }
-    }
-    return 0xFFFFFFFFu;
-}
-
 // --------------------------------------------------------------- 一次性告警
 // 侧数据缺失/异常只在 stderr 打一次（不刷屏、不改变正常路径字节）。
 std::atomic<bool> g_warn_region{false};
 std::atomic<bool> g_warn_chunk_nbt{false};
 std::atomic<bool> g_warn_unknown_biome{false};
-std::atomic<bool> g_warn_biome_global{false};
 std::atomic<bool> g_warn_unknown_be{false};
 std::atomic<bool> g_warn_be_nbt{false};
 
@@ -627,54 +603,6 @@ void warn_once(std::atomic<bool>& flag, const char* message) noexcept {
     if (message != nullptr && !flag.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "[chunk] %s\n", message);
     }
-}
-
-std::uint32_t read_be32(const std::uint8_t* p) noexcept {
-    return (static_cast<std::uint32_t>(p[0]) << 24) |
-           (static_cast<std::uint32_t>(p[1]) << 16) |
-           (static_cast<std::uint32_t>(p[2]) << 8) |
-           static_cast<std::uint32_t>(p[3]);
-}
-
-mc_nbt_tag* parse_chunk_record(const std::uint8_t* record, std::size_t length) {
-    if (length == 0) return nullptr;
-    std::vector<std::uint8_t> raw;
-    std::string why;
-    if (!mc_nbt::decompress_payload(record + 1, length - 1, record[0], raw, why)) {
-        return nullptr;
-    }
-    return mc_nbt_parse(raw.data(), raw.size());
-}
-
-// region 位置表 -> 区块 NBT 根（1.18+）。失败返回 nullptr（调用方回退 + 告警）。
-mc_nbt_tag* parse_chunk_nbt(const std::uint8_t* file, std::size_t file_len, int cx,
-                            int cz) {
-    if (file == nullptr || file_len < 8192u) { // 4096 位置表 + 4096 时间戳
-        return nullptr;
-    }
-    const std::size_t local_index = static_cast<std::size_t>(cx & 31) +
-                                   static_cast<std::size_t>(cz & 31) * 32u;
-    const std::size_t entry_off = local_index * 4u;
-    if (entry_off + 4u > file_len) {
-        return nullptr;
-    }
-    const std::uint32_t location = read_be32(file + entry_off);
-    const std::uint32_t sector = location >> 8;
-    if (sector == 0u) {
-        return nullptr;
-    }
-    const std::size_t chunk_off = static_cast<std::size_t>(sector) * 4096u;
-    if (chunk_off + 5u > file_len) {
-        return nullptr;
-    }
-    const std::uint32_t payload_len = read_be32(file + chunk_off);
-    if (payload_len < 1u) {
-        return nullptr;
-    }
-    if (static_cast<std::size_t>(payload_len) > file_len - chunk_off - 4u) {
-        return nullptr;
-    }
-    return parse_chunk_record(file + chunk_off + 4u, payload_len);
 }
 
 // ------------------------------------------------------------ 区块侧数据结构
@@ -692,6 +620,9 @@ struct BiomeSectionCells {
 struct ChunkSideData {
     std::uint32_t biome_sections = 0;
     BiomeSectionCells biomes[kSections];
+    // Unknown datapack IDs render with the fallback palette but cannot satisfy
+    // a plains filter. Allocate a mask only for chunks with unknown cells.
+    std::vector<std::uint64_t> unknown_biomes;
     std::vector<BlockEntityWire> block_entities;
 };
 
@@ -716,92 +647,23 @@ std::uint32_t bits_for_distinct(std::uint32_t count) noexcept {
     return bits;
 }
 
-// 解码一个 section 的 biomes（4×4×4 = 64 单元）。
-//   palette 1 值      -> data 可缺省（全同）
-//   palette 2..8      -> bits = ceil(log2(n))（NBT 的 bitsInStorage）
-//   palette > 8       -> Global 配置：bits = 7（全局 biome id 直存；vanilla 的
-//                        GlobalPalette 在 NBT 侧按 registry.size()=65 推出 7 bit）
-bool decode_biome_section(mc_nbt_tag* biomes, BiomeSectionCells& out) {
-    mc_nbt_tag* palette = nullptr;
-    mc_nbt_tag* data = nullptr;
-    const int kind = mc_nbt_type(biomes);
-    if (kind == MC_NBT_COMPOUND) {
-        palette = mc_nbt_find(biomes, "palette");
-        data = mc_nbt_find(biomes, "data");
-    } else if (kind == MC_NBT_LIST) {
-        palette = biomes; // 只有调色板（无 data）
-    } else {
-        return false;
-    }
-    if (palette == nullptr || mc_nbt_type(palette) != MC_NBT_LIST) {
-        return false;
-    }
-    const std::size_t palette_count = mc_nbt_count(palette);
-    if (palette_count == 0 || palette_count > 64u) {
-        return false;
-    }
-
-    BiomeId ids[64];
-    for (std::size_t i = 0; i < palette_count; ++i) {
-        mc_nbt_tag* entry = mc_nbt_at(palette, i);
-        const char* key = mc_nbt_get_string(entry);
-        if (key == nullptr && entry != nullptr &&
-            mc_nbt_type(entry) == MC_NBT_COMPOUND) {
-            key = mc_nbt_get_string(mc_nbt_find(entry, "Name")); // 旧版/compat
-        }
-        const auto id = key != nullptr ? biome_wire_id(std::string(key)) : 0xFFFFFFFFu;
-        // 非法/未知 biome key 统一回退 plains(40)，并一次性告警。
-        if (id > kBiomeIdMax) {
-            warn_once(g_warn_unknown_biome,
-                      "biome: unknown biome key in chunk NBT; falling back to plains(40)");
-            ids[i] = kBiomePlains;
-        } else {
-            ids[i] = static_cast<BiomeId>(id);
-        }
-    }
-
-    if (palette_count == 1) {
-        for (int idx = 0; idx < 64; ++idx) {
-            out.cells[idx] = ids[0];
-        }
-        return true;
-    }
-
-    const bool global = palette_count > 8u;
-    const std::uint32_t bits =
-        global ? 7u : bits_for_distinct(static_cast<std::uint32_t>(palette_count));
-    if (bits == 0u) {
-        return false;
-    }
-    if (data == nullptr || mc_nbt_type(data) != MC_NBT_LONG_ARRAY) {
-        return false;
-    }
-    const std::uint32_t per_long = 64u / bits;
-    const std::size_t need_words = (64u + per_long - 1u) / per_long;
-    const std::size_t words = mc_nbt_array_len(data);
-    if (words < need_words) {
-        return false;
-    }
-    const std::uint64_t mask = (std::uint64_t{1} << bits) - 1u;
-    if (global) {
-        warn_once(g_warn_biome_global,
-                  "biome: section has >8 palettes; using Global (bits=7, direct ids)");
-    }
-    for (int idx = 0; idx < 64; ++idx) {
-        const std::size_t word_index =
-            static_cast<std::size_t>(idx) / static_cast<std::size_t>(per_long);
-        const std::uint64_t word =
-            static_cast<std::uint64_t>(mc_nbt_array_at(data, word_index, 0));
-        const std::uint32_t shift = static_cast<std::uint32_t>(
-            (static_cast<std::size_t>(idx) % static_cast<std::size_t>(per_long)) * bits);
-        const std::uint32_t value =
-            static_cast<std::uint32_t>((word >> shift) & mask);
-        if (global) {
-            out.cells[idx] =
-                (value < biome_wire_registry().count) ? static_cast<BiomeId>(value) : kBiomePlains;
-        } else {
-            out.cells[idx] =
-                (value < palette_count) ? ids[value] : ids[0];
+bool decode_biome_section(mc_nbt_tag* biomes, int si, ChunkSideData& out) {
+    bool unknown = false;
+    auto* cells = out.biomes[si].cells;
+    if (!mc::biomes::decode(biomes, cells, [&](const char* key) -> BiomeId {
+        const int id = mc_worldgen_biome_wire_id(key);
+        if (id >= 0 && id <= static_cast<int>(kBiomeIdMax)) return static_cast<BiomeId>(id);
+        unknown = true;
+        return 0xff;
+    })) return false;
+    if (unknown) {
+        warn_once(g_warn_unknown_biome, "biome: unknown biome key in chunk NBT; falling back to plains(40)");
+        if (out.unknown_biomes.empty()) out.unknown_biomes.resize(kSections);
+        for (int i = 0; i < 64; ++i) {
+            if (cells[i] == 0xff) {
+                out.unknown_biomes[si] |= std::uint64_t{1} << i;
+                cells[i] = kBiomePlains;
+            }
         }
     }
     return true;
@@ -861,36 +723,12 @@ bool extract_block_entities(mc_nbt_tag* root, int cx, int cz, ChunkSideData& out
     return true;
 }
 
-// /fillbiome：把覆盖叠加到 side data 的群系 cells 上。未解码/缺失段先铺默认
-// plains(40) 再套覆盖（只拷贝被覆盖的段，避免未初始化 cell 进入线缆）。
-void apply_biome_overrides(int cx, int cz, ChunkSideData& out) {
-    static_assert(sizeof(out.biomes) == mc::biomeoverrides::kCellsPerChunk,
-                  "ChunkSideData bioimes layout");
-    std::uint8_t tmp[mc::biomeoverrides::kCellsPerChunk];
-    for (int s = 0; s < kSections; ++s) {
-        if ((out.biome_sections & (std::uint32_t{1} << s)) != 0) {
-            std::memcpy(tmp + static_cast<std::size_t>(s) * 64u, out.biomes[s].cells, 64u);
-        } else {
-            std::memset(tmp + static_cast<std::size_t>(s) * 64u, 40, 64u);
-        }
-    }
-    const std::uint32_t mask = mc::biomeoverrides::apply_chunk(cx, cz, tmp);
-    if (mask == 0) return;
-    for (int s = 0; s < kSections; ++s) {
-        if ((mask & (std::uint32_t{1} << s)) != 0) {
-            std::memcpy(out.biomes[s].cells, tmp + static_cast<std::size_t>(s) * 64u, 64u);
-        }
-    }
-    out.biome_sections |= mask;
-}
-
 // 解析整个区块的侧数据（biomes + block_entities）。失败时保持空值（调用方回退）。
 void load_chunk_side(mc_nbt_tag* root, int cx, int cz, ChunkSideData& out) {
     if (root == nullptr) {
         warn_once(g_warn_chunk_nbt,
                   "side data: chunk NBT not parseable; biomes fall back to plains(40), "
                   "block entities to 0");
-        apply_biome_overrides(cx, cz, out);
         return;
     }
     struct NbtGuard {
@@ -915,13 +753,12 @@ void load_chunk_side(mc_nbt_tag* root, int cx, int cz, ChunkSideData& out) {
                 continue;
             }
             mc_nbt_tag* biomes = mc_nbt_find(section, "biomes");
-            if (biomes != nullptr && decode_biome_section(biomes, out.biomes[si])) {
+            if (biomes != nullptr && decode_biome_section(biomes, si, out)) {
                 out.biome_sections |= std::uint32_t{1} << si;
             }
         }
     }
     (void)extract_block_entities(root, cx, cz, out);
-    apply_biome_overrides(cx, cz, out);
 }
 
 std::uint64_t chunk_side_key(int cx, int cz) noexcept {
@@ -1016,7 +853,6 @@ private:
 
 struct ChunkSideCache {
     std::string source_dir;
-    std::uint64_t biome_generation = 0;
     std::unordered_map<std::uint64_t, ChunkSideEntry> entries;
     OversizedSideCache oversized;
 };
@@ -1037,14 +873,6 @@ const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSi
         cache.oversized.clear();
         cache.source_dir = dir;
     }
-    // /fillbiome：群系覆盖代际变化 → 丢弃已解析的存档侧数据缓存，按新覆盖重建。
-    const std::uint64_t biome_gen = mc::biomeoverrides::generation();
-    if (cache.biome_generation != biome_gen) {
-        cache.entries.clear();
-        cache.oversized.clear();
-        cache.biome_generation = biome_gen;
-    }
-
     const auto key = chunk_side_key(cx, cz);
     const auto slot = cache.oversized.find(key);
     const auto* known = cache.oversized.version(slot);
@@ -1067,13 +895,14 @@ const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSi
     const auto it = cache.entries.find(key);
     if (source.oversized && source.error == nullptr) {
         if (it != cache.entries.end()) cache.entries.erase(it);
-        auto* root = parse_chunk_record(source.record.data(), source.record.size());
+        auto* root = mc::anvil::parse_chunk_record(source.record.data(), source.record.size());
         const bool parsed = root != nullptr;
         // Cache insertion moves the entire fixed-size biome array, including
         // sections absent from this record. Initialize those cells too.
         if (parsed) std::memset(scratch.biomes, 0, sizeof(scratch.biomes));
         load_chunk_side(root, cx, cz, scratch);
-        return parsed ? cache.oversized.remember(key, source.version, scratch) : &scratch;
+        return parsed && source.cacheable ? cache.oversized.remember(key, source.version, scratch)
+                                          : &scratch;
     }
     const auto& region = source.region;
     if (!region || region->empty()) {
@@ -1090,7 +919,7 @@ const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSi
         cache.entries.clear(); // 每线程最多缓存 2048 个区块的侧数据。
     }
     ChunkSideEntry entry{region, {}};
-    load_chunk_side(parse_chunk_nbt(region->data(), region->size(), cx, cz), cx, cz, entry.data);
+    load_chunk_side(mc::anvil::parse_chunk_nbt(*region, cx, cz), cx, cz, entry.data);
     return &cache.entries.insert_or_assign(key, std::move(entry)).first->second.data;
 }
 
@@ -1108,8 +937,6 @@ bool fill_worldgen_side(const mc_chunk_store* s, int cx, int cz, ChunkSideData& 
                     sizeof(out.biomes[si].cells));
     }
     out.biome_sections = (std::uint32_t{1} << kSections) - 1u;
-    // /fillbiome：覆盖叠加在世界生成基础群系之上。
-    apply_biome_overrides(cx, cz, out);
     return true;
 }
 
@@ -1661,9 +1488,42 @@ inline void profile_add(std::atomic<std::uint64_t>& counter,
 
 } // namespace
 
+// Use the same source cells for filters, lookups and the network encoder.
+// Missing saved sections stay unknown, even when clients see a default palette.
+std::uint32_t mc::biomeoverrides::read_base(const mc_chunk_store* store, int cx, int cz,
+                                           std::uint8_t* cells) {
+    if (!store || !cells) return 0;
+    const int source = mc_store_chunk_source(store, cx, cz);
+    if (source == 2) {
+        return mc_worldgen_store_chunk_biomes(store, cx, cz, cells) ? (1u << kSections) - 1u : 0;
+    }
+    if (source != 1) return 0;
+    ChunkSideData scratch;
+    const auto* side = chunk_side(store, cx, cz, scratch);
+    if (!side) return 0;
+    for (int si = 0; si < kSections; ++si) {
+        if (side->biome_sections & (1u << si)) {
+            auto* dst = cells + si * kCellsPerSection;
+            std::memcpy(dst, side->biomes[si].cells, kCellsPerSection);
+            if (!side->unknown_biomes.empty()) {
+                auto mask = side->unknown_biomes[si];
+                while (mask) {
+                    dst[std::countr_zero(mask)] = 0xff;
+                    mask &= mask - 1;
+                }
+            }
+        }
+    }
+    return side->biome_sections;
+}
+
 // BLOCK_ENTITY_TYPE 线缆 id 的对外入口（0x06 tile_entity_data 复用本表）：
 // 必须在匿名 namespace 外定义，符号才能给 play_state.cpp 用；内部仍走同一张
 // kBlockEntityTypeNames 表 + 同一个 block_entity_type_id 查找，无第二份 id。
+const std::uint8_t* mc_chunk_height_flags() noexcept {
+    return block_kind_flags();
+}
+
 std::uint32_t mc_block_entity_type_wire_id(const char* id) noexcept {
     return block_entity_type_id(id);
 }
@@ -1709,10 +1569,10 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
     // nether_wastes = 34 / the_end = 56（真实 biome 线缆顺序）；失败回退 34/56。
     BiomeId dim_default_biome = kBiomePlains;
     if (dim == 1) {
-        const int id = mc::worldgen::biome_wire_id_for_key("minecraft:nether_wastes");
+        static const int id = mc_worldgen_biome_wire_id("minecraft:nether_wastes");
         dim_default_biome = static_cast<BiomeId>(id >= 0 ? id : 34);
     } else if (dim == 2) {
-        const int id = mc::worldgen::biome_wire_id_for_key("minecraft:the_end");
+        static const int id = mc_worldgen_biome_wire_id("minecraft:the_end");
         dim_default_biome = static_cast<BiomeId>(id >= 0 ? id : 56);
     }
 
@@ -1724,7 +1584,7 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
     // 0) 光照掩码决策。旧路径的掩码常量 = (sky 全 1, block 0)，与接线前字节一致。
     // nether/end 无天空光：sky mask=0、sky empty=全 18 位、block 不提供（empty 全 18 位）；
     // 客户端按维度 ambient_light 渲染，绝不伪造天空光。
-    const bool use_light = has_sky && (light != nullptr) && (mc_light_has_data(light) != 0);
+    const bool use_light = (light != nullptr) && (mc_light_has_data(light) != 0);
     std::uint32_t sky_mask = has_sky ? kLightMaskAll : 0u;
     std::uint32_t block_mask = 0u;
     std::uint32_t sky_empty_mask = has_sky ? 0u : full_mask;
@@ -1742,16 +1602,18 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         }
         // 已知全 0 的区段进入 Empty 掩码，其他已知区段保留数组。
         // 存档中未提供的区段保留为未指定，客户端可保留或推导它的光照。
-        std::uint32_t sky_data = raw_sky & kLightMaskAll;
-        std::uint32_t block_data = raw_block & kLightMaskAll;
+        // The shared light domain starts at section -5 (one border below
+        // the store). A 0..255 dimension starts at -1 and has 18 slices.
+        std::uint32_t sky_data = has_sky ? raw_sky & full_mask : 0u;
+        std::uint32_t block_data = (raw_block >> sec_base) & full_mask;
         const std::uint64_t scan_t0 = now_ns();
         std::uint64_t scanned_arrays = 0;
         std::uint32_t zero_sky = 0;
         std::uint32_t zero_block = 0;
-        for (int i = 0; i < kLightSections; ++i) {
+        for (int i = 0; i < sec_count + 2; ++i) {
             const std::uint32_t bit = std::uint32_t{1} << static_cast<unsigned>(i);
             if ((sky_data & bit) != 0u) {
-                const std::uint8_t* arr = mc_light_sky(light, i);
+                const std::uint8_t* arr = mc_light_sky(light, i + sec_base);
                 if (arr == nullptr) {
                     return MC_CHUNK_ENCODE_ERR_INTERNAL;
                 }
@@ -1762,7 +1624,7 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
                 }
             }
             if ((block_data & bit) != 0u) {
-                const std::uint8_t* arr = mc_light_block(light, i);
+                const std::uint8_t* arr = mc_light_block(light, i + sec_base);
                 if (arr == nullptr) {
                     return MC_CHUNK_ENCODE_ERR_INTERNAL;
                 }
@@ -1792,8 +1654,8 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         }
         sky_mask = sky_data;
         block_mask = block_data;
-        sky_empty_mask = zero_sky;
-        block_empty_mask = zero_block;
+        sky_empty_mask = has_sky ? zero_sky : full_mask;
+        block_empty_mask = has_sky ? zero_block : (full_mask & ~block_data);
     }
 
     // 0b) 区块侧数据（biomes + block_entities）：store 只保方块状态，这两类只能
@@ -1812,6 +1674,13 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
             side = chunk_side(s, cx, cz, side_scratch);
         }
     }
+    // Cache the immutable region image. Overlay only touched sections, leaving
+    // the parsed block entities and other chunks in the thread-local cache.
+    static_assert(sizeof(side_scratch.biomes) == mc::biomeoverrides::kCellsPerChunk);
+    std::uint8_t overrides[mc::biomeoverrides::kCellsPerChunk];
+    const auto overlay = mc::biomeoverrides::apply_chunk(s, cx, cz, overrides,
+        side ? reinterpret_cast<const std::uint8_t*>(&side->biomes) : nullptr,
+        side ? side->biome_sections : 0, dim_default_biome);
     if (prof) {
         profile_add(g_encode_profile.side_ns, prof_t0);
         prof_t0 = now_ns();
@@ -1852,7 +1721,9 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         const std::uint16_t* sec =
             all_air_chunk ? nullptr : mc_store_section_ptr(s, cx, cz, si);
         BiomeId dim_fallback[64];
-        const BiomeId* bc = biome_cells_for(side, si, dim_default_biome, dim_fallback);
+        const BiomeId* bc = (overlay & (1u << si))
+            ? overrides + si * mc::biomeoverrides::kCellsPerSection
+            : biome_cells_for(side, si, dim_default_biome, dim_fallback);
         if (!encode_section(sec, bc, sw)) {
             return MC_CHUNK_ENCODE_ERR_STATE;
         }
@@ -1917,7 +1788,7 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         }
         w.put(kOldLightMasks, kOldLightBitsetBytes);
         w.varint(static_cast<std::uint32_t>(kLightSections)); // 26 个 sky light 数组
-        for (int i = 0; i < kLightSections; ++i) {
+        for (int i = 0; i < sec_count + 2; ++i) {
             w.put(kFullLightWire.bytes, kLightArrayWireBytes);
         }
         w.varint(0); // Block Light 数组：0 个
@@ -1938,11 +1809,11 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
             return MC_CHUNK_ENCODE_ERR_INTERNAL;
         }
         w.varint(static_cast<std::uint32_t>(sky_arrays));
-        for (int i = 0; i < kLightSections; ++i) {
+        for (int i = 0; i < sec_count + 2; ++i) {
             if ((sky_mask & (std::uint32_t{1} << static_cast<unsigned>(i))) == 0u) {
                 continue;
             }
-            const std::uint8_t* arr = mc_light_sky(light, i); // 步骤 0 已校验非空
+            const std::uint8_t* arr = mc_light_sky(light, i + sec_base); // 步骤 0 已校验非空
             w.varint(kLightArrayBytes);
             w.put(arr, kLightArrayBytes);
         }
@@ -1952,11 +1823,11 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
             return MC_CHUNK_ENCODE_ERR_INTERNAL;
         }
         w.varint(static_cast<std::uint32_t>(block_arrays));
-        for (int i = 0; i < kLightSections; ++i) {
+        for (int i = 0; i < sec_count + 2; ++i) {
             if ((block_mask & (std::uint32_t{1} << static_cast<unsigned>(i))) == 0u) {
                 continue;
             }
-            const std::uint8_t* arr = mc_light_block(light, i); // 步骤 0 已校验非空
+            const std::uint8_t* arr = mc_light_block(light, i + sec_base); // 步骤 0 已校验非空
             w.varint(kLightArrayBytes);
             w.put(arr, kLightArrayBytes);
         }
@@ -1995,7 +1866,7 @@ extern "C" int mc_net_encode_chunk_data_dim(struct mc_chunk_store* s, int cx, in
     return encode_chunk_impl(s, nullptr, cx, cz, dimension, out, cap, out_len);
 }
 
-extern "C" int mc_net_encode_light_update(struct mc_light_chunk* light, int cx, int cz,
+static int encode_light_update(int base, struct mc_light_chunk* light, int cx, int cz,
                                             std::uint32_t sky_sections,
                                             std::uint32_t block_sections,
                                             std::uint8_t* out, std::size_t cap,
@@ -2004,7 +1875,8 @@ extern "C" int mc_net_encode_light_update(struct mc_light_chunk* light, int cx, 
         return MC_CHUNK_ENCODE_ERR_ARG;
     }
     *out_len = 0;
-    if (light == nullptr || ((sky_sections | block_sections) & ~kLightMaskAll) != 0u) {
+    const auto valid = base ? (1u << 18) - 1u : kLightMaskAll;
+    if (light == nullptr || ((sky_sections | block_sections) & ~valid) != 0u) {
         return MC_CHUNK_ENCODE_ERR_ARG;
     }
 
@@ -2019,7 +1891,7 @@ extern "C" int mc_net_encode_light_update(struct mc_light_chunk* light, int cx, 
             if ((mask & 1u) == 0u) {
                 continue;
             }
-            const auto* arr = read(light, i);
+            const auto* arr = read(light, base + i);
             if (arr == nullptr) {
                 return false;
             }
@@ -2073,6 +1945,20 @@ extern "C" int mc_net_encode_light_update(struct mc_light_chunk* light, int cx, 
 }
 
 // 旧路径入口：**保留为 _light(s, NULL, ...) 的包装**（逐字节不变）。
+extern "C" int mc_net_encode_light_update(struct mc_light_chunk* light, int cx, int cz,
+                                            std::uint32_t sky_sections,
+                                            std::uint32_t block_sections,
+                                            std::uint8_t* out, std::size_t cap,
+                                            std::size_t* out_len) {
+    return encode_light_update(0, light, cx, cz, sky_sections, block_sections, out, cap, out_len);
+}
+
+int mc_net_encode_side_light_update(mc_light_chunk* light, int cx, int cz,
+                                    std::uint32_t sections, std::uint8_t* out,
+                                    std::size_t cap, std::size_t* out_len) {
+    return encode_light_update(4, light, cx, cz, 0, sections, out, cap, out_len);
+}
+
 extern "C" int mc_net_encode_chunk_data(struct mc_chunk_store* s, int cx, int cz,
                                         uint8_t* out, size_t cap, size_t* out_len) {
     return mc_net_encode_chunk_data_light(s, nullptr, cx, cz, out, cap, out_len);

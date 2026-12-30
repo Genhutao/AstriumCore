@@ -309,10 +309,11 @@ class Bridge:
         return buf.value.decode('utf-8', errors='replace')
 
     # -- store helpers ------------------------------------------------------
-    def new_store(self, region, cx0=0, cz0=0, cx1=2, cz1=2):
+    def new_store(self, region, cx0=0, cz0=0, cx1=2, cz1=2, *, dimension=0):
         store = self.lib.mc_store_create()
         if not store:
             raise RuntimeError('mc_store_create failed')
+        self.lib.mc_store_set_dimension(store, dimension)
         rc = self.lib.mc_store_load_region(store, os.fsencode(str(region)),
                                            cx0, cz0, cx1, cz1, None)
         self._regions.append(store)
@@ -1074,7 +1075,7 @@ def run_locate_cabi_checks(bridge, seed, checks, result):
 
 # ---------------------------------------------------------------------------
 #  Round 147: /locate structure（纯世界生成结构选址 C ABI + 生成标记一致性）。
-#  13 类 overworld 地表/固定站点结构；锚点按 fixture 种子（2357701890557313181）
+#  三维度结构；锚点按 fixture 种子（2357701890557313181）
 #  由 origin (0,0) 半径 1024 实测，并用真实生成区块的结构标记逐项验证（见
 #  run_locate_structure_marker_checks）。
 # ---------------------------------------------------------------------------
@@ -1082,12 +1083,15 @@ STRUCTURE_NAMES = [
     'village_plains', 'desert_pyramid', 'swamp_hut', 'jungle_temple',
     'pillager_outpost', 'shipwreck_beached', 'igloo', 'woodland_mansion',
     'trail_ruins', 'ruined_portal', 'ocean_monument', 'ocean_ruin_cold',
-    'buried_treasure',
+    'buried_treasure', 'mineshaft', 'stronghold', 'trial_chambers', 'ancient_city',
+    'fortress', 'bastion_remnant', 'nether_fossil', 'end_city',
 ]
+STRUCTURE_DIMENSIONS = [0] * 17 + [1] * 3 + [2]
 STRUCTURE_ANCHORS = [
     (7, -9), (184, -40), (36, -88), (-104, 104), (101, 54), (219, -37),
     (7, 167), (166, 182), (20, 260), (36, -28), (-264, -424), (284, 51),
-    (296, -8),
+    (296, -8), (-8, -23), (-8, -8), (23, -9), (7, 23),
+    (0, 8), (87, 87), (229, 133), (104, 104),
 ]
 # 生成区块后校验结构标记：kind -> (local x0,x1, z0,z1, ylo,yhi, {blocks})
 STRUCTURE_MARKERS = {
@@ -1103,6 +1107,15 @@ STRUCTURE_MARKERS = {
     9: (2, 12, 2, 12, 60, 100, {'netherrack', 'crying_obsidian'}),
     10: (1, 15, 1, 15, 50, 63, {'sea_lantern'}),
     11: (9, 15, 0, 6, 60, 76, {'mossy_stone_bricks'}),
+    12: (8, 8, 8, 8, 55, 69, {'chest', 'trapped_chest'}),
+    13: (8, 8, 9, 9, 33, 42, {'rail'}),
+    14: (6, 10, 6, 10, -40, -27, {'end_portal_frame'}),
+    15: (7, 7, 7, 7, -24, -8, {'trial_spawner'}),
+    16: (5, 9, 7, 7, -52, -40, {'reinforced_deepslate'}),
+    17: (0, 0, 8, 8, 64, 64, {'nether_bricks'}),
+    18: (7, 7, 7, 7, 31, 90, {'gold_block'}),
+    19: (5, 5, 5, 5, 32, 90, {'bone_block'}),
+    20: (6, 10, 6, 10, 63, 83, {'purpur_block'}),
 }
 
 
@@ -1117,9 +1130,14 @@ def run_locate_structure_cabi_checks(bridge, seed, checks, result):
         rc = int(fn(seed_, dim, kind, ox, oz, radius, ct.byref(out_x), ct.byref(out_z)))
         return rc, out_x.value, out_z.value
 
+    dim_for = bridge.lib.mc_worldgen_locate_structure_dim
+    dim_for.argtypes, dim_for.restype = [ct.c_int], ct.c_int
+    checks.check('locate_struct_cabi.dimension_catalog',
+                 [dim_for(k) for k in range(-1, 22)] == [-1, *STRUCTURE_DIMENSIONS, -1],
+                 str(STRUCTURE_DIMENSIONS))
     anchors = {}
     for k, name in enumerate(STRUCTURE_NAMES):
-        rc, x, z = call(seed, 0, k, 0, 0, 1024)
+        rc, x, z = call(seed, STRUCTURE_DIMENSIONS[k], k, 0, 0, 1024)
         anchors[name] = [x, z]
         exp = STRUCTURE_ANCHORS[k]
         checks.check('locate_struct_cabi.%s_anchor' % name,
@@ -1142,28 +1160,31 @@ def run_locate_structure_cabi_checks(bridge, seed, checks, result):
     checks.check('locate_struct_cabi.radius_boundary_hut_90_vs_100',
                  r90 == 1 and r100 == 0 and (x100, z100) == (36, -88),
                  'r90=%d r100=%d coords=(%d,%d)' % (r90, r100, x100, z100))
-    # radius 128: only village(11.4), hut(95.1), outpost(114.6), portal(45.6) in radius
-    in128 = {0, 2, 4, 9}
-    got128 = set()
-    for k in range(len(STRUCTURE_NAMES)):
-        rc, _, _ = call(seed, 0, k, 0, 0, 128)
-        if rc == 0:
-            got128.add(k)
+    in128 = {0, 2, 4, 9, 13, 14, 15, 16}
+    got128 = {k for k in range(len(STRUCTURE_NAMES)) if call(seed, 0, k, 0, 0, 128)[0] == 0}
     checks.check('locate_struct_cabi.radius_128_site_set',
                  got128 == in128, 'got=%s expected=%s' % (sorted(got128), sorted(in128)))
-    # nether/end: overworld-only index -> not found (1)
-    nether_rc = [call(seed, 1, k, 0, 0, 1024)[0] for k in range(len(STRUCTURE_NAMES))]
-    end_rc = [call(seed, 2, k, 0, 0, 1024)[0] for k in range(len(STRUCTURE_NAMES))]
-    checks.check('locate_struct_cabi.nether_end_not_indexed',
-                 all(r == 1 for r in nether_rc) and all(r == 1 for r in end_rc),
-                 'nether=%s end=%s' % (nether_rc, end_rc))
-    # far origin (1,000,000; 1,000,000) radius 1: no anchor within 1 block (13 kinds)
-    far_rcs = [call(seed, 0, k, 1000000, 1000000, 1)[0] for k in range(len(STRUCTURE_NAMES))]
+    for k, dim in enumerate(STRUCTURE_DIMENSIONS):
+        wrong = [call(seed, d, k, 0, 0, 1024) for d in range(3) if d != dim]
+        ax, az = STRUCTURE_ANCHORS[k]
+        exact = call(seed, dim, k, ax - 3, az + 4, 5)
+        too_short = call(seed, dim, k, ax - 3, az + 4, 4)
+        checks.check('locate_struct_cabi.%s_bounds' % STRUCTURE_NAMES[k],
+                     wrong == [(1, 0, 0)] * 2 and exact == (0, ax, az)
+                     and too_short == (1, 0, 0),
+                     f'wrong={wrong} 5={exact} 4={too_short}')
+    # This fossil only exists on a sufficiently high soul-sand-valley footprint.
+    absent = call(0, 1, 19, 229, 133, 1024)
+    checks.check('locate_struct_cabi.fossil_not_for_every_seed', absent == (1, 0, 0), str(absent))
+    far_rcs = [call(seed, d, k, 1000000, 1000000, 1)[0]
+               for k, d in enumerate(STRUCTURE_DIMENSIONS)]
     checks.check('locate_struct_cabi.far_origin_not_found',
                  all(r == 1 for r in far_rcs), 'rcs=%s' % far_rcs)
     # invalid params -> -1
     bad = [call(seed, 0, -1, 0, 0, 128)[0],
-           call(seed, 0, 13, 0, 0, 128)[0],
+           call(seed, 0, 21, 0, 0, 128)[0],
+           call(seed, 0, 0, -30000001, 0, 1)[0],
+           call(seed, 1, 17, 0, 0, 8193)[0],
            call(seed, 0, 0, 0, 0, 0)[0],
            call(seed, 3, 0, 0, 0, 128)[0]]
     checks.check('locate_struct_cabi.invalid_params_rejected',
@@ -1172,45 +1193,31 @@ def run_locate_structure_cabi_checks(bridge, seed, checks, result):
 
 
 def run_locate_structure_marker_checks(bridge, fixture, tmp, seed, checks, result):
-    """Round 147: 对 locate 返回的每个锚点生成其区块，断言真实结构标记在足迹内存在
-    （选址规划器与 generate_chunk 实际生成的一致性；13 类逐项）。"""
+    """Generate every reported site in its own dimension and check real block states."""
     out = (Path(tmp) / 'locstruct').resolve()
     world = stage_world(out / 'world', fixture, region_files=set(), patch_noise=True)
-    store = bridge.new_store(world / 'region')
     try:
+        stores = []
+        for d, rel in enumerate(('region', 'DIM-1/region', 'DIM1/region')):
+            (world / rel).mkdir(parents=True, exist_ok=True)
+            stores.append(bridge.new_store(world / rel, 0, 0, 1, 1, dimension=d))
         out_x = ct.c_int(0)
         out_z = ct.c_int(0)
         fn = bridge.lib.mc_worldgen_locate_structure
         marks = {}
         for k, name in enumerate(STRUCTURE_NAMES):
-            rc = int(fn(seed, 0, k, 0, 0, 1024, ct.byref(out_x), ct.byref(out_z)))
+            dim = STRUCTURE_DIMENSIONS[k]
+            store = stores[dim]
+            rc = int(fn(seed, dim, k, 0, 0, 1024, ct.byref(out_x), ct.byref(out_z)))
             ax, az = out_x.value, out_z.value
             cx, cz = ax // 16, az // 16
             lrc, lerr = bridge.load_chunk(store, cx, cz)
-            ok = False
-            if rc == 0 and lrc == 0:
-                if k == 12:
-                    # 埋藏宝藏：本地 (8,8) 沙滩下 4 格箱子
-                    for y in range(55, 70):
-                        if bridge.block_name(bridge.get(store, cx * 16 + 8, y,
-                                                        cz * 16 + 8)) in (
-                                'chest', 'trapped_chest'):
-                            ok = True
-                            break
-                else:
-                    x0, x1, z0, z1, ylo, yhi, blocks = STRUCTURE_MARKERS[k]
-                    for zz in range(max(0, z0), min(15, z1) + 1):
-                        if ok:
-                            break
-                        for xx in range(max(0, x0), min(15, x1) + 1):
-                            if ok:
-                                break
-                            for y in range(ylo, yhi + 1):
-                                if bridge.block_name(bridge.get(
-                                        store, cx * 16 + xx, y, cz * 16 + zz)) in blocks:
-                                    ok = True
-                                    break
-            marks[name] = {'anchor': [ax, az], 'chunk': [cx, cz],
+            x0, x1, z0, z1, ylo, yhi, blocks = STRUCTURE_MARKERS[k]
+            ok = rc == 0 and lrc == 0 and any(
+                bridge.block_name(bridge.get(store, cx * 16 + xx, y, cz * 16 + zz)) in blocks
+                for zz in range(z0, z1 + 1) for xx in range(x0, x1 + 1)
+                for y in range(ylo, yhi + 1))
+            marks[name] = {'anchor': [ax, az], 'chunk': [cx, cz], 'dim': dim,
                            'load_rc': lrc, 'marker': ok, 'err': lerr}
             checks.check('locate_struct_cabi.%s_generated_marker' % name,
                          rc == 0 and lrc == 0 and ok,
@@ -1345,7 +1352,7 @@ def run_locate_checks(world, seed, bridge, bot, checks, result):
     checks.check('locate.deterministic_repeat_same_reply',
                  joined2 == loc['replies'].get('swamp'),
                  '%r vs %r' % (joined2[:160], (loc['replies'].get('swamp') or '')[:160]))
-    # ---- round 147: /locate structure（真实 host worldgen + 协议 bot；13 类） ----
+    # ---- /locate structure on a live worldgen host, including dimension mismatches ----
     out_x = ct.c_int(0)
     out_z = ct.c_int(0)
     sfn = bridge.lib.mc_worldgen_locate_structure
@@ -1359,6 +1366,13 @@ def run_locate_checks(world, seed, bridge, bot, checks, result):
         r'The nearest minecraft:([a-z0-9_]+) is at \[(-?\d+), ~, (-?\d+)\] '
         r'\((\d+) blocks? away\)')
     for k, name in enumerate(STRUCTURE_NAMES):
+        if STRUCTURE_DIMENSIONS[k]:
+            target = 'the_end' if STRUCTURE_DIMENSIONS[k] == 2 else 'the_nether'
+            msg = 'current: minecraft:overworld, expected: minecraft:' + target
+            joined = run_cmd('/locate structure minecraft:' + name, msg, 3.0)
+            checks.check('locate.structure_%s_wrong_dimension' % name,
+                         msg in joined and not s_re.search(joined), joined[:200])
+            continue
         joined = run_cmd('/locate structure minecraft:' + name,
                          'The nearest minecraft:' + name, 10.0)
         struct_replies[name] = joined[:260]
@@ -1384,16 +1398,28 @@ def run_locate_checks(world, seed, bridge, bot, checks, result):
                  ('[%d, ~, %d]' % s_expected['village_plains']) in tag_reply
                  and 'minecraft:village_plains' in tag_reply,
                  tag_reply[:220])
-    unidx = run_cmd('/locate structure minecraft:stronghold', 'not indexed', 5.0)
+    for query, key, target in (
+            ('jungle_pyramid', 'jungle_pyramid', 'jungle_temple'),
+            ('mansion', 'mansion', 'woodland_mansion'),
+            ('monument', 'monument', 'ocean_monument'),
+            ('#mineshaft', 'mineshaft', 'mineshaft'),
+            ('#eye_of_ender_located', 'stronghold', 'stronghold'),
+            ('#minecraft:on_trial_chambers_maps', 'trial_chambers', 'trial_chambers'),
+            ('#dolphin_located', 'shipwreck_beached', 'shipwreck_beached')):
+        reply = run_cmd('/locate structure ' + query, 'The nearest', 3.0)
+        checks.check('locate.structure_resolved_' + query,
+                     ('The nearest minecraft:%s is at [%d, ~, %d]' %
+                      (key, *s_expected[target])) in reply, reply[:210])
+    unidx = run_cmd('/locate structure minecraft:mineshaft_mesa', 'not indexed', 5.0)
     checks.check('locate.structure_known_unindexed_explicit',
-                 'Structure minecraft:stronghold is known but not indexed' in unidx
+                 'Structure minecraft:mineshaft_mesa is known but not indexed' in unidx
                  and 'minecraft:village_plains' in unidx, unidx[:260])
     unk = run_cmd('/locate structure minecraft:notastructure', 'Unknown structure', 5.0)
     checks.check('locate.structure_unknown_id_explicit',
                  'Unknown structure: minecraft:notastructure' in unk, unk[:200])
-    tagbad = run_cmd('/locate structure #mineshaft', 'Structure tags are not supported', 5.0)
+    tagbad = run_cmd('/locate structure #unknown_tag', 'Unknown structure tag', 5.0)
     checks.check('locate.structure_tag_unsupported_explicit',
-                 'Structure tags are not supported' in tagbad, tagbad[:200])
+                 'Unknown structure tag' in tagbad, tagbad[:200])
     usage = run_cmd('/locate structure', 'Usage: /locate', 5.0)
     checks.check('locate.structure_missing_arg_usage',
                  'Usage: /locate' in usage and 'structure' in usage, usage[:200])
@@ -1411,6 +1437,87 @@ def run_locate_checks(world, seed, bridge, bot, checks, result):
                  and ('is %d' % exp_pyr_dist) in got_score,
                  'expected=%s add=%r exe=%r score=%r'
                  % (exp_pyr_dist, add_obj[:60], exe[:120], got_score[:120]))
+    # Navigation dispatched by execute must use the target dimension's store.
+    end = run_cmd('/execute in minecraft:the_end run locate structure end_city', 'The nearest', 3.0)
+    checks.check('locate.explicit_dimension_end_city',
+                 'minecraft:end_city is at [104, ~, 104]' in end, end[:220])
+
+    def check_fill(label, command, matched, modified, timeout=4.0):
+        start = len(bot.packets)
+        text = run_cmd(command, 'biome entry/entries set' if matched is not None
+                       else 'Cannot save biomes.dat', timeout)
+        def received():
+            return [body for pid, body, _ in bot.packets[start:] if pid == 0x2C]
+        end_time = time.monotonic() + (2 if modified else 0.35)
+        while time.monotonic() < end_time and (not modified or len(received()) < len(modified)):
+            time.sleep(0.025)
+        # A following command is processed on the tick thread, after the network
+        # thread has had a chance to flush the pending update for this connection.
+        time.sleep(0.1)
+        packets = received()
+        coords = sorted(struct.unpack_from('>ii', payload) for payload in packets)
+        expected = (str(matched) + ' biome entry/entries set' if matched is not None
+                    else 'Cannot save biomes.dat')
+        checks.check('fillbiome.' + label,
+                     expected in text and coords == sorted(modified),
+                     f'{text[:130]!r} chunks={coords[:12]} count={len(coords)}')
+        return [parse_chunk_payload(body, decode_blocks=False) for body in packets]
+
+    # A live override must win over both stored and generated cells, including id zero.
+    for biome in ('mushroom_fields', 'badlands'):
+        chunks = check_fill('visible_only_' + biome, '/fillbiome ~ ~ ~ ~ ~ ~ ' + biome,
+                            1, [(origin_x >> 4, origin_z >> 4)])
+        cell = (((origin_y & 15) >> 2) * 16 + (origin_z & 12) + ((origin_x & 15) >> 2))
+        wire = (chunks[0]['sections'][(origin_y + 64) >> 4]['biomes'][cell]
+                if len(chunks) == 1 else None)
+        here = run_cmd('/locate biome ' + biome, 'The nearest', 4.0)
+        checks.check('locate.override_' + biome,
+                     wire == ids[biome]
+                     and ('[%d, %d, %d] (0 blocks away' % (origin_x, origin_y, origin_z)) in here,
+                     f'wire={wire} here={here[:170]}')
+    cleared = run_cmd('/locate biome mushroom_fields', 'Could not find biome', 4.0)
+    checks.check('locate.override_replaced',
+                 'Could not find biome minecraft:mushroom_fields' in cleared
+                 and 'biome at origin is minecraft:badlands' in cleared, cleared[:230])
+    here = run_cmd('/execute if biome ~ ~ ~ badlands', 'Test passed', 3.0)
+    checks.check('fillbiome.execute_wire_zero', 'Test passed, count: 1' in here, here[:150])
+    before = (world / 'biomes.dat').read_bytes()
+    check_fill('no_match', '/fillbiome ~ ~ ~ ~ ~ ~ plains replace #is_forest', 0, [])
+    check_fill('idempotent', '/fillbiome ~ ~ ~ ~ ~ ~ badlands', 1, [])
+    checks.check('fillbiome.no_rewrite', before == (world / 'biomes.dat').read_bytes(),
+                 'no-op and no match keep identical sidecar')
+    # Disallow creation of the temp file in this disposable world, leaving the
+    # original readable file in place. Check command, wire, memory and disk.
+    blocked = world / 'biomes.dat.tmp'
+    blocked.mkdir()
+    try:
+        check_fill('persist_failure', '/fillbiome ~ ~ ~ ~ ~ ~ desert replace badlands', None, [])
+    finally:
+        blocked.rmdir()
+    after = run_cmd('/execute if biome ~ ~ ~ badlands', 'Test passed', 3.0)
+    checks.check('fillbiome.rollback', before == (world / 'biomes.dat').read_bytes()
+                 and 'Test passed, count: 1' in after, after[:150])
+    check_fill('replace_id_zero', '/fillbiome ~ ~ ~ ~ ~ ~ #is_forest replace badlands', 1,
+               [(origin_x >> 4, origin_z >> 4)])
+    tag = run_cmd('/execute if biome ~ ~ ~ #is_forest', 'Test passed', 3.0)
+    checks.check('fillbiome.tag_execute', 'Test passed, count: 1' in tag, tag[:150])
+    # One generated and one saved cell. Quantization crosses zero at x=-1.
+    pair = check_fill('filter_initial_sources',
+                      '/execute store result score ProbeA locstruct run fillbiome '
+                      '-1 79 0 2 78 0 mushroom_fields replace #is_overworld',
+                      2, [(-1, 0), (0, 0)])
+    by_x = {c['cx']: c['sections'][8]['biomes'] for c in pair}
+    score = run_cmd('scoreboard players get ProbeA locstruct', 'has ', 3.0)
+    checks.check('fillbiome.store_result_two_sources', 'is 2' in score and len(by_x) == 2
+                 and by_x[-1][51] == ids['mushroom_fields']
+                 and by_x[0][48] == ids['mushroom_fields'], score[:140])
+    check_fill('replace_single_cell', '/fillbiome -1 76 0 -1 79 0 desert replace mushroom_fields',
+               1, [(-1, 0)])
+    changed = check_fill('filter_subset', '/fillbiome -1 76 0 2 78 0 jungle replace mushroom_fields',
+                         1, [(0, 0)])
+    checks.check('fillbiome.filter_subregion_wire',
+                 len(changed) == 1 and changed[0]['sections'][8]['biomes'][48] == ids['jungle'],
+                 'only the saved cell in (0,0) changed')
     loc['structures'] = {'expected': {k: list(v) if v else None
                                       for k, v in s_expected.items()},
                          'replies': struct_replies}
@@ -1444,7 +1551,7 @@ def run_bot_join(args, fixture, bridge, out_dir, checks):
                  len(list((world / 'region').glob('r.*.mca'))) == 1,
                  f'spawn={leveldat_spawn(world)} seed={seed} region=r.0.0.mca only')
     port = fp.free_port()
-    classes = f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
+    classes = args.classes or f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
     env['ASTRIUM_LITE'] = '0'
     env.pop('MCCHAJIAN_WORLDGEN', None)  # default-on policy must work without env
@@ -1481,6 +1588,8 @@ def run_bot_join(args, fixture, bridge, out_dir, checks):
         with log_path.open('wb') as log:
             proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=log,
                                     stderr=subprocess.STDOUT)
+        from host_readiness import wait_for_host
+        wait_for_host(proc, log_path, args.startup_timeout)
         st = None
         for _ in range(160):
             if proc.poll() is not None:
@@ -2336,7 +2445,9 @@ def main():
     ap.add_argument('--region', default=None, help='fixture world dir (contains region/ + level.dat)')
     ap.add_argument('--out', default=str(ROOT / 'build' / 'worldgen-probe'))
     ap.add_argument('--no-bot', action='store_true', help='skip the real host + bot join section')
-    ap.add_argument('--bot-hold', type=int, default=24, help='host --hold-seconds for bot test (round 147: +locate structure 13 kinds)')
+    ap.add_argument('--classes', help='Optional absolute host runtime classpath')
+    ap.add_argument('--bot-hold', type=int, default=42, help='host --hold-seconds for bot test')
+    ap.add_argument('--startup-timeout', type=float, default=180.0)
     args = ap.parse_args()
 
     dll = Path(args.dll)
@@ -5345,7 +5456,7 @@ def main():
                 run_locate_cabi_checks(b, noise_seed, checks, result)
             except Exception as exc:  # noqa: BLE001 - reported as a failed check
                 checks.check('locate_cabi.run', False, f'exception: {exc!r}')
-            # Round 147: /locate structure C ABI + 生成区块标记一致性（13 类）。
+            # /locate structure C ABI + 生成标记一致性（含下界和末地）。
             try:
                 run_locate_structure_cabi_checks(b, noise_seed, checks, result)
             except Exception as exc:  # noqa: BLE001 - reported as a failed check
@@ -5357,6 +5468,20 @@ def main():
                 checks.check('locate_struct_markers.run', False, f'exception: {exc!r}')
             b.close_stores()
 
+            try:
+                from biome_storage_probe import check_storage
+                check_storage(b, fixture, Path(out_dir), checks, result)
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                checks.check('storage.run', False, f'exception: {exc!r}')
+            try:
+                from chunk_metadata_probe import check_metadata
+                check_metadata(b, fixture, Path(out_dir), checks, result)
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                checks.check('metadata.run', False, f'exception: {exc!r}')
             # ============================================================
             # C. protocol bot join
             # ============================================================

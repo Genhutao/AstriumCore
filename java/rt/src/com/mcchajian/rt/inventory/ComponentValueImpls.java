@@ -43,7 +43,7 @@ final class ComponentValueImpls {
     static final ItemLore EMPTY_LORE = new LoreImpl();
 
     /** 原型 {@code minecraft:enchantments} 的空默认（全部物品都是空表）。 */
-    static final ItemEnchantments EMPTY_ENCHANTMENTS = new EnchantmentsImpl();
+    static final ItemEnchantments EMPTY_ENCHANTMENTS = ItemEnchantments.itemEnchantments(Map.of());
 
     /** 原型 {@code minecraft:tooltip_display} 的空默认（hide=false、无隐藏组件）。 */
     static final TooltipDisplay EMPTY_TOOLTIP_DISPLAY = new TooltipDisplayImpl();
@@ -138,19 +138,6 @@ final class ComponentValueImpls {
         @Override
         public String toString() {
             return "ItemLore[lines=[]]";
-        }
-    }
-
-    // ---------------------------------------------------------- enchantments
-    static final class EnchantmentsImpl implements ItemEnchantments {
-        @Override
-        public Map<Enchantment, Integer> enchantments() {
-            return Collections.emptyMap();
-        }
-
-        @Override
-        public String toString() {
-            return "ItemEnchantments[{}]";
         }
     }
 

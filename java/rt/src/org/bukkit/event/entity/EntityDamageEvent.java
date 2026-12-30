@@ -1,18 +1,15 @@
 package org.bukkit.event.entity;
 
+import java.util.EnumMap;
+import java.util.Map;
+import java.util.function.Function;
+import org.bukkit.damage.DamageSource;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Cancellable;
-import org.bukkit.event.Event;
 
-/**
- * 实体受到伤害事件（契约：{@code docs/contracts/entity-damage-v1.md}）。
- *
- * <p>v1 只保留伤害来源、原始伤害与最终伤害；监听器可通过 {@link #setCancelled(boolean)}
- * 取消本次伤害，宿主据此决定是否扣血。本类为手写实现，{@code DamageCause} 生成壳中的
- * 内部枚举也随之被跳过，因此在这里内联一份同名同结构的枚举。
- */
-public class EntityDamageEvent extends Event implements Cancellable {
+/** Damage and its source. Simple events keep the base amount without allocating maps. */
+public class EntityDamageEvent extends EntityEvent implements Cancellable {
     /** 伤害来源（简化构造器未携带时为 null）。 */
     private org.bukkit.damage.DamageSource damageSource;
 
@@ -55,12 +52,7 @@ public class EntityDamageEvent extends Event implements Cancellable {
         SONIC_BOOM
     }
 
-    /**
-     * 伤害修正项（真实 Bukkit API 的 {@code EntityDamageEvent.DamageModifier}）。
-     *
-     * <p>B1（task-114）补齐：按 paper-api 的 {@code javap} 常量集合声明；v1 只保存
-     * BASE 伤害，其余修正项的值恒为 0（真实类在简化构造器下也是这样初始化的）。
-     */
+    /** Modifier order also defines the order in which damage functions are evaluated. */
     public enum DamageModifier {
         BASE,
         INVULNERABILITY_REDUCTION,
@@ -73,10 +65,14 @@ public class EntityDamageEvent extends Event implements Cancellable {
         ABSORPTION
     }
 
-    private final Entity entity;
     private final Entity causingEntity;
     private final DamageCause cause;
+    private final double originalAmount;
     private double amount;
+    private Map<DamageModifier, Double> values;
+    private Map<DamageModifier, Double> original;
+    private Map<DamageModifier, Function<? super Double, Double>> functions;
+    private static final DamageModifier[] ORDER = DamageModifier.values();
 
     /** 简化构造器（无攻击者上下文；真实伤害来源按 cause 最小重建）。 */
     public EntityDamageEvent(Entity entity, DamageCause cause, double amount) {
@@ -93,90 +89,111 @@ public class EntityDamageEvent extends Event implements Cancellable {
      */
     public EntityDamageEvent(Entity entity, DamageCause cause, double amount,
                              Entity causingEntity) {
-        this.entity = entity;
+        super(entity);
+        this.originalAmount = amount;
         this.cause = cause;
         this.amount = amount;
         this.causingEntity = causingEntity;
     }
 
-    /** 受伤实体。 */
-    public Entity getEntity() {
-        return entity;
+    public EntityDamageEvent(Entity entity, DamageCause cause,
+                             org.bukkit.damage.DamageSource source, double amount) {
+        this(entity, cause, amount, source.getCausingEntity());
+        this.damageSource = source;
     }
 
-    /** 原始伤害值。 */
-    public double getAmount() {
-        return amount;
+    public EntityDamageEvent(Entity entity, DamageCause cause, Map<DamageModifier, Double> values,
+                             Map<DamageModifier, ? extends Function<? super Double, Double>> functions) {
+        this(entity, cause, null, values, functions);
     }
 
-    /**
-     * 最终伤害值。v1 没有实现伤害修正项，返回的即当前伤害值。
-     */
-    public double getFinalDamage() {
-        return amount;
+    public EntityDamageEvent(Entity entity, DamageCause cause, DamageSource source,
+                             Map<DamageModifier, Double> values,
+                             Map<DamageModifier, ? extends Function<? super Double, Double>> functions) {
+        this(entity, cause, base(values), source == null ? null : source.getCausingEntity());
+        if (functions == null || !values.keySet().equals(functions.keySet())) {
+            throw new IllegalArgumentException("Modifier values and functions must have identical keys");
+        }
+        this.damageSource = source;
+        this.values = new EnumMap<>(DamageModifier.class);
+        this.functions = new EnumMap<>(DamageModifier.class);
+        for (DamageModifier modifier : values.keySet()) {
+            if (modifier == null || values.get(modifier) == null || functions.get(modifier) == null) {
+                throw new IllegalArgumentException("Null damage modifier, value or function");
+            }
+            this.values.put(modifier, values.get(modifier));
+            this.functions.put(modifier, functions.get(modifier));
+        }
+        this.original = new EnumMap<>(this.values);
     }
 
-    /** 修改本次伤害值。 */
+    private static double base(Map<DamageModifier, Double> values) {
+        if (values == null || values.get(DamageModifier.BASE) == null) {
+            throw new IllegalArgumentException("Missing BASE modifier");
+        }
+        return values.get(DamageModifier.BASE);
+    }
+
+    private static void requireModifier(DamageModifier modifier) {
+        if (modifier == null) throw new IllegalArgumentException("modifier == null");
+    }
+
+    @Override public Entity getEntity() { return entity; }
+    public DamageCause getCause() { return cause; }
+    public double getAmount() { return amount; }
+    public double getDamage() { return amount; }
+
+    public double getOriginalDamage(DamageModifier modifier) {
+        requireModifier(modifier);
+        if (modifier == DamageModifier.BASE) return originalAmount;
+        return original == null ? 0 : original.getOrDefault(modifier, 0.0);
+    }
+
+    public double getDamage(DamageModifier modifier) {
+        requireModifier(modifier);
+        if (modifier == DamageModifier.BASE) return amount;
+        return values == null ? 0 : values.getOrDefault(modifier, 0.0);
+    }
+
+    public boolean isApplicable(DamageModifier modifier) {
+        requireModifier(modifier);
+        return modifier == DamageModifier.BASE || (values != null && values.containsKey(modifier));
+    }
+
+    public void setDamage(DamageModifier modifier, double value) {
+        if (!isApplicable(modifier)) {
+            throw new UnsupportedOperationException("Modifier not applicable: " + modifier);
+        }
+        if (modifier == DamageModifier.BASE) amount = value;
+        if (values != null) values.put(modifier, value);
+    }
+
+    public final double getFinalDamage() {
+        if (values == null) return amount;
+        double total = 0;
+        for (DamageModifier modifier : ORDER) total += getDamage(modifier);
+        return total;
+    }
+
     public void setDamage(double damage) {
-        this.amount = damage;
-    }
-
-    /** 伤害原因。 */
-    public DamageCause getCause() {
-        return cause;
-    }
-
-
-
-
-
-
-
-
-
-    // ==== 以下为 B1（task-114）补齐的 API 面：由 paper-api javap 对比生成，只增不改 ====
-    public  double getOriginalDamage(org.bukkit.event.entity.EntityDamageEvent.DamageModifier p0) throws java.lang.IllegalArgumentException {
-        if (p0 == null) {
-            throw new IllegalArgumentException("modifier == null");
+        if (functions != null) {
+            // Re-evaluate each successive modifier against old and new accumulated
+            // damage. Retain any explicit plugin adjustments without changing sign.
+            double before = amount;
+            double after = damage;
+            for (DamageModifier modifier : ORDER) {
+                final var function = functions.get(modifier);
+                if (function == null) continue;
+                final double oldValue = function.apply(before);
+                final double newValue = function.apply(after);
+                double current = getDamage(modifier);
+                double adjusted = current + (newValue - oldValue);
+                setDamage(modifier, current > 0 ? Math.max(0, adjusted) : Math.min(0, adjusted));
+                before += oldValue;
+                after += newValue;
+            }
         }
-        if (p0 == DamageModifier.BASE) {
-            return amount;
-        }
-        return 0.0d;
-    }
-    public  void setDamage(org.bukkit.event.entity.EntityDamageEvent.DamageModifier p0, double p1) throws java.lang.IllegalArgumentException, java.lang.UnsupportedOperationException {
-        if (p0 == null) {
-            throw new IllegalArgumentException("modifier == null");
-        }
-        if (p0 == DamageModifier.BASE) {
-            setDamage(p1);
-            return;
-        }
-        throw new UnsupportedOperationException(
-                "not implemented: EntityDamageEvent.setDamage(DamageModifier,double)"
-                        + "（缺伤害修正项：v1 只保存 BASE 伤害值）");
-    }
-    public  double getDamage(org.bukkit.event.entity.EntityDamageEvent.DamageModifier p0) throws java.lang.IllegalArgumentException {
-        if (p0 == null) {
-            throw new IllegalArgumentException("modifier == null");
-        }
-        if (p0 == DamageModifier.BASE) {
-            return amount;
-        }
-        return 0.0d;
-    }
-    public  boolean isApplicable(org.bukkit.event.entity.EntityDamageEvent.DamageModifier p0) throws java.lang.IllegalArgumentException {
-        return p0 != null;
-    }
-    /**
-     * 本事件的伤害值（真实 Bukkit 同签名）。
-     *
-     * <p>审计 C-7 修复：事件本来就携带 {@code amount}（构造器入参，{@link #getFinalDamage()}
-     * 也是同一份数据），因此直接返回它，不再抛
-     * {@code UnsupportedOperationException}（旧实现会让真实伤害回调抛 EventException）。</p>
-     */
-    public double getDamage() {
-        return amount;
+        setDamage(DamageModifier.BASE, damage);
     }
 
     /**

@@ -566,18 +566,9 @@ def connect(port, result, attempts=200):
     raise RuntimeError('host not ready')
 
 
-def wait_join_settled(bot, timeout=5.0):
-    """第 146 轮（round 108）：等 host 发完进服同步（Container Set Content 0x12 + Set
-    Equipment 0x64 initial_sync）。managed placement 依赖 Java 玩家/背包已注册；r148 实测
-    bot 在 equipment 同步前发 HOPPER 放置会被 tick 排到后静默回滚（只回 correction）。
-    真实客户端也会等进服同步完再交互；探针这里先等同步（正常 <0.3s 即返回）。"""
-    end = time.time() + timeout
-    while time.time() < end:
-        pids = {p[0] for p in bot.packets}
-        if 0x12 in pids and 0x64 in pids:
-            break
-        time.sleep(0.05)
-    time.sleep(0.35)
+def wait_join_settled(bot, timeout=60.0):
+    from functional_probe import wait_initial_sync
+    wait_initial_sync(bot, timeout)
 
 
 def latest_content(bot, start=0):
@@ -773,6 +764,8 @@ def run_gui_protocol(host, region, out, args, ck):
                  f"count={w1.get('count')} hotbar0_slot32={w1.get('slots', {}).get(32)} "
                  f"hoppers0-4={[w1.get('slots', {}).get(i) for i in range(5)]}")
 
+        if 'window_id' not in w1:
+            raise RuntimeError(('hopper open failed', placed, bot.state, bot.error, bot.kicked))
         # pickup from player hotbar 0 (window slot 5+27+0=32), place in hopper slot 0
         ci, slots = click_wait(bot, w1['window_id'], 32, 0, 0)
         ck.check('hopper.click_pickup_player_slot',

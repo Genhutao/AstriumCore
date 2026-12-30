@@ -1860,20 +1860,29 @@ public final class SoundRegistryIds {
     };
 
     private static final Map<String, Integer> IDS;
+    private static final String[] NAMES = new String[DATA.length];
 
     static {
         final Map<String, Integer> map = new LinkedHashMap<>(DATA.length * 2);
         for (final String row : DATA) {
             final int tab = row.indexOf('\t');
-            if (tab <= 0) {
-                continue;
+            if (tab <= 0) throw new IllegalStateException("Missing sound id: " + row);
+            int id = Integer.parseInt(row.substring(0, tab));
+            String name = row.substring(tab + 1);
+            if (id < 0 || id >= NAMES.length || NAMES[id] != null || map.putIfAbsent(name, id) != null) {
+                throw new IllegalStateException("Invalid or duplicate sound: " + row);
             }
-            map.put(row.substring(tab + 1), Integer.valueOf(row.substring(0, tab)));
+            NAMES[id] = name;
         }
         IDS = Collections.unmodifiableMap(map);
     }
 
     private SoundRegistryIds() {
+    }
+
+    /** Registry path in the same order as numeric sound holders. */
+    public static String name(int id) {
+        return NAMES[id];
     }
 
     /** 归一化：小写、去 {@code minecraft:} 前缀、去首尾空白。 */
@@ -1903,13 +1912,15 @@ public final class SoundRegistryIds {
         return IDS.size();
     }
 
-    /** 按前缀过滤的名称候选（去 {@code minecraft:} 前缀；上限 limit 条，稳定字典序）。 */
+    /** 按前缀过滤的名称候选（保留显式命名空间；上限 limit 条）。 */
     public static List<String> namesStartingWith(final String prefix, final int limit) {
+        if (limit <= 0) return List.of();
         final String p = normalize(prefix);
+        final boolean qualified = prefix != null && prefix.regionMatches(true, 0, "minecraft:", 0, 10);
         final List<String> out = new ArrayList<>();
         for (final String name : IDS.keySet()) {
             if (p.isEmpty() || name.startsWith(p)) {
-                out.add(name);
+                out.add(qualified ? "minecraft:" + name : name);
                 if (out.size() >= limit) {
                     break;
                 }

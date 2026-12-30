@@ -13,6 +13,9 @@
 #include "modern778_offline.h"
 #include "modern778_play.h"
 #include "modern778_world.h"
+#include "preview_navigation.h"
+
+namespace mc::net::preview { class BuildRoom; }
 
 namespace mc::net::modern778 {
 
@@ -20,6 +23,11 @@ inline constexpr int kPreviewRadius = 2;
 inline constexpr int kMaxRoamRadius = 5;
 inline constexpr std::int32_t kMaxPreviewSessions = 4;
 inline constexpr std::int32_t kPreviewChunkCount = (2 * kPreviewRadius + 1) * (2 * kPreviewRadius + 1);
+
+class PresenceRoom;
+class Presence;
+using BuildRoom = preview::BuildRoom;
+class BuildSession;
 
 // After validation, all sessions share the same immutable frame bytes. The
 // spawn batch owns its original 25 frames; only exterior chunks own new bytes.
@@ -32,10 +40,18 @@ struct Preview {
     };
 
     SavedWorld world;
+    Release release = Release::v264;
+    std::int64_t biome_seed = 0;
+    // The 26.3 view shares this owner's source spans, profiles and overlay.
+    // Listeners alias the owner's shared_ptr when selecting the alternate.
+    std::unique_ptr<Preview> alternate;
     std::vector<std::uint8_t> full_nbt;
     std::vector<std::uint8_t> matching_core;
     std::vector<std::uint8_t> spawn_batch;
     std::vector<CachedChunk> roam_chunks;
+    mutable preview::Bookmarks bookmarks;
+    std::shared_ptr<PresenceRoom> room;  // absent unless peer visibility was explicitly enabled
+    std::shared_ptr<BuildRoom> build;   // private sidecar, never writes the underlying save
     std::size_t retained_terrain_bytes = 0;
     std::int32_t chunk_x = 0;
     std::int32_t chunk_z = 0;
@@ -48,20 +64,29 @@ struct Preview {
 std::shared_ptr<const Preview> load_preview(const std::filesystem::path& world_directory,
                                             const std::filesystem::path& registry_directory,
                                             std::string& why, int roam_radius = 0);
+std::shared_ptr<const Preview> load_preview(const std::filesystem::path& world_directory,
+                                            const std::filesystem::path& registry_directory,
+                                            std::string& why, int roam_radius, bool show_players);
+std::shared_ptr<const Preview> load_preview(const std::filesystem::path& world_directory,
+                                            const std::filesystem::path& registry_directory,
+                                            std::string& why, int roam_radius, bool show_players,
+                                            const std::filesystem::path& build_directory,
+                                            const std::filesystem::path& registry_263 = {});
 
-// One adjacent center change can expose at most two edges minus their corner.
+// Ordinary movement exposes at most two edges minus their corner. A jump
+// to the saved spawn or a validated mark can replace the entire window.
 // The listener writes the control frames in `out`, then these immutable frames,
 // then Batch Finish. Frame references remain valid for the lifetime of Preview.
 struct WindowUpdate {
     std::uint64_t batch = 0;
     std::int32_t cx = 0;
     std::int32_t cz = 0;
-    std::array<std::span<const std::uint8_t>, 4 * kPreviewRadius + 1> chunks{};
+    std::array<std::span<const std::uint8_t>, kPreviewChunkCount> chunks{};
     std::size_t added = 0;
     std::size_t forgotten = 0;
 };
 
-void append_preview_batch_finish(WriteBuffer& out, std::int32_t count);
+void append_preview_batch_finish(WriteBuffer& out, std::int32_t count, Release release = Release::v264);
 
 class Session {
 public:
@@ -79,6 +104,7 @@ public:
     // the frames output on the configuration -> play transition.
     Session(std::shared_ptr<const Preview> preview, Uuid session_id, Clock::time_point now,
             std::int32_t max_sessions);
+    ~Session();
     Phase phase() const noexcept { return phase_; }
     const GameProfile& profile() const noexcept { return config_.profile(); }
     const Progress& progress() const noexcept { return progress_; }
@@ -96,12 +122,15 @@ private:
 
     bool start_play(WriteBuffer& out, Clock::time_point now, std::string& why);
     bool teleport(WriteBuffer& out, Clock::time_point now, std::string& why);
+    bool navigate(const PacketView& packet, WriteBuffer& out, Clock::time_point now, std::string& why);
     bool apply_move(Move move, WriteBuffer& out, Clock::time_point now, std::string& why);
     bool apply_deferred_move(WriteBuffer& out, Clock::time_point now, std::string& why);
     bool shift_window(std::int32_t cx, std::int32_t cz, WriteBuffer& out, Clock::time_point now, std::string& why);
     bool fail(WriteBuffer& out, std::string& why, const char* reason);
 
     std::shared_ptr<const Preview> preview_;
+    std::unique_ptr<Presence> presence_;
+    std::unique_ptr<BuildSession> build_;
     OfflineConfigSession config_;
     const std::int32_t max_sessions_;
     Phase phase_ = Phase::configuration;

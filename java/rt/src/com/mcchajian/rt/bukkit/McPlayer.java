@@ -119,15 +119,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
             new java.util.concurrent.atomic.AtomicLong(0L);
     /** {@code Action.UPDATE_GAME_MODE} 序数（{@code ClientboundPlayerInfoUpdatePacket$Action}）。 */
     private static final int ACTION_UPDATE_GAME_MODE = 2;
-    // Abilities 位掩码（{@code net.minecraft.world.entity.player.Abilities} 4 个布尔；
-    // 与 native 的 kPlayAbilities* 常量逐位同值）。
-    private static final int ABILITY_INVULNERABLE = 1;  // bit0
-    private static final int ABILITY_FLYING = 2;        // bit1
-    private static final int ABILITY_CAN_FLY = 4;       // bit2
-    private static final int ABILITY_INSTABUILD = 8;    // bit3
-    /** Abilities 默认速度（vanilla {@code Abilities} 默认值；native 同常量）。 */
-    private static final float DEFAULT_FLYING_SPEED = 0.05F;
-    private static final float DEFAULT_WALKING_SPEED = 0.1F;
+    private static final int PACKET_GAME_EVENT = 0x26;
     /** 0x46 teleportId 发号器（客户端只要求 Teleport Confirm 原样带回；全局递增即可）。 */
     private static final java.util.concurrent.atomic.AtomicInteger NEXT_TELEPORT_ID =
             new java.util.concurrent.atomic.AtomicInteger(1);
@@ -150,6 +142,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * 并在构造时注册到 {@link com.mcchajian.rt.inventory.InventoryBridge} 供网络层读取。
      */
     private final org.bukkit.inventory.PlayerInventory inventory;
+    private volatile long lastMeleeTick = Long.MIN_VALUE;
     /**
      * P1-13：C++ 实体池槽号（构造时捕获）。
      *
@@ -173,6 +166,15 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     /** 网络实体 id（{@code >0} = 真实连接；{@code 0} = 合成回退玩家）。 */
     private final int networkEntityId;
+
+    @Override
+    public org.bukkit.World getWorld() {
+        if (networkEntityId > 0) {
+            final McWorld active = BukkitBridge.world(currentDimension());
+            if (active != null) return active;
+        }
+        return super.getWorld();
+    }
 
     /** 真实玩家 UUID（{@code null} = 合成玩家 → 回落 {@link com.mcchajian.rt.entity.McEntity} 派生 UUID）。 */
     private final java.util.UUID playerUuid;
@@ -311,37 +313,75 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     //   经验/等级/饥饿/游戏模式/飞行/速度/时间/显示名/Tab/重生点等 Bukkit 玩家状态
     //   本来就不在池里，按同类 McWorld 的口径放在 Java 侧字段，getter 读字段、
     //   setter 写字段。初值是 Bukkit/vanilla 语义的真实初值（exp=0、level=0、
-    //   foodLevel=20、gameMode=SURVIVAL、flySpeed=0.05 …），不是占位假值。
+    //   foodLevel=20、gameMode=SURVIVAL、flySpeed=0.1 …），不是占位假值。
     // ==================================================================
 
     /** 经验进度（0.0–1.0，指向下一级）。 */
-    private float exp;
+    private volatile float exp;
     /** 经验等级。 */
-    private int level;
-    /** 总经验点（与 level/exp 由 vanilla 公式保持一致）。 */
-    private int totalExperience;
+    private volatile int level;
+    /** 历史总经验点，与当前经验条独立。 */
+    private volatile int totalExperience;
     /** 经验变化冷却 tick。 */
-    private int expCooldown;
+    private volatile long expCooldownUntil;
     /** 饥饿值（0–20；vanilla 满饥饿 20）。 */
-    private int foodLevel = 20;
+    private volatile int foodLevel = 20;
     /** 饱和度。 */
-    private float saturation = 5.0f;
+    private volatile float saturation = 5.0f;
     /** 消耗度。 */
-    private float exhaustion;
-    /** 游戏模式（默认生存）。 */
-    private volatile org.bukkit.GameMode gameMode = org.bukkit.GameMode.SURVIVAL;
-    /** 上一个游戏模式（null = 从未切换，是真实初值）。 */
-    private org.bukkit.GameMode previousGameMode;
-    /** 是否允许飞行。 */
-    private boolean allowFlight;
-    /** 是否正在飞行。 */
-    private boolean flying;
-    /** 飞行速度（Bukkit 默认 0.05）。 */
-    private float flySpeed = 0.05f;
-    /** 行走速度（Bukkit 默认 0.2）。 */
-    private float walkSpeed = 0.2f;
-    /** 是否疾跑。 */
-    private boolean sprinting;
+    private volatile float exhaustion;
+    private final PlayerFood foodData = new PlayerFood();
+    final PlayerItemUse itemUse = new PlayerItemUse(this);
+    private final PlayerHands hands = new PlayerHands(this);
+
+    public String applyHandAction(int action, long expires) {
+        return hands.network(action, expires);
+    }
+
+    /** Checked on the primary thread. Release never starts consumption. */
+    public String beginUsingHand(boolean offhand) {
+        return itemUse.beginNetwork(offhand ? org.bukkit.inventory.EquipmentSlot.OFF_HAND :
+                org.bukkit.inventory.EquipmentSlot.HAND);
+    }
+
+    public void releaseUsingItem() { itemUse.clear(true); }
+
+    /** Called on the connection thread. No plugin callbacks or packet writes here. */
+    public void invalidateActiveHand() { itemUse.invalidate(); }
+
+    public int tickFood(int difficulty, int hunger, int flags, float distance, double health) {
+        if (absorptionExpiry > 0 && hostTickNow() >= absorptionExpiry) clearPotionAbsorption();
+        int result = itemUse.tick(health, (flags & 0x40) != 0);
+        if (movement.gliding() && health > 0 && gliding.tick()) result |= 0x20;
+        result |= foodData.tick(this, difficulty, hunger, flags, distance, health);
+        // Bits 9..14 carry an item slot. The next two describe airborne motion
+        // and Paper's separate fall-damage policy for players allowed to fly.
+        final var flight = abilities.state();
+        if (flight.flying()) result |= 0x8000;
+        if (flight.allow() && flyingFallDamage != net.kyori.adventure.util.TriState.TRUE) result |= 0x10000;
+        if (requestedInventorySync) {
+            requestedInventorySync = false;
+            result |= 0x20;
+        }
+        // The host requests this only near powder snow, keeping ordinary ticks lock-free.
+        return (flags & 0x10) != 0 && inventory instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl live
+                && live.hasFreezeProtection() ? result | 0x08 : result;
+    }
+
+    public void resetFood() { foodData.reset(this); }
+    public int foodTickTimer() { return foodData.timer; }
+    public void loadFoodTimer(int timer) { foodData.timer = Math.clamp(timer, 0, Integer.MAX_VALUE - 1); }
+
+    public void eatFood(int nutrition, float saturation, org.bukkit.inventory.ItemStack item) {
+        foodData.changeFood(this, getFoodLevel() + nutrition, saturation, item);
+    }
+
+    public void exhaust(float amount, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason reason) {
+        foodData.exhaust(this, amount, reason);
+    }
+
+    private final PlayerAbilities abilities = new PlayerAbilities(this);
+    final PlayerMovement movement = new PlayerMovement(this);
     /** 最大氧气（vanilla Player 默认 300 tick）。 */
     private int maximumAir = 300;
     /** 剩余氧气。 */
@@ -356,7 +396,10 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     /** 是否启用生命缩放。 */
     private boolean healthScaled;
     /** 伤害吸收量。 */
-    private double absorptionAmount;
+    private volatile double absorptionAmount;
+    private double potionAbsorption;
+    private long absorptionExpiry;
+    private volatile boolean requestedInventorySync;
     // P22（combat-sidecar-v1）：lastDamage / noDamageTicks 的真值已搬入 C++ 战斗侧车
     // （combat.h 的 last_damage / hurt_until_tick），Java 不再持有副本；
     // getter/setter 走 McEntity 的 0-JNI 委托（见下）。
@@ -420,14 +463,25 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private org.bukkit.inventory.MainHand mainHand = org.bukkit.inventory.MainHand.RIGHT;
     /** 罗盘目标（构造时 = 世界出生点）。 */
     private org.bukkit.Location compassTarget;
-    /** 重生点（null = 未设置，是真实初值）。 */
-    private org.bukkit.Location respawnLocation;
-    /** 床重生点（null = 未设置，是真实初值）。 */
-    private org.bukkit.Location bedSpawnLocation;
+    /** Immutable snapshot shared with the disconnect writer. */
+    public record PersonalSpawn(org.bukkit.Location location, int dimension, boolean forced) {
+        public PersonalSpawn {
+            if (dimension < 0 || dimension > 2 || location == null || location.getWorld() == null
+                    || !(location.getX() >= -30000000 && location.getX() < 30000000
+                        && location.getZ() >= -30000000 && location.getZ() < 30000000
+                        && Math.abs(location.getY()) <= 2048) || !Float.isFinite(location.getYaw())
+                    || !Float.isFinite(location.getPitch())) throw new IllegalArgumentException("Invalid respawn point");
+            location = location.clone();
+        }
+        @Override public org.bukkit.Location location() { return location.clone(); }
+    }
+    private volatile PersonalSpawn personalSpawn;
     /** 最近死亡点（null = 从未死亡，是真实初值）。 */
-    private org.bukkit.Location lastDeathLocation;
+    private volatile PersonalSpawn lastDeathPoint;
+    private int changedPoints;
     /** 被 hidePlayer 隐藏的玩家 UUID（canSee 的数据源）。 */
-    private final java.util.Set<java.util.UUID> hiddenPlayers = new java.util.LinkedHashSet<>();
+    private final java.util.Map<java.util.UUID, java.util.Set<org.bukkit.plugin.Plugin>> hiddenPlayers =
+            new java.util.concurrent.ConcurrentHashMap<>();
     /** 是否可拾取物品。 */
     private boolean canPickupItems = true;
     /** 远离后是否移除。 */
@@ -436,18 +490,14 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private boolean affectsSpawning = true;
     /** 是否可碰撞。 */
     private boolean collidable = true;
-    /** 是否在睡觉。 */
-    private boolean sleeping;
-    /** 睡眠 tick。 */
-    private int sleepTicks;
-    /** 是否忽略睡眠。 */
-    private boolean sleepingIgnored;
+    final PlayerSleep sleep = new PlayerSleep(this);
+    private volatile boolean sleepingIgnored;
     /** 是否看过胜利界面。 */
     private boolean seenWinScreen;
     /** 滑翔/游泳/激流/跳跃/AI 状态。 */
-    private boolean gliding;
-    private boolean swimming;
-    private boolean riptiding;
+    final PlayerGliding gliding = new PlayerGliding(this);
+    private volatile boolean swimming;
+    private volatile boolean riptiding;
     private boolean jumping;
     private boolean ai = true;
     /** 飞行时摔落伤害三态（默认 NOT_SET = 未设置，是真实初值）。 */
@@ -571,7 +621,10 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     public void remove() {
         // fix-potion-equip：先释放本玩家在 ext 侧车的效果/乘客槽（网络 entity id 即将
         // 解绑，之后不再有人会消费这些条目；不发 0x82/0x4C —— 连接自己已关闭）。
-        releaseExtState();
+        synchronized (PASSENGER_LOCK) {
+            detachPassengers();
+            releaseExtState();
+        }
         if (this.networkEntityId > 0) {
             try {
                 com.mcchajian.rt.NativeBridge.playerBindSlot(this.networkEntityId, -1);
@@ -626,7 +679,11 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     /** 断线标记（{@link com.mcchajian.rt.player.PlayerRegistry#onLeave(int)} 调用）：{@code isOnline()=false}。 */
     public void markOffline() {
-        this.online = false;
+        invalidateActiveHand();
+        synchronized (PASSENGER_LOCK) {
+            this.online = false;
+            detachPassengers();
+        }
     }
 
     /**
@@ -644,17 +701,19 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         return com.mcchajian.rt.chat.MessageBridge.sendTo(target, packetId, payload);
     }
 
-    /**
-     * 只发给本玩家自己连接的一个已编码包（L-P2-04 定向发包）。
-     *
-     * <p>与 {@link #sendToSelf} 同一条 {@code NativeBridge.sendPlayPacket} 通道，但
-     * {@code target=0} = <b>广播给所有 PLAY 连接</b>（Tab 列表里的游戏模式图标
-     * 对所有观察者可见，vanilla {@code PlayerList.broadcastAll} 同语义）。
-     *
-     * @return 实际写出连接数（0 = 无 PLAY 连接；-1 = 未接线）
-     */
-    private int sendToAll(final int packetId, final byte[] payload) {
-        return com.mcchajian.rt.chat.MessageBridge.sendTo(0, packetId, payload);
+    /** Tab updates are global across levels, except for viewers hiding this UUID. */
+    private int sendProfileUpdate(final byte[] payload) {
+        int sent = 0;
+        for (final var viewer : com.mcchajian.rt.player.PlayerRegistry.online()) {
+            final int target = viewer.getNetworkEntityId();
+            if (target <= 0) continue;
+            synchronized (viewer.hiddenPlayers) {
+                if (!viewer.canSee(this)) continue;
+                int result = com.mcchajian.rt.chat.MessageBridge.sendTo(target, PACKET_PLAYER_INFO_UPDATE, payload);
+                if (result > 0) sent += result;
+            }
+        }
+        return sent;
     }
 
     // ==================================================================
@@ -716,50 +775,6 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     /**
-     * {@link org.bukkit.GameMode} → 774 线缆 ordinal（0=survival 1=creative
-     * 2=adventure 3=spectator，与 Join Game 的 gamemode 字段同口径）。
-     */
-    private static int gamemodeOrdinal(final org.bukkit.GameMode mode) {
-        if (mode == null) {
-            return 0;
-        }
-        switch (mode) {
-            case CREATIVE:
-                return 1;
-            case ADVENTURE:
-                return 2;
-            case SPECTATOR:
-                return 3;
-            case SURVIVAL:
-            default:
-                return 0;
-        }
-    }
-
-    /**
-     * 游戏模式 → vanilla {@code Abilities} flags。
-     *
-     * <p>与 native {@code acceptor.cpp play_abilities_for_gamemode()} <b>逐位一致</b>
-     * （同一份反汇编结论）：creative = invulnerable|can_fly|instabuild（{@code 0x0D}），
-     * spectator = invulnerable|flying|can_fly（{@code 0x07}），其余 {@code 0}。
-     */
-    private static int abilitiesFlagsFor(final org.bukkit.GameMode mode) {
-        if (mode == null) {
-            return 0;
-        }
-        switch (mode) {
-            case CREATIVE:
-                return ABILITY_INVULNERABLE | ABILITY_CAN_FLY | ABILITY_INSTABUILD;
-            case SPECTATOR:
-                return ABILITY_INVULNERABLE | ABILITY_FLYING | ABILITY_CAN_FLY;
-            case SURVIVAL:
-            case ADVENTURE:
-            default:
-                return 0;
-        }
-    }
-
-    /**
      * 0x44 {@code player_info_update} 的 {@code UPDATE_GAME_MODE} payload（单条目）。
      *
      * <pre>
@@ -786,13 +801,27 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         return out;
     }
 
-    /** 0x3E {@code player_abilities} payload：i8 flags + f32 flyingSpeed + f32 walkingSpeed。 */
-    private static byte[] playerAbilities(final int flags) {
-        final byte[] out = new byte[9];
-        out[0] = (byte) (flags & 0xFF);
-        writeFloatBE(out, 1, DEFAULT_FLYING_SPEED);
-        writeFloatBE(out, 5, DEFAULT_WALKING_SPEED);
-        return out;
+    void sendPlayerAbilities(PlayerAbilities.State value) {
+        if (networkEntityId > 0) sendToSelf(PACKET_PLAYER_ABILITIES, value.payload(false));
+    }
+
+    public byte[] abilitySnapshot() { return abilities.state().payload(true); }
+
+    /** Called before the registry publishes this player, never from a plugin callback. */
+    public void restoreSavedAbilities(byte[] data) {
+        abilities.restore(data);
+        final float speed = abilities.state().walkSpeed();
+        if (speed != .2f) {
+            var movementSpeed = getAttribute(org.bukkit.attribute.Attribute.MOVEMENT_SPEED);
+            if (movementSpeed != null) movementSpeed.setBaseValue(speed * .5f);
+        }
+    }
+
+    public byte[] savedAbilities() { return abilities.saved(); }
+
+    public void requestAbilities(int action, long expires) {
+        requirePlayerActionThread();
+        abilities.request(action, expires);
     }
 
     /**
@@ -803,7 +832,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      *   Vec3 position      f64 x, y, z
      *   Vec3 deltaMovement f64 dx, dy, dz   （绝对传送 = 0）
      *   f32 yaw, f32 pitch
-     *   i32BE relatives    = 0（全部绝对；774 {@code Relative.SET_STREAM_CODEC}）
+     *   i32BE relatives    bit 5..8 retain the requested velocity components
      * </pre>
      *
      * <p>格式出处：{@code native/src/net/join_game.cpp mc_net_encode_sync_position}
@@ -811,7 +840,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      */
     private static byte[] syncPlayerPosition(final int teleportId, final double x,
                                              final double y, final double z,
-                                             final float yaw, final float pitch) {
+                                             final float yaw, final float pitch, final int relatives) {
         final int idSize = com.mcchajian.rt.chat.MessageWire.varIntSize(teleportId);
         final byte[] out = new byte[idSize + 24 + 24 + 8 + 4];
         int pos = com.mcchajian.rt.chat.MessageWire.writeVarInt(out, 0, teleportId);
@@ -823,10 +852,10 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         pos = writeDoubleBE(out, pos, 0.0);   // dz
         pos = writeFloatBE(out, pos, yaw);
         pos = writeFloatBE(out, pos, pitch);
-        out[pos] = 0;                          // relatives i32BE = 0（全部绝对）
-        out[pos + 1] = 0;
-        out[pos + 2] = 0;
-        out[pos + 3] = 0;
+        out[pos] = (byte) (relatives >>> 24);
+        out[pos + 1] = (byte) (relatives >>> 16);
+        out[pos + 2] = (byte) (relatives >>> 8);
+        out[pos + 3] = (byte) relatives;
         return out;
     }
 
@@ -870,28 +899,30 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * <p>合成回退玩家（{@code entityId=0}）<b>不发包、不打印</b>：默认 40 tick 输出
      * （43 行）逐字不变；无连接时发包本身也只会写出 0 字节。
      */
-    private void sendGameModeSync() {
-        final int ordinal = gamemodeOrdinal(this.gameMode);
-        final int flags = abilitiesFlagsFor(this.gameMode);
+    void sendGameModeSync(PlayerAbilities.State updated) {
+        final int ordinal = updated.mode().getValue();
+        final int flags = updated.flags();
         final long t_encode = System.nanoTime();
         final byte[] info = playerInfoUpdateGameMode(getUniqueId(), ordinal);
-        final byte[] abilities = playerAbilities(flags);
+        final byte[] abilities = updated.payload(false);
+        // ClientboundGameEvent CHANGE_GAME_MODE drives the local game renderer.
+        final byte[] modeEvent = new byte[5];
+        modeEvent[0] = 3;
+        writeFloatBE(modeEvent, 1, ordinal);
         final long encode_ns = System.nanoTime() - t_encode;
         final long t_send = System.nanoTime();
-        final int sentInfo = sendToAll(PACKET_PLAYER_INFO_UPDATE, info);
+        final int sentMode = sendToSelf(PACKET_GAME_EVENT, modeEvent);
+        final int sentInfo = sendProfileUpdate(info);
         final int sentAbilities = sendToSelf(PACKET_PLAYER_ABILITIES, abilities);
         final long send_ns = System.nanoTime() - t_send;
-        // 本地能力状态与真实下发的 flags 一致（不再编造"可飞"）。
-        this.allowFlight = (flags & ABILITY_CAN_FLY) != 0;
-        this.flying = (flags & ABILITY_FLYING) != 0;
         System.out.println("[player] gamemode sync entity_id=" + this.networkEntityId
-                + " mode=" + this.gameMode + " ordinal=" + ordinal
+                + " mode=" + updated.mode() + " ordinal=" + ordinal
                 + " flags=0x" + Integer.toHexString(flags)
                 + " packet44=[" + hex(info) + "]"
                 + " packet3E=[" + hex(abilities) + "]"
-                + " written=" + sentInfo + "/" + sentAbilities
+                + " written=" + sentInfo + "/" + sentAbilities + " game_event=" + sentMode
                 + " encode_ns=" + encode_ns
-                + " send_2packets_ns=" + send_ns);
+                + " send_3packets_ns=" + send_ns);
     }
 
     /**
@@ -904,13 +935,13 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * 移动包里采纳本位置后按既有增量逻辑发 {@code Set Center Chunk(0x5C)} + 区块差集，
      * 并继续广播 {@code Teleport Entity(0x7B)}（{@code /tp} 的区块加载由此闭环）。
      */
-    private void sendServerTeleport(final double x, final double y, final double z) {
+    private void sendServerTeleport(final double x, final double y, final double z, int relatives) {
         final float yaw = getYaw();
         final float pitch = getPitch();
         final int teleportId = NEXT_TELEPORT_ID.updateAndGet(
                 value -> (value >= 0x7FFFFF00) ? 1 : value + 1);
         final long t_encode = System.nanoTime();
-        final byte[] payload = syncPlayerPosition(teleportId, x, y, z, yaw, pitch);
+        final byte[] payload = syncPlayerPosition(teleportId, x, y, z, yaw, pitch, relatives);
         final long encode_ns = System.nanoTime() - t_encode;
         final long t_send = System.nanoTime();
         final int written = sendToSelf(PACKET_SYNC_POSITION, payload);
@@ -935,13 +966,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * {@link #getExpToLevel()}、{@link #calculateTotalExperiencePoints()} 共用。
      */
     private static int expToNextLevel(final int level) {
-        if (level >= 31) {
-            return 9 * level - 158;
-        }
-        if (level >= 16) {
-            return 5 * level - 38;
-        }
-        return 2 * level + 7;
+        return ExperiencePoints.next(level);
     }
 
     @Override
@@ -1012,7 +1037,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     /** Minecraft VarInt 编码（Unsigned LEB128，最多 5 字节）。 */
-    private static void writeVarInt(final java.io.ByteArrayOutputStream out, int value) {
+    static void writeVarInt(final java.io.ByteArrayOutputStream out, int value) {
         while ((value & ~0x7F) != 0) {
             out.write((value & 0x7F) | 0x80);
             value >>>= 7;
@@ -1056,8 +1081,11 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         // 不动 exp 进度 / totalExperience（0x65 的 total 字段因此与 Paper 同值 0）。
         // 旧实现在这里重算 totalExperience（= calculateTotalExperiencePoints），
         // 会让 0x65 的 total 偏离 Paper（实测 Paper 为 0x00），已按 Paper 语义改正。
-        this.level = Math.max(0, p0);
+        final int previous = this.level;
+        if (p0 < 0) throw new IllegalArgumentException("Experience level must not be negative");
+        this.level = p0;
         syncExperience("setLevel");
+        notifyLevelChange(previous);
     }
 
     @Override
@@ -1096,30 +1124,44 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void setExperienceLevelAndProgress(int p0) {
-        // 真实计算：把总经验反解成 level + exp 进度（与 calculateTotalExperiencePoints 互逆）。
-        int remaining = Math.max(0, p0);
-        int lv = 0;
-        while (remaining >= expToNextLevel(lv)) {
-            remaining -= expToNextLevel(lv);
-            lv++;
-        }
-        this.level = lv;
-        this.exp = (float) remaining / (float) expToNextLevel(lv);
-        this.totalExperience = Math.max(0, p0);
-        // A1：giveExp / setTotalExperience 都收敛到本方法 —— 变更即下发 0x65。
-        syncExperience("setExperienceLevelAndProgress");
+    public void setExperienceLevelAndProgress(final int points) {
+        if (points < 0) throw new IllegalArgumentException("Experience points must not be negative");
+        final ExperiencePoints bar = ExperiencePoints.fromPoints(points);
+        setExperienceState(new ExperiencePoints(bar.level(), bar.progress(), this.totalExperience),
+                "setExperienceLevelAndProgress");
     }
 
     @Override
     public int calculateTotalExperiencePoints() {
-        // 真实计算：vanilla 总经验 = 各级门槛累加 + 当前级进度。
-        int total = 0;
-        for (int lv = 0; lv < this.level; lv++) {
-            total += expToNextLevel(lv);
+        return ExperiencePoints.total(this.level, this.exp);
+    }
+
+    /** Saved XP level, progress and total are three independent playerdata values. */
+    public void loadExperience(final int level, final float progress, final int total) {
+        this.level = Math.max(0, level);
+        this.exp = Float.isFinite(progress) ? Math.max(0f, Math.min(1f, progress)) : 0f;
+        this.totalExperience = Math.max(0, total);
+    }
+
+    /** Apply all three post-death fields with one Set Experience frame. */
+    public void resetDeathExperience(final int level, final int total, final int added) {
+        setExperienceState(ExperiencePoints.add(level, 0f, total, added), "death");
+    }
+
+    private void setExperienceState(final ExperiencePoints state, final String reason) {
+        final int previous = this.level;
+        loadExperience(state.level(), state.progress(), state.total());
+        syncExperience(reason);
+        notifyLevelChange(previous);
+    }
+
+    private void notifyLevelChange(final int previous) {
+        if (previous == this.level) return;
+        final var plugins = BukkitBridge.pluginManager();
+        if (plugins != null && org.bukkit.event.player.PlayerLevelChangeEvent.getHandlerList()
+                .getRegisteredListeners().length != 0) {
+            plugins.call(new org.bukkit.event.player.PlayerLevelChangeEvent(this, previous, this.level));
         }
-        total += (int) (this.exp * expToNextLevel(this.level));
-        return total;
     }
 
     @Override
@@ -1138,13 +1180,13 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void playNote(org.bukkit.Location p0, org.bukkit.Instrument p1, org.bukkit.Note p2) {
-        throw new UnsupportedOperationException("not implemented: playNote（缺音效播放/网络发包通道：无连接客户端）");
+    public void playNote(org.bukkit.Location position, org.bukkit.Instrument instrument, org.bukkit.Note note) {
+        WorldEffects.note(getWorld(), this, position, instrument, note);
     }
 
     @Override
-    public void playNote(org.bukkit.Location p0, byte p1, byte p2) {
-        throw new UnsupportedOperationException("not implemented: playNote（缺音效播放/网络发包通道：无连接客户端）");
+    public void playNote(org.bukkit.Location position, byte instrument, byte note) {
+        playNote(position, org.bukkit.Instrument.getByType(instrument), new org.bukkit.Note(note));
     }
 
     @Override
@@ -1173,62 +1215,66 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void saveData() {
-        // no-op
+        requireLiveProfile();
+        final var at = getLocation();
+        final int result = com.mcchajian.rt.NativeBridge.playerSaveData(networkEntityId,
+                currentDimension(), at.getX(), at.getY(), at.getZ(), at.getYaw(), at.getPitch(),
+                getGameMode().getValue(), getInventory().getHeldItemSlot());
+        if (result < 0) throw profileError("save", result);
     }
 
     @Override
     public void playEffect(org.bukkit.Location p0, org.bukkit.Effect p1, java.lang.Object p2) {
-        throw new UnsupportedOperationException("not implemented: playEffect（缺特效播放/网络发包通道：无连接客户端）");
+        WorldEffects.level(getWorld(), this, p0, p1, WorldEffects.levelData(p1, p2), 0);
     }
 
     @Override
     public void playEffect(org.bukkit.Location p0, org.bukkit.Effect p1, int p2) {
-        throw new UnsupportedOperationException("not implemented: playEffect（缺特效播放/网络发包通道：无连接客户端）");
+        WorldEffects.level(getWorld(), this, p0, p1, p2, 0);
     }
 
     @Override
     public void stopSound(org.bukkit.SoundCategory p0) {
-        throw new UnsupportedOperationException("not implemented: stopSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 != null) WorldEffects.stop(this, null, p0);
     }
 
     @Override
     public void stopSound(java.lang.String p0, org.bukkit.SoundCategory p1) {
-        throw new UnsupportedOperationException("not implemented: stopSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 != null) WorldEffects.stop(this, p0, p1);
     }
 
     @Override
     public void stopSound(java.lang.String p0) {
-        throw new UnsupportedOperationException("not implemented: stopSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 != null) WorldEffects.stop(this, p0, null);
     }
 
     @Override
     public void stopSound(org.bukkit.Sound p0) {
-        throw new UnsupportedOperationException("not implemented: stopSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 != null) WorldEffects.stop(this, p0.getKey().toString(), null);
     }
 
     @Override
     public void stopSound(org.bukkit.Sound p0, org.bukkit.SoundCategory p1) {
-        throw new UnsupportedOperationException("not implemented: stopSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 != null) WorldEffects.stop(this, p0.getKey().toString(), p1);
     }
 
     @Override
     public void loadData() {
-        // no-op
+        requireLiveProfile();
+        final int result = com.mcchajian.rt.NativeBridge.playerLoadData(networkEntityId);
+        if (result < 0) throw profileError("load", result);
     }
 
     @Override
-    public void giveExp(int p0, boolean p1) {
-        // 真实实现：累加总经验后按 vanilla 公式重算 level/exp；无客户端故无可播放提示。
-        if (p0 == 0) {
-            return;
-        }
-        final long target = (long) this.totalExperience + (long) p0;
-        setExperienceLevelAndProgress((int) Math.max(0L, Math.min(Integer.MAX_VALUE, target)));
+    public void giveExp(final int points, final boolean applyMending) {
+        final int remaining = applyMending && points > 0 ? applyMending(points) : points;
+        if (remaining == 0) return;
+        setExperienceState(ExperiencePoints.add(this.level, this.exp, this.totalExperience,
+                remaining), "giveExp");
     }
 
     @Override
     public void giveExp(int p0) {
-        // 真实实现：转调 giveExp(int, boolean)；不发客户端提示（本运行时无连接客户端）。
         giveExp(p0, false);
     }
 
@@ -1250,83 +1296,206 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setExp(float p0) {
-        this.exp = Math.max(0.0f, Math.min(1.0f, p0));
+        if (!(p0 >= 0f && p0 <= 1f)) throw new IllegalArgumentException("Experience progress must be in [0, 1]");
+        this.exp = p0;
         // A1：Paper 在变更后下发 Set Experience(0x65)；这里变更即下发。
         syncExperience("setExp");
     }
 
-    @Override
-    public void hidePlayer(org.bukkit.plugin.Plugin p0, org.bukkit.entity.Player p1) {
-        if (p1 != null) {
-            this.hiddenPlayers.add(p1.getUniqueId());
+    // PlayerJoinEvent can run while the initial chunks are still in flight.
+    // The network slot becomes addressable later. Reconcile under the same
+    // lock as hide/show so a concurrent show cannot be lost during startup.
+    public void publishHiddenPlayers() {
+        synchronized (hiddenPlayers) {
+            final int viewer = getNetworkEntityId();
+            if (viewer <= 0 || !isOnline()) return;
+            for (final var uuid : hiddenPlayers.keySet()) {
+                publishVisibility(viewer, uuid, false);
+            }
         }
     }
 
-    @Override
-    public void hidePlayer(org.bukkit.entity.Player p0) {
-        if (p0 != null) {
-            this.hiddenPlayers.add(p0.getUniqueId());
+    private static void publishVisibility(int viewer, java.util.UUID uuid, boolean show) {
+        try {
+            com.mcchajian.rt.NativeBridge.playerVisibility(viewer, uuid.getMostSignificantBits(),
+                    uuid.getLeastSignificantBits(), show);
+        } catch (UnsatisfiedLinkError olderHost) {
+            // Keep Bukkit visibility even on hosts without the profile bridge.
         }
+    }
+
+    private static void requirePlayerActionThread() {
+        if (BukkitBridge.pluginManager() != null && !org.bukkit.Bukkit.isPrimaryThread()) {
+            throw new IllegalStateException("Player actions must run on the primary thread");
+        }
+    }
+
+    private void playerVisibility(org.bukkit.plugin.Plugin source, org.bukkit.entity.Player subject, boolean show) {
+        if (subject == null) throw new IllegalArgumentException("Missing player");
+        if (subject == this || getUniqueId().equals(subject.getUniqueId())) return;
+        requirePlayerActionThread();
+        if (!show && source != null && !source.isEnabled()) {
+            throw new IllegalArgumentException("Cannot hide entities for a disabled plugin");
+        }
+        changeVisibility(source, subject.getUniqueId(), subject, show);
+    }
+
+    private void changeVisibility(org.bukkit.plugin.Plugin source, java.util.UUID uuid,
+                                  org.bukkit.entity.Player subject, boolean show) {
+        synchronized (hiddenPlayers) {
+            var owners = hiddenPlayers.get(uuid);
+            if (show) {
+                if (owners == null || !owners.remove(source) || !owners.isEmpty()) return;
+                hiddenPlayers.remove(uuid);
+            } else {
+                if (owners != null) {
+                    owners.add(source);
+                    return;
+                }
+                owners = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                owners.add(source);
+                hiddenPlayers.put(uuid, owners);
+            }
+            int viewer = getNetworkEntityId();
+            if (viewer <= 0 || !isOnline()) return;
+            publishVisibility(viewer, uuid, show);
+        }
+        // A listener is allowed to alter the mask again. Run it after commit,
+        // outside the viewer lock and only for an effective state transition.
+        final var manager = BukkitBridge.pluginManager();
+        if (subject != null && manager != null && org.bukkit.Bukkit.isPrimaryThread()) {
+            manager.call(show ? new org.bukkit.event.player.PlayerShowEntityEvent(this, subject)
+                    : new org.bukkit.event.player.PlayerHideEntityEvent(this, subject));
+        }
+    }
+
+    /** Remove only this plugin's ownership, including targets currently offline. */
+    public static void releaseVisibility(org.bukkit.plugin.Plugin source) {
+        if (source == null) return;
+        for (final var viewer : com.mcchajian.rt.player.PlayerRegistry.online()) {
+            if (viewer.hiddenPlayers.isEmpty()) continue;
+            for (final var target : java.util.List.copyOf(viewer.hiddenPlayers.keySet())) {
+                viewer.changeVisibility(source, target, com.mcchajian.rt.player.PlayerRegistry.byUuid(target), true);
+            }
+        }
+    }
+
+    @Override public void hidePlayer(org.bukkit.plugin.Plugin plugin, org.bukkit.entity.Player player) {
+        if (plugin == null) throw new IllegalArgumentException("Missing plugin");
+        playerVisibility(plugin, player, false);
+    }
+
+    @Override public void hidePlayer(org.bukkit.entity.Player player) {
+        playerVisibility(null, player, false);
+    }
+
+    @Override
+    public void playSound(net.kyori.adventure.sound.Sound sound) {
+        WorldEffects.adventure(getWorld(), this, sound, null, null);
+    }
+
+    @Override
+    public void playSound(net.kyori.adventure.sound.Sound sound, double x, double y, double z) {
+        WorldEffects.adventure(getWorld(), this, sound, new org.bukkit.Location(getWorld(), x, y, z), null);
+    }
+
+    @Override
+    public void playSound(net.kyori.adventure.sound.Sound sound, net.kyori.adventure.sound.Sound.Emitter emitter) {
+        WorldEffects.adventure(getWorld(), this, sound, null, emitter);
+    }
+
+    @Override
+    public void stopSound(net.kyori.adventure.sound.Sound sound) {
+        stopSound(sound.asStop());
+    }
+
+    @Override
+    public void stopSound(net.kyori.adventure.sound.SoundStop request) {
+        WorldEffects.stop(getWorld(), this, request);
     }
 
     @Override
     public void playSound(org.bukkit.Location p0, org.bukkit.Sound p1, org.bukkit.SoundCategory p2, float p3, float p4, long p5) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0, null, p1.getKey().toString(),
+                p2, p3, p4, p5);
     }
 
     @Override
     public void playSound(org.bukkit.Location p0, java.lang.String p1, org.bukkit.SoundCategory p2, float p3, float p4, long p5) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0, null, p1,
+                p2, p3, p4, p5);
     }
 
     @Override
     public void playSound(org.bukkit.entity.Entity p0, org.bukkit.Sound p1, float p2, float p3) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0.getLocation(), p0, p1.getKey().toString(),
+                org.bukkit.SoundCategory.MASTER, p2, p3, WorldEffects.seed());
     }
 
     @Override
     public void playSound(org.bukkit.entity.Entity p0, java.lang.String p1, float p2, float p3) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0.getLocation(), p0, p1,
+                org.bukkit.SoundCategory.MASTER, p2, p3, WorldEffects.seed());
     }
 
     @Override
     public void playSound(org.bukkit.Location p0, java.lang.String p1, float p2, float p3) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0, null, p1,
+                org.bukkit.SoundCategory.MASTER, p2, p3, WorldEffects.seed());
     }
 
     @Override
     public void playSound(org.bukkit.Location p0, org.bukkit.Sound p1, float p2, float p3) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0, null, p1.getKey().toString(),
+                org.bukkit.SoundCategory.MASTER, p2, p3, WorldEffects.seed());
     }
 
     @Override
     public void playSound(org.bukkit.Location p0, org.bukkit.Sound p1, org.bukkit.SoundCategory p2, float p3, float p4) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0, null, p1.getKey().toString(),
+                p2, p3, p4, WorldEffects.seed());
     }
 
     @Override
     public void playSound(org.bukkit.Location p0, java.lang.String p1, org.bukkit.SoundCategory p2, float p3, float p4) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0, null, p1,
+                p2, p3, p4, WorldEffects.seed());
     }
 
     @Override
     public void playSound(org.bukkit.entity.Entity p0, java.lang.String p1, org.bukkit.SoundCategory p2, float p3, float p4, long p5) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0.getLocation(), p0, p1,
+                p2, p3, p4, p5);
     }
 
     @Override
     public void playSound(org.bukkit.entity.Entity p0, org.bukkit.Sound p1, org.bukkit.SoundCategory p2, float p3, float p4, long p5) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0.getLocation(), p0, p1.getKey().toString(),
+                p2, p3, p4, p5);
     }
 
     @Override
     public void playSound(org.bukkit.entity.Entity p0, java.lang.String p1, org.bukkit.SoundCategory p2, float p3, float p4) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0.getLocation(), p0, p1,
+                p2, p3, p4, WorldEffects.seed());
     }
 
     @Override
     public void playSound(org.bukkit.entity.Entity p0, org.bukkit.Sound p1, org.bukkit.SoundCategory p2, float p3, float p4) {
-        throw new UnsupportedOperationException("not implemented: playSound（缺音效播放/网络发包通道：无连接客户端）");
+        if (p0 == null || p1 == null) return;
+        WorldEffects.play(getWorld(), this, p0.getLocation(), p0, p1.getKey().toString(),
+                p2, p3, p4, WorldEffects.seed());
     }
 
     // ==================================================================
@@ -1349,7 +1518,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void sendMessage(java.lang.String p0) {
-        if (p0 == null) {
+        if (p0 == null || com.mcchajian.rt.command.CapturingCommandSender.captureReply(this, p0)) {
             return;
         }
         if (com.mcchajian.rt.chat.MessageBridge.hasLegacyFormatting(p0)) {
@@ -1385,7 +1554,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void sendMessage(net.kyori.adventure.text.Component p0) {
-        if (p0 == null) {
+        if (p0 == null || com.mcchajian.rt.command.CapturingCommandSender.captureReply(this, p0)) {
             return;
         }
         sendToSelf(PACKET_SYSTEM_CHAT, com.mcchajian.rt.chat.MessageWire.systemChat(p0, false));
@@ -1754,45 +1923,66 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
                 (p1 == null) ? null : p1.asComponent());
     }
 
-    @Override
-    public void showPlayer(org.bukkit.entity.Player p0) {
-        if (p0 != null) {
-            this.hiddenPlayers.remove(p0.getUniqueId());
+    @Override public void showPlayer(org.bukkit.entity.Player player) {
+        playerVisibility(null, player, true);
+    }
+
+    @Override public void showPlayer(org.bukkit.plugin.Plugin plugin, org.bukkit.entity.Player player) {
+        if (plugin == null) throw new IllegalArgumentException("Missing plugin");
+        playerVisibility(plugin, player, true);
+    }
+
+    @Override public boolean canSee(org.bukkit.entity.Entity target) {
+        return target == null || !hiddenPlayers.containsKey(target.getUniqueId());
+    }
+
+    @Override public boolean canSee(org.bukkit.entity.Player target) {
+        return canSee((org.bukkit.entity.Entity) target);
+    }
+
+    @Override public java.util.Set<org.bukkit.entity.Player> getTrackedBy() {
+        int id = getNetworkEntityId();
+        if (id <= 0 || !isOnline() || com.mcchajian.rt.player.PlayerRegistry.get(id) != this) {
+            return java.util.Set.of();
         }
-    }
-
-    @Override
-    public void showPlayer(org.bukkit.plugin.Plugin p0, org.bukkit.entity.Player p1) {
-        if (p1 != null) {
-            this.hiddenPlayers.remove(p1.getUniqueId());
+        final int[] ids;
+        try {
+            ids = com.mcchajian.rt.NativeBridge.playerTrackers(id);
+        } catch (UnsatisfiedLinkError olderHost) {
+            return java.util.Set.of();
         }
+        if (ids == null || ids.length == 0) return java.util.Set.of();
+        var tracked = new java.util.LinkedHashSet<org.bukkit.entity.Player>();
+        for (int viewer : ids) {
+            var player = com.mcchajian.rt.player.PlayerRegistry.get(viewer);
+            if (player != null && player != this && player.isOnline() && player.canSee(this)) tracked.add(player);
+        }
+        return java.util.Collections.unmodifiableSet(tracked);
     }
 
-    @Override
-    public boolean canSee(org.bukkit.entity.Entity p0) {
-        // 真实实现：hidePlayer/showPlayer 维护的隐藏集合（按 UUID 判定）。
-        return p0 == null || !this.hiddenPlayers.contains(p0.getUniqueId());
+    @Override public java.util.Set<org.bukkit.entity.Player> getTrackedPlayers() {
+        return getTrackedBy();
     }
 
-    @Override
-    public boolean canSee(org.bukkit.entity.Player p0) {
-        // 真实实现：hidePlayer/showPlayer 维护的隐藏集合（按 UUID 判定）。
-        return p0 == null || !this.hiddenPlayers.contains(p0.getUniqueId());
+    @Override public boolean isTrackedBy(org.bukkit.entity.Player player) {
+        if (player == null || !player.isOnline()) return false;
+        for (var viewer : getTrackedBy()) if (viewer == player) return true;
+        return false;
     }
 
     @Override
     public void sendBlockDamage(org.bukkit.Location p0, float p1, org.bukkit.entity.Entity p2) {
-        throw new UnsupportedOperationException("not implemented: sendBlockDamage（缺网络发包通道：无连接客户端）");
+        BlockPreview.damage(this, p0, p1, p2);
     }
 
     @Override
     public void sendBlockDamage(org.bukkit.Location p0, float p1, int p2) {
-        throw new UnsupportedOperationException("not implemented: sendBlockDamage（缺网络发包通道：无连接客户端）");
+        BlockPreview.damage(this, p0, p1, p2);
     }
 
     @Override
     public void sendBlockDamage(org.bukkit.Location p0, float p1) {
-        throw new UnsupportedOperationException("not implemented: sendBlockDamage（缺网络发包通道：无连接客户端）");
+        BlockPreview.damage(this, p0, p1, this);
     }
 
     @Override
@@ -1813,12 +2003,24 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void updateInventory() {
-        // no-op
+        // Main tick sends the existing inventory codec's authoritative contents.
+        requestedInventorySync = true;
     }
 
     @Override
     public void setExpCooldown(int p0) {
-        this.expCooldown = Math.max(0, p0);
+        changeExpCooldown(p0, org.bukkit.event.player.PlayerExpCooldownChangeEvent.ChangeReason.PLUGIN);
+    }
+
+    public void changeExpCooldown(int ticks, org.bukkit.event.player.PlayerExpCooldownChangeEvent.ChangeReason reason) {
+        final var plugins = BukkitBridge.pluginManager();
+        if (plugins != null && org.bukkit.event.player.PlayerExpCooldownChangeEvent.getHandlerList()
+                .getRegisteredListeners().length != 0) {
+            final var event = new org.bukkit.event.player.PlayerExpCooldownChangeEvent(this, ticks, reason);
+            plugins.call(event);
+            ticks = event.getNewCooldown();
+        }
+        this.expCooldownUntil = com.mcchajian.rt.Bootstrap.playerTick() + Math.max(0, ticks);
     }
 
     @Override
@@ -1889,56 +2091,61 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getExpCooldown() {
-        return this.expCooldown;
+        return (int) Math.max(0L, expCooldownUntil - com.mcchajian.rt.Bootstrap.playerTick());
     }
 
     @Override
     public int applyMending(int p0) {
-        throw new UnsupportedOperationException("not implemented: applyMending（缺经验修补链路：需要按耐久挑选物品并扣经验，物品修复子系统未实现）");
+        return com.mcchajian.rt.player.PlayerExperience.applyMending(this, p0);
     }
 
     @Override
     public void giveExpLevels(int p0) {
-        // 真实实现：等级偏移后按当前进度重算总经验。
-        this.level = Math.max(0, this.level + p0);
-        this.totalExperience = calculateTotalExperiencePoints();
+        final int previous = this.level;
+        final long next = (long) this.level + p0;
+        this.level = (int) Math.clamp(next, 0L, Integer.MAX_VALUE);
+        if (next < 0L) {
+            this.exp = 0f;
+            this.totalExperience = 0;
+        }
         // A1：等级变更 → 下发 0x65（与 setLevel/setExp 同一条同步通道）。
         syncExperience("giveExpLevels");
+        notifyLevelChange(previous);
     }
 
     @Override
-    public void sendSignChange(org.bukkit.Location p0, java.util.List p1, boolean p2) {
-        throw new UnsupportedOperationException("not implemented: sendSignChange（缺网络发包通道：无连接客户端）");
+    public void sendSignChange(org.bukkit.Location p0, java.util.List<? extends net.kyori.adventure.text.Component> p1, boolean p2) {
+        BlockPreview.sign(this, p0, p1, org.bukkit.DyeColor.BLACK, p2);
     }
 
     @Override
-    public void sendSignChange(org.bukkit.Location p0, java.util.List p1, org.bukkit.DyeColor p2, boolean p3) {
-        throw new UnsupportedOperationException("not implemented: sendSignChange（缺网络发包通道：无连接客户端）");
+    public void sendSignChange(org.bukkit.Location p0, java.util.List<? extends net.kyori.adventure.text.Component> p1, org.bukkit.DyeColor p2, boolean p3) {
+        BlockPreview.sign(this, p0, p1, p2, p3);
     }
 
     @Override
     public void sendSignChange(org.bukkit.Location p0, java.lang.String[] p1) {
-        throw new UnsupportedOperationException("not implemented: sendSignChange（缺网络发包通道：无连接客户端）");
+        BlockPreview.sign(this, p0, p1, org.bukkit.DyeColor.BLACK, false);
     }
 
     @Override
     public void sendSignChange(org.bukkit.Location p0, java.lang.String[] p1, org.bukkit.DyeColor p2) {
-        throw new UnsupportedOperationException("not implemented: sendSignChange（缺网络发包通道：无连接客户端）");
+        BlockPreview.sign(this, p0, p1, p2, false);
     }
 
     @Override
     public void sendSignChange(org.bukkit.Location p0, java.lang.String[] p1, org.bukkit.DyeColor p2, boolean p3) {
-        throw new UnsupportedOperationException("not implemented: sendSignChange（缺网络发包通道：无连接客户端）");
+        BlockPreview.sign(this, p0, p1, p2, p3);
     }
 
     @Override
-    public void sendSignChange(org.bukkit.Location p0, java.util.List p1, org.bukkit.DyeColor p2) {
-        throw new UnsupportedOperationException("not implemented: sendSignChange（缺网络发包通道：无连接客户端）");
+    public void sendSignChange(org.bukkit.Location p0, java.util.List<? extends net.kyori.adventure.text.Component> p1, org.bukkit.DyeColor p2) {
+        BlockPreview.sign(this, p0, p1, p2, false);
     }
 
     @Override
-    public void sendSignChange(org.bukkit.Location p0, java.util.List p1) {
-        throw new UnsupportedOperationException("not implemented: sendSignChange（缺网络发包通道：无连接客户端）");
+    public void sendSignChange(org.bukkit.Location p0, java.util.List<? extends net.kyori.adventure.text.Component> p1) {
+        BlockPreview.sign(this, p0, p1, org.bukkit.DyeColor.BLACK, false);
     }
 
     @Override
@@ -1948,13 +2155,14 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setTotalExperience(int p0) {
-        this.totalExperience = Math.max(0, p0);
-        setExperienceLevelAndProgress(this.totalExperience);
+        if (p0 < 0) throw new IllegalArgumentException("Total experience must not be negative");
+        this.totalExperience = p0;
+        syncExperience("setTotalExperience");
     }
 
     @Override
     public boolean getAllowFlight() {
-        return this.allowFlight;
+        return abilities.state().allow();
     }
 
     @Override
@@ -1968,18 +2176,19 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void sendBlockChanges(java.util.Collection p0) {
-        throw new UnsupportedOperationException("not implemented: sendBlockChanges（缺网络发包通道：无连接客户端）");
+    public void sendBlockChanges(java.util.Collection<org.bukkit.block.BlockState> p0) {
+        BlockPreview.blocks(this, p0);
     }
 
     @Override
-    public void sendBlockChanges(java.util.Collection p0, boolean p1) {
-        throw new UnsupportedOperationException("not implemented: sendBlockChanges（缺网络发包通道：无连接客户端）");
+    public void sendBlockChanges(java.util.Collection<org.bukkit.block.BlockState> p0, boolean p1) {
+        BlockPreview.blocks(this, p0);
     }
 
     @Override
     public void setAllowFlight(boolean p0) {
-        this.allowFlight = p0;
+        requirePlayerActionThread();
+        abilities.allow(p0);
     }
 
     @Override
@@ -2080,15 +2289,21 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         return this.transferred;
     }
 
-    @Override
-    public boolean isSprinting() {
-        return this.sprinting;
+    @Override public boolean isSprinting() { return movement.sprinting(); }
+    @Override public boolean isSneaking() { return movement.sneaking(); }
+
+    @Override public void setSprinting(boolean enabled) {
+        requirePlayerActionThread();
+        movement.change(PlayerMovement.SPRINT, enabled, true);
     }
 
-    @Override
-    public void setSprinting(boolean p0) {
-        this.sprinting = p0;
+    @Override public void setSneaking(boolean enabled) {
+        requirePlayerActionThread();
+        movement.change(PlayerMovement.SNEAK, enabled, true);
     }
+
+    public boolean needsInputEvent(int action) { return movement.needsEvent(action); }
+    public void applyInput(int action, boolean dispatch, long expires) { movement.accept(action, dispatch, expires); }
 
     @Override
     public void setCompassTarget(org.bukkit.Location p0) {
@@ -2100,24 +2315,153 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         throw new UnsupportedOperationException("not implemented: getHAProxyAddress（缺网络连接层：本实现玩家为合成句柄，无 HAProxy 头）");
     }
 
+    public PersonalSpawn personalSpawn() { return personalSpawn; }
+
+    synchronized void applyPersonalRespawn(org.bukkit.Location location, boolean forced, int dimension) {
+        this.personalSpawn = location == null ? null : new PersonalSpawn(location, dimension, forced);
+        changedPoints |= 1;
+    }
+
+    /** Called before registration, so join listeners see an initialized player. */
+    private void requireLiveProfile() {
+        requirePlayerActionThread();
+        if (networkEntityId <= 0 || !isOnline() ||
+                com.mcchajian.rt.player.PlayerRegistry.get(networkEntityId) != this) {
+            throw new IllegalStateException("No live profile for " + getName());
+        }
+        if (PlayerTeleports.transferring(this)) {
+            throw new IllegalStateException("Cannot access playerdata during a transfer");
+        }
+    }
+
+    private IllegalStateException profileError(String operation, int code) {
+        final String reason = switch (code) {
+            case -2 -> "file I/O failed";
+            case -3, -4 -> "invalid compressed data or NBT";
+            case -5 -> "verification failed";
+            case -6 -> "player session unavailable";
+            case -8 -> "profile size limit exceeded";
+            case -9 -> "playerdata changed since it was loaded";
+            default -> "invalid profile";
+        };
+        return new IllegalStateException("Could not " + operation + " " + getName() + " (" + code + ") " + reason);
+    }
+
+    public boolean restoreCheckpoint(int dimension, double x, double y, double z,
+                                     float yaw, float pitch, int mode, int[] points,
+                                     byte[] values, byte[] abilityData) {
+        requireLiveProfile();
+        final var targetMode = mode == -1 ? getGameMode() : org.bukkit.GameMode.getByValue(mode);
+        if (targetMode == null || dimension < -1 || dimension > 2 || !Float.isFinite(yaw)
+                || !Float.isFinite(pitch)) return false;
+        final var restored = SavedPlayerAbilities.read(abilityData,
+                new PlayerAbilities.State(targetMode, false, false, .1f, .2f).forMode(targetMode));
+        if (restored == null) throw new IllegalArgumentException("Invalid saved abilities");
+        final var document = values.length == 0 ? new com.mcchajian.rt.inventory.Nbt.CompoundTag()
+                : com.mcchajian.rt.inventory.McPersistentDataContainer.decode(values);
+        if (dimension >= 0) {
+            final var world = BukkitBridge.world(dimension);
+            if (world == null) return false;
+            final var to = new org.bukkit.Location(world, x, y, z, yaw, pitch);
+            if (!getLocation().equals(to) && !teleport(to)) return false;
+        }
+        if (!isOnline() || com.mcchajian.rt.player.PlayerRegistry.get(networkEntityId) != this) return false;
+        abilities.reload(restored);
+        reloadEntityValues(document);
+        synchronized (this) {
+            personalSpawn = null;
+            lastDeathPoint = null;
+            changedPoints = 0;
+            restorePoints(points);
+        }
+        return true;
+    }
+
+    public void syncLoadedState() {
+        sendHealthSync();
+        syncExperience("loadData");
+        sendToSelf(0x67, new byte[] {(byte) getInventory().getHeldItemSlot()});
+        updateInventory();
+    }
+
+    public void restorePersistentData(byte[] data) {
+        restoreEntityValues(data);
+    }
+
+    public byte[] savedPersistentData() {
+        return savedEntityValues();
+    }
+
+    public synchronized void restorePoints(int[] data) {
+        if (data == null || data.length != 12 || data[0] != 0 || changedPoints != 0) return;
+        if (data[1] >= 0) {
+            final var at = new org.bukkit.Location(PlayerRespawnPoints.worldFor(this, data[1]), data[2], data[3], data[4],
+                    Float.intBitsToFloat(data[5]), Float.intBitsToFloat(data[6]));
+            personalSpawn = new PersonalSpawn(at, data[1], data[7] != 0);
+        }
+        if (data[8] >= 0) {
+            final var at = new org.bukkit.Location(PlayerRespawnPoints.worldFor(this, data[8]), data[9], data[10], data[11]);
+            lastDeathPoint = new PersonalSpawn(at, data[8], false);
+        }
+    }
+
+    /** A null snapshot leaves the original playerdata tags byte-for-byte intact. */
+    public synchronized int[] savedPoints() {
+        if (changedPoints == 0) return null;
+        final int[] data = {changedPoints, -1, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0};
+        if (personalSpawn != null) {
+            final var at = personalSpawn.location();
+            data[1] = personalSpawn.dimension();
+            data[2] = at.getBlockX();
+            data[3] = at.getBlockY();
+            data[4] = at.getBlockZ();
+            data[5] = Float.floatToIntBits(at.getYaw());
+            data[6] = Float.floatToIntBits(at.getPitch());
+            data[7] = personalSpawn.forced() ? 1 : 0;
+        }
+        if (lastDeathPoint != null) {
+            final var at = lastDeathPoint.location();
+            data[8] = lastDeathPoint.dimension();
+            data[9] = at.getBlockX();
+            data[10] = at.getBlockY();
+            data[11] = at.getBlockZ();
+        }
+        return data;
+    }
+
     @Override
     public org.bukkit.Location getRespawnLocation() {
-        return this.respawnLocation == null ? null : this.respawnLocation.clone();
+        final var saved = personalSpawn;
+        return saved == null ? null : saved.location();
+    }
+
+    private int currentDimension() {
+        if (networkEntityId > 0) {
+            try {
+                return Math.max(0, com.mcchajian.rt.NativeBridge.playerDimension(networkEntityId));
+            } catch (LinkageError unavailable) {
+                // Pure Java API tests do not attach a world store.
+            }
+        }
+        return 0;
     }
 
     @Override
-    public void setRespawnLocation(org.bukkit.Location p0, boolean p1) {
-        this.respawnLocation = p0 == null ? null : p0.clone();
+    public void setRespawnLocation(org.bukkit.Location location, boolean forced) {
+        PlayerRespawnPoints.change(this, location, forced, PlayerRespawnPoints.dimensionOf(this, location),
+                org.bukkit.event.player.PlayerSpawnChangeEvent.Cause.PLUGIN);
     }
 
     @Override
-    public void setRespawnLocation(org.bukkit.Location p0) {
-        this.respawnLocation = p0 == null ? null : p0.clone();
+    public void setRespawnLocation(org.bukkit.Location location) {
+        setRespawnLocation(location, false);
     }
 
     @Override
     public boolean performCommand(java.lang.String p0) {
-        throw new UnsupportedOperationException("not implemented: performCommand（缺命令映射/调度器：Brigadier 命令系统未接入）");
+        if (p0 == null) throw new IllegalArgumentException("command cannot be null");
+        requirePlayerActionThread();
+        return org.bukkit.Bukkit.dispatchCommand(this, p0);
     }
 
     @Override
@@ -2140,23 +2484,21 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public org.bukkit.Input getCurrentInput() {
-        throw new UnsupportedOperationException("not implemented: getCurrentInput（缺客户端输入通道：无连接客户端）");
-    }
+    public org.bukkit.Input getCurrentInput() { return movement.input(); }
 
     @Override
     public void stopAllSounds() {
-        throw new UnsupportedOperationException("not implemented: stopAllSounds（缺音效播放/网络发包通道：无连接客户端）");
+        WorldEffects.stop(this, null, null);
     }
 
     @Override
     public void sendBlockChange(org.bukkit.Location p0, org.bukkit.Material p1, byte p2) {
-        throw new UnsupportedOperationException("not implemented: sendBlockChange（缺网络连接层/发包通道：无真实会话与连接客户端）");
+        BlockPreview.change(this, p0, p1, p2);
     }
 
     @Override
     public void sendBlockChange(org.bukkit.Location p0, org.bukkit.block.data.BlockData p1) {
-        throw new UnsupportedOperationException("not implemented: sendBlockChange（缺网络连接层/发包通道：无真实会话与连接客户端）");
+        BlockPreview.change(this, p0, BlockPreview.state(p1));
     }
 
     @Override
@@ -2312,13 +2654,13 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void sendMultiBlockChange(java.util.Map p0) {
-        throw new UnsupportedOperationException("not implemented: sendMultiBlockChange（缺网络连接层/发包通道：无真实会话与连接客户端）");
+    public void sendMultiBlockChange(java.util.Map<? extends io.papermc.paper.math.Position, org.bukkit.block.data.BlockData> p0) {
+        BlockPreview.blocks(this, p0);
     }
 
     @Override
-    public void sendMultiBlockChange(java.util.Map p0, boolean p1) {
-        throw new UnsupportedOperationException("not implemented: sendMultiBlockChange（缺网络连接层/发包通道：无真实会话与连接客户端）");
+    public void sendMultiBlockChange(java.util.Map<? extends io.papermc.paper.math.Position, org.bukkit.block.data.BlockData> p0, boolean p1) {
+        BlockPreview.blocks(this, p0);
     }
 
     @Override
@@ -2336,12 +2678,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setBedSpawnLocation(org.bukkit.Location p0, boolean p1) {
-        this.bedSpawnLocation = p0 == null ? null : p0.clone();
+        setRespawnLocation(p0, p1);
     }
 
     @Override
     public void setBedSpawnLocation(org.bukkit.Location p0) {
-        this.bedSpawnLocation = p0 == null ? null : p0.clone();
+        setRespawnLocation(p0);
     }
 
     @Override
@@ -2387,12 +2729,16 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.GameMode getPreviousGameMode() {
-        return this.previousGameMode;
+        return abilities.previous();
     }
 
     @Override
     public int getClientViewDistance() {
-        throw new UnsupportedOperationException("not implemented: getClientViewDistance（缺客户端/服务器配置源：view distance 未解析）");
+        if (networkEntityId > 0) {
+            final int requested = com.mcchajian.rt.NativeBridge.playerViewDistance(networkEntityId, true);
+            if (requested > 0) return requested;
+        }
+        return getViewDistance();
     }
 
     @Override
@@ -2407,7 +2753,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getNoTickViewDistance() {
-        throw new UnsupportedOperationException("not implemented: getNoTickViewDistance（缺服务器配置源：view distance 未解析）");
+        return getViewDistance();
     }
 
     @Override
@@ -2422,12 +2768,17 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void sendExperienceChange(float p0) {
-        throw new UnsupportedOperationException("not implemented: sendExperienceChange（缺网络连接层/发包通道：无真实会话与连接客户端）");
+        sendExperienceChange(p0, getLevel());
     }
 
     @Override
     public void sendExperienceChange(float p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: sendExperienceChange（缺网络连接层/发包通道：无真实会话与连接客户端）");
+        if (!Float.isFinite(p0) || p0 < 0 || p0 > 1 || p1 < 0) {
+            throw new IllegalArgumentException("Expected progress in [0, 1] and non-negative level");
+        }
+        if (networkEntityId > 0 && isOnline()) {
+            sendToSelf(PACKET_SET_EXPERIENCE, experiencePayload(p0, p1, getTotalExperience()));
+        }
     }
 
     @Override
@@ -2475,7 +2826,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getSimulationDistance() {
-        throw new UnsupportedOperationException("not implemented: getSimulationDistance（缺服务器配置源：simulation distance 未解析）");
+        return getWorld().getSimulationDistance();
     }
 
     @Override
@@ -2485,7 +2836,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getSendViewDistance() {
-        throw new UnsupportedOperationException("not implemented: getSendViewDistance（缺服务器配置源：view distance 未解析）");
+        return getViewDistance();
     }
 
     @Override
@@ -2505,7 +2856,10 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public float getCooledAttackStrength(float p0) {
-        throw new UnsupportedOperationException("not implemented: getCooledAttackStrength（缺攻击冷却计时子系统：无攻击/命中流程）");
+        long start = lastMeleeTick;
+        if (start == Long.MIN_VALUE) return 1.0f;
+        long elapsed = Math.max(0L, hostTickNow() - start);
+        return (float) Math.clamp((elapsed + (double) p0) / getCooldownPeriod(), 0, 1);
     }
 
     @Override
@@ -2674,7 +3028,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setFlying(boolean p0) {
-        this.flying = p0;
+        requirePlayerActionThread();
+        abilities.fly(p0);
     }
 
     @Override
@@ -2704,12 +3059,14 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void showEntity(org.bukkit.plugin.Plugin p0, org.bukkit.entity.Entity p1) {
-        // no-op
+        if (p0 == null || p1 == null) throw new IllegalArgumentException("Missing plugin or entity");
+        if (p1 instanceof org.bukkit.entity.Player player) showPlayer(p0, player);
     }
 
     @Override
     public void hideEntity(org.bukkit.plugin.Plugin p0, org.bukkit.entity.Entity p1) {
-        // no-op
+        if (p0 == null || p1 == null) throw new IllegalArgumentException("Missing plugin or entity");
+        if (p1 instanceof org.bukkit.entity.Player player) hidePlayer(p0, player);
     }
 
     @Override
@@ -2734,7 +3091,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean isFlying() {
-        return this.flying;
+        return abilities.state().flying();
     }
 
     @Override
@@ -2756,7 +3113,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setFlySpeed(float p0) {
-        this.flySpeed = p0;
+        requirePlayerActionThread();
+        abilities.speed(p0, true);
     }
 
     @Override
@@ -2859,77 +3217,92 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setWalkSpeed(float p0) {
-        this.walkSpeed = p0;
+        requirePlayerActionThread();
+        abilities.speed(p0, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7, double p8, java.lang.Object p9, boolean p10) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, new org.bukkit.Location(getWorld(), p1, p2, p3),
+                p4, p5, p6, p7, p8, p9, p10);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, java.lang.Object p5) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, new org.bukkit.Location(getWorld(), p1, p2, p3),
+                p4, 0.0, 0.0, 0.0, 1.0, p5, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, p1,
+                p2, p3, p4, p5, 1.0, null, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, new org.bukkit.Location(getWorld(), p1, p2, p3),
+                p4, p5, p6, p7, 1.0, null, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5, java.lang.Object p6) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, p1,
+                p2, p3, p4, p5, 1.0, p6, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, java.lang.Object p3) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, p1,
+                p2, 0.0, 0.0, 0.0, 1.0, p3, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, new org.bukkit.Location(getWorld(), p1, p2, p3),
+                p4, 0.0, 0.0, 0.0, 1.0, null, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, p1,
+                p2, 0.0, 0.0, 0.0, 1.0, null, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5, double p6, java.lang.Object p7) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, p1,
+                p2, p3, p4, p5, p6, p7, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7, double p8, java.lang.Object p9) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, new org.bukkit.Location(getWorld(), p1, p2, p3),
+                p4, p5, p6, p7, p8, p9, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5, double p6) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, p1,
+                p2, p3, p4, p5, p6, null, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, org.bukkit.Location p1, int p2, double p3, double p4, double p5, double p6, java.lang.Object p7, boolean p8) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, p1,
+                p2, p3, p4, p5, p6, p7, p8);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7, java.lang.Object p8) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, new org.bukkit.Location(getWorld(), p1, p2, p3),
+                p4, p5, p6, p7, 1.0, p8, false);
     }
 
     @Override
     public void spawnParticle(org.bukkit.Particle p0, double p1, double p2, double p3, int p4, double p5, double p6, double p7, double p8) {
-        // no-op
+        WorldEffects.spawn(getWorld(), this, null, null, p0, new org.bukkit.Location(getWorld(), p1, p2, p3),
+                p4, p5, p6, p7, p8, null, false);
     }
 
     @Override
@@ -2942,7 +3315,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public float getWalkSpeed() {
-        return this.walkSpeed;
+        return abilities.state().walkSpeed();
     }
 
     @Override
@@ -2988,13 +3361,16 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void sendHealthUpdate(double p0, int p1, float p2) {
-        throw new UnsupportedOperationException("not implemented: sendHealthUpdate（缺网络连接层/发包通道：无真实会话与连接客户端）");
+    public void sendHealthUpdate(double health, int food, float saturation) {
+        if (!Double.isFinite(health) || !Float.isFinite(saturation)) {
+            throw new IllegalArgumentException("Health and saturation must be finite");
+        }
+        sendHealthSync(health, food, saturation);
     }
 
     @Override
     public void sendHealthUpdate() {
-        throw new UnsupportedOperationException("not implemented: sendHealthUpdate（缺网络连接层/发包通道：无真实会话与连接客户端）");
+        sendHealthSync();
     }
 
     @Override
@@ -3113,12 +3489,16 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getViewDistance() {
-        throw new UnsupportedOperationException("not implemented: getViewDistance（缺服务器配置源：view distance 未解析，McServer.getViewDistance 同缺口）");
+        if (networkEntityId > 0) {
+            final int actual = com.mcchajian.rt.NativeBridge.playerViewDistance(networkEntityId, false);
+            if (actual > 0) return actual;
+        }
+        return getWorld().getViewDistance();
     }
 
     @Override
     public float getFlySpeed() {
-        return this.flySpeed;
+        return abilities.state().flySpeed();
     }
 
     @Override
@@ -3146,17 +3526,29 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public float getCooldownPeriod() {
-        throw new UnsupportedOperationException("not implemented: getCooldownPeriod（缺配置源：Player 冷却周期是 server 配置项）");
+        var speed = getAttribute(org.bukkit.attribute.Attribute.ATTACK_SPEED);
+        double rate = speed == null ? 4 : speed.getValue();
+        if (inventory instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl actual) {
+            rate += actual.heldCombatData().attackSpeed();
+        }
+        return (float) (20.0 / Math.clamp(rate, 0, 1024));
     }
 
     @Override
     public void resetCooldown() {
-        throw new UnsupportedOperationException("not implemented: resetCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        lastMeleeTick = hostTickNow();
     }
 
     @Override
-    public java.util.Set getSentChunks() {
-        throw new UnsupportedOperationException("not implemented: getSentChunks（缺网络 chunk 发送跟踪：无连接客户端）");
+    public java.util.Set<org.bukkit.Chunk> getSentChunks() {
+        if (networkEntityId <= 0 || !isOnline() || !(getWorld() instanceof McWorld active)) {
+            return java.util.Set.of();
+        }
+        final long[] keys = com.mcchajian.rt.NativeBridge.playerSentChunks(
+                networkEntityId, active.dimensionId());
+        final var chunks = new java.util.LinkedHashSet<org.bukkit.Chunk>(keys.length);
+        for (long key : keys) chunks.add(active.chunkHandle((int) key, (int) (key >>> 32)));
+        return java.util.Collections.unmodifiableSet(chunks);
     }
 
     @Override
@@ -3170,8 +3562,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public java.util.Set getSentChunkKeys() {
-        throw new UnsupportedOperationException("not implemented: getSentChunkKeys（缺网络 chunk 发送跟踪：无连接客户端）");
+    public java.util.Set<Long> getSentChunkKeys() {
+        if (networkEntityId <= 0 || !isOnline()) return java.util.Set.of();
+        final long[] keys = com.mcchajian.rt.NativeBridge.playerSentChunks(networkEntityId, -1);
+        final var result = new java.util.LinkedHashSet<Long>(keys.length);
+        for (long key : keys) result.add(key);
+        return java.util.Collections.unmodifiableSet(result);
     }
 
     @Override
@@ -3190,13 +3586,21 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public boolean isChunkSent(long p0) {
-        throw new UnsupportedOperationException("not implemented: isChunkSent（缺网络 chunk 发送跟踪：无连接客户端）");
+    public boolean isChunkSent(long key) {
+        return networkEntityId > 0 && isOnline() && com.mcchajian.rt.NativeBridge.playerSeesChunk(
+                networkEntityId, -1, (int) key, (int) (key >>> 32));
     }
 
     @Override
-    public boolean isChunkSent(org.bukkit.Chunk p0) {
-        throw new UnsupportedOperationException("not implemented: isChunkSent（缺网络 chunk 发送跟踪：无连接客户端）");
+    public boolean isChunkSent(org.bukkit.Chunk chunk) {
+        return chunk != null && chunk.getWorld() instanceof McWorld source
+                && BukkitBridge.world(source.dimensionId()) == source
+                && seesChunk(source, chunk.getX(), chunk.getZ());
+    }
+
+    boolean seesChunk(McWorld source, int x, int z) {
+        return networkEntityId > 0 && isOnline() && com.mcchajian.rt.NativeBridge.playerSeesChunk(
+                networkEntityId, source.dimensionId(), x, z);
     }
 
     @Override
@@ -3216,15 +3620,17 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean sleep(org.bukkit.Location p0, boolean p1) {
-        throw new UnsupportedOperationException("not implemented: sleep（缺睡觉/时间跳过子系统：需要床方块校验、事件与整夜时间推进）");
+        requirePlayerActionThread();
+        return sleep.apiSleep(p0, p1);
     }
 
     @Override
     public org.bukkit.Location getPotentialRespawnLocation() {
         // 真实实现：已设置的 respawn 点优先，否则用世界的真实出生点（McWorld.getSpawnLocation）。
-        return this.respawnLocation != null
-                ? this.respawnLocation.clone()
-                : (getWorld() == null ? null : getWorld().getSpawnLocation());
+        final var location = getRespawnLocation();
+        if (location != null) return location;
+        final var world = PlayerRespawnPoints.worldFor(this, 0);
+        return world == null ? null : world.getSpawnLocation();
     }
 
     @Override
@@ -3234,7 +3640,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setUnsaturatedRegenRate(int p0) {
-        throw new UnsupportedOperationException("not implemented: setUnsaturatedRegenRate（缺 Paper 配置源：非饱和回血速率是 server 配置项）");
+        foodData.unsaturatedRate = p0;
     }
 
     @Override
@@ -3249,7 +3655,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean hasDiscoveredRecipe(org.bukkit.NamespacedKey p0) {
-        throw new UnsupportedOperationException("not implemented: hasDiscoveredRecipe（缺配方子系统：native 只解析不持久，Java 无配方表）");
+        return com.mcchajian.rt.player.PlayerProgression.knowsRecipe(this, p0);
     }
 
     @Override
@@ -3258,8 +3664,10 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void setLastDeathLocation(org.bukkit.Location p0) {
-        this.lastDeathLocation = p0 == null ? null : p0.clone();
+    public synchronized void setLastDeathLocation(org.bukkit.Location location) {
+        lastDeathPoint = location == null ? null :
+                new PersonalSpawn(location, PlayerRespawnPoints.dimensionOf(this, location), false);
+        changedPoints |= 2;
     }
 
     @Override
@@ -3279,12 +3687,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setSaturatedRegenRate(int p0) {
-        throw new UnsupportedOperationException("not implemented: setSaturatedRegenRate（缺 Paper 配置源：饱和回血速率是 server 配置项）");
+        foodData.saturatedRate = p0;
     }
 
     @Override
     public int getUnsaturatedRegenRate() {
-        throw new UnsupportedOperationException("not implemented: getUnsaturatedRegenRate（缺 Paper 配置源：非饱和回血速率是 server 配置项，全仓无配置解析）");
+        return foodData.unsaturatedRate;
     }
 
     @Override
@@ -3294,22 +3702,24 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.Location getPotentialBedLocation() {
-        return this.bedSpawnLocation == null ? null : this.bedSpawnLocation.clone();
+        var proposed = sleep.proposed();
+        return proposed == null ? getRespawnLocation() : proposed;
     }
 
     @Override
-    public java.util.Set getDiscoveredRecipes() {
-        throw new UnsupportedOperationException("not implemented: getDiscoveredRecipes（缺配方子系统：native 只解析不持久，Java 无配方表）");
+    public java.util.Set<org.bukkit.NamespacedKey> getDiscoveredRecipes() {
+        return com.mcchajian.rt.player.PlayerProgression.knownRecipes(this);
     }
 
     @Override
     public int getSaturatedRegenRate() {
-        throw new UnsupportedOperationException("not implemented: getSaturatedRegenRate（缺 Paper 配置源：饱和回血速率是 server 配置项，全仓无配置解析）");
+        return foodData.saturatedRate;
     }
 
     @Override
     public org.bukkit.Location getLastDeathLocation() {
-        return this.lastDeathLocation == null ? null : this.lastDeathLocation.clone();
+        final var point = lastDeathPoint;
+        return point == null ? null : point.location();
     }
 
     @Override
@@ -3408,7 +3818,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setExhaustion(float p0) {
-        this.exhaustion = Math.max(0.0f, p0);
+        this.exhaustion = Float.isFinite(p0) ? Math.clamp(p0, 0f, 40f) : 0f;
     }
 
     @Override
@@ -3423,28 +3833,28 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int discoverRecipes(java.util.Collection p0) {
-        throw new UnsupportedOperationException("not implemented: discoverRecipes（缺配方子系统：native 只解析不持久，Java 无配方表）");
+        requirePlayerActionThread();
+        return com.mcchajian.rt.player.PlayerProgression.changeRecipes(this, p0, true);
     }
 
     @Override
     public boolean hasCooldown(org.bukkit.Material p0) {
-        throw new UnsupportedOperationException("not implemented: hasCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        return getCooldown(p0) > 0;
     }
 
     @Override
     public boolean hasCooldown(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException("not implemented: hasCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        return getCooldown(p0) > 0;
     }
 
     @Override
     public boolean isDeeplySleeping() {
-        // 真实实现：深度睡眠 = 已入睡且睡眠 tick 超过 100（vanilla 判定）。
-        return this.sleeping && this.sleepTicks > 100;
+        return sleep.deep();
     }
 
     @Override
     public void setSaturation(float p0) {
-        this.saturation = Math.max(0.0f, p0);
+        this.saturation = Float.isFinite(p0) ? Math.clamp(p0, 0f, 20f) : 0f;
     }
 
     @Override
@@ -3459,110 +3869,86 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         return this.foodLevel;
     }
 
-    // ==================================================================
-    //  P1-13：/tp 的 0-JNI 坐标写路径
-    //
-    //  实体池 48 B 槽（entity-pool-v1 §2.1 冻结）:
-    //    +0 id(u32) +4 type(u32) +8 x(f64) +16 y(f64) +24 z(f64) +32 health +40 dead
-    //  native 只导出了 spawn/damage/setHealth/despawn，没有 setPosition；
-    //  native/** 不在本工作项写域，故这里直写池内坐标（0 JNI，与 McEntity 读同一份内存）。
-    //  写后 getX/getY/getZ/getLocation 与 C++ 侧读到的坐标立即一致。
-    //  fix-command-visual 已补上客户端同步：写池坐标后发
-    //  {@code Synchronize Player Position(0x46)}（本类 sendServerTeleport），并把
-    //  服务端权威位置交给 native 采纳（PlaySlot.position / 区块中心增量）。
-    //  注：实体池坐标会被宿主 tick 线程的 PlaySlot 同步覆盖，所以 native 采纳才是
-    //  "/tp 持久生效"的关键（只发 0x46 会客户端先走、服务端仍停在旧位置）。
-    // ==================================================================
+    boolean teleporting;
+    private static final org.bukkit.event.player.PlayerTeleportEvent.TeleportCause PLUGIN_TELEPORT =
+            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN;
 
-    @Override
-    public boolean teleport(final org.bukkit.Location location) {
-        return teleportTo(location);
+    @Override public boolean teleport(org.bukkit.Location to) {
+        return PlayerTeleports.move(this, to, PLUGIN_TELEPORT, null);
     }
 
-    @Override
-    public boolean teleport(final org.bukkit.Location location,
-                            final org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
-        // 本运行时没有传送事件/碰撞/骑乘子系统：cause 只是语义标注，不改变落点。
-        return teleportTo(location);
+    @Override public boolean teleport(org.bukkit.Location to,
+                                      org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
+        return PlayerTeleports.move(this, to, cause, null);
     }
 
-    /** 真实写池坐标；失败抛清晰异常（池不可用 = 宿主未导出实体池）。 */
-    private boolean teleportTo(final org.bukkit.Location location) {
-        if (location == null) {
-            throw new IllegalArgumentException("teleport: location 不能为 null");
+    @Override public boolean teleport(org.bukkit.Location to, io.papermc.paper.entity.TeleportFlag... flags) {
+        return PlayerTeleports.move(this, to, PLUGIN_TELEPORT, flags);
+    }
+
+    @Override public boolean teleport(org.bukkit.Location to,
+                                      org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+                                      io.papermc.paper.entity.TeleportFlag... flags) {
+        return PlayerTeleports.move(this, to, cause, flags);
+    }
+
+    @Override public boolean teleport(org.bukkit.entity.Entity target) {
+        return teleport(target.getLocation());
+    }
+
+    @Override public boolean teleport(org.bukkit.entity.Entity target,
+                                      org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
+        return teleport(target.getLocation(), cause);
+    }
+
+    @Override public java.util.concurrent.CompletableFuture<Boolean> teleportAsync(org.bukkit.Location to) {
+        return PlayerTeleports.async(this, to, PLUGIN_TELEPORT, null);
+    }
+
+    @Override public java.util.concurrent.CompletableFuture<Boolean> teleportAsync(
+            org.bukkit.Location to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
+        return PlayerTeleports.async(this, to, cause, null);
+    }
+
+    @Override public java.util.concurrent.CompletableFuture<Boolean> teleportAsync(
+            org.bukkit.Location to, io.papermc.paper.entity.TeleportFlag... flags) {
+        return PlayerTeleports.async(this, to, PLUGIN_TELEPORT, flags);
+    }
+
+    @Override public java.util.concurrent.CompletableFuture<Boolean> teleportAsync(
+            org.bukkit.Location to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+            io.papermc.paper.entity.TeleportFlag... flags) {
+        return PlayerTeleports.async(this, to, cause, flags);
+    }
+
+    /** Same-world commit, after all listeners. The slot cannot be retired during the write. */
+    boolean commitTeleport(org.bukkit.Location to, int relatives) {
+        synchronized (PASSENGER_LOCK) {
+            if (!online || POOL_BASE == 0 || poolSlot < 0 || to.getWorld() != getWorld()) return false;
+            long address = POOL_BASE + (long) poolSlot * POOL_SLOT_BYTES;
+            if ((com.mcchajian.rt.UnsafeAccess.getLong(address) & 0xFFFFFFFFL) == 0L) return false;
+            applyNetworkPosition(to.getX(), to.getY(), to.getZ(), to.getYaw(), to.getPitch());
         }
-        // P1-09：跨世界转移 = 明确不支持（缺多世界子系统）。
-        // 本运行时只有一个 McWorld（世界真值在 C++ store / tick 独占；level.dat 多维度、
-        // 维度注册表、per-world store 段都没有实现，且 native/** 不在本任务写域）。
-        // 静默把 x/y/z 写进池但 getWorld() 不变 = 伪造成功传送，故明确拒绝。
-        final org.bukkit.World targetWorld = location.getWorld();
-        final org.bukkit.World currentWorld = getWorld();
-        if (targetWorld != null && currentWorld != null
-                && targetWorld != currentWorld && !targetWorld.equals(currentWorld)) {
-            throw new UnsupportedOperationException(
-                    "teleport 到另一个世界：" + targetWorld.getName() + " → " + currentWorld.getName()
-                            + " 缺多世界子系统（本运行时单世界：无维度注册表/per-world store，"
-                            + "native/** 不在本任务写域）——不伪造跨世界成功");
-        }
-        if (POOL_BASE == 0L) {
-            throw new IllegalStateException("teleport 失败：环境变量 MCCHAJIAN_ENTITY_POOL 未设置"
-                    + "（C++ 实体池未就绪，宿主须在 JVM_Create 前导出池基址）");
-        }
-        // requireLiveSlot 校验：实体已 remove()（槽已归还池）时拒绝写入，避免写坏别人的槽。
-        final int slot = this.poolSlot;
-        if (slot < 0) {
-            throw new IllegalStateException("teleport 失败：非法实体池槽号 " + slot);
-        }
-        final long address = POOL_BASE + (long) slot * POOL_SLOT_BYTES;
-        // 先读 id：0 = 空槽（已 despawn/从未 spawn），拒绝写入。
-        if ((com.mcchajian.rt.UnsafeAccess.getLong(address) & 0xFFFFFFFFL) == 0L) {
-            throw new IllegalStateException("teleport 失败：实体池槽 " + slot + " 已为空槽（实体已移除）");
-        }
-        com.mcchajian.rt.UnsafeAccess.putDouble(address + POOL_OFF_X, location.getX());
-        com.mcchajian.rt.UnsafeAccess.putDouble(address + POOL_OFF_Y, location.getY());
-        com.mcchajian.rt.UnsafeAccess.putDouble(address + POOL_OFF_Z, location.getZ());
-        // fix-command-visual：/tp 的客户端同步 —— 发 Synchronize Player Position(0x46)
-        // 并让 native 采纳服务端权威位置（区块中心差集/其它玩家坐标由 native 补齐）。
-        // 仅真实连接发（合成玩家 entityId=0 无客户端；默认输出不变）。
-        if (this.networkEntityId > 0) {
-            sendServerTeleport(location.getX(), location.getY(), location.getZ());
-        }
+        if (networkEntityId > 0) sendServerTeleport(to.getX(), to.getY(), to.getZ(), relatives);
         return true;
     }
 
     /** Apply the native Join Game mode before publishing this player to Bukkit. */
     public void initializeNetworkGameMode(final int mode) {
-        this.gameMode = switch (mode) {
-            case 1 -> org.bukkit.GameMode.CREATIVE;
-            case 2 -> org.bukkit.GameMode.ADVENTURE;
-            case 3 -> org.bukkit.GameMode.SPECTATOR;
-            default -> org.bukkit.GameMode.SURVIVAL;
-        };
+        abilities.initialize(PlayerAbilities.gameMode(mode));
     }
 
-    @Override
-    public org.bukkit.GameMode getGameMode() {
-        return this.gameMode;
-    }
+    @Override public org.bukkit.GameMode getGameMode() { return abilities.state().mode(); }
 
     @Override
-    public void setGameMode(org.bukkit.GameMode p0) {
-        if (p0 == null) {
-            throw new IllegalArgumentException("setGameMode: GameMode 不能为 null");
-        }
-        final org.bukkit.GameMode previous = this.gameMode;
-        this.previousGameMode = previous;
-        this.gameMode = p0;
-        if (this.networkEntityId <= 0 || p0 == previous) {
-            // 合成回退玩家（无连接）或模式未变：不发包（vanilla setGameMode 同语义；
-            // 也保证默认 40 tick 输出逐字不变）。
-            return;
-        }
-        // fix-command-visual：/gamemode 的客户端同步（0x44 UPDATE_GAME_MODE + 0x3E Abilities）。
-        sendGameModeSync();
-        // native 侧 0x37 创造物品栏闸门的数据源（version 递增 → native 下次拉取即覆盖缓存）。
-        com.mcchajian.rt.Bootstrap.noteGameModeChanged(this.networkEntityId,
-                gamemodeOrdinal(p0));
+    public void setGameMode(org.bukkit.GameMode mode) {
+        requirePlayerActionThread();
+        abilities.mode(mode, org.bukkit.event.player.PlayerGameModeChangeEvent.Cause.PLUGIN, null, 0);
+    }
+
+    public boolean setCommandGameMode(org.bukkit.GameMode mode, org.bukkit.command.CommandSender sender) {
+        requirePlayerActionThread();
+        return abilities.mode(mode, org.bukkit.event.player.PlayerGameModeChangeEvent.Cause.COMMAND, sender, 0);
     }
 
     @Override
@@ -3573,27 +3959,30 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean discoverRecipe(org.bukkit.NamespacedKey p0) {
-        throw new UnsupportedOperationException("not implemented: discoverRecipe（缺配方子系统：native 只解析不持久，Java 无配方表）");
+        if (p0 == null) throw new IllegalArgumentException("recipe cannot be null");
+        return discoverRecipes(java.util.List.of(p0)) > 0;
     }
 
     @Override
     public boolean undiscoverRecipe(org.bukkit.NamespacedKey p0) {
-        throw new UnsupportedOperationException("not implemented: undiscoverRecipe（缺配方子系统：native 只解析不持久，Java 无配方表）");
+        if (p0 == null) throw new IllegalArgumentException("recipe cannot be null");
+        return undiscoverRecipes(java.util.List.of(p0)) > 0;
     }
 
     @Override
     public void setCooldown(org.bukkit.inventory.ItemStack p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: setCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        var group = PlayerItemUse.group(p0);
+        itemUse.setCooldown(p0.getType(), group, p1);
     }
 
     @Override
     public void setCooldown(net.kyori.adventure.key.Key p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: setCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        itemUse.setCooldown(null, p0, p1);
     }
 
     @Override
     public void setCooldown(org.bukkit.Material p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: setCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        itemUse.setCooldown(p0, PlayerItemUse.group(p0), p1);
     }
 
     @Override
@@ -3613,22 +4002,22 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getCooldown(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException("not implemented: getCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        return itemUse.cooldown(PlayerItemUse.group(p0));
     }
 
     @Override
     public int getCooldown(org.bukkit.Material p0) {
-        throw new UnsupportedOperationException("not implemented: getCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        return itemUse.cooldown(PlayerItemUse.group(p0));
     }
 
     @Override
     public int getCooldown(net.kyori.adventure.key.Key p0) {
-        throw new UnsupportedOperationException("not implemented: getCooldown（缺物品冷却子系统：native/Java 均无 cooldown 表）");
+        return itemUse.cooldown(p0);
     }
 
     @Override
     public int getSleepTicks() {
-        return this.sleepTicks;
+        return sleep.ticks();
     }
 
     @Override
@@ -3658,88 +4047,95 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.Location getBedLocation() {
-        return this.bedSpawnLocation == null ? null : this.bedSpawnLocation.clone();
+        return sleep.position();
     }
 
     @Override
     public boolean isHandRaised() {
-        throw new UnsupportedOperationException("not implemented: isHandRaised（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.raised();
     }
 
     @Override
     public float getAttackCooldown() {
-        throw new UnsupportedOperationException("not implemented: getAttackCooldown（缺攻击冷却计时子系统：无攻击/命中流程）");
+        return getCooledAttackStrength(0.5f);
     }
 
     @Override
     public int undiscoverRecipes(java.util.Collection p0) {
-        throw new UnsupportedOperationException("not implemented: undiscoverRecipes（缺配方子系统：native 只解析不持久，Java 无配方表）");
+        requirePlayerActionThread();
+        return com.mcchajian.rt.player.PlayerProgression.changeRecipes(this, p0, false);
     }
 
     @Override
     public void wakeup(boolean p0) {
-        this.sleeping = false;
-        this.sleepTicks = 0;
+        requirePlayerActionThread();
+        sleep.wakeup(p0);
     }
 
     @Override
     public boolean isBlocking() {
-        throw new UnsupportedOperationException("not implemented: isBlocking（缺盾牌/使用物品输入通道：无连接客户端）");
+        return itemUse.blocking();
     }
 
     @Override
-    public org.bukkit.entity.Item dropItem(int p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public org.bukkit.entity.Item dropItem(int index, int amount) {
+        return dropItem(index, amount, false, null);
     }
 
     @Override
-    public org.bukkit.entity.Item dropItem(int p0) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public org.bukkit.entity.Item dropItem(int index) {
+        return dropItem(index, Integer.MAX_VALUE);
     }
 
     @Override
-    public boolean dropItem(boolean p0) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public boolean dropItem(boolean all) {
+        return hands.fromSlot(-1, org.bukkit.inventory.EquipmentSlot.HAND,
+                all ? Integer.MAX_VALUE : 1, false, null) != null;
     }
 
     @Override
-    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.EquipmentSlot p0, int p1, boolean p2, java.util.function.Consumer p3) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.EquipmentSlot slot, int amount,
+            boolean around, java.util.function.Consumer<org.bukkit.entity.Item> before) {
+        if (slot == null) throw new IllegalArgumentException("Missing equipment slot");
+        return hands.fromSlot(-1, slot, amount, around, before);
     }
 
     @Override
-    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.ItemStack item) {
+        return dropItem(item, false, null);
     }
 
     @Override
-    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.EquipmentSlot p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.EquipmentSlot slot, int amount) {
+        return dropItem(slot, amount, false, null);
     }
 
     @Override
-    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.ItemStack p0, boolean p1, java.util.function.Consumer p2) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.ItemStack item, boolean around,
+            java.util.function.Consumer<org.bukkit.entity.Item> before) {
+        return hands.stack(item, around, before);
     }
 
     @Override
-    public org.bukkit.entity.Item dropItem(int p0, int p1, boolean p2, java.util.function.Consumer p3) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public org.bukkit.entity.Item dropItem(int index, int amount, boolean around,
+            java.util.function.Consumer<org.bukkit.entity.Item> before) {
+        if (index < 0) throw new IllegalArgumentException("Invalid inventory slot " + index);
+        return hands.fromSlot(index, null, amount, around, before);
     }
 
     @Override
-    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.EquipmentSlot p0) {
-        throw new UnsupportedOperationException("not implemented: dropItem（缺掉落物实体子系统：native 无物品实体池）");
+    public org.bukkit.entity.Item dropItem(org.bukkit.inventory.EquipmentSlot slot) {
+        return dropItem(slot, Integer.MAX_VALUE);
     }
 
     @Override
     public int getStarvationRate() {
-        throw new UnsupportedOperationException("not implemented: getStarvationRate（缺 Paper 配置源：starvation rate 是 server 配置项，全仓无配置解析）");
+        return foodData.starvationRate;
     }
 
     @Override
     public void setStarvationRate(int p0) {
-        throw new UnsupportedOperationException("not implemented: setStarvationRate（缺 Paper 配置源：starvation rate 是 server 配置项，全仓无配置解析）");
+        foodData.starvationRate = p0;
     }
 
     @Override
@@ -3765,12 +4161,13 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     @Override
     public boolean clearActivePotionEffects() {
         // 真实清空：ext 侧车里的活动效果槽全部释放（C++ tick 下一轮发 0x4C）。
+        clearPotionAbsorption();
         return clearAllEffects();
     }
 
     @Override
     public int getActiveItemUsedTime() {
-        throw new UnsupportedOperationException("not implemented: getActiveItemUsedTime（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.elapsed();
     }
 
     @Override
@@ -3855,7 +4252,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setShieldBlockingDelay(int p0) {
-        // no-op
+        itemUse.delay(p0);
     }
 
     @Override
@@ -3865,7 +4262,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public java.util.List getLastTwoTargetBlocks(java.util.Set p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: getLastTwoTargetBlocks（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return PlayerSight.line(this, p0, p1, 2);
     }
 
     @Override
@@ -3885,12 +4282,13 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.block.Block getTargetBlockExact(int p0) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlockExact（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return getTargetBlockExact(p0, org.bukkit.FluidCollisionMode.NEVER);
     }
 
     @Override
     public org.bukkit.block.Block getTargetBlockExact(int p0, org.bukkit.FluidCollisionMode p1) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlockExact（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        var hit = rayTraceBlocks(p0, p1);
+        return hit == null ? null : hit.getHitBlock();
     }
 
     @Override
@@ -3900,12 +4298,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getShieldBlockingDelay() {
-        throw new UnsupportedOperationException("not implemented: getShieldBlockingDelay（缺配置源：盾牌延迟是 server 配置项）");
+        return itemUse.delay();
     }
 
     @Override
     public void completeUsingActiveItem() {
-        throw new UnsupportedOperationException("not implemented: completeUsingActiveItem（缺客户端持物/使用物品输入通道：无连接客户端）");
+        itemUse.complete();
     }
 
     @Override
@@ -3915,7 +4313,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getItemUseRemainingTime() {
-        throw new UnsupportedOperationException("not implemented: getItemUseRemainingTime（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.remaining();
     }
 
     @Override
@@ -3931,12 +4329,14 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public com.destroystokyo.paper.entity.TargetEntityInfo getTargetEntityInfo(int p0, boolean p1) {
-        throw new UnsupportedOperationException("not implemented: getTargetEntityInfo（缺实体射线追踪子系统：native 无实体包围盒/射线接口）");
+        var hit = rayTraceEntities(p0, p1);
+        return hit == null ? null : new com.destroystokyo.paper.entity.TargetEntityInfo(
+                hit.getHitEntity(), hit.getHitPosition());
     }
 
     @Override
     public com.destroystokyo.paper.entity.TargetEntityInfo getTargetEntityInfo(int p0) {
-        throw new UnsupportedOperationException("not implemented: getTargetEntityInfo（缺实体射线追踪子系统：native 无实体包围盒/射线接口）");
+        return getTargetEntityInfo(p0, false);
     }
 
     @Override
@@ -3951,12 +4351,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getActiveItemRemainingTime() {
-        throw new UnsupportedOperationException("not implemented: getActiveItemRemainingTime（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.remaining();
     }
 
     @Override
     public void setActiveItemRemainingTime(int p0) {
-        // no-op
+        itemUse.remaining(p0);
     }
 
     @Override
@@ -3971,7 +4371,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean isGliding() {
-        return this.gliding;
+        return movement.gliding();
     }
 
     @Override
@@ -4015,13 +4415,13 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setGliding(boolean p0) {
-        this.gliding = p0;
+        requirePlayerActionThread();
+        movement.change(PlayerMovement.GLIDE, p0, true);
     }
 
     @Override
     public boolean isSleeping() {
-        // 真实实现：Java 侧睡眠状态（默认 false = 未睡觉，是真实初值）。
-        return this.sleeping;
+        return sleep.sleeping();
     }
 
     @Override
@@ -4041,7 +4441,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getItemInUseTicks() {
-        throw new UnsupportedOperationException("not implemented: getItemInUseTicks（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.remaining();
     }
 
     @Override
@@ -4057,17 +4457,18 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.block.BlockFace getTargetBlockFace(int p0, org.bukkit.FluidCollisionMode p1) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlockFace（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        var hit = rayTraceBlocks(p0, p1);
+        return hit == null ? null : hit.getHitBlockFace();
     }
 
     @Override
     public org.bukkit.block.BlockFace getTargetBlockFace(int p0) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlockFace（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return getTargetBlockFace(p0, org.bukkit.FluidCollisionMode.NEVER);
     }
 
     @Override
     public org.bukkit.block.BlockFace getTargetBlockFace(int p0, com.destroystokyo.paper.block.TargetBlockInfo.FluidMode p1) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlockFace（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return getTargetBlockFace(p0, p1.bukkit);
     }
 
     @Override
@@ -4084,7 +4485,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public java.util.List getLineOfSight(java.util.Set p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: getLineOfSight（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return PlayerSight.line(this, p0, p1, 0);
     }
 
     @Override
@@ -4099,22 +4500,24 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public com.destroystokyo.paper.block.TargetBlockInfo getTargetBlockInfo(int p0) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlockInfo（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return getTargetBlockInfo(p0, com.destroystokyo.paper.block.TargetBlockInfo.FluidMode.NEVER);
     }
 
     @Override
     public com.destroystokyo.paper.block.TargetBlockInfo getTargetBlockInfo(int p0, com.destroystokyo.paper.block.TargetBlockInfo.FluidMode p1) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlockInfo（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        var hit = rayTraceBlocks(p0, p1.bukkit);
+        return hit == null ? null : new com.destroystokyo.paper.block.TargetBlockInfo(
+                hit.getHitBlock(), hit.getHitBlockFace());
     }
 
     @Override
     public org.bukkit.util.RayTraceResult rayTraceEntities(int p0) {
-        throw new UnsupportedOperationException("not implemented: rayTraceEntities（缺实体射线追踪子系统：native 无实体包围盒/射线接口）");
+        return rayTraceEntities(p0, false);
     }
 
     @Override
     public org.bukkit.util.RayTraceResult rayTraceEntities(int p0, boolean p1) {
-        throw new UnsupportedOperationException("not implemented: rayTraceEntities（缺实体射线追踪子系统：native 无实体包围盒/射线接口）");
+        return PlayerSight.target(this, p0, p1);
     }
 
     @Override
@@ -4128,17 +4531,51 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public double getEyeHeight(boolean p0) {
-        // 真实实现：ignorePose=true 时返回站立眼高，否则按潜行姿态。
-        return p0 ? 1.62d : (isSneaking() ? 1.27d : 1.62d);
+    public double getEyeHeight(boolean ignorePose) {
+        return ignorePose ? 1.62d : getEyeHeight();
     }
 
-    @Override
-    public double getEyeHeight() {
-        // 真实实现：vanilla Player 眼高（站立 1.62、潜行 1.27）。
-        return isSneaking() ? 1.27d : 1.62d;
+    private volatile float publishedScale = 1.0f;
+
+    private float currentScale() {
+        return publishedScale;
     }
 
+    @Override public org.bukkit.entity.Pose getPose() {
+        var pose = super.getPose();
+        if (hasFixedPose() || pose != org.bukkit.entity.Pose.STANDING) return pose;
+        if (isSleeping()) return org.bukkit.entity.Pose.SLEEPING;
+        if (isGliding()) return org.bukkit.entity.Pose.FALL_FLYING;
+        if (isSwimming()) return org.bukkit.entity.Pose.SWIMMING;
+        if (isRiptiding()) return org.bukkit.entity.Pose.SPIN_ATTACK;
+        return isSneaking() ? org.bukkit.entity.Pose.SNEAKING : pose;
+    }
+
+    @Override public double getEyeHeight() {
+        return switch (getPose()) {
+            case SLEEPING -> 0.2f;
+            case DYING -> 1.62f;
+            case SWIMMING, SPIN_ATTACK, FALL_FLYING -> 0.4f * currentScale();
+            case SNEAKING -> 1.27f * currentScale();
+            default -> (float) defaultEyeHeight() * currentScale();
+        };
+    }
+
+    @Override public double getHeight() {
+        return switch (getPose()) {
+            case SLEEPING, DYING -> 0.2f;
+            case SWIMMING, SPIN_ATTACK, FALL_FLYING -> 0.6f * currentScale();
+            case SNEAKING -> 1.5f * currentScale();
+            default -> (float) super.getHeight() * currentScale();
+        };
+    }
+
+    @Override public double getWidth() {
+        return switch (getPose()) {
+            case SLEEPING, DYING -> 0.2f;
+            default -> (float) super.getWidth() * currentScale();
+        };
+    }
     @Override
     public void setArrowsInBody(int p0, boolean p1) {
         this.arrowsInBody = Math.max(0, p0);
@@ -4151,22 +4588,22 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setItemInUseTicks(int p0) {
-        // no-op
+        itemUse.remaining(p0);
     }
 
     @Override
     public org.bukkit.block.Block getTargetBlock(int p0) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlock（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状，McBlock.rayTrace 同为 UOE）");
+        return getTargetBlockExact(p0);
     }
 
     @Override
     public org.bukkit.block.Block getTargetBlock(int p0, com.destroystokyo.paper.block.TargetBlockInfo.FluidMode p1) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlock（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状，McBlock.rayTrace 同为 UOE）");
+        return getTargetBlockExact(p0, p1.bukkit);
     }
 
     @Override
     public org.bukkit.block.Block getTargetBlock(java.util.Set p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: getTargetBlock（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状，McBlock.rayTrace 同为 UOE）");
+        return PlayerSight.line(this, p0, p1, 1).getFirst();
     }
 
     @Override
@@ -4177,7 +4614,24 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.inventory.ItemStack getItemInUse() {
-        throw new UnsupportedOperationException("not implemented: getItemInUse（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.item();
+    }
+
+    @Override
+    public boolean isOnGround() {
+        int id = getNetworkEntityId();
+        return id > 0 && com.mcchajian.rt.NativeBridge.playerOnGround(id);
+    }
+
+    @Override
+    public boolean isUnderWater() {
+        org.bukkit.Location eye = getEyeLocation();
+        if (!(eye.getWorld() instanceof McWorld handle)) return false;
+        int bx = eye.getBlockX(), by = eye.getBlockY(), bz = eye.getBlockZ();
+        int state = com.mcchajian.rt.NativeBridge.worldStateInDimension(handle.dimensionId(), bx, by, bz);
+        if (!BlockMining.water(state)) return false;
+        int above = com.mcchajian.rt.NativeBridge.worldStateInDimension(handle.dimensionId(), bx, by + 1, bz);
+        return BlockMining.eyeInWater(state, above, eye.getY());
     }
 
     @Override
@@ -4193,28 +4647,31 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.entity.Entity getTargetEntity(int p0, boolean p1) {
-        throw new UnsupportedOperationException("not implemented: getTargetEntity（缺实体射线追踪子系统：native 无实体包围盒/射线接口）");
+        var hit = rayTraceEntities(p0, p1);
+        return hit == null ? null : hit.getHitEntity();
     }
 
     @Override
     public org.bukkit.entity.Entity getTargetEntity(int p0) {
-        throw new UnsupportedOperationException("not implemented: getTargetEntity（缺实体射线追踪子系统：native 无实体包围盒/射线接口）");
+        return getTargetEntity(p0, false);
     }
 
     @Override
     public org.bukkit.util.RayTraceResult rayTraceBlocks(double p0, org.bukkit.FluidCollisionMode p1) {
-        throw new UnsupportedOperationException("not implemented: rayTraceBlocks（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        var eye = getEyeLocation();
+        return getWorld().rayTraceBlocks(eye, eye.getDirection(), p0, p1);
     }
 
     @Override
     public org.bukkit.util.RayTraceResult rayTraceBlocks(double p0) {
-        throw new UnsupportedOperationException("not implemented: rayTraceBlocks（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return rayTraceBlocks(p0, org.bukkit.FluidCollisionMode.NEVER);
     }
 
     @Override
     public void removePotionEffect(org.bukkit.potion.PotionEffectType p0) {
         // 真实移除：释放 ext 侧车中该类型的效果槽（C++ tick 下一轮发 0x4C）。
         clearEffect(p0);
+        if (p0 == org.bukkit.potion.PotionEffectType.ABSORPTION) clearPotionAbsorption();
     }
 
     @Override
@@ -4249,22 +4706,23 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void startUsingItem(org.bukkit.inventory.EquipmentSlot p0) {
-        throw new UnsupportedOperationException("not implemented: startUsingItem（缺客户端持物/使用物品输入通道：无连接客户端）");
+        itemUse.begin(p0);
     }
 
     @Override
     public boolean hasLineOfSight(org.bukkit.Location p0) {
-        throw new UnsupportedOperationException("not implemented: hasLineOfSight（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return PlayerSight.sees(this, p0);
     }
 
     @Override
     public boolean hasLineOfSight(org.bukkit.entity.Entity p0) {
-        throw new UnsupportedOperationException("not implemented: hasLineOfSight（缺射线追踪/碰撞子系统：native 无体素 DDA 与碰撞形状）");
+        return PlayerSight.sees(this, p0);
     }
 
     @Override
     public org.bukkit.inventory.ItemStack getActiveItem() {
-        throw new UnsupportedOperationException("not implemented: getActiveItem（缺客户端持物/使用物品输入通道：无连接客户端）");
+        var current = itemUse.item();
+        return current != null ? current : new org.bukkit.inventory.ItemStack(org.bukkit.Material.AIR);
     }
 
     @Override
@@ -4326,10 +4784,25 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         throw new UnsupportedOperationException("not implemented: setLeashHolder（缺拴绳/拴绳实体子系统：native 无 leash 状态）");
     }
 
-    @Override
-    public void swingOffHand() {
-        throw new UnsupportedOperationException("not implemented: swingOffHand（缺网络动画通道：无连接客户端）");
+    private void swingHand(boolean offHand) {
+        requirePlayerActionThread();
+        final int id = getNetworkEntityId();
+        if (id <= 0 || !isOnline() || com.mcchajian.rt.player.PlayerRegistry.get(id) != this) return;
+        try {
+            com.mcchajian.rt.NativeBridge.publishPlayerSwing(id, offHand);
+        } catch (UnsatisfiedLinkError olderHost) {
+            var data = new java.io.ByteArrayOutputStream(6);
+            writeVarInt(data, id);
+            data.write(offHand ? 3 : 0);
+            final byte[] packet = data.toByteArray();
+            sendToSelf(0x02, packet);
+            for (final var peer : getTrackedBy()) {
+                com.mcchajian.rt.chat.MessageBridge.sendTo(peer.getEntityId(), 0x02, packet);
+            }
+        }
     }
+
+    @Override public void swingOffHand() { swingHand(true); }
 
     @Override
     public void setSwimming(boolean p0) {
@@ -4367,10 +4840,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         this.riptiding = p0;
     }
 
-    @Override
-    public void swingMainHand() {
-        throw new UnsupportedOperationException("not implemented: swingMainHand（缺网络动画通道：无连接客户端）");
-    }
+    @Override public void swingMainHand() { swingHand(false); }
 
     @Override
     public boolean isRiptiding() {
@@ -4404,7 +4874,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.inventory.EquipmentSlot getActiveItemHand() {
-        throw new UnsupportedOperationException("not implemented: getActiveItemHand（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.hand();
     }
 
     @Override
@@ -4444,7 +4914,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.inventory.EquipmentSlot getHandRaised() {
-        throw new UnsupportedOperationException("not implemented: getHandRaised（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.hand();
     }
 
     @Override
@@ -4454,17 +4924,17 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void clearActiveItem() {
-        throw new UnsupportedOperationException("not implemented: clearActiveItem（缺客户端持物/使用物品输入通道：无连接客户端）");
+        itemUse.clear(false);
     }
 
     @Override
     public boolean hasActiveItem() {
-        throw new UnsupportedOperationException("not implemented: hasActiveItem（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.raised();
     }
 
     @Override
     public int getHandRaisedTime() {
-        throw new UnsupportedOperationException("not implemented: getHandRaisedTime（缺客户端持物/使用物品输入通道：无连接客户端）");
+        return itemUse.elapsed();
     }
 
     @Override
@@ -4524,6 +4994,19 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         attributeInstances.put(p0, new AttributeInstanceImpl(this, p0));
     }
 
+    // Dig START is received on the connection thread. Publish final values instead
+    // of creating or iterating mutable AttributeInstance maps from that thread.
+    private volatile double miningEfficiency;
+    private volatile double blockBreakSpeed = 1.0;
+    private volatile double submergedMiningSpeed = 0.2;
+
+    double miningAttribute(org.bukkit.attribute.Attribute type) {
+        if (type == org.bukkit.attribute.Attribute.MINING_EFFICIENCY) return miningEfficiency;
+        if (type == org.bukkit.attribute.Attribute.BLOCK_BREAK_SPEED) return blockBreakSpeed;
+        if (type == org.bukkit.attribute.Attribute.SUBMERGED_MINING_SPEED) return submergedMiningSpeed;
+        throw new IllegalArgumentException("Not a mining attribute");
+    }
+
     /** 属性实例变更回调（base/modifier 变化）：驱动 max_health 真实效果并下发 0x81。 */
     void onAttributeChanged(final AttributeInstanceImpl instance) {
         if (instance == null) {
@@ -4531,8 +5014,21 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         }
         if (instance.getAttribute() == org.bukkit.attribute.Attribute.MAX_HEALTH) {
             applyMaxHealthValue(instance.getValue());
+        } else if (instance.getAttribute() == org.bukkit.attribute.Attribute.SCALE) {
+            publishedScale = (float) Math.clamp(instance.getValue(), 0.0625d, 16.0d);
+        } else if (instance.getAttribute() == org.bukkit.attribute.Attribute.MINING_EFFICIENCY) {
+            miningEfficiency = instance.getValue();
+        } else if (instance.getAttribute() == org.bukkit.attribute.Attribute.BLOCK_BREAK_SPEED) {
+            blockBreakSpeed = instance.getValue();
+        } else if (instance.getAttribute() == org.bukkit.attribute.Attribute.SUBMERGED_MINING_SPEED) {
+            submergedMiningSpeed = instance.getValue();
         }
-        sendAttributeUpdate(instance);
+        // Restoring a saved walk speed happens before Join Game and before
+        // this player's slot is published. The initial 0x3E carries that value.
+        if (instance.getAttribute() != org.bukkit.attribute.Attribute.MOVEMENT_SPEED ||
+                com.mcchajian.rt.player.PlayerRegistry.get(networkEntityId) == this) {
+            sendAttributeUpdate(instance);
+        }
     }
 
     /**
@@ -4563,10 +5059,15 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         } catch (final RuntimeException unavailable) {
             return;
         }
+        sendHealthSync(health, getFoodLevel(), getSaturation());
+    }
+
+    private void sendHealthSync(double health, int food, float saturation) {
+        if (this.networkEntityId <= 0) return;
         final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(12);
         writeF32(out, (float) health);
-        writeVarInt(out, Math.max(0, Math.min(20, getFoodLevel())));
-        writeF32(out, getSaturation());
+        writeVarInt(out, Math.max(0, Math.min(20, food)));
+        writeF32(out, saturation);
         try {
             com.mcchajian.rt.chat.MessageBridge.sendTo(this.networkEntityId, PACKET_SET_HEALTH,
                     out.toByteArray());
@@ -4633,8 +5134,42 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void setAbsorptionAmount(double p0) {
-        this.absorptionAmount = Math.max(0.0d, p0);
+    public void setAbsorptionAmount(double value) {
+        if (!(value >= 0) || !Float.isFinite((float) value)) {
+            throw new IllegalArgumentException("Absorption must be finite and nonnegative");
+        }
+        potionAbsorption = Math.min(potionAbsorption, value);
+        publishAbsorption(value);
+    }
+
+    void consumeAbsorption(double points) {
+        potionAbsorption = Math.max(0, potionAbsorption - points);
+        publishAbsorption(Math.max(0, absorptionAmount - points));
+    }
+
+    private void clearPotionAbsorption() {
+        absorptionExpiry = 0;
+        if (potionAbsorption <= 0) return;
+        double left = Math.max(0, absorptionAmount - potionAbsorption);
+        potionAbsorption = 0;
+        publishAbsorption(left);
+    }
+
+    private void publishAbsorption(double value) {
+        if (absorptionAmount == value) return;
+        absorptionAmount = value;
+        if (networkEntityId <= 0) return;
+        var out = new java.io.ByteArrayOutputStream(12);
+        writeVarInt(out, networkEntityId);
+        out.write(17); // Player.DATA_PLAYER_ABSORPTION_ID after Entity/LivingEntity/Avatar
+        out.write(3);  // EntityDataSerializers.FLOAT
+        writeF32(out, (float) value);
+        out.write(255);
+        try {
+            com.mcchajian.rt.chat.MessageBridge.sendTo(networkEntityId, 0x61, out.toByteArray());
+        } catch (UnsatisfiedLinkError standalone) {
+            // No connection when running the standalone Bukkit adapter.
+        }
     }
 
     @Override
@@ -4666,29 +5201,62 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void damage(double p0, org.bukkit.entity.Entity p1) {
-        // 真实实现：扣血由 C++ 池结算；伤害来源实体只用于事件上下文，本方法不派发事件。
-        super.damage(p0);
+    public void setHealth(double health) {
+        // A direct health write is not a damage event. Do not attribute a later
+        // plugin-induced death to an unrelated hit earlier in this life.
+        final boolean directDeath = health <= 0 && getHealth() > 0;
+        super.setHealth(health);
+        if (directDeath) setLastDamageCause(null);
     }
 
     @Override
-    public void damage(double p0, org.bukkit.damage.DamageSource p1) {
-        // 真实实现：扣血由 C++ 池结算（McEntity.damage，1 次 JNI）；DamageSource 只用于事件上下文。
-        super.damage(p0);
+    public void damage(double amount) {
+        damage(amount, org.bukkit.damage.DamageSource.builder(org.bukkit.damage.DamageType.GENERIC).build());
     }
 
     @Override
-    public void heal(double p0) {
-        // 真实实现：在池内当前血量上加血并钳到 maxHealth（血量真值在 C++ 池，写走 1 次 JNI）。
-        final double target = Math.min(this.maxHealth, getHealth() + p0);
-        setHealth(target);
+    public void damage(double amount, org.bukkit.entity.Entity source) {
+        if (source == null) {
+            damage(amount);
+            return;
+        }
+        final var type = source instanceof org.bukkit.entity.Player
+                ? org.bukkit.damage.DamageType.PLAYER_ATTACK : org.bukkit.damage.DamageType.MOB_ATTACK;
+        damage(amount, org.bukkit.damage.DamageSource.builder(type)
+                .withCausingEntity(source).withDirectEntity(source).build());
     }
 
     @Override
-    public void heal(double p0, org.bukkit.event.entity.EntityRegainHealthEvent.RegainReason p1) {
-        // 真实实现：回血由 C++ 池结算；RegainReason 只用于事件上下文，本方法不派发事件。
-        final double target = Math.min(this.maxHealth, getHealth() + p0);
-        setHealth(target);
+    public void damage(double amount, org.bukkit.damage.DamageSource source) {
+        damageFromSource(amount, java.util.Objects.requireNonNull(source, "source"), false);
+    }
+
+    /** One cancellable pre-damage event. Use the raw pool write only after listeners return. */
+    public boolean damageFromSource(double amount, org.bukkit.damage.DamageSource source, boolean kill) {
+        final var hit = com.mcchajian.rt.player.PlayerDamage.preparePlayer(this, source, amount);
+        if (hit == null) return false;
+        final double before = getHealth();
+        if (!(before > 0)) return false;
+        final double damage = hit.event().getFinalDamage();
+        if (damage > 0) {
+            if (kill) super.setHealth(Math.max(0, before - damage));
+            else super.damage(damage);
+            if (!(getHealth() < before)) return false;
+        }
+        if (hit.applied()) updateInventory();
+        return !kill || getHealth() <= 0;
+    }
+
+    @Override
+    public void heal(double amount) {
+        heal(amount, org.bukkit.event.entity.EntityRegainHealthEvent.RegainReason.CUSTOM);
+    }
+
+    @Override
+    public void heal(double amount, org.bukkit.event.entity.EntityRegainHealthEvent.RegainReason reason) {
+        final double before = getHealth();
+        foodData.heal(this, amount, reason, false);
+        if (getHealth() != before) sendHealthSync();
     }
 
     @Override
@@ -4749,7 +5317,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.Location getRespawnLocation(boolean p0) {
-        return this.respawnLocation == null ? null : this.respawnLocation.clone();
+        return getRespawnLocation();
     }
 
     @Override
@@ -4778,7 +5346,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.Location getBedSpawnLocation() {
-        return this.bedSpawnLocation == null ? null : this.bedSpawnLocation.clone();
+        return getRespawnLocation();
     }
 
     @Override
@@ -5576,6 +6144,13 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
                     + ") —— ext 侧车 64 条效果槽已满（其它玩家的活动效果占满；"
                     + "清除效果后重试）");
         }
+        if (type == org.bukkit.potion.PotionEffectType.ABSORPTION) {
+            final double manual = Math.max(0, absorptionAmount - potionAbsorption);
+            final double grant = 4.0 * (Math.clamp(effect.getAmplifier(), 0, 255) + 1);
+            potionAbsorption = Math.max(0, grant - manual);
+            absorptionExpiry = expireTick;
+            publishAbsorption(manual + potionAbsorption);
+        }
         return true;
     }
 
@@ -5617,7 +6192,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * <p>只写**可编码**的乘客（网络可见玩家实体，networkEntityId > 0）；非玩家实体
      * 没有网络 id，客户端无法渲染 → 跳过并在 count 中不体现（真实边界）。
      */
-    private void publishPassengerState() {
+    @Override
+    protected void publishPassengerState() {
         if (this.networkEntityId <= 0 || POOL_BASE == 0L) {
             return;
         }
@@ -5651,13 +6227,14 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
             }
         }
         if (target < 0L) {
+            if (count == 0) return;
             target = free;
         }
         if (target < 0L) {
             return; // 64 载体槽已满（在线玩家不可能超过 64；明确不覆盖别人的列表）
         }
         extWriteEnter(header, EH_PASSENGER_SEQ);
-        com.mcchajian.rt.UnsafeAccess.putInt(target + PS_VEHICLE, this.networkEntityId);
+        com.mcchajian.rt.UnsafeAccess.putInt(target + PS_VEHICLE, count == 0 ? 0 : this.networkEntityId);
         com.mcchajian.rt.UnsafeAccess.putInt(target + PS_COUNT, count);
         for (int j = 0; j < EXT_PASSENGER_MAX; j++) {
             com.mcchajian.rt.UnsafeAccess.putInt(target + PS_IDS + j * 4,
@@ -5666,56 +6243,14 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         extWriteLeave(header, EH_PASSENGER_SEQ);
     }
 
-    // ---- 乘客 API 覆写：真实状态变化后刷新侧车（0x69 的唯一数据源）----
-
     @Override
-    public boolean addPassenger(final org.bukkit.entity.Entity passenger) {
-        final boolean changed = super.addPassenger(passenger);
-        if (changed) {
-            publishPassengerState();
-        }
-        return changed;
+    protected int passengerLimit() {
+        return networkEntityId > 0 ? EXT_PASSENGER_MAX : Integer.MAX_VALUE;
     }
 
     @Override
-    public boolean removePassenger(final org.bukkit.entity.Entity passenger) {
-        final boolean changed = super.removePassenger(passenger);
-        if (changed) {
-            publishPassengerState();
-        }
-        return changed;
-    }
-
-    @Override
-    public boolean setPassenger(final org.bukkit.entity.Entity passenger) {
-        final boolean changed = super.setPassenger(passenger);
-        if (changed) {
-            publishPassengerState();
-        }
-        return changed;
-    }
-
-    @Override
-    public boolean eject() {
-        final boolean had = !getPassengers().isEmpty();
-        final boolean changed = super.eject();
-        if (had || changed) {
-            publishPassengerState();
-        }
-        return changed;
-    }
-
-    @Override
-    public boolean leaveVehicle() {
-        final org.bukkit.entity.Entity vehicle = getVehicle();
-        final boolean changed = super.leaveVehicle();
-        if (changed && vehicle != null
-                && vehicle instanceof com.mcchajian.rt.entity.McEntity) {
-            // 基类 leaveVehicle 只清自己的 vehicle 指针，不把"我"从载体乘客列表移除 →
-            // 这里补上真实移除（载体若是在线玩家，其覆写会刷新 0x69 侧车）。
-            ((com.mcchajian.rt.entity.McEntity) vehicle).removePassenger(this);
-        }
-        return changed;
+    protected boolean canRide() {
+        return online;
     }
 
 }

@@ -128,6 +128,7 @@ public class McEntity implements Entity {
 
     private final String name;
     private final UUID uuid;
+    private volatile EntityValues persistentValues;
     private final EntityType type;
     private final int entityId;
     /** P6d：所属世界（构造时注入，{@link #getWorld()} 与 {@link #getLocation()} 使用）。 */
@@ -176,7 +177,7 @@ public class McEntity implements Entity {
     /** 是否静音（不播声音）。 */
     private boolean silent;
     /** 是否潜行（影响眼高/朝向语义）。 */
-    private boolean sneaking;
+    private volatile boolean sneaking;
     /** 是否隐形（invisible 效果）。 */
     private boolean invisible;
     /** 是否被冻结（powder snow 冻结状态）。 */
@@ -194,9 +195,9 @@ public class McEntity implements Entity {
     /** 传送门冷却 tick。 */
     private int portalCooldown;
     /** 姿态（默认站立，是真实初值）。 */
-    private org.bukkit.entity.Pose pose = org.bukkit.entity.Pose.STANDING;
+    private volatile org.bukkit.entity.Pose pose = org.bukkit.entity.Pose.STANDING;
     /** 姿态是否被强制固定（setPose(pose, fixed) 写入）。 */
-    private boolean fixedPose;
+    private volatile boolean fixedPose;
     /** 最近一次伤害事件（null = 从未受伤，是真实初值）。 */
     private org.bukkit.event.entity.EntityDamageEvent lastDamageCause;
     /** 生成来源（{@link #spawn} 由 API 调用 → CUSTOM；池内无该字段，故留在 Java）。 */
@@ -210,18 +211,16 @@ public class McEntity implements Entity {
             new java.util.LinkedHashMap<>();
     /** 乘客（本实体载着的实体，按 add 顺序）。 */
     private final java.util.List<org.bukkit.entity.Entity> passengers = new java.util.ArrayList<>();
+    // The tick thread can move a rider while a connection thread leaves or changes
+    // dimension. Both directions and the native passenger table use the same writer lock.
+    protected static final Object PASSENGER_LOCK = new Object();
     /** 载具（本实体骑着的实体；null = 未骑乘，是真实初值）。 */
     private org.bukkit.entity.Entity vehicle;
     /** 朝向 yaw（度；世界约定 0=south、90=west）。 */
     private float yaw;
     /** 朝向 pitch（度）。 */
     private float pitch;
-    /** 实体尺寸：宽/高/眼高（方块）；NaN = 该类型无尺寸数据（getter 抛 UOE）。 */
-    private final double width;
-    /** 实体高度。 */
-    private final double height;
-    /** 实体眼高。 */
-    private final double eyeHeight;
+    private final EntityDefaults.Entry dimensions;
 
     /**
      * 绑定一个已在 C++ 池中占好槽的实体。
@@ -275,11 +274,7 @@ public class McEntity implements Entity {
         this.spawnTick = safeReadTicks();
         this.spawnReason = org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CUSTOM;
         this.origin = new Location(world, poolX, poolY, poolZ);
-        final double[] dims = dimensionsOf(type);
-        this.width = (dims == null) ? Double.NaN : dims[0];
-        this.height = (dims == null) ? Double.NaN : dims[1];
-        this.eyeHeight = (dims == null) ? Double.NaN : dims[2];
-        // P5：登记到活实体表（slot → 句柄），供 World.getEntities()/getPlayers() 快照。
+        this.dimensions = EntityDefaults.forType(type == null ? EntityType.UNKNOWN : type);
         synchronized (LIVE) {
             LIVE.put(Integer.valueOf(slot), this);
         }
@@ -311,7 +306,7 @@ public class McEntity implements Entity {
         final java.util.List<McEntity> out = new java.util.ArrayList<>();
         synchronized (LIVE) {
             for (final McEntity e : LIVE.values()) {
-                if (e.world != world || e.removed) {
+                if (e.removed || e.getWorld() != world) {
                     continue;
                 }
                 // 只列有效实体（dead 或已移除的不在世界活实体集合里）；池不可用时跳过而不是崩。
@@ -399,6 +394,21 @@ public class McEntity implements Entity {
         return readU32(slotAddress(base, slot) + OFF_ID);
     }
 
+    /** Match the wire ID before and after sampling a native mob slot. */
+    static boolean sampleMob(int slot, int id, double[] output) {
+        if (id <= 0 || slot < 0 || slot >= POOL_CAPACITY || POOL_BASE == 0 || idOf(POOL_BASE, slot) != id) {
+            return false;
+        }
+        long address = slotAddress(POOL_BASE, slot);
+        double x = readDouble(address + OFF_X);
+        double y = readDouble(address + OFF_Y);
+        double z = readDouble(address + OFF_Z);
+        double health = readDouble(address + OFF_HEALTH);
+        if (readU32(address + OFF_DEAD) != 0 || idOf(POOL_BASE, slot) != id) return false;
+        output[0] = x; output[1] = y; output[2] = z; output[3] = health;
+        return true;
+    }
+
     /**
      * 读宿主 tick（{@link NativeBridge#readTicks()}，桥头 {@code tick_index}）。
      *
@@ -424,21 +434,8 @@ public class McEntity implements Entity {
         return y;
     }
 
-    /**
-     * 实体尺寸表（{@code {宽, 高, 眼高}}，方块）。
-     *
-     * <p><b>数据源</b>：vanilla 1.21 实体尺寸（Player 0.6×1.8、眼高 1.62；
-     * Zombie 0.6×1.95、眼高 1.74）。只列实体池可生成的两种类型；其余类型返回
-     * {@code null}，对应 getter 抛带原因的 UOE，<b>不猜尺寸</b>。
-     */
-    private static double[] dimensionsOf(final EntityType type) {
-        if (type == EntityType.PLAYER) {
-            return new double[] {0.6d, 1.8d, 1.62d};
-        }
-        if (type == EntityType.ZOMBIE) {
-            return new double[] {0.6d, 1.95d, 1.74d};
-        }
-        return null;
+    public final double defaultEyeHeight() {
+        return dimensions.eyeHeight();
     }
 
     // ------------------------------------------------------------------
@@ -448,12 +445,19 @@ public class McEntity implements Entity {
     @Override
     public Location getLocation() {
         // P6d：返回注入的 McWorld（不再为 null）；坐标优先读 C++ 池（0 JNI）。
-        return new Location(world, getX(), getY(), getZ());
+        return new Location(getWorld(), getX(), getY(), getZ(), getYaw(), getPitch());
     }
 
     @Override
     public Location getLocation(final Location from) {
-        return new Location(world, getX(), getY(), getZ());
+        if (from == null) return null;
+        from.setWorld(getWorld());
+        from.setX(getX());
+        from.setY(getY());
+        from.setZ(getZ());
+        from.setYaw(getYaw());
+        from.setPitch(getPitch());
+        return from;
     }
 
     @Override
@@ -516,10 +520,11 @@ public class McEntity implements Entity {
      */
     @Override
     public void remove() {
-        if (removed) {
-            return;
+        synchronized (PASSENGER_LOCK) {
+            if (removed) return;
+            removed = true;
+            detachPassengers();
         }
-        removed = true; // 先置标记：即使随后槽被复用，本句柄也不再 valid
         // P5：从活实体表摘除（World.getEntities 快照立即不再包含本句柄）。
         synchronized (LIVE) {
             LIVE.remove(Integer.valueOf(slot), this);
@@ -747,13 +752,73 @@ public class McEntity implements Entity {
         throw new UnsupportedOperationException("not implemented: addAttachment（缺权限附件子系统：本运行时无 PermissionAttachment 存储与权限判定）");
     }
 
-    @Override
-    public boolean addPassenger(org.bukkit.entity.Entity p0) {
-        if (p0 == null || p0 == this || this.passengers.contains(p0)) {
-            return false;
+    /** The native player transport overrides capacity and publication; ordinary entities stay local. */
+    protected int passengerLimit() { return Integer.MAX_VALUE; }
+    protected void publishPassengerState() {}
+    protected boolean canRide() { return true; }
+
+    private static Entity passengerTarget(Entity entity) {
+        if (entity instanceof org.bukkit.entity.Player player && !(entity instanceof McEntity)) {
+            return com.mcchajian.rt.command.builtin.CommandSupport.targetPlayer(player);
         }
-        this.passengers.add(p0);
+        return entity;
+    }
+
+    private boolean attachPassenger(Entity requested, boolean replace) {
+        final Entity passenger = passengerTarget(requested);
+        if (passenger == null || passenger == this) return false;
+        synchronized (PASSENGER_LOCK) {
+            if (removed || !canRide()) return false;
+            if (!replace && (passengers.size() >= passengerLimit() || passengers.contains(passenger))) return false;
+            if (passenger instanceof McEntity rider) {
+                if (rider.removed || !rider.canRide() || getWorld() != rider.getWorld()) return false;
+                McEntity ancestor = this;
+                int remaining = POOL_CAPACITY;
+                while (ancestor != null) {
+                    if (ancestor == rider || --remaining < 0) return false;
+                    ancestor = ancestor.vehicle instanceof McEntity next ? next : null;
+                }
+                // Validate before removing the rider from its previous carrier. A
+                // full vehicle or a proposed cycle must leave the old ride intact.
+                if (rider.vehicle instanceof McEntity previous && previous != this) {
+                    previous.removePassengerLocked(rider);
+                }
+            }
+            if (replace) clearPassengersLocked();
+            passengers.add(passenger);
+            if (passenger instanceof McEntity rider) rider.vehicle = this;
+            publishPassengerState();
+            return true;
+        }
+    }
+
+    private boolean removePassengerLocked(Entity passenger) {
+        if (!passengers.remove(passenger)) return false;
+        if (passenger instanceof McEntity rider && rider.vehicle == this) rider.vehicle = null;
+        publishPassengerState();
         return true;
+    }
+
+    private boolean clearPassengersLocked() {
+        if (passengers.isEmpty()) return false;
+        for (Entity passenger : passengers) {
+            if (passenger instanceof McEntity rider && rider.vehicle == this) rider.vehicle = null;
+        }
+        passengers.clear();
+        return true;
+    }
+
+    /** Remove both incoming and outgoing links on a disconnect, despawn or world switch. */
+    public final void detachPassengers() {
+        synchronized (PASSENGER_LOCK) {
+            leaveVehicleLocked();
+            if (clearPassengersLocked()) publishPassengerState();
+        }
+    }
+
+    @Override
+    public boolean addPassenger(Entity passenger) {
+        return attachPassenger(passenger, false);
     }
 
     @Override
@@ -832,9 +897,11 @@ public class McEntity implements Entity {
 
     @Override
     public boolean eject() {
-        final boolean had = !this.passengers.isEmpty();
-        this.passengers.clear();
-        return had;
+        synchronized (PASSENGER_LOCK) {
+            if (!clearPassengersLocked()) return false;
+            publishPassengerState();
+            return true;
+        }
     }
 
     @Override
@@ -879,7 +946,7 @@ public class McEntity implements Entity {
 
     @Override
     public org.bukkit.Chunk getChunk() {
-        throw new UnsupportedOperationException("not implemented: getChunk（缺 Chunk 实现：McWorld.getChunkAt 同样 UOE，native 无区块句柄）");
+        return getLocation().getChunk();
     }
 
     @Override
@@ -941,10 +1008,9 @@ public class McEntity implements Entity {
 
     @Override
     public double getHeight() {
-        if (Double.isNaN(this.height)) {
-            throw new UnsupportedOperationException("not implemented: getHeight（缺实体尺寸表：仅 PLAYER/ZOMBIE 有 vanilla 尺寸数据）");
-        }
-        return this.height;
+        double value = dimensions.height();
+        if (Double.isNaN(value)) throw new IllegalStateException("Unknown entity size");
+        return value;
     }
 
     @Override
@@ -971,23 +1037,14 @@ public class McEntity implements Entity {
     }
 
     @Override
-    public java.util.List<org.bukkit.entity.Entity> getNearbyEntities(double p0, double p1, double p2) {
-        // 真实实现：同世界活实体快照 + 池内真实坐标（0 JNI），按 Bukkit 的盒式半径过滤。
-        final java.util.List<org.bukkit.entity.Entity> out = new java.util.ArrayList<>();
-        final double ox = getX();
-        final double oy = getY();
-        final double oz = getZ();
-        for (final McEntity other : snapshotInWorld(this.world)) {
-            if (other == this) {
-                continue;
-            }
-            if (Math.abs(other.getX() - ox) <= p0
-                    && Math.abs(other.getY() - oy) <= p1
-                    && Math.abs(other.getZ() - oz) <= p2) {
-                out.add(other);
-            }
-        }
-        return out;
+    public java.util.List<org.bukkit.entity.Entity> getNearbyEntities(double dx, double dy, double dz) {
+        var world = getWorld();
+        if (world == null) return new java.util.ArrayList<>();
+        var body = getBoundingBox();
+        var bounds = new org.bukkit.util.BoundingBox(
+                body.getMinX() - dx, body.getMinY() - dy, body.getMinZ() - dz,
+                body.getMaxX() + dx, body.getMaxY() + dy, body.getMaxZ() + dz);
+        return new java.util.ArrayList<>(world.getNearbyEntities(bounds, other -> other != this));
     }
 
     @Override
@@ -1007,17 +1064,40 @@ public class McEntity implements Entity {
 
     @Override
     public org.bukkit.entity.Entity getPassenger() {
-        return this.passengers.isEmpty() ? null : this.passengers.get(0);
+        synchronized (PASSENGER_LOCK) {
+            return passengers.isEmpty() ? null : passengers.get(0);
+        }
     }
 
     @Override
     public java.util.List<org.bukkit.entity.Entity> getPassengers() {
-        return new java.util.ArrayList<>(this.passengers);
+        synchronized (PASSENGER_LOCK) { return new java.util.ArrayList<>(passengers); }
     }
 
     @Override
     public org.bukkit.persistence.PersistentDataContainer getPersistentDataContainer() {
-        throw new UnsupportedOperationException("not implemented: getPersistentDataContainer（缺 PersistentDataContainer 实现）");
+        var state = persistentValues;
+        if (state == null) {
+            synchronized (this) {
+                state = persistentValues;
+                if (state == null) persistentValues = state = new EntityValues();
+            }
+        }
+        return state.data();
+    }
+
+    protected final void restoreEntityValues(byte[] bytes) {
+        persistentValues = new EntityValues(bytes);
+    }
+
+    protected final synchronized void reloadEntityValues(com.mcchajian.rt.inventory.Nbt.CompoundTag document) {
+        if (persistentValues == null) persistentValues = new EntityValues();
+        persistentValues.reload(document);
+    }
+
+    protected final byte[] savedEntityValues() {
+        var state = persistentValues;
+        return state == null ? null : state.changes();
     }
 
     @Override
@@ -1114,18 +1194,13 @@ public class McEntity implements Entity {
 
     @Override
     public org.bukkit.entity.Entity getVehicle() {
-        return this.vehicle;
+        synchronized (PASSENGER_LOCK) { return vehicle; }
     }
 
-    /**
-     * {@code /ride} 命令用：绑定乘客自身的载体指针（与载体侧 {@code addPassenger} /
-     * 自身 {@code leaveVehicle} 配套，真实状态；载体为在线玩家时由 {@code McPlayer}
-     * 的覆写刷新 0x69 乘客侧车）。
-     *
-     * @param p0 载体实体；{@code null} = 解除绑定
-     */
-    public void bindVehicleForCommand(final org.bukkit.entity.Entity p0) {
-        this.vehicle = p0;
+    /** Compatibility entry point for older command adapters. Never write a one-sided link. */
+    public void bindVehicleForCommand(final Entity carrier) {
+        if (carrier == null) leaveVehicle();
+        else carrier.addPassenger(this);
     }
 
     @Override
@@ -1141,10 +1216,9 @@ public class McEntity implements Entity {
 
     @Override
     public double getWidth() {
-        if (Double.isNaN(this.width)) {
-            throw new UnsupportedOperationException("not implemented: getWidth（缺实体尺寸表：仅 PLAYER/ZOMBIE 有 vanilla 尺寸数据）");
-        }
-        return this.width;
+        double value = dimensions.width();
+        if (Double.isNaN(value)) throw new IllegalStateException("Unknown entity size");
+        return value;
     }
 
     @Override
@@ -1205,8 +1279,7 @@ public class McEntity implements Entity {
 
     @Override
     public boolean isEmpty() {
-        // 合理 false：活体实体没有可清空的物品内容（Item/ExperienceOrb 才可能空）。
-        return false;
+        synchronized (PASSENGER_LOCK) { return passengers.isEmpty(); }
     }
 
     @Override
@@ -1272,7 +1345,7 @@ public class McEntity implements Entity {
 
     @Override
     public boolean isInsideVehicle() {
-        return this.vehicle != null;
+        synchronized (PASSENGER_LOCK) { return vehicle != null; }
     }
 
     @Override
@@ -1352,10 +1425,13 @@ public class McEntity implements Entity {
 
     @Override
     public boolean leaveVehicle() {
-        if (this.vehicle == null) {
-            return false;
-        }
-        this.vehicle = null;
+        synchronized (PASSENGER_LOCK) { return leaveVehicleLocked(); }
+    }
+
+    private boolean leaveVehicleLocked() {
+        if (vehicle == null) return false;
+        if (vehicle instanceof McEntity carrier) carrier.removePassengerLocked(this);
+        vehicle = null;
         return true;
     }
 
@@ -1449,7 +1525,8 @@ public class McEntity implements Entity {
 
     @Override
     public boolean removePassenger(org.bukkit.entity.Entity p0) {
-        return this.passengers.remove(p0);
+        Entity passenger = passengerTarget(p0);
+        synchronized (PASSENGER_LOCK) { return removePassengerLocked(passenger); }
     }
 
     @Override
@@ -1699,12 +1776,7 @@ public class McEntity implements Entity {
 
     @Override
     public boolean setPassenger(org.bukkit.entity.Entity p0) {
-        if (p0 == null || p0 == this) {
-            return false;
-        }
-        this.passengers.clear();
-        this.passengers.add(p0);
-        return true;
+        return attachPassenger(p0, true);
     }
 
     @Override

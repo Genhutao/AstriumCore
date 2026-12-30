@@ -7,6 +7,7 @@
 //    · 解压端严格按 data_length 预分配一次，输出长度必须精确匹配（防放大攻击）。
 // ============================================================================
 #include "compress.h"
+#include "chunk_compression.h"
 
 #include <chrono>
 #include <new>
@@ -296,18 +297,23 @@ bool PacketCompressor::encode(const std::uint8_t* frames, std::size_t frames_len
                     return false;
                 }
             }
-            // 计时只在 profile 模式打开（默认热路径零 clock 开销）。
-            const bool profile = profile_;
-            const auto start =
-                profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (!zlib_.compress(body, body_len, scratch_, err)) {
-                return false;
-            }
-            if (profile) {
+            const auto compress = [&]() {
+                if (!profile_) return zlib_.compress(body, body_len, scratch_, err);
+                const auto start = std::chrono::steady_clock::now();
+                const bool ok = zlib_.compress(body, body_len, scratch_, err);
                 stats_.zlib_ns += static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - start)
-                        .count());
+                        std::chrono::steady_clock::now() - start).count());
+                return ok;
+            };
+            if (chunk_cache_ && body_len >= kLargeFrameFastLevelBytes &&
+                body[0] == chunk_packet_id_) {
+                bool hit = false;
+                if (!chunk_cache_->encode(body, body_len, scratch_, hit, compress)) return false;
+                if (hit) ++stats_.chunk_hits;
+                else ++stats_.chunk_misses;
+            } else if (!compress()) {
+                return false;
             }
             data_prefix_bytes = varint_write(static_cast<std::uint32_t>(body_len),
                                              data_length_prefix, kVarIntMaxBytes);

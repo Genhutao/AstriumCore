@@ -21,20 +21,20 @@ struct Recipe {
 // 没有方块实体的锻造台没有持久代次。记录开窗期间同坐标的中间变更，防止拆掉再放回。
 class TableWatch {
 public:
-    TableWatch(int x, int y, int z, std::uint32_t state);
+    TableWatch(int x, int y, int z, std::uint32_t state, int dimension = 0);
     ~TableWatch();
     TableWatch(const TableWatch&) = delete;
     TableWatch& operator=(const TableWatch&) = delete;
     [[nodiscard]] bool valid() const noexcept { return valid_.load(std::memory_order_acquire); }
 
 private:
-    friend void observe_block_update(int, int, int, std::uint32_t) noexcept;
-    int x_, y_, z_;
+    friend void observe_block_update(int, int, int, std::uint32_t, int) noexcept;
+    int x_, y_, z_, dimension_;
     std::uint32_t state_;
     std::atomic<bool> valid_{true};
 };
 
-void observe_block_update(int x, int y, int z, std::uint32_t state) noexcept;
+void observe_block_update(int x, int y, int z, std::uint32_t state, int dimension = 0) noexcept;
 
 // ---------------------------------------------------------------- 盔甲纹饰
 // 原版 smithing_trim 配方：模板 + 可纹饰盔甲 + 纹饰材料 -> 同一件盔甲加上 trim 组件。

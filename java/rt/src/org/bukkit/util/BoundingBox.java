@@ -5,20 +5,8 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * 轴对齐包围盒（AABB）——<b>真实实现</b>，取代生成器的 {@code BoundingBox} 壳
- * （生成壳 57 个方法全部 {@code throw UOE("stub")}）。
- *
- * <p>全部为纯几何运算：坐标读入 / 写出、扩张（expand）、并集（union）、交集
- * （intersection）、包含（contains）、重叠（overlaps）、平移（shift）、序列化，
- * 以及 slab 法射线检测 {@link #rayTrace(Vector, Vector, double)}（返回真实的
- * {@link org.bukkit.util.RayTraceResult}）。没有任何数据依赖，A 类直接真实实现。
- *
- * <p>语义对齐 Paper API {@code org.bukkit.util.BoundingBox}：
- * <ul>
- *   <li>{@code contains} 的 min 端为闭区间、max 端为开区间（与 Bukkit 一致）；</li>
- *   <li>{@code intersects}/{@code overlaps} 要求体积>0 的交叠（贴面不算）；</li>
- *   <li>{@code intersection} 无交叠时返回 {@code null}。</li>
- * </ul>
+ * 轴对齐包围盒。单点包含测试在最小端闭合、最大端开放。
+ * 盒子只在边界相触时不重叠，此时求交会抛出 IllegalArgumentException。
  */
 public class BoundingBox implements Cloneable,
         org.bukkit.configuration.serialization.ConfigurationSerializable {
@@ -36,54 +24,45 @@ public class BoundingBox implements Cloneable,
 
     // ---------------------------------------------------------------- of(...)
 
-    /** 由两个顶点构造（自动取 min/max 端点）。 */
-    public static org.bukkit.util.BoundingBox of(final org.bukkit.util.Vector p0,
-                                                final org.bukkit.util.Vector p1) {
-        Objects.requireNonNull(p0, "min");
-        Objects.requireNonNull(p1, "max");
-        return new BoundingBox().resize(
-                Math.min(p0.getX(), p1.getX()), Math.min(p0.getY(), p1.getY()),
-                Math.min(p0.getZ(), p1.getZ()),
-                Math.max(p0.getX(), p1.getX()), Math.max(p0.getY(), p1.getY()),
-                Math.max(p0.getZ(), p1.getZ()));
+    public static BoundingBox of(Vector first, Vector second) {
+        require(first, "Corner1");
+        require(second, "Corner2");
+        return new BoundingBox(first.getX(), first.getY(), first.getZ(),
+                second.getX(), second.getY(), second.getZ());
     }
 
-    /** 由两个位置构造（世界不同非法）。 */
-    public static org.bukkit.util.BoundingBox of(final org.bukkit.Location p0,
-                                                final org.bukkit.Location p1) {
-        Objects.requireNonNull(p0, "min");
-        Objects.requireNonNull(p1, "max");
-        if (p0.getWorld() != null && p1.getWorld() != null && p0.getWorld() != p1.getWorld()) {
-            throw new IllegalArgumentException("Locations must be in the same world");
+    public static BoundingBox of(org.bukkit.Location first, org.bukkit.Location second) {
+        require(first, "Corner1");
+        require(second, "Corner2");
+        if (!Objects.equals(first.getWorld(), second.getWorld())) {
+            throw new IllegalArgumentException("Locations from different worlds!");
         }
-        return of(new Vector(p0.getX(), p0.getY(), p0.getZ()),
-                new Vector(p1.getX(), p1.getY(), p1.getZ()));
+        return new BoundingBox(first.getX(), first.getY(), first.getZ(),
+                second.getX(), second.getY(), second.getZ());
     }
 
-    /** 由两个方块构造（取方块<em>整格</em>范围）。 */
-    public static org.bukkit.util.BoundingBox of(final org.bukkit.block.Block p0,
-                                                final org.bukkit.block.Block p1) {
-        Objects.requireNonNull(p0, "min");
-        Objects.requireNonNull(p1, "max");
-        return new BoundingBox().resize(
-                Math.min(p0.getX(), p1.getX()), Math.min(p0.getY(), p1.getY()),
-                Math.min(p0.getZ(), p1.getZ()),
-                Math.max(p0.getX(), p1.getX()) + 1.0d,
-                Math.max(p0.getY(), p1.getY()) + 1.0d,
-                Math.max(p0.getZ(), p1.getZ()) + 1.0d);
+    public static BoundingBox of(org.bukkit.block.Block first, org.bukkit.block.Block second) {
+        require(first, "Corner1");
+        require(second, "Corner2");
+        if (!Objects.equals(first.getWorld(), second.getWorld())) {
+            throw new IllegalArgumentException("Blocks from different worlds!");
+        }
+        int x = first.getX(), y = first.getY(), z = first.getZ();
+        int u = second.getX(), v = second.getY(), w = second.getZ();
+        return new BoundingBox(Math.min(x, u), Math.min(y, v), Math.min(z, w),
+                Math.max(x, u) + 1, Math.max(y, v) + 1, Math.max(z, w) + 1);
     }
 
-    /** 单个方块整格范围。 */
     public static org.bukkit.util.BoundingBox of(final org.bukkit.block.Block p0) {
-        Objects.requireNonNull(p0, "block");
+        require(p0, "Block");
         return new BoundingBox().resize(p0.getX(), p0.getY(), p0.getZ(),
-                p0.getX() + 1.0d, p0.getY() + 1.0d, p0.getZ() + 1.0d);
+                p0.getX() + 1, p0.getY() + 1, p0.getZ() + 1);
     }
 
     /** 中心 + 三个方向半长。 */
     public static org.bukkit.util.BoundingBox of(final org.bukkit.util.Vector p0,
                                                 final double p1, final double p2, final double p3) {
-        Objects.requireNonNull(p0, "center");
+        require(p0, "Center");
         return new BoundingBox().resize(
                 p0.getX() - p1, p0.getY() - p2, p0.getZ() - p3,
                 p0.getX() + p1, p0.getY() + p2, p0.getZ() + p3);
@@ -92,7 +71,7 @@ public class BoundingBox implements Cloneable,
     /** 中心（Location）+ 三个方向半长。 */
     public static org.bukkit.util.BoundingBox of(final org.bukkit.Location p0,
                                                 final double p1, final double p2, final double p3) {
-        Objects.requireNonNull(p0, "center");
+        require(p0, "Center");
         return new BoundingBox().resize(
                 p0.getX() - p1, p0.getY() - p2, p0.getZ() - p3,
                 p0.getX() + p1, p0.getY() + p2, p0.getZ() + p3);
@@ -179,15 +158,15 @@ public class BoundingBox implements Cloneable,
     }
 
     public double getCenterX() {
-        return (minX + maxX) * 0.5d;
+        return minX + getWidthX() * 0.5d;
     }
 
     public double getCenterY() {
-        return (minY + maxY) * 0.5d;
+        return minY + getHeight() * 0.5d;
     }
 
     public double getCenterZ() {
-        return (minZ + maxZ) * 0.5d;
+        return minZ + getWidthZ() * 0.5d;
     }
 
     public org.bukkit.util.Vector getCenter() {
@@ -196,122 +175,116 @@ public class BoundingBox implements Cloneable,
 
     /** 从另一个盒子拷贝端点（返回 this）。 */
     public org.bukkit.util.BoundingBox copy(final org.bukkit.util.BoundingBox p0) {
-        Objects.requireNonNull(p0, "other");
-        return resize(p0.minX, p0.minY, p0.minZ, p0.maxX, p0.maxY, p0.maxZ);
+        require(p0, "Other bounding box");
+        return resize(p0.getMinX(), p0.getMinY(), p0.getMinZ(), p0.getMaxX(), p0.getMaxY(), p0.getMaxZ());
     }
 
     // ---------------------------------------------------------------- expand
 
-    /** 以 (x,y,z) 为中心，各轴分别向外扩张 dx/dy/dz。 */
-    public org.bukkit.util.BoundingBox expand(final double p0, final double p1, final double p2,
-                                              final double p3, final double p4, final double p5) {
-        return resize(p0 - p3, p1 - p4, p2 - p5, p0 + p3, p1 + p4, p2 + p5);
+    /** 独立改变六个面的外延。过度收缩时在原中心或先遇到的对侧面收拢。 */
+    public BoundingBox expand(double negativeX, double negativeY, double negativeZ,
+                              double positiveX, double positiveY, double positiveZ) {
+        if (negativeX == 0 && negativeY == 0 && negativeZ == 0
+                && positiveX == 0 && positiveY == 0 && positiveZ == 0) return this;
+        double x1 = minX - negativeX, x2 = maxX + positiveX;
+        double y1 = minY - negativeY, y2 = maxY + positiveY;
+        double z1 = minZ - negativeZ, z2 = maxZ + positiveZ;
+        if (x1 > x2) x1 = x2 = collapse(x2, getCenterX(), x1);
+        if (y1 > y2) y1 = y2 = collapse(y2, getCenterY(), y1);
+        if (z1 > z2) z1 = z2 = collapse(z2, getCenterZ(), z1);
+        return resize(x1, y1, z1, x2, y2, z2);
     }
 
-    /** 以当前中心为原点各轴扩张给定半长。 */
-    public org.bukkit.util.BoundingBox expand(final double p0, final double p1, final double p2) {
-        return expand(getCenterX(), getCenterY(), getCenterZ(), p0, p1, p2);
+    private static double collapse(double lower, double center, double upper) {
+        return lower >= center ? lower : upper <= center ? upper : center;
     }
 
-    /** 以当前中心为原点各轴等量扩张。 */
-    public org.bukkit.util.BoundingBox expand(final org.bukkit.util.Vector p0) {
-        Objects.requireNonNull(p0, "direction");
-        return expand(p0.getX(), p0.getY(), p0.getZ());
+    public BoundingBox expand(double x, double y, double z) {
+        return expand(x, y, z, x, y, z);
     }
 
-    /** 各轴等量扩张（中心不动）。 */
-    public org.bukkit.util.BoundingBox expand(final double p0) {
-        return expand(p0, p0, p0, p0, p0, p0);
+    public BoundingBox expand(Vector amounts) {
+        require(amounts, "Expansion");
+        return expand(amounts.getX(), amounts.getY(), amounts.getZ());
     }
 
-    /** 以 (x,y,z) 为中心各轴等量扩张。 */
-    public org.bukkit.util.BoundingBox expand(final double p0, final double p1, final double p2,
-                                              final double p3) {
-        return expand(p0, p1, p2, p3, p3, p3);
+    public BoundingBox expand(double amount) {
+        return expand(amount, amount, amount, amount, amount, amount);
     }
 
-    /** 以当前中心为原点、按方向向量各轴扩张。 */
-    public org.bukkit.util.BoundingBox expand(final org.bukkit.util.Vector p0, final double p1) {
-        Objects.requireNonNull(p0, "direction");
-        return expand(p0.getX(), p0.getY(), p0.getZ(), p1, p1, p1);
+    /** 方向选面，距离的正负控制扩张或收缩。 */
+    public BoundingBox expand(double x, double y, double z, double distance) {
+        if (distance == 0 || (x == 0 && y == 0 && z == 0)) return this;
+        return expand(x < 0 ? -x * distance : 0, y < 0 ? -y * distance : 0, z < 0 ? -z * distance : 0,
+                x > 0 ? x * distance : 0, y > 0 ? y * distance : 0, z > 0 ? z * distance : 0);
     }
 
-    /** 沿方块朝向扩张（BlockFace 的 (modX,modY,modZ) × 量）。 */
-    public org.bukkit.util.BoundingBox expand(final org.bukkit.block.BlockFace p0, final double p1) {
-        Objects.requireNonNull(p0, "face");
-        final int[] mod = blockFaceMod(p0);
-        return expand(mod[0] * p1, mod[1] * p1, mod[2] * p1);
+    public BoundingBox expand(Vector direction, double distance) {
+        require(direction, "Direction");
+        return expand(direction.getX(), direction.getY(), direction.getZ(), distance);
     }
 
-    /**
-     * 沿方向扩张：负分量只动 min 端、正分量只动 max 端（与 Bukkit 一致）。
-     */
-    public org.bukkit.util.BoundingBox expandDirectional(final double p0, final double p1,
-                                                         final double p2) {
-        return resize(minX + Math.min(p0, 0.0d), minY + Math.min(p1, 0.0d),
-                minZ + Math.min(p2, 0.0d),
-                maxX + Math.max(p0, 0.0d), maxY + Math.max(p1, 0.0d),
-                maxZ + Math.max(p2, 0.0d));
+    public BoundingBox expand(org.bukkit.block.BlockFace face, double distance) {
+        require(face, "Block face");
+        return face == org.bukkit.block.BlockFace.SELF ? this : expand(face.getDirection(), distance);
     }
 
-    public org.bukkit.util.BoundingBox expandDirectional(final org.bukkit.util.Vector p0) {
-        Objects.requireNonNull(p0, "direction");
-        return expandDirectional(p0.getX(), p0.getY(), p0.getZ());
+    public BoundingBox expandDirectional(double x, double y, double z) {
+        return expand(x, y, z, 1);
+    }
+
+    public BoundingBox expandDirectional(Vector displacement) {
+        require(displacement, "Expansion");
+        return expand(displacement, 1);
     }
 
     // ---------------------------------------------------------------- union / intersection
 
     /** 并入一个点。 */
     public org.bukkit.util.BoundingBox union(final double p0, final double p1, final double p2) {
+        if (p0 >= minX && p0 <= maxX && p1 >= minY && p1 <= maxY && p2 >= minZ && p2 <= maxZ) return this;
         return resize(Math.min(minX, p0), Math.min(minY, p1), Math.min(minZ, p2),
                 Math.max(maxX, p0), Math.max(maxY, p1), Math.max(maxZ, p2));
     }
 
     public org.bukkit.util.BoundingBox union(final org.bukkit.util.Vector p0) {
-        Objects.requireNonNull(p0, "position");
+        require(p0, "Position");
         return union(p0.getX(), p0.getY(), p0.getZ());
     }
 
     public org.bukkit.util.BoundingBox union(final org.bukkit.Location p0) {
-        Objects.requireNonNull(p0, "position");
+        require(p0, "Position");
         return union(p0.getX(), p0.getY(), p0.getZ());
     }
 
     public org.bukkit.util.BoundingBox union(final org.bukkit.util.BoundingBox p0) {
-        Objects.requireNonNull(p0, "other");
+        require(p0, "Other bounding box");
+        if (contains(p0)) return this;
         return resize(Math.min(minX, p0.minX), Math.min(minY, p0.minY), Math.min(minZ, p0.minZ),
                 Math.max(maxX, p0.maxX), Math.max(maxY, p0.maxY), Math.max(maxZ, p0.maxZ));
     }
 
-    /** 交集；无交叠返回 {@code null}（Bukkit 语义）。 */
-    public org.bukkit.util.BoundingBox intersection(final org.bukkit.util.BoundingBox p0) {
-        Objects.requireNonNull(p0, "other");
-        final double nMinX = Math.max(minX, p0.minX);
-        final double nMinY = Math.max(minY, p0.minY);
-        final double nMinZ = Math.max(minZ, p0.minZ);
-        final double nMaxX = Math.min(maxX, p0.maxX);
-        final double nMaxY = Math.min(maxY, p0.maxY);
-        final double nMaxZ = Math.min(maxZ, p0.maxZ);
-        if (nMinX >= nMaxX || nMinY >= nMaxY || nMinZ >= nMaxZ) {
-            return null;
-        }
-        return resize(nMinX, nMinY, nMinZ, nMaxX, nMaxY, nMaxZ);
+    public BoundingBox intersection(BoundingBox other) {
+        if (!overlaps(other)) throw new IllegalArgumentException("The bounding boxes do not overlap!");
+        return resize(Math.max(minX, other.minX), Math.max(minY, other.minY), Math.max(minZ, other.minZ),
+                Math.min(maxX, other.maxX), Math.min(maxY, other.maxY), Math.min(maxZ, other.maxZ));
     }
 
     // ---------------------------------------------------------------- shift
 
     public org.bukkit.util.BoundingBox shift(final double p0, final double p1, final double p2) {
+        if (p0 == 0 && p1 == 0 && p2 == 0) return this;
         return resize(minX + p0, minY + p1, minZ + p2,
                 maxX + p0, maxY + p1, maxZ + p2);
     }
 
     public org.bukkit.util.BoundingBox shift(final org.bukkit.util.Vector p0) {
-        Objects.requireNonNull(p0, "shift");
+        require(p0, "Shift");
         return shift(p0.getX(), p0.getY(), p0.getZ());
     }
 
     public org.bukkit.util.BoundingBox shift(final org.bukkit.Location p0) {
-        Objects.requireNonNull(p0, "shift");
+        require(p0, "Shift");
         return shift(p0.getX(), p0.getY(), p0.getZ());
     }
 
@@ -326,16 +299,14 @@ public class BoundingBox implements Cloneable,
     }
 
     public boolean overlaps(final org.bukkit.util.BoundingBox p0) {
-        if (p0 == null) {
-            return false;
-        }
+        require(p0, "Other bounding box");
         return overlaps(p0.minX, p0.minY, p0.minZ, p0.maxX, p0.maxY, p0.maxZ);
     }
 
     /** 两向量围成的盒子与本盒是否有交叠。 */
     public boolean overlaps(final org.bukkit.util.Vector p0, final org.bukkit.util.Vector p1) {
-        Objects.requireNonNull(p0, "min");
-        Objects.requireNonNull(p1, "max");
+        require(p0, "Min");
+        require(p1, "Max");
         return overlaps(Math.min(p0.getX(), p1.getX()), Math.min(p0.getY(), p1.getY()),
                 Math.min(p0.getZ(), p1.getZ()),
                 Math.max(p0.getX(), p1.getX()), Math.max(p0.getY(), p1.getY()),
@@ -352,7 +323,7 @@ public class BoundingBox implements Cloneable,
     }
 
     public boolean contains(final org.bukkit.util.Vector p0) {
-        Objects.requireNonNull(p0, "position");
+        require(p0, "Position");
         return contains(p0.getX(), p0.getY(), p0.getZ());
     }
 
@@ -364,15 +335,13 @@ public class BoundingBox implements Cloneable,
     }
 
     public boolean contains(final org.bukkit.util.BoundingBox p0) {
-        if (p0 == null) {
-            return false;
-        }
+        require(p0, "Other bounding box");
         return contains(p0.minX, p0.minY, p0.minZ, p0.maxX, p0.maxY, p0.maxZ);
     }
 
     public boolean contains(final org.bukkit.util.Vector p0, final org.bukkit.util.Vector p1) {
-        Objects.requireNonNull(p0, "min");
-        Objects.requireNonNull(p1, "max");
+        require(p0, "Min");
+        require(p1, "Max");
         return contains(Math.min(p0.getX(), p1.getX()), Math.min(p0.getY(), p1.getY()),
                 Math.min(p0.getZ(), p1.getZ()),
                 Math.max(p0.getX(), p1.getX()), Math.max(p0.getY(), p1.getY()),
@@ -515,14 +484,13 @@ public class BoundingBox implements Cloneable,
 
     @Override
     public int hashCode() {
-        int hash = 7;
-        hash = 79 * hash + Double.hashCode(minX);
-        hash = 79 * hash + Double.hashCode(minY);
-        hash = 79 * hash + Double.hashCode(minZ);
-        hash = 79 * hash + Double.hashCode(maxX);
-        hash = 79 * hash + Double.hashCode(maxY);
-        hash = 79 * hash + Double.hashCode(maxZ);
-        return hash;
+        int hash = 1;
+        hash = 31 * hash + Double.hashCode(maxX);
+        hash = 31 * hash + Double.hashCode(maxY);
+        hash = 31 * hash + Double.hashCode(maxZ);
+        hash = 31 * hash + Double.hashCode(minX);
+        hash = 31 * hash + Double.hashCode(minY);
+        return 31 * hash + Double.hashCode(minZ);
     }
 
     @Override
@@ -544,13 +512,17 @@ public class BoundingBox implements Cloneable,
 
     @Override
     public String toString() {
-        return "BoundingBox{minX=" + minX + ", minY=" + minY + ", minZ=" + minZ
-                + ", maxX=" + maxX + ", maxY=" + maxY + ", maxZ=" + maxZ + "}";
+        return "BoundingBox [minX=" + minX + ", minY=" + minY + ", minZ=" + minZ
+                + ", maxX=" + maxX + ", maxY=" + maxY + ", maxZ=" + maxZ + "]";
     }
 
     @Override
     public org.bukkit.util.BoundingBox clone() {
-        return new BoundingBox().resize(minX, minY, minZ, maxX, maxY, maxZ);
+        try {
+            return (BoundingBox) super.clone();
+        } catch (CloneNotSupportedException impossible) {
+            throw new AssertionError(impossible);
+        }
     }
 
     // ---------------------------------------------------------------- 序列化
@@ -567,25 +539,16 @@ public class BoundingBox implements Cloneable,
         return result;
     }
 
-    /** 反序列化（缺失/非数字字段按 0.0，Bukkit 配置容错语义）。 */
-    public static org.bukkit.util.BoundingBox deserialize(final Map<String, Object> p0) {
-        if (p0 == null) {
-            throw new IllegalArgumentException("args == null");
-        }
-        final BoundingBox box = new BoundingBox();
-        return box.resize(numOf(p0.get("minX")), numOf(p0.get("minY")), numOf(p0.get("minZ")),
-                numOf(p0.get("maxX")), numOf(p0.get("maxY")), numOf(p0.get("maxZ")));
+    public static BoundingBox deserialize(Map<String, Object> values) {
+        return new BoundingBox(number(values, "minX"), number(values, "minY"), number(values, "minZ"),
+                number(values, "maxX"), number(values, "maxY"), number(values, "maxZ"));
     }
 
-    private static double numOf(final Object value) {
-        return value instanceof Number ? ((Number) value).doubleValue() : 0.0d;
+    private static double number(Map<String, Object> values, String key) {
+        return ((Number) values.getOrDefault(key, 0.0d)).doubleValue();
     }
 
-    /**
-     * BlockFace → (modX,modY,modZ)：直接取 {@link org.bukkit.block.BlockFace} 的真实冻结偏移
-     * （该枚举已是手写真实实现，对角位 = 两基向量相加，可为 ±2）。
-     */
-    private static int[] blockFaceMod(final org.bukkit.block.BlockFace face) {
-        return new int[] {face.getModX(), face.getModY(), face.getModZ()};
+    private static void require(Object value, String argument) {
+        if (value == null) throw new IllegalArgumentException(argument + " is null!");
     }
 }

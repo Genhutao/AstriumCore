@@ -25,6 +25,7 @@ inline constexpr std::int32_t kUnreliableSlot = 0x1000;
 // The Java stack has an explicit patch, even if its effective components equal a prototype.
 // Java-only unless a verified lossless writer is installed for that menu.
 inline constexpr std::int32_t kHasRawPatch = 0x2000;
+inline constexpr std::int32_t kGrindable = 0x4000;
 
 inline constexpr std::int32_t kKeep = -1;
 inline constexpr std::int32_t kClear = 0;

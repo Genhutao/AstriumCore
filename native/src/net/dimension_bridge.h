@@ -12,9 +12,30 @@ extern "C" {
 
 int mc_play_request_dimension_tp(int entity_id, int dimension, double x, double y,
                                  double z);
+int mc_play_request_dimension_tp_facing(int entity_id, int dimension, double x, double y,
+                                        double z, float yaw, float pitch);
+int mc_play_request_dimension_tp_relative(int entity_id, int dimension, double x, double y,
+                                           double z, float yaw, float pitch, int relatives);
 // 查询在线玩家当前维度（0/1/2）；不在线/非法返回 -1。
 int mc_play_player_dimension(int entity_id);
+// Same lookup, optionally copying the authenticated/offline UUID as 16 network-order bytes.
+int mc_play_player_identity(int entity_id, unsigned char* uuid);
 
 #ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+#include <cstdint>
+#include <vector>
+namespace mc::net {
+// Connection identities with a published item generation in the current client level.
+void item_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
+void player_tracking_players(std::int32_t id, std::vector<std::int32_t>& out);
+bool publish_player_hand(std::int32_t id, int flags);
+bool publish_player_swing(std::int32_t id, bool off_hand);
+bool publish_player_motion(std::int32_t id, int bits, bool echo);
+bool publish_player_bed(std::int32_t id, std::int64_t position, bool sleeping);
+bool update_player_visibility(std::int32_t viewer, std::uint64_t most, std::uint64_t least, bool visible);
 }
 #endif

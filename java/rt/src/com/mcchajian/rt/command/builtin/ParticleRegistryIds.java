@@ -3,11 +3,10 @@ package com.mcchajian.rt.command.builtin;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
+import org.bukkit.Particle;
 
 /**
  * 1.21.11（774）particle 注册表数值 id 快照（115 类：97 个无参 SimpleParticleType + 18 个带参类型）。
@@ -16,7 +15,7 @@ import java.util.Set;
  * 由 {@code DumpParticles}（本仓库 build/tmp/particle_dump）导出；{@code level_particles(0x2E)}
  * 的 ParticleTypes.STREAM_CODEC 对 SimpleParticleType 只写 {@code VarInt(registryId)}（无 +1；
  * ByteBufCodecs.registry 直接写 idOrThrow），带参类型另跟 options 编码。
- * 本类只收录已验证的 SimpleParticleType；带参类型列入 {@link #COMPLEX} 并明确拒绝（不猜 options 布局）。
+ * 类型使用注册表的数值 ID，参数由同一份 Bukkit 和命令编码器写入。
  */
 public final class ParticleRegistryIds {
 
@@ -120,45 +119,67 @@ public final class ParticleRegistryIds {
         "114\tfirefly"
     };
 
-    private static final String[] COMPLEX_NAMES = {
-        "block",
-        "block_marker",
-        "dragon_breath",
-        "dust",
-        "dust_color_transition",
-        "effect",
-        "entity_effect",
-        "falling_dust",
-        "tinted_leaves",
-        "sculk_charge",
-        "flash",
-        "instant_effect",
-        "item",
-        "vibration",
-        "trail",
-        "shriek",
-        "dust_pillar",
-        "block_crumble"
+    private static final String[] OPTIONS = {
+        "1\tblock",
+        "2\tblock_marker",
+        "8\tdragon_breath",
+        "14\tdust",
+        "15\tdust_color_transition",
+        "16\teffect",
+        "21\tentity_effect",
+        "29\tfalling_dust",
+        "36\ttinted_leaves",
+        "38\tsculk_charge",
+        "42\tflash",
+        "46\tinstant_effect",
+        "47\titem",
+        "48\tvibration",
+        "49\ttrail",
+        "103\tshriek",
+        "109\tdust_pillar",
+        "113\tblock_crumble"
     };
 
     private static final Map<String, Integer> IDS;
-    private static final Set<String> COMPLEX;
+    private static final Map<String, Integer> COMPLEX;
 
     static {
-        final Map<String, Integer> map = new LinkedHashMap<>(SIMPLE.length * 2);
-        for (final String row : SIMPLE) {
-            final int tab = row.indexOf('\t');
-            if (tab <= 0) {
-                continue;
+        Map<String, Integer> ids = new LinkedHashMap<>();
+        Map<String, Integer> options = new LinkedHashMap<>();
+        addRows(ids, SIMPLE);
+        addRows(options, OPTIONS);
+        ids.putAll(options);
+        IDS = Collections.unmodifiableMap(ids);
+        COMPLEX = Collections.unmodifiableMap(options);
+    }
+
+    private static void addRows(Map<String, Integer> target, String[] rows) {
+        for (String row : rows) {
+            int separator = row.indexOf('\t');
+            target.put(row.substring(separator + 1), Integer.parseInt(row.substring(0, separator)));
+        }
+    }
+
+    private static final class Types {
+        static final Map<String, Particle> VALUES = new LinkedHashMap<>();
+        static {
+            for (Particle particle : Particle.values()) {
+                String name = particle.getKey().getKey();
+                if (!IDS.containsKey(name) || (particle.getDataType() != Void.class) != COMPLEX.containsKey(name)) {
+                    throw new IllegalStateException("Particle registry mismatch: " + name);
+                }
+                VALUES.put(name, particle);
             }
-            map.put(row.substring(tab + 1), Integer.valueOf(row.substring(0, tab)));
+            if (VALUES.size() != IDS.size()) throw new IllegalStateException("Incomplete particle registry");
         }
-        IDS = Collections.unmodifiableMap(map);
-        final Set<String> complex = new LinkedHashSet<>();
-        for (final String name : COMPLEX_NAMES) {
-            complex.add(name);
-        }
-        COMPLEX = Collections.unmodifiableSet(complex);
+    }
+
+    public static Particle type(String raw) { return Types.VALUES.get(normalize(raw)); }
+
+    public static int id(Particle type) {
+        Integer id = IDS.get(type.getKey().getKey());
+        if (id == null) throw new IllegalArgumentException("Unknown particle: " + type);
+        return id;
     }
 
     private ParticleRegistryIds() {
@@ -177,12 +198,13 @@ public final class ParticleRegistryIds {
 
     /** 简单粒子名称 → 注册表 id；带参/未知返回 null。 */
     public static Integer simpleId(final String raw) {
-        return IDS.get(normalize(raw));
+        String name = normalize(raw);
+        return COMPLEX.containsKey(name) ? null : IDS.get(name);
     }
 
     /** 是否需要额外 options 的带参粒子。 */
     public static boolean isComplex(final String raw) {
-        return COMPLEX.contains(normalize(raw));
+        return COMPLEX.containsKey(normalize(raw));
     }
 
     public static String key(final String raw) {
@@ -190,15 +212,17 @@ public final class ParticleRegistryIds {
     }
 
     public static int simpleCount() {
-        return IDS.size();
+        return SIMPLE.length;
     }
 
     public static List<String> namesStartingWith(final String prefix, final int limit) {
+        if (limit <= 0) return List.of();
         final String p = normalize(prefix);
+        final boolean qualified = prefix != null && prefix.regionMatches(true, 0, "minecraft:", 0, 10);
         final List<String> out = new ArrayList<>();
         for (final String name : IDS.keySet()) {
             if (p.isEmpty() || name.startsWith(p)) {
-                out.add(name);
+                out.add(qualified ? "minecraft:" + name : name);
                 if (out.size() >= limit) {
                     break;
                 }

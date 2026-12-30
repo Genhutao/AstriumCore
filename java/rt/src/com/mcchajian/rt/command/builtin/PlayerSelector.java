@@ -1,0 +1,365 @@
+package com.mcchajian.rt.command.builtin;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.Pattern;
+
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.Server;
+import org.bukkit.World;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
+import org.bukkit.scoreboard.Objective;
+import org.bukkit.scoreboard.Score;
+import org.bukkit.scoreboard.Scoreboard;
+import org.bukkit.scoreboard.Team;
+import org.bukkit.util.BoundingBox;
+
+import com.mcchajian.rt.command.CommandResults;
+
+/**
+ * Filtered player selectors. A general entity selector requires an explicit positive player type.
+ * Parse every clause up front, even when nobody is online or an earlier filter excludes everyone.
+ */
+final class PlayerSelector {
+    private static final Pattern NUMBER = Pattern.compile("-?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)");
+    private static final int MAX_OPTIONS = 64;
+
+    private record Text(String value, boolean inverted) {
+        boolean matches(String actual) { return value.equals(actual) != inverted; }
+    }
+
+    private record Range(double min, double max) {
+        boolean contains(double n) { return min <= n && n <= max; }
+        boolean angle(double n) {
+            double low = Double.isInfinite(min) ? -180 : wrap(min);
+            double high = Double.isInfinite(max) ? 180 : wrap(max);
+            double angle = wrap(n);
+            return low <= high ? angle >= low && angle <= high : angle >= low || angle <= high;
+        }
+        private static double wrap(double n) {
+            n %= 360;
+            return n >= 180 ? n - 360 : n < -180 ? n + 360 : n;
+        }
+    }
+
+    private record Hit(Player player, double distance) {}
+
+    private final char type;
+    private final Set<String> unique = new HashSet<>();
+    private final Set<String> negative = new HashSet<>();
+    private final List<Text> names = new ArrayList<>();
+    private final List<Text> tags = new ArrayList<>();
+    private final List<Text> teams = new ArrayList<>();
+    private final List<Text> modes = new ArrayList<>();
+    private final Map<String, int[]> scores = new LinkedHashMap<>();
+    private List<String> predicates;
+    private boolean playerType;
+    private String sort;
+    private int limit;
+    private Double x, y, z, dx, dy, dz;
+    private Range distance, pitch, yaw;
+    private int[] level;
+
+    private PlayerSelector(char type) {
+        this.type = type;
+        sort = switch (type) {
+            case 'p', 'n' -> "nearest";
+            case 'r' -> "random";
+            default -> "arbitrary";
+        };
+        limit = type == 'a' || type == 'e' ? Integer.MAX_VALUE : 1;
+    }
+
+    private static final class Cache {
+        final Map<String, PlayerSelector> selectors = new HashMap<>();
+        int characters;
+    }
+
+    static PlayerSelector parse(String target) {
+        // Only the parsed options are stable across forks. Candidate players, permissions,
+        // positions, scores and live predicate results must be resolved for each branch.
+        Cache cache = CommandResults.forkLocal(Cache.class, Cache::new);
+        if (cache == null) return read(target);
+        PlayerSelector prior = cache.selectors.get(target);
+        if (prior != null) return prior;
+        PlayerSelector parsed = read(target);
+        if (cache.selectors.size() < 32 && cache.characters + target.length() <= 32768) {
+            cache.selectors.put(target, parsed);
+            cache.characters += target.length();
+        }
+        return parsed;
+    }
+
+    private static PlayerSelector read(String target) {
+        if (target.length() < 4 || target.charAt(0) != '@' || "aprsen".indexOf(target.charAt(1)) < 0
+                || target.charAt(2) != '[' || !target.endsWith("]")) {
+            throw new IllegalArgumentException("Unsupported player selector " + target
+                    + ". Use @a, @p, @r, @s or an explicit player type.");
+        }
+        if (target.length() > 8192) throw invalid("selector length limit exceeded");
+        PlayerSelector result = new PlayerSelector(target.charAt(1));
+        String options = target.substring(3, target.length() - 1);
+        if (!options.isEmpty()) {
+            int start = 0, count = 0;
+            boolean brace = false;
+            char quote = 0;
+            for (int i = 0; i <= options.length(); ++i) {
+                char c = i == options.length() ? ',' : options.charAt(i);
+                if (quote != 0) {
+                    if (c == '\\') ++i;
+                    else if (c == quote) quote = 0;
+                } else if (c == '\'' || c == '"') {
+                    quote = c;
+                } else if (c == '{') {
+                    if (brace) throw invalid("nested option object");
+                    brace = true;
+                } else if (c == '}') {
+                    if (!brace) throw invalid("unexpected '}'");
+                    brace = false;
+                } else if (c == '[' || c == ']') {
+                    throw invalid("unexpected bracket");
+                } else if (c == ',' && !brace) {
+                    if (++count > MAX_OPTIONS) throw invalid("too many options");
+                    String option = options.substring(start, i);
+                    int eq = option.indexOf('=');
+                    if (eq <= 0) throw invalid("expected option=value");
+                    result.accept(option.substring(0, eq), option.substring(eq + 1));
+                    start = i + 1;
+                }
+            }
+            if (quote != 0 || brace) throw invalid("unterminated option");
+        }
+        if ((result.type == 'e' || result.type == 'n') && !result.playerType) {
+            throw invalid("entity selectors require type=minecraft:player");
+        }
+        return result;
+    }
+
+    private static IllegalArgumentException invalid(String problem) {
+        return new IllegalArgumentException("Invalid player selector: " + problem);
+    }
+
+    private static double number(String key, String raw) {
+        if (raw.length() > 64 || !NUMBER.matcher(raw).matches()) throw invalid("invalid " + key + ": " + raw);
+        double value = Double.parseDouble(raw);
+        if (!Double.isFinite(value)) throw invalid("invalid " + key + ": " + raw);
+        return value;
+    }
+
+    private static Range range(String key, String raw, boolean rotation) {
+        int split = raw.indexOf("..");
+        if (raw.isEmpty() || raw.equals("..")) throw invalid("empty " + key + " range");
+        double min = split == 0 ? (rotation ? Double.NEGATIVE_INFINITY : 0)
+                : number(key, split < 0 ? raw : raw.substring(0, split));
+        double max = split < 0 ? min : split + 2 == raw.length() ? Double.POSITIVE_INFINITY
+                : number(key, raw.substring(split + 2));
+        if (!rotation && (min < 0 || min > max)) throw invalid("invalid " + key + " range");
+        return new Range(min, max);
+    }
+
+    private void accept(String key, String value) {
+        if ("predicate".equals(key)) {
+            if (predicates == null) predicates = new ArrayList<>();
+            predicates.add(value);
+            return;
+        }
+        boolean inverted = value.startsWith("!");
+        boolean invertible = switch (key) {
+            case "name", "gamemode", "team", "tag" -> true;
+            default -> false;
+        };
+        if (!"tag".equals(key)) {
+            if (invertible && inverted) {
+                if (unique.contains(key)) throw invalid("duplicate " + key);
+                negative.add(key);
+            } else if (!unique.add(key) || negative.contains(key)) {
+                throw invalid("duplicate " + key);
+            }
+        }
+        if (invertible) {
+            String raw = inverted ? value.substring(1) : value;
+            if (!raw.isEmpty() && (raw.charAt(0) == '"' || raw.charAt(0) == '\'')) {
+                if (raw.length() < 2 || raw.charAt(0) != raw.charAt(raw.length() - 1)) throw invalid(key);
+                raw = ((com.mcchajian.rt.inventory.Nbt.StringTag)
+                        com.mcchajian.rt.command.Snbt.parse(raw)).value();
+            } else if (raw.indexOf('=') >= 0 || raw.indexOf('{') >= 0 || raw.indexOf('"') >= 0
+                    || raw.indexOf('\'') >= 0 || raw.indexOf('!') >= 0) {
+                throw invalid("invalid " + key);
+            }
+            Text text = new Text(raw, inverted);
+            switch (key) {
+                case "name" -> {
+                    if (raw.isEmpty()) throw invalid("empty name");
+                    names.add(text);
+                }
+                case "tag" -> tags.add(text);
+                case "team" -> teams.add(text);
+                case "gamemode" -> {
+                    if (!List.of("creative", "survival", "adventure", "spectator").contains(raw)) {
+                        throw invalid("invalid gamemode: " + raw);
+                    }
+                    modes.add(text);
+                }
+                default -> throw invalid(key);
+            }
+            return;
+        }
+        switch (key) {
+            case "type" -> {
+                if (!value.equals("player") && !value.equals("minecraft:player")) {
+                    throw invalid("only type=minecraft:player is supported");
+                }
+                playerType = true;
+            }
+            case "sort" -> {
+                if (type == 's' || !List.of("nearest", "furthest", "random", "arbitrary").contains(value)) {
+                    throw invalid("invalid sort: " + value);
+                }
+                sort = value;
+            }
+            case "limit" -> {
+                Integer parsed = CommandSupport.parseInt(value);
+                if (type == 's' || parsed == null || parsed < 1) throw invalid("invalid limit: " + value);
+                limit = parsed;
+            }
+            case "level" -> {
+                level = ExecuteCommand.parseScoreRange(value);
+                if (level == null || (!value.startsWith("..") && level[0] < 0) || level[1] < 0) {
+                    throw invalid("invalid level range");
+                }
+            }
+            case "scores" -> readScores(value);
+            case "distance" -> distance = range(key, value, false);
+            case "x_rotation" -> pitch = range(key, value, true);
+            case "y_rotation" -> yaw = range(key, value, true);
+            case "x" -> x = number(key, value);
+            case "y" -> y = number(key, value);
+            case "z" -> z = number(key, value);
+            case "dx" -> dx = number(key, value);
+            case "dy" -> dy = number(key, value);
+            case "dz" -> dz = number(key, value);
+            default -> throw invalid("unknown option " + key);
+        }
+    }
+
+    private void readScores(String value) {
+        if (!value.startsWith("{") || !value.endsWith("}")) throw invalid("expected scores={objective=range}");
+        if (value.length() == 2) return;
+        for (String test : value.substring(1, value.length() - 1).split(",", -1)) {
+            int eq = test.indexOf('=');
+            if (eq <= 0 || scores.size() >= MAX_OPTIONS) throw invalid("invalid score filter");
+            String key = test.substring(0, eq);
+            int[] range = ExecuteCommand.parseScoreRange(test.substring(eq + 1));
+            if (range == null || scores.put(key, range) != null) throw invalid("invalid score range for " + key);
+        }
+    }
+
+    List<Player> select(CommandSender sender) {
+        var filter = predicates == null ? null : CommandPredicates.selector(predicates);
+        Player cursor = CommandSupport.senderPlayer(sender);
+        Server server = CommandSupport.server(sender);
+        Collection<? extends Player> candidates = type == 's'
+                ? (cursor == null ? List.of() : List.of(ExecuteCommand.actualPlayer(cursor)))
+                : server == null ? List.of() : server.getOnlinePlayers();
+        if (candidates.isEmpty()) return List.of();
+        boolean box = dx != null || dy != null || dz != null;
+        boolean spatial = box || x != null || y != null || z != null || distance != null;
+        boolean byDistance = sort.equals("nearest") || sort.equals("furthest");
+        Location origin = null;
+        if ((box || distance != null || byDistance) && (x == null || y == null || z == null)) {
+            origin = ExecuteCommand.commandOrigin(sender);
+            if (origin == null) {
+                World world = CommandSupport.world(sender);
+                if (world != null) origin = world.getSpawnLocation();
+            }
+            if (origin == null) throw invalid("a source position is required");
+        }
+        double ox = x != null ? x : origin == null ? 0 : origin.getX();
+        double oy = y != null ? y : origin == null ? 0 : origin.getY();
+        double oz = z != null ? z : origin == null ? 0 : origin.getZ();
+        BoundingBox bounds = box ? bounds(ox, oy, oz) : null;
+        Scoreboard board = null;
+        if (!teams.isEmpty() || !scores.isEmpty()) {
+            if (server == null || server.getScoreboardManager() == null
+                    || (board = server.getScoreboardManager().getMainScoreboard()) == null) {
+                throw invalid("scoreboard unavailable");
+            }
+        }
+        int dimension = spatial ? ExecuteCommand.commandDimension(sender) : 0;
+        List<Hit> hits = new ArrayList<>();
+        for (Player player : candidates) {
+            if (spatial && ExecuteCommand.sourceDimension(player) != dimension) continue;
+            if ((type == 'e' || type == 'n') && player.isDead()) continue;
+            if (!matches(player, board)) continue;
+            if (bounds != null && !bounds.overlaps(player.getBoundingBox())) continue;
+            double squared = 0;
+            if (distance != null || byDistance || pitch != null || yaw != null) {
+                Location pos = player.getLocation();
+                if (pitch != null && !pitch.angle(pos.getPitch())) continue;
+                if (yaw != null && !yaw.angle(pos.getYaw())) continue;
+                double a = pos.getX() - ox, b = pos.getY() - oy, c = pos.getZ() - oz;
+                squared = a * a + b * b + c * c;
+                if (distance != null && !distance.contains(Math.sqrt(squared))) continue;
+            }
+            // Entity selectors evaluate a predicate at the candidate, even when
+            // an outer execute has moved its command origin or switched dimensions.
+            if (filter != null && !CommandPredicates.evaluate(filter, player)) continue;
+            hits.add(new Hit(player, squared));
+            if (hits.size() == limit && sort.equals("arbitrary")) break;
+        }
+        if (hits.size() > 1) {
+            if (byDistance) {
+                Comparator<Hit> comparator = Comparator.comparingDouble(Hit::distance);
+                hits.sort(sort.equals("nearest") ? comparator : comparator.reversed());
+            } else if (sort.equals("random")) Collections.shuffle(hits, ThreadLocalRandom.current());
+        }
+        return hits.stream().limit(limit).map(Hit::player).toList();
+    }
+
+    private BoundingBox bounds(double x, double y, double z) {
+        double a = dx == null ? 0 : dx, b = dy == null ? 0 : dy, c = dz == null ? 0 : dz;
+        return new BoundingBox(x + Math.min(a, 0), y + Math.min(b, 0), z + Math.min(c, 0),
+                x + Math.max(a, 0) + 1, y + Math.max(b, 0) + 1, z + Math.max(c, 0) + 1);
+    }
+
+    private boolean matches(Player player, Scoreboard board) {
+        for (Text name : names) if (!name.matches(player.getName())) return false;
+        if (level != null && !inside(player.getLevel(), level)) return false;
+        if (!modes.isEmpty()) {
+            GameMode mode = player.getGameMode();
+            for (Text filter : modes) if (!filter.matches(CommandSupport.lower(mode.name()))) return false;
+        }
+        if (!tags.isEmpty()) {
+            Set<String> actual = player.getScoreboardTags();
+            for (Text tag : tags) {
+                boolean found = tag.value.isEmpty() ? actual.isEmpty() : actual.contains(tag.value);
+                if (found == tag.inverted) return false;
+            }
+        }
+        if (!teams.isEmpty()) {
+            Team current = board.getEntryTeam(player.getName());
+            String name = current == null ? "" : current.getName();
+            for (Text team : teams) if (!team.matches(name)) return false;
+        }
+        for (var filter : scores.entrySet()) {
+            Objective objective = board.getObjective(filter.getKey());
+            if (objective == null) return false;
+            Score score = objective.getScore(player.getName());
+            if (!score.isScoreSet() || !inside(score.getScore(), filter.getValue())) return false;
+        }
+        return true;
+    }
+
+    private static boolean inside(int n, int[] pair) { return n >= pair[0] && n <= pair[1]; }
+}

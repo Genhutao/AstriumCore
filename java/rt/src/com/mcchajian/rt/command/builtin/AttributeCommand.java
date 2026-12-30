@@ -360,7 +360,7 @@ public final class AttributeCommand implements BuiltinCommand {
             final String prefix = args[1] == null ? "" : args[1].toLowerCase(Locale.ROOT);
             for (final Attribute attr : Attribute.values()) {
                 final String key = attrKey(attr);
-                if (key.startsWith(prefix) || attr.name().startsWith(prefix)) {
+                if (key.startsWith(prefix) || attr.getKey().getKey().startsWith(prefix)) {
                     out.add(key);
                 }
             }

@@ -161,7 +161,7 @@ public interface DamageType extends org.bukkit.Keyed, org.bukkit.Translatable {
     DamageType WITHER_SKULL = DamageTypeSupport.make(49);
 
 
-    private static DamageType getDamageType(final String name) {
+    static DamageType getDamageType(final String name) {
         return DamageTypeSupport.byKeyPath(name);
     }
 

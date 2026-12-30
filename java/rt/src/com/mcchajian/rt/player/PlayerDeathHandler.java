@@ -1,55 +1,31 @@
 package com.mcchajian.rt.player;
 
-import java.util.HashMap;
-import java.util.HashSet;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
 
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Sound;
+import org.bukkit.SoundCategory;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Item;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.plugin.SimplePluginManager;
 
+import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.McPlayer;
+import com.mcchajian.rt.chat.MessageBridge;
+import com.mcchajian.rt.chat.MessageWire;
+import com.mcchajian.rt.command.builtin.SoundRegistryIds;
+import com.mcchajian.rt.inventory.PlayerInventoryImpl;
 
 /**
- * 玩家死亡处理（round 142）：{@code /gamerule keepInventory} 的真实行为 + 死亡掉落。
- *
- * <p><b>触发</b>：{@link #onTick(long)} 由 {@code Bootstrap.onTick} 每 tick 调用，检查
- * {@link PlayerRegistry#online()} 中真实在线玩家的血量（{@link McPlayer#getHealth()}，
- * 读 C++ 实体池真值）：此前至少被观察到存活过（{@code health > 0}）的玩家当前
- * {@code health <= 0} 且本"命"尚未处理 → 执行一次死亡处理。覆盖所有致死来源
- * （{@code /kill}、{@code /damage}、玩家/生物攻击、环境伤害等，只要池血量归零）。
- * 同一实体 id 同一 UUID 只处理一次；{@link #onRespawn(int)} 在真实重生
- * （{@code Bootstrap.networkPlayerRespawn}）后清除标记，下一次死亡重新生效；BY_ENTITY_ID
- * 复用给新 UUID 时不沿用旧标记。</p>
- *
- * <p><b>语义</b>：
- * <ul>
- *   <li>{@code keepInventory=true}：背包（41 槽）、XP 等级/进度/总经验全部保留；
- *       不生成掉落物；</li>
- *   <li>{@code keepInventory=false}（默认）：把背包中每个非空堆叠经
- *       {@code World.dropItemNaturally} 在死亡位置生成真实掉落物实体（每堆叠 1 个
- *       item 实体，含护甲/副手；确定性散布见 McWorld），随后清空背包；XP 归零
- *       （{@code setTotalExperience(0)}，真实 0x65 同步）；</li>
- *   <li>两种模式都清除药水效果（{@code clearActivePotionEffects}，vanilla 死亡清除）；
- *       生命/饥饿/位置由既有重生流程（{@code networkPlayerRespawn}）重置为 20/20/5 与
- *       出生点；</li>
- *   <li>运行期 gamerule：不写 level.dat，重启回到默认 {@code false}（与
- *       pvp/doTileDrops/doMobLoot 等运行期规则同一边界）。</li>
- * </ul>
- *
- * <p><b>诚实边界</b>：① XP 不生成经验球实体（本运行时没有 XP orb 实体/拾取模型），
- * {@code keepInventory=false} 时直接清零（等价"经验丢失"，不是"掉经验球可拾回"）；
- * ② 掉落物只按原堆叠逐个生成（不做 vanilla 的随机槽位顺序/耐久损耗/附魔拆分）；
- * ③ 不派发 Bukkit {@code PlayerDeathEvent}（本运行时的 {@code EntityDeathEvent} 仅在
- * 战斗攻击致死路径派发；{@code /kill}/{@code /damage} 路径原本也不派发），不修改掉落
- * 内容；④ 死亡瞬间清除背包时客户端槽位不会立刻收到 0x14：native 的背包差分重同步在
- * 该玩家下一次命令执行成功后（{@code play_inventory_broadcast_changes}）或重连时生效；
- * 服务端权威状态立即为空（{@code /item}、{@code /execute if items}、拾取/交互均读
- * Java 真实背包）。重生时重发 0x12 首屏不在本轮范围；⑤ 若死亡位置无可用世界
- * （理论上仅非宿主/异常状态），不丢物品也不清空背包（避免静默丢物），只记日志。
+ * 一次致死结算由 native 的会话状态驱动，位于宿主 tick 的伤害事件回滚之后、
+ * 客户端死亡画面和自动重生之前。只在真实死亡时进入 Java，不逐 tick 扫描玩家。
  */
 public final class PlayerDeathHandler {
 
@@ -58,11 +34,6 @@ public final class PlayerDeathHandler {
 
     /** 运行期 {@code doImmediateRespawn}（1.21.11 ID {@code immediate_respawn}，默认 false）。 */
     private static volatile boolean immediateRespawn = false;
-
-    /** 本"命"已处理死亡的 (entityId → UUID)；同一 id 换新 UUID 不沿用。仅 tick 线程读写。 */
-    private static final Map<Integer, UUID> HANDLED = new HashMap<>();
-    /** 至少被观察到一次 health > 0 的 entityId（避免进服瞬间池值 0 误判死亡）。 */
-    private static final Set<Integer> SEEN_ALIVE = new HashSet<>();
 
     private PlayerDeathHandler() {
     }
@@ -101,163 +72,194 @@ public final class PlayerDeathHandler {
         }
     }
 
-    /** 重生成功后清除该玩家的死亡处理标记（由 {@code networkPlayerRespawn} 调用）。 */
-    public static synchronized void onRespawn(final int entityId) {
-        HANDLED.remove(Integer.valueOf(entityId));
-    }
+    private static final Sound PLAYER_DEATH_SOUND = com.mcchajian.rt.bukkit.DeathSound.forEntity("player");
 
     /**
-     * 每 tick 死亡扫描（由 {@code Bootstrap.onTick} 调用；非线程安全假设：仅 tick 线程）。
+     * Returns the native tick's death result in network byte order. The fixed prefix
+     * is dropped XP, inventory changed, sound id/category/volume/pitch. The remainder
+     * is one unnamed network NBT component for the victim's death screen.
+     * An empty result means the plugin revived the player.
      */
-    public static synchronized void onTick(final long tick) {
-        final List<McPlayer> online = PlayerRegistry.online();
-        if (online.isEmpty()) {
-            if (!HANDLED.isEmpty() || !SEEN_ALIVE.isEmpty()) {
-                HANDLED.clear();
-                SEEN_ALIVE.clear();
-            }
-            return;
-        }
-        final Set<Integer> aliveNow = new HashSet<>();
-        for (final McPlayer player : online) {
-            if (player == null) {
-                continue;
-            }
-            final int entityId;
-            final UUID uuid;
-            try {
-                entityId = player.getEntityId();
-                uuid = player.getUniqueId();
-            } catch (final RuntimeException ex) {
-                continue;
-            }
-            if (entityId <= 0) {
-                continue;
-            }
-            aliveNow.add(Integer.valueOf(entityId));
-            double health;
-            try {
-                health = player.getHealth();
-            } catch (final RuntimeException | LinkageError unavailable) {
-                continue;
-            }
-            if (health > 0.0d) {
-                SEEN_ALIVE.add(Integer.valueOf(entityId));
-                // 未走重生流程而恢复存活（如外部 setHealth）：清除本命死亡标记。
-                final UUID handledUuid = HANDLED.get(Integer.valueOf(entityId));
-                if (handledUuid != null && handledUuid.equals(uuid)) {
-                    HANDLED.remove(Integer.valueOf(entityId));
-                }
-                continue;
-            }
-            if (!SEEN_ALIVE.contains(Integer.valueOf(entityId))) {
-                continue; // 进服初始值尚未观察到存活：不误判
-            }
-            final UUID handledUuid = HANDLED.get(Integer.valueOf(entityId));
-            if (handledUuid != null && handledUuid.equals(uuid)) {
-                continue; // 本命已处理（等待重生）
-            }
-            HANDLED.put(Integer.valueOf(entityId), uuid);
-            handleDeath(player, tick);
-        }
-        HANDLED.keySet().retainAll(aliveNow);
-        SEEN_ALIVE.retainAll(aliveNow);
-    }
-
-    private static void handleDeath(final McPlayer player, final long tick) {
-        final boolean keep = keepInventory;
+    public static byte[] handleDeath(final McPlayer player, final McPlayer killer,
+                                     final int damageType, final double damage,
+                                     final String message, final long tick,
+                                     final SimplePluginManager plugins, final boolean xpCapacity,
+                                     final boolean includeTrigger) {
+        final boolean initialKeep = keepInventory || player.getGameMode() == GameMode.SPECTATOR;
         final String name = player.getName();
-        int droppedStacks = 0;
-        int droppedItems = 0;
-        boolean xpReset = false;
-        boolean inventoryCleared = false;
-        Location loc = null;
-        try {
-            loc = player.getLocation();
-        } catch (final RuntimeException ignored) {
-            // 位置不可用：不丢物品
+        final Location location = player.getLocation();
+        final PlayerInventoryImpl inventory = (PlayerInventoryImpl) player.getInventory();
+        final List<ItemStack> drops = new ArrayList<>();
+        if (!initialKeep) {
+            for (final ItemStack stack : inventory.deathSnapshot()) {
+                if (stack != null && !stack.containsEnchantment(Enchantment.VANISHING_CURSE)) {
+                    drops.add(stack);
+                }
+            }
         }
-        if (keep) {
-            // 保留背包与 XP，仅清除药水效果（vanilla 死亡清除效果）。
-        } else {
-            final PlayerInventory inventory;
-            try {
-                inventory = player.getInventory();
-            } catch (final RuntimeException ex) {
-                System.out.printf("[death] player=%s tick=%d could not read inventory: %s%n",
-                        name, tick, ex);
-                return;
+        final var source = PlayerDamage.deathSource(player, damageType, damage, killer);
+        // Plugin damage may carry a Player wrapper, including a command sender.
+        // Preserve that event's Bukkit identity instead of requiring an McPlayer.
+        final var responsible = damageType < 0 && source.getCausingEntity() instanceof org.bukkit.entity.Player cause
+                ? cause : killer;
+        player.setKiller(responsible);
+        final String deathMessage = damageType < 0 && responsible != null
+                ? name + " was slain by " + responsible.getName() : message;
+        final int reward = initialKeep ? 0 : (int) Math.min(100L, 7L * player.getLevel());
+        final PlayerDeathEvent event = new PlayerDeathEvent(player, source, drops, reward,
+                Component.text(deathMessage), true);
+        event.setKeepInventory(initialKeep);
+        event.setKeepLevel(initialKeep);
+        event.setReviveHealth(player.getMaxHealth());
+        event.setDeathSound(PLAYER_DEATH_SOUND);
+        event.setDeathSoundCategory(SoundCategory.PLAYERS);
+        if (plugins != null) plugins.call(event);
+        if (event.isCancelled() || player.getHealth() > 0) {
+            if (player.getHealth() <= 0) player.setHealth(event.getReviveHealth());
+            player.setKiller(null);
+            System.out.printf("[death] player=%s tick=%d cancelled=true health=%.3f%n",
+                    name, tick, player.getHealth());
+            return new byte[0];
+        }
+
+        if (!xpCapacity && event.shouldDropExperience() && event.getDroppedExp() > 0) {
+            // No free native row. Don't reset experience we cannot publish.
+            event.setKeepLevel(true);
+            event.setShouldDropExperience(false);
+            System.err.printf("[death] player=%s orb capacity reached; retained XP%n", name);
+        }
+        final byte[] response = encodeResult(event, deathMessage, includeTrigger);
+        com.mcchajian.rt.bukkit.PlayerSleep.detach(player);
+        player.detachPassengers();
+        player.clearActiveItem();
+        try {
+            player.setLastDeathLocation(location);
+        } catch (IllegalArgumentException invalid) {
+            // A plugin can move a player outside the persistable world bounds.
+            System.err.printf("[death] player=%s location outside playerdata bounds%n", name);
+        }
+        // Keep flags and event drops are independent in Paper. A listener can add
+        // custom loot even when the victim keeps their original equipment.
+        final List<Item> spawned = new ArrayList<>();
+        long droppedItems = 0;
+        boolean inventoryCleared = false;
+        try {
+            for (final ItemStack stack : event.getDrops()) {
+                if (stack == null || stack.isEmpty()) continue;
+                // A listener may have teleported the victim. Keep the original death world.
+                final Item entity = com.mcchajian.rt.bukkit.McWorld.dropForDimension(
+                        location.getWorld(), location, stack.clone(),
+                        location.getWorld() instanceof com.mcchajian.rt.bukkit.McWorld world
+                                ? world.dimensionId() : 0);
+                spawned.add(entity);
+                entity.setThrower(player.getUniqueId());
+                droppedItems += stack.getAmount();
             }
-            ItemStack[] contents = null;
-            if (inventory != null) {
+            if (!event.getKeepInventory()) {
+                inventory.clearForDeath(event.getItemsToKeep());
+                inventoryCleared = true;
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            // The sidecar has a hard capacity. Keep the inventory intact and remove
+            // all already-staged entities before the network tick can publish them.
+            for (final Item item : spawned) {
                 try {
-                    contents = inventory.getContents();
-                } catch (final RuntimeException ex) {
-                    System.out.printf("[death] player=%s tick=%d could not snapshot inventory: %s%n",
-                            name, tick, ex);
+                    item.remove();
+                } catch (RuntimeException rollback) {
+                    ex.addSuppressed(rollback);
                 }
             }
-            final boolean canDrop = loc != null && loc.getWorld() != null;
-            if (canDrop && contents != null) {
-                for (final ItemStack stack : contents) {
-                    if (stack == null || stack.isEmpty()) {
-                        continue;
-                    }
-                    try {
-                        loc.getWorld().dropItemNaturally(loc, stack.clone());
-                        droppedStacks++;
-                        droppedItems += stack.getAmount();
-                    } catch (final RuntimeException ex) {
-                        System.out.printf("[death] player=%s tick=%d failed to drop %s x%d: %s%n",
-                                name, tick, stack.getType(), stack.getAmount(), ex);
-                    }
-                }
-                try {
-                    inventory.clear();
-                    inventoryCleared = true;
-                } catch (final RuntimeException ex) {
-                    System.out.printf("[death] player=%s tick=%d failed to clear inventory: %s%n",
-                            name, tick, ex);
-                }
-                try {
-                    player.setTotalExperience(0);
-                    xpReset = true;
-                } catch (final RuntimeException ex) {
-                    System.out.printf("[death] player=%s tick=%d failed to reset xp: %s%n",
-                            name, tick, ex);
-                }
-            } else if (contents != null) {
-                System.out.printf("[death] player=%s tick=%d no world/location at death:"
-                        + " inventory NOT dropped and NOT cleared (kept to avoid silent loss)%n",
-                        name, tick);
-            }
+            spawned.clear();
+            droppedItems = 0;
+            System.err.printf("[death] player=%s tick=%d drop transaction failed: %s%n", name, tick, ex);
+        }
+        if (!event.getKeepLevel()) {
+            player.resetDeathExperience(event.getNewLevel(), event.getNewTotalExp(), event.getNewExp());
         }
         boolean effectsCleared = false;
         try {
             effectsCleared = player.clearActivePotionEffects();
-        } catch (final RuntimeException ex) {
-            System.out.printf("[death] player=%s tick=%d failed to clear potion effects: %s%n",
-                    name, tick, ex);
+        } catch (RuntimeException ex) {
+            System.err.printf("[death] player=%s tick=%d failed to clear effects: %s%n", name, tick, ex);
         }
-        // round 144：doImmediateRespawn —— 死亡处理（掉落/清背包/清 XP/清效果）全部完成后
-        // 才请求 native 自动重生；native 保证 0x42 死亡事件先写出，再发 0x50 等重生帧。
         boolean autoRespawnRequested = false;
         if (immediateRespawn) {
             try {
-                final int entityId = player.getEntityId();
-                if (entityId > 0) {
-                    com.mcchajian.rt.NativeBridge.requestImmediateRespawn(entityId);
-                    autoRespawnRequested = true;
-                }
-            } catch (final RuntimeException | LinkageError unavailable) {
-                System.out.printf("[death] player=%s tick=%d doImmediateRespawn request"
-                        + " failed: %s%n", name, tick, unavailable);
+                NativeBridge.requestImmediateRespawn(player.getEntityId());
+                autoRespawnRequested = true;
+            } catch (RuntimeException | LinkageError unavailable) {
+                System.err.printf("[death] player=%s tick=%d immediate respawn failed: %s%n",
+                        name, tick, unavailable);
             }
         }
         System.out.printf("[death] player=%s tick=%d keepInventory=%s -> dropped %d stack(s)"
                 + " / %d item(s); inventoryCleared=%s xpReset=%s effectsCleared=%s"
                 + " autoRespawnRequested=%s%n",
-                name, tick, keep, droppedStacks, droppedItems, inventoryCleared, xpReset,
-                effectsCleared, autoRespawnRequested);
+                name, tick, event.getKeepInventory(), spawned.size(), droppedItems, inventoryCleared,
+                !event.getKeepLevel(), effectsCleared, autoRespawnRequested);
+        return response;
+    }
+
+    private static byte[] encodeResult(final PlayerDeathEvent event, final String fallback,
+                                       final boolean includeTrigger) {
+        final Component chat = event.deathMessage();
+        final boolean show = event.getShowDeathMessages();
+        if (show && chat != null && !Component.empty().equals(chat)) {
+            try {
+                MessageBridge.sendTo(0, MessageWire.PACKET_SYSTEM_CHAT,
+                        MessageWire.systemChat(chat, false));
+            } catch (RuntimeException | LinkageError unsupported) {
+                System.err.printf("[death] chat component rejected: %s%n", unsupported);
+            }
+        }
+        final Component screen = event.deathScreenMessageOverride() == null
+                ? chat : event.deathScreenMessageOverride();
+        final byte[] nbt = encodeComponent(show && screen != null ? screen : Component.empty(), fallback);
+        int soundId = -1;
+        int category = 7;
+        final float volume = event.getDeathSoundVolume();
+        final float pitch = event.getDeathSoundPitch();
+        if (event.shouldPlayDeathSound() && Float.isFinite(volume) && volume > 0 && Float.isFinite(pitch)) {
+            try {
+                if (event.getDeathSound() != null) {
+                    final Integer id = SoundRegistryIds.id(event.getDeathSound().getKey().toString());
+                    if (event.getDeathSoundCategory() != null) category = event.getDeathSoundCategory().ordinal();
+                    if (id != null) soundId = id;
+                }
+            } catch (RuntimeException | LinkageError unsupported) {
+                System.err.printf("[death] sound rejected: %s%n", unsupported);
+            }
+        }
+        final int reward = event.shouldDropExperience() ? Math.max(0, event.getDroppedExp()) : 0;
+        final var killer = event.getPlayer().getKiller();
+        java.util.UUID trigger = null;
+        if (includeTrigger && reward > 0 && killer != null) {
+            try {
+                trigger = killer.getUniqueId();
+            } catch (RuntimeException | LinkageError unsupported) {
+                System.err.printf("[death] no UUID for player damage source: %s%n", unsupported);
+            }
+        }
+        final int flags = (event.getKeepInventory() ? 0 : 1) | (trigger == null ? 0 : 2);
+        final var data = ByteBuffer.allocate(18 + nbt.length + (trigger == null ? 0 : 16))
+                .putInt(reward).put((byte) flags)
+                .putInt(soundId).put((byte) category).putFloat(volume).putFloat(pitch);
+        if (trigger != null) data.putLong(trigger.getMostSignificantBits()).putLong(trigger.getLeastSignificantBits());
+        return data.put(nbt).array();
+    }
+
+    private static byte[] encodeComponent(final Component message, final String fallback) {
+        try {
+            final byte[] payload = MessageWire.componentNbt(message);
+            if (payload.length <= 262144) return payload;
+        } catch (RuntimeException | LinkageError unsupported) {
+            System.err.printf("[death] unsupported screen style: %s%n", unsupported);
+        }
+        try {
+            final String plain = PlainTextComponentSerializer.plainText().serialize(message);
+            return MessageWire.componentNbt(Component.text(plain.substring(0, Math.min(plain.length(), 1024))));
+        } catch (RuntimeException | LinkageError unsupported) {
+            return MessageWire.componentNbt(Component.text(fallback));
+        }
     }
 }

@@ -1,0 +1,11 @@
+name: WorldHandleProbe
+version: "1.0"
+main: org.astrium.probe.WorldHandleProbe
+api-version: "1.21"
+commands:
+  worldcheck:
+    description: Verify world handles in a disposable test fixture
+    permission: worldcheck.admin
+permissions:
+  worldcheck.admin:
+    default: op

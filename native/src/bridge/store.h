@@ -58,11 +58,25 @@ int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
 // 模组方块持久化（modblocks 侧车）：运行时方块注册完成时由注册表调用；把已装载区块中
 // 等待该方块的侧车条目落成运行时 state（未装载区块的条目留待区块加载时应用）。
 void mc_store_on_runtime_block_registered(const char* name);
+// Read-only existence check and explicit load without generating a missing slot.
+int mc_store_chunk_exists(const mc_chunk_store* s, int cx, int cz);
+int mc_store_load_saved_chunk(mc_chunk_store* s, int cx, int cz, char* error, size_t error_n);
 
 // /fillbiome：区块是否已装载/生成（lookup_chunk 非空；越界/未载入返回 0）。
+// 0=unloaded, 1=saved or flat, 2=generated. Does not load the chunk.
+int mc_store_chunk_source(const mc_chunk_store* s, int cx, int cz);
 int mc_store_chunk_is_loaded(const mc_chunk_store* s, int cx, int cz);
+// Live resident count, including lazy chunks and explicitly loaded empty chunks.
+uint64_t mc_store_resident_count(const mc_chunk_store* s);
+// Highest non-air block in the actual dimension bounds, or its floor for an empty column.
+int mc_store_surface_y(const mc_chunk_store* s, int x, int z);
 
 uint32_t mc_store_get(const mc_chunk_store* s, int x, int y, int z);
+
+// /execute if blocks. Caller holds play_store_write_mutex while live block writers exist.
+// >=0 matched count, -1 different, -2 invalid bounds, -3 unloaded, -4 unreadable container.
+int mc_store_compare_blocks(const mc_chunk_store* s, int sx, int sy, int sz,
+                            int dx, int dy, int dz, int nx, int ny, int nz, int masked);
 
 // P9b-2：只读取已分配段的首地址（镜像摊平按段 memcpy 用，段内 local=(ly*16+lz)*16+lx）。
 // 未装载区块 / 区块索引越界 / section 越界 / 该段未分配（全 air）一律返回 nullptr。
@@ -184,6 +198,9 @@ int mc_store_bench(const mc_chunk_store* s, char* msg, unsigned long long n);
 
 namespace mc::flat { struct Preset; enum class Completion; }
 namespace mc::store_detail {
+// Internal lifecycle hooks. No owner metadata is stored in the shared view.
+void forget_view_owner(mc_chunk_store* store);
+
 // One lighting build can keep up to nine of these. A resident view borrows
 // store sections. A disk view owns only the sections emitted by the decoder.
 class LightChunkSnapshot {

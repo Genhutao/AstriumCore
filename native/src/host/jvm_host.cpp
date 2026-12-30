@@ -4,6 +4,7 @@
 #include "jvm_host.h"
 #include "lite.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -28,13 +29,7 @@
 #include "../world/worldplay.h"
 #include "mcchajian/registry/api.h"
 
-extern "C" {
-int           mc_forceload_add(struct mc_chunk_store* store, int cx, int cz, char* out_error,
-                               std::size_t out_error_n);
-int           mc_forceload_remove(int cx, int cz);
-std::uint32_t mc_forceload_count(void);
-int           mc_forceload_at(std::uint32_t index, int* out_cx, int* out_cz);
-}
+#include "../world/forceload.h"
 
 extern "C" {
 int           mc_reg_runtime_registry_add(const char* registry_id, const char* entry_id);
@@ -46,16 +41,26 @@ std::uint32_t mc_reg_runtime_extra_registry_count(void);
 std::uint32_t mc_reg_runtime_extend_states(uint32_t block_index, uint32_t count);
 std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 }
+#include "../world/mob_worlds.h"
+#include "../world/mob_types.h"
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "tick_control.h"          // /tick：冻结/单步/冲刺/目标速率
 #include "../world/worldsave.h"  // P0：World.save() -> 脏区块落盘（mc_world_dirty_flush）
 #include "../world/worldgen.h"   // /fillbiome：群系 key -> 线缆 biome id
 #include "../bridge/biome_overrides.h" // /fillbiome：群系覆盖 + 区块重发 + biomes.dat
 #include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
+#include "../world/packet_light_cache.h"
+#include "../../gen/light_data.gen.h"
+#include "../bridge/chunk_extras.h"
+#include "structure_starts.h"
+#include "../net/play_chunk_scope.h"
+#include "../net/chunk_packet.h"
 #include "../net/acceptor.h"
+#include "../bridge/itemdrop_dimension.h"
 #include "../net/dimension_bridge.h"  // B2：/execute in ... run tp → 维度切换请求
 #include "../net/play_state.h"  // P0：World.save() 落盘期间持 store 写锁
 #include "attrs.h" // P1-12：mc_attrs_biome / mc_attrs_biome_name（群系数据）
+#include "command_blocks.h"
 #include "store.h" // P1-12：mc_store_has_chunk / mc_store_chunk_bounds（光照/群系数据源）
 #include "../bridge/blockentity.h" // round 134：mc_be_data_snbt（/data get block）
 #include "mcchajian/bridge/natives.h"
@@ -1193,6 +1198,36 @@ void JNICALL mc_jni_worldtimeSetWeatherCycle(JNIEnv* env, jclass, jboolean enabl
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeSetWeatherCycle")
 }
 
+jint JNICALL mc_jni_worldtimeWeatherFlags(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    const auto* wt = worldtime_for_java(env, "worldtimeWeatherFlags()");
+    if (!wt) return 0;
+    return (mc_worldtime_raining(wt) ? 1 : 0) | (mc_worldtime_thundering(wt) ? 2 : 0);
+    MC_JNI_GUARD_END(env, "mc_jni_worldtimeWeatherFlags", 0)
+}
+
+jlong JNICALL mc_jni_worldtimeWeatherDuration(JNIEnv* env, jclass, jint mode) {
+    MC_JNI_GUARD_BEGIN
+    const auto* wt = worldtime_for_java(env, "worldtimeWeatherDuration(...)");
+    if (!wt) return -1;
+    switch (mode) {
+        case MC_WORLD_TIME_WEATHER_CLEAR: return mc_worldtime_clear_weather_time(wt);
+        case MC_WORLD_TIME_WEATHER_RAIN: return mc_worldtime_rain_time(wt);
+        case MC_WORLD_TIME_WEATHER_THUNDER: return mc_worldtime_thunder_time(wt);
+        default: return -1;
+    }
+    MC_JNI_GUARD_END(env, "mc_jni_worldtimeWeatherDuration", -1)
+}
+
+jboolean JNICALL mc_jni_worldtimeApplyWeather(JNIEnv* env, jclass, jint flags, jlong clear_time,
+                                              jlong rain_time, jlong thunder_time) {
+    MC_JNI_GUARD_BEGIN
+    auto* wt = worldtime_for_java(env, "worldtimeApplyWeather(...)");
+    return mc_worldtime_apply_weather(wt, flags, clear_time, rain_time, thunder_time)
+            ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldtimeApplyWeather", JNI_FALSE)
+}
+
 void JNICALL mc_jni_worldtimeCommandWeather(JNIEnv* env, jclass, jint mode, jint duration) {
     MC_JNI_GUARD_BEGIN
     if (auto* wt = worldtime_for_java(env, "worldtimeCommandWeather(...)")) {
@@ -1297,16 +1332,17 @@ void JNICALL mc_jni_worldtimeClearWeather(JNIEnv* env, jclass) {
 //  · 返回值：>=0 = 本次写回的区块数（0 = 无脏区块/无 store，均为"无需写盘"）；
 //    负值 = MC_WS_ERR_*（Java 侧抛 IllegalStateException，绝不静默当成功）。
 // ---------------------------------------------------------------------------
-jint JNICALL mc_jni_worldSave(JNIEnv* env, jclass) {
-    MC_JNI_GUARD_BEGIN
-    // A spawn-only edit must be persisted even with no dirty terrain.
-    mc_ws_leveldat_stats metadata{};
-    const int save_rc = mc::net::play_save_world_metadata(metadata);
-    if (save_rc != MC_WS_OK) {
-        std::fprintf(stderr, "[worldsave] World.save() level.dat rc=%d: %s\n", save_rc, metadata.error);
-        return static_cast<jint>(save_rc);
+static jint save_world_store(mc_chunk_store* store) {
+    // The shared level.dat is owned by the primary dimension.
+    {
+        mc_ws_leveldat_stats metadata{};
+        const int dim = store ? mc_store_dimension(store) : 0;
+        const int save_rc = mc::net::play_save_world_metadata(metadata, nullptr, dim);
+        if (save_rc != MC_WS_OK) {
+            std::fprintf(stderr, "[worldsave] World.save() level.dat rc=%d: %s\n", save_rc, metadata.error);
+            return static_cast<jint>(save_rc);
+        }
     }
-    struct mc_chunk_store* const store = mc_store_current();
     if (store == nullptr) {
         return 0;  // 本进程没有权威 store（无 --store-attach）：没有可落盘的世界
     }
@@ -1333,7 +1369,17 @@ jint JNICALL mc_jni_worldSave(JNIEnv* env, jclass) {
                     static_cast<unsigned long long>(stats.bytes_out), src_dir);
         std::fflush(stdout);
     }
+    std::string error;
+    if (!mc::tickets::flush(store, error)) {
+        std::fprintf(stderr, "[forceload] dim=%d save failed: %s\n", mc_store_dimension(store), error.c_str());
+        return MC_WS_ERR_IO;
+    }
     return static_cast<jint>(stats.chunks_written);
+}
+
+jint JNICALL mc_jni_worldSave(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return save_world_store(mc_store_current());
     MC_JNI_GUARD_END(env, "mc_jni_worldSave", -1)
 }
 
@@ -1918,9 +1964,21 @@ struct HostLightSlot {
     // 数据来源：0 = mc_light_compute（BFS），1 = 存档完整光照（load_region）。
     int source = 0;
     struct mc_light_chunk* lc = nullptr;
+    mc::lighting::Revisions revisions{};
+};
+
+// Two small hot slots for Bukkit queries in DIM-1 and DIM1. Each is owned by
+// the tick thread. A cached light field depends on the halo as well as the
+// queried chunk. Reuse the exact stamp checked by network lighting.
+struct SecondaryLightSlot {
+    mc_light_chunk* light = nullptr;
+    mc::lighting::LightStamp stamp{};
+    int cx = 0, cz = 0;
+    bool valid = false;
 };
 
 struct HostWorldData {
+    SecondaryLightSlot secondary[2];
     struct mc_chunk_store* store = nullptr;
     std::string region_dir; // 光照存档数据源（"" = 只按 store 重算）
     HostLightSlot slots[kWorldLightSlots];
@@ -2007,8 +2065,12 @@ MC_HOST_FORCEINLINE mc_light_chunk* host_light_fast(HostWorldData& wd, int cx, i
                                                     int* err) noexcept {
     HostLightSlot& slot = wd.slots[light_slot_index(cx, cz)];
     if (slot.used != 0 && slot.cx == cx && slot.cz == cz) {
-        ++wd.light_hits;
-        return slot.lc;
+        mc::lighting::Revisions current;
+        mc::lighting::revisions(wd.store, cx, cz, current);
+        if (slot.revisions == current) {
+            ++wd.light_hits;
+            return slot.lc;
+        }
     }
     return host_light_resolve(wd, cx, cz, err);
 }
@@ -2019,15 +2081,17 @@ MC_HOST_FORCEINLINE mc_light_chunk* host_light_fast(HostWorldData& wd, int cx, i
  */
 mc_light_chunk* host_light_resolve(HostWorldData& wd, int cx, int cz, int* err) noexcept {
     HostLightSlot& slot = wd.slots[light_slot_index(cx, cz)];
-    if (slot.used != 0 && slot.cx == cx && slot.cz == cz) {
-        ++wd.light_hits;
-        return slot.lc;
-    }
     ++wd.light_misses;
     if (wd.store == nullptr || mc_store_has_chunk(wd.store, cx, cz) == 0) {
         *err = MC_LIGHT_AT_NO_DATA;
         return nullptr;
     }
+    // The light domain includes every neighbour. A changed or newly
+    // resident neighbour can invalidate a previously complete centre.
+    mc::lighting::Revisions before;
+    mc::lighting::revisions(wd.store, cx, cz, before);
+    bool pristine = true;
+    for (auto revision : before) pristine &= revision <= 1;
     mc_light_chunk* const lc = mc_light_create();
     if (lc == nullptr) {
         *err = -3;
@@ -2036,7 +2100,7 @@ mc_light_chunk* host_light_resolve(HostWorldData& wd, int cx, int cz, int* err) 
     }
     int source = 0;
     bool ready = false;
-    if (!wd.region_dir.empty()) {
+    if (pristine && !wd.region_dir.empty()) {
         const int load_rc = mc_light_load_region(lc, wd.region_dir.c_str(), cx, cz);
         const bool complete =
             load_rc == MC_LIGHT_OK &&
@@ -2063,7 +2127,8 @@ mc_light_chunk* host_light_resolve(HostWorldData& wd, int cx, int cz, int* err) 
     }
     slot.cx = cx;
     slot.cz = cz;
-    slot.used = 1;
+    mc::lighting::revisions(wd.store, cx, cz, slot.revisions);
+    slot.used = slot.revisions == before;
     slot.source = source;
     slot.lc = lc;
     return lc;
@@ -2088,159 +2153,109 @@ MC_HOST_FORCEINLINE bool host_biomes_ensure(HostWorldData& wd) noexcept {
     return wd.biome_state == 1;
 }
 
-// /locate biome（round 128）：混合最近群系搜索。
-//   - 已载入存档区块（attrs side 表；mc_attrs_has_biomes=1）：用真实存档群系 cell（含全
-//     badlands wire id 0 的区块；y 取 origin_y）。
-//   - 其余区块：仅当 store 启用 worldgen（非 flat）时用世界生成列群系 cell；flat 世界
-//     不生成、不搜索 worldgen。
-// 代表点 = origin 在该 4×4 cell 内的最近点；按 (距离平方, x, z) 取最近。
-// 返回 int[4]{found, x, z, flags}；flags bit0=worldgen 启用、bit1=半径内检查过 attrs
-// 区块。参数非法/无 store 返回 null（Java 侧回退旧 ±64 已载入扫描）。
-jintArray JNICALL mc_jni_worldLocateBiome(JNIEnv* env, jclass, jint wire_id, jint origin_x,
-                                          jint origin_y, jint origin_z, jint radius) {
+// The attached primary store may be flat while DIM-1 and DIM1 are generated.
+mc_chunk_store* locate_store(HostWorldData* wd, int dim) {
+    if (!wd || !wd->store || dim < 0 || dim > 2) return nullptr;
+    if (mc_store_dimension(wd->store) == dim) return wd->store;
+    return mc_store_dimension_store(dim);
+}
+
+jlongArray JNICALL mc_jni_worldBiomeSource(JNIEnv* env, jclass, jint dimension) {
     MC_JNI_GUARD_BEGIN
-    if (wire_id < 0 || wire_id > 64 || radius < 16 || radius > 4096 ||
-        origin_y < -64 || origin_y > 319 ||
-        origin_x < -30000000 || origin_x > 30000000 || origin_z < -30000000 ||
-        origin_z > 30000000) {
-        return nullptr;
-    }
-    HostWorldData* const wd = world_data_for_java(env, "worldLocateBiome(...)");
-    if (wd == nullptr || wd->store == nullptr) {
-        return nullptr;
-    }
-    mc_chunk_store* const store = wd->store;
-    int dim = mc_store_dimension(store);
-    if (dim < 0) dim = 0;
-    const std::int64_t seed = mc_store_worldgen_seed(store);
-    const bool wg_enabled = mc_store_worldgen_enabled(store) != 0;
-    const int cx0 = origin_x >> 4;
-    const int cz0 = origin_z >> 4;
-    const int max_ring = (radius + 15) / 16 + 2;
-    const double radius_sq = static_cast<double>(radius) * static_cast<double>(radius);
-    bool found = false;
-    double best_d2 = 0.0;
-    int best_x = 0;
-    int best_z = 0;
-    bool attrs_seen = false;
-    std::uint8_t cells[24 * 64];
-    for (int r = 0; r <= max_ring; ++r) {
-        if (found) {
-            const double ring_min = (r == 0) ? 0.0 : static_cast<double>(r * 16 - 15);
-            if (ring_min * ring_min > best_d2) break;
-        }
-        auto visit_chunk = [&](int cx, int cz) {
-            const int x_lo = cx * 16;
-            const int z_lo = cz * 16;
-            const int dx = origin_x < x_lo ? x_lo - origin_x
-                                           : (origin_x > x_lo + 15 ? origin_x - (x_lo + 15) : 0);
-            const int dz = origin_z < z_lo ? z_lo - origin_z
-                                           : (origin_z > z_lo + 15 ? origin_z - (z_lo + 15) : 0);
-            const double min_d2 = static_cast<double>(dx) * dx + static_cast<double>(dz) * dz;
-            if (min_d2 > radius_sq) return;
-            if (found && min_d2 > best_d2) return;
-            const bool has_attrs = mc_attrs_has_biomes(store, cx, cz) != 0;
-            if (has_attrs) attrs_seen = true;
-            if (!has_attrs && !wg_enabled) return;  // flat 世界：未载入区块不搜索
-            if (!has_attrs) {
-                mc_worldgen_chunk_biomes_dim(seed, dim, cx, cz, cells);
-            }
-            for (int lz = 0; lz < 4; ++lz) {
-                const int z0 = z_lo + lz * 4;
-                const int rz = origin_z < z0 ? z0 : (origin_z > z0 + 3 ? z0 + 3 : origin_z);
-                const double ddz = static_cast<double>(rz - origin_z);
-                for (int lx = 0; lx < 4; ++lx) {
-                    const int x0 = x_lo + lx * 4;
-                    const int rx = origin_x < x0 ? x0 : (origin_x > x0 + 3 ? x0 + 3 : origin_x);
-                    const double ddx = static_cast<double>(rx - origin_x);
-                    const double d2 = ddx * ddx + ddz * ddz;
-                    if (d2 > radius_sq) continue;
-                    if (found && d2 > best_d2) continue;
-                    // attrs 返回 side 表本地群系 id（0=未知/全 badlands 歧义，见 attrs.h）；
-                    // 经群系 key 转成与 worldgen 一致的线缆 biome id 再与目标比较。
-                    int bid;
-                    if (has_attrs) {
-                        const char* const key =
-                            mc_attrs_biome_name(mc_attrs_biome(store, rx, origin_y, rz));
-                        bid = (key != nullptr) ? mc_worldgen_biome_wire_id(key) : -1;
-                    } else {
-                        bid = static_cast<int>(cells[lz * 4 + lx]);
-                    }
-                    if (bid != static_cast<int>(wire_id)) continue;
-                    if (!found || d2 < best_d2 ||
-                        (d2 == best_d2 &&
-                         (rx < best_x || (rx == best_x && rz < best_z)))) {
-                        found = true;
-                        best_d2 = d2;
-                        best_x = rx;
-                        best_z = rz;
-                    }
-                }
-            }
-        };
-        if (r == 0) {
-            visit_chunk(cx0, cz0);
-        } else {
-            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 - r);
-            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 + r);
-            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 - r, cz0 + k);
-            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 + r, cz0 + k);
-        }
-    }
-    jintArray out = env->NewIntArray(4);
-    if (out == nullptr) return nullptr;
-    const jint vals[4] = {found ? 1 : 0, found ? static_cast<jint>(best_x) : 0,
-                          found ? static_cast<jint>(best_z) : 0,
-                          static_cast<jint>((wg_enabled ? 1 : 0) | (attrs_seen ? 2 : 0))};
-    env->SetIntArrayRegion(out, 0, 4, vals);
+    auto* store = locate_store(world_data_for_java(env, "worldBiomeSource(...)"), dimension);
+    int ids[mc::biomeoverrides::kBiomeCount]{};
+    const int count = mc::worldgen::biome_source_ids(store, ids);
+    if (count <= 0) return nullptr;
+    jlong values[std::size(ids) + 1]{mc_store_worldgen_seed(store)};
+    std::copy_n(ids, count, values + 1);
+    const auto result = env->NewLongArray(count + 1);
+    if (result) env->SetLongArrayRegion(result, 0, count + 1, values);
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldBiomeSource", nullptr)
+}
+
+jint JNICALL mc_jni_worldSampleBiome(JNIEnv* env, jclass, jlong seed, jint dim, jint x, jint z) {
+    MC_JNI_GUARD_BEGIN
+    return mc::worldgen::sample_biome_source(seed, dim, x, z);
+    MC_JNI_GUARD_END(env, "mc_jni_worldSampleBiome", -1)
+}
+
+jintArray JNICALL mc_jni_worldFindBiome(JNIEnv* env, jclass, jlong seed, jint dim,
+                                        jint x, jint z, jint radius, jint spacing, jintArray candidates) {
+    MC_JNI_GUARD_BEGIN
+    if (!candidates) return nullptr;
+    const jsize count = env->GetArrayLength(candidates);
+    if (count < 1 || count > mc::biomeoverrides::kBiomeCount) return nullptr;
+    jint input[mc::biomeoverrides::kBiomeCount]{};
+    env->GetIntArrayRegion(candidates, 0, count, input);
+    if (env->ExceptionCheck()) return nullptr;
+    int ids[mc::biomeoverrides::kBiomeCount]{}, found[3]{};
+    std::copy_n(input, count, ids);
+    if (!mc::worldgen::search_biome_source(seed, dim, x, z, radius, spacing,
+            std::span<const int>(ids, static_cast<std::size_t>(count)), found)) return nullptr;
+    const jint values[] = {found[0], found[1], found[2]};
+    const auto result = env->NewIntArray(3);
+    if (result) env->SetIntArrayRegion(result, 0, 3, values);
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldFindBiome", nullptr)
+}
+
+jintArray JNICALL mc_jni_worldLocateBiome(JNIEnv* env, jclass, jint wire_id, jint origin_x,
+                                          jint origin_y, jint origin_z, jint radius, jint dim) {
+    MC_JNI_GUARD_BEGIN
+    auto* wd = world_data_for_java(env, "worldLocateBiome(...)");
+    auto* store = locate_store(wd, dim);
+    if (!store || radius < 16 || radius > 4096) return nullptr;
+    if (dim == 0 && !host_biomes_ensure(*wd)) return nullptr;
+    int result[4]{};
+    const int rc = mc_worldgen_locate_biome_store(store, wire_id, origin_x, origin_y, origin_z,
+                                                  radius, result);
+    if (rc < 0) return nullptr;
+    jintArray out = env->NewIntArray(5);
+    if (!out) return nullptr;
+    const jint vals[] = {rc == 0 ? 1 : 0, result[0], result[1], result[2], result[3]};
+    env->SetIntArrayRegion(out, 0, 5, vals);
     return out;
     MC_JNI_GUARD_END(env, "mc_jni_worldLocateBiome", nullptr)
 }
 
-// /locate structure（round 147）：纯世界生成结构选址；返回
-// [found, x, z, flags]（flags bit0 = worldgen 启用，bit1 = 当前维度被索引=overworld）。
-// 非 overworld / flat 世界返回 found=0 且 flags 说明原因（命令层如实报告，不编造坐标）。
+jstring JNICALL mc_jni_worldBiomeWireKey(JNIEnv* env, jclass, jint wire_id) {
+    MC_JNI_GUARD_BEGIN
+    const auto* key = mc_worldgen_biome_key(wire_id);
+    return key ? env->NewStringUTF(key) : nullptr;
+    MC_JNI_GUARD_END(env, "mc_jni_worldBiomeWireKey", nullptr)
+}
+
 jintArray JNICALL mc_jni_worldLocateStructure(JNIEnv* env, jclass, jint kind,
                                               jint origin_x, jint origin_z,
                                               jint radius, jint dimension) {
     MC_JNI_GUARD_BEGIN
-    if (kind < 0 || kind > 12 || radius < 16 || radius > 4096 ||
+    const int expected = mc_worldgen_locate_structure_dim(kind);
+    if (expected < 0 || radius < 16 || radius > 4096 ||
         origin_x < -30000000 || origin_x > 30000000 || origin_z < -30000000 ||
-        origin_z > 30000000) {
-        return nullptr;
-    }
-    HostWorldData* const wd = world_data_for_java(env, "worldLocateStructure(...)");
-    if (wd == nullptr || wd->store == nullptr) {
-        return nullptr;
-    }
-    mc_chunk_store* const store = wd->store;
-    int dim = mc_store_dimension(store);
-    if (dim < 0) dim = 0;
-    const std::int64_t seed = mc_store_worldgen_seed(store);
-    const bool wg_enabled = mc_store_worldgen_enabled(store) != 0;
-    // round 147：维度取玩家真实维度（Java 经 NativeBridge.playerDimension 传入；
-    // <=2 之外按 0 兜底），不依赖当前 store 的维度（初始维度/主世界 store 语义）。
-    (void)dim;
-    const int player_dim = (dimension >= 0 && dimension <= 2)
-            ? static_cast<int>(dimension) : 0;
-    const bool dim_indexed = (player_dim == 0);
-    int fx = 0;
-    int fz = 0;
-    bool found = false;
-    if (wg_enabled && dim_indexed) {
-        found = mc_worldgen_locate_structure(seed, player_dim, static_cast<int>(kind),
-                                             static_cast<int>(origin_x),
-                                             static_cast<int>(origin_z),
-                                             static_cast<int>(radius), &fx, &fz) == 0;
-    }
+        origin_z > 30000000) return nullptr;
+    auto* store = locate_store(world_data_for_java(env, "worldLocateStructure(...)"), dimension);
+    if (!store) return nullptr;
+    const bool enabled = mc_store_worldgen_enabled(store) != 0;
+    const bool matches = dimension == expected;
+    int x = 0, z = 0;
+    const bool found = enabled && matches &&
+        mc_worldgen_locate_structure(mc_store_worldgen_seed(store), dimension, kind, origin_x,
+                                     origin_z, radius, &x, &z) == 0;
     jintArray out = env->NewIntArray(4);
-    if (out == nullptr) return nullptr;
-    const jint vals[4] = {found ? 1 : 0, found ? static_cast<jint>(fx) : 0,
-                          found ? static_cast<jint>(fz) : 0,
-                          static_cast<jint>((wg_enabled ? 1 : 0) | (dim_indexed ? 2 : 0))};
+    if (!out) return nullptr;
+    const jint flags = (enabled ? 1 : 0) | (matches ? 2 : 0) | (expected << 8);
+    const jint vals[] = {found ? 1 : 0, x, z, flags};
     env->SetIntArrayRegion(out, 0, 4, vals);
     return out;
     MC_JNI_GUARD_END(env, "mc_jni_worldLocateStructure", nullptr)
+}
+
+jint JNICALL mc_jni_worldBiomeWireAt(JNIEnv* env, jclass, jint dimension, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldBiomeWireAt(...)"), dimension);
+    return mc_worldgen_biome_at_store(store, x, y, z);
+    MC_JNI_GUARD_END(env, "mc_jni_worldBiomeWireAt", -1)
 }
 
 jint JNICALL mc_jni_worldBiomeAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
@@ -2252,7 +2267,14 @@ jint JNICALL mc_jni_worldBiomeAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
     if (!host_biomes_ensure(*wd)) {
         return 0; // 无群系数据：Java 侧明确 UOE（0 = 未知，绝不是合法 biome id）
     }
-    return static_cast<jint>(mc_attrs_biome(wd->store, x, y, z));
+    // Retain local IDs for custom saved biomes and the hot, unmodified path.
+    if (mc::biomeoverrides::chunk_count(wd->store) == 0) {
+        const auto local = mc_attrs_biome(wd->store, x, y, z);
+        if (local) return static_cast<jint>(local);
+    }
+    const int wire = mc_worldgen_biome_at_store(wd->store, x, y, z);
+    return static_cast<jint>(wire >= 0 ? mc_attrs_local_id_for_wire(wd->store, wire)
+                                       : mc_attrs_biome(wd->store, x, y, z));
     MC_JNI_GUARD_END(env, "mc_jni_worldBiomeAt", 0)
 }
 
@@ -2294,7 +2316,43 @@ jboolean JNICALL mc_jni_worldplayDoFireTick(JNIEnv* env, jclass) {
 void JNICALL mc_jni_worldplaySetDoFireTick(JNIEnv* env, jclass, jboolean enable) {
     MC_JNI_GUARD_BEGIN
     mc_worldplay_set_do_fire_tick(enable == JNI_TRUE ? 1 : 0);
+    mc::net::play_store_fire_spread_radius(mc_worldplay_fire_spread_radius());
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldplaySetDoFireTick")
+}
+
+static mc::rules::Id gameplay_rule_id(JNIEnv* env, jstring path) {
+    if (!path || env->GetStringLength(path) > 96) return mc::rules::Id::Count;
+    const char* utf = env->GetStringUTFChars(path, nullptr);
+    if (!utf) return mc::rules::Id::Count;
+    const auto id = mc::rules::find(utf);
+    env->ReleaseStringUTFChars(path, utf);
+    return id;
+}
+
+jint JNICALL mc_jni_worldLiveRule(JNIEnv* env, jclass, jstring path) {
+    MC_JNI_GUARD_BEGIN
+    return mc::rules::get(gameplay_rule_id(env, path));
+    MC_JNI_GUARD_END(env, "mc_jni_worldLiveRule", -1)
+}
+
+jboolean JNICALL mc_jni_worldSetLiveRule(JNIEnv* env, jclass, jstring path, jint value) {
+    MC_JNI_GUARD_BEGIN
+    return mc::rules::set(gameplay_rule_id(env, path), value) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSetLiveRule", JNI_FALSE)
+}
+
+jint JNICALL mc_jni_worldplayFireSpreadRadius(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return static_cast<jint>(mc_worldplay_fire_spread_radius());
+    MC_JNI_GUARD_END(env, "mc_jni_worldplayFireSpreadRadius", 128)
+}
+
+jboolean JNICALL mc_jni_worldplaySetFireSpreadRadius(JNIEnv* env, jclass, jint radius) {
+    MC_JNI_GUARD_BEGIN
+    if (mc_worldplay_set_fire_spread_radius(radius) != 0) return JNI_FALSE;
+    mc::net::play_store_fire_spread_radius(radius);
+    return JNI_TRUE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldplaySetFireSpreadRadius", JNI_FALSE)
 }
 
 // randomTickSpeed（round 132）：worldplay 随机刻每段采样数 getter/setter。
@@ -2354,6 +2412,12 @@ void JNICALL mc_jni_mirrorDeathRules(JNIEnv* env, jclass, jboolean keep_inventor
     MC_JNI_GUARD_END_VOID(env, "mc_jni_mirrorDeathRules")
 }
 
+void JNICALL mc_jni_mirrorNaturalRegeneration(JNIEnv* env, jclass, jboolean enabled) {
+    MC_JNI_GUARD_BEGIN
+    mc::net::play_store_natural_regeneration(enabled == JNI_TRUE);
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_mirrorNaturalRegeneration")
+}
+
 // doImmediateRespawn（round 144）：Java 死亡处理完成后请求自动重生。
 void JNICALL mc_jni_requestImmediateRespawn(JNIEnv* env, jclass, jint entity_id) {
     MC_JNI_GUARD_BEGIN
@@ -2374,35 +2438,40 @@ void JNICALL mc_jni_serverTeleport(JNIEnv* env, jclass, jint entity_id, jdouble 
 
 // /data get block（round 134）：容器 BE 只读 NBT 视图（SNBT）。
 // 返回 "OK:<snbt>" / "NOT_BE" / "UNSUPPORTED:<id>" / "ERROR:<msg>"。
-jstring JNICALL mc_jni_worldBlockData(JNIEnv* env, jclass, jint x, jint y, jint z) {
-    MC_JNI_GUARD_BEGIN
-    if (y < -64 || y > 319 || x < -30000000 || x > 30000000 || z < -30000000 ||
-        z > 30000000) {
-        return nullptr;
-    }
-    HostWorldData* const wd = world_data_for_java(env, "worldBlockData(int,int,int)");
-    if (wd == nullptr || wd->store == nullptr) {
-        return nullptr;
-    }
+mc_chunk_store* command_container_store(JNIEnv* env, const char* caller, jint dim,
+                                        jint x, jint y, jint z) {
+    if (dim < 0 || dim > 2 || y < (dim == 0 ? -64 : 0) || y >= (dim == 0 ? 320 : 256) ||
+        x < -30000000 || x >= 30000000 || z < -30000000 || z >= 30000000) return nullptr;
+    return locate_store(world_data_for_java(env, caller), dim);
+}
+
+jstring read_block_data(JNIEnv* env, jint dim, jint x, jint y, jint z, jlongArray version) {
+    auto* store = command_container_store(env, "worldBlockData", dim, x, y, z);
+    if (!store) return nullptr;
     char buf[8192];
     char id[128];
     char err[256];
-    int rc = mc_be_data_snbt(wd->store, x, y, z, buf, static_cast<int>(sizeof(buf)), id,
-                             static_cast<int>(sizeof(id)), err, static_cast<int>(sizeof(err)));
+    std::uint64_t revision = 0;
+    int slots = 0;
+    const auto read = [&](char* out, int capacity) {
+        return mc_be_data_snbt_versioned(store, x, y, z, out, capacity, id,
+                static_cast<int>(sizeof(id)), err, static_cast<int>(sizeof(err)),
+                &revision, &slots);
+    };
+    int rc = read(buf, static_cast<int>(sizeof(buf)));
+    std::vector<char> big;
     if (rc == -2) {
-        std::vector<char> big(65536);
-        rc = mc_be_data_snbt(wd->store, x, y, z, big.data(),
-                             static_cast<int>(big.size()), id, static_cast<int>(sizeof(id)),
-                             err, static_cast<int>(sizeof(err)));
-        if (rc == 0) {
-            std::string s = "OK:";
-            s += big.data();
-            return env->NewStringUTF(s.c_str());
-        }
+        big.resize(65536);
+        rc = read(big.data(), static_cast<int>(big.size()));
     }
     if (rc == 0) {
+        if (version != nullptr) {
+            const jlong metadata[2] = {static_cast<jlong>(revision), static_cast<jlong>(slots)};
+            env->SetLongArrayRegion(version, 0, 2, metadata);
+            if (env->ExceptionCheck()) return nullptr;
+        }
         std::string s = "OK:";
-        s += buf;
+        s += big.empty() ? buf : big.data();
         return env->NewStringUTF(s.c_str());
     }
     if (rc == 1) {
@@ -2416,7 +2485,233 @@ jstring JNICALL mc_jni_worldBlockData(JNIEnv* env, jclass, jint x, jint y, jint 
     std::string s = "ERROR:";
     s += err[0] != '\0' ? err : "read failed";
     return env->NewStringUTF(s.c_str());
+}
+
+jstring JNICALL mc_jni_worldBlockData(JNIEnv* env, jclass, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    return read_block_data(env, 0, x, y, z, nullptr);
     MC_JNI_GUARD_END(env, "mc_jni_worldBlockData", nullptr)
+}
+
+jstring JNICALL mc_jni_worldContainerReadInDimension(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                         jlongArray version) {
+    MC_JNI_GUARD_BEGIN
+    if (version && env->GetArrayLength(version) != 2) return nullptr;
+    return read_block_data(env, dim, x, y, z, version);
+    MC_JNI_GUARD_END(env, "mc_jni_worldContainerReadInDimension", nullptr)
+}
+
+jstring JNICALL mc_jni_worldContainerRead(JNIEnv* env, jclass klass, jint x, jint y, jint z,
+                                         jlongArray version) {
+    if (!version) return nullptr;
+    return mc_jni_worldContainerReadInDimension(env, klass, 0, x, y, z, version);
+}
+
+jint JNICALL mc_jni_worldContainerCommitInDimension(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                         jlong revision, jobjectArray ids, jintArray counts,
+                                         jintArray sources) {
+    MC_JNI_GUARD_BEGIN
+    constexpr int kSlots = mc::containers::kMaxSlots;
+    if (!ids || !counts || !sources) return -1;
+    const int n = env->GetArrayLength(ids);
+    if (n <= 0 || n > kSlots || env->GetArrayLength(counts) != n ||
+        env->GetArrayLength(sources) != n) return -1;
+    auto* store = command_container_store(env, "worldContainerCommit", dim, x, y, z);
+    if (!store) return -1;
+    std::array<jint, kSlots> amounts{}, origins{};
+    env->GetIntArrayRegion(counts, 0, n, amounts.data());
+    if (env->ExceptionCheck()) return -1;
+    env->GetIntArrayRegion(sources, 0, n, origins.data());
+    if (env->ExceptionCheck()) return -1;
+    std::array<std::string, kSlots> names;
+    std::array<mc_container_command_slot, kSlots> edits{};
+    for (int i = 0; i < n; ++i) {
+        auto item = static_cast<jstring>(env->GetObjectArrayElement(ids, i));
+        if (env->ExceptionCheck()) return -1;
+        if (item) {
+            const auto length = env->GetStringLength(item);
+            if (length > 65535) return -1;
+            names[i].resize(static_cast<std::size_t>(env->GetStringUTFLength(item)));
+            env->GetStringUTFRegion(item, 0, length, names[i].data());
+            env->DeleteLocalRef(item);
+            if (env->ExceptionCheck()) return -1;
+        }
+        edits[i] = {names[i].c_str(), amounts[i], origins[i]};
+    }
+    return mc_container_commit_items(store, x, y, z, static_cast<std::uint64_t>(revision),
+                                     edits.data(), n);
+    MC_JNI_GUARD_END(env, "mc_jni_worldContainerCommitInDimension", -1)
+}
+
+jint JNICALL mc_jni_worldContainerCommit(JNIEnv* env, jclass klass, jint x, jint y, jint z,
+                                         jlong revision, jobjectArray ids, jintArray counts,
+                                         jintArray sources) {
+    return mc_jni_worldContainerCommitInDimension(env, klass, 0, x, y, z, revision, ids, counts, sources);
+}
+
+jbyteArray JNICALL mc_jni_worldContainerPayloadInDimension(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                                jlong revision, jint slot) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = command_container_store(env, "worldContainerPayload", dim, x, y, z);
+    if (!store) return nullptr;
+    const auto version = static_cast<std::uint64_t>(revision);
+    std::array<unsigned char, 1024> local;
+    const int n = mc_container_command_payload(store, x, y, z, version, slot, local.data(),
+                                                static_cast<int>(local.size()));
+    if (n < 0 || n > MC_CONTAINER_COMMAND_MAX_PAYLOAD) return nullptr;
+    const unsigned char* data = local.data();
+    std::vector<unsigned char> large;
+    if (static_cast<std::size_t>(n) > local.size()) {
+        large.resize(static_cast<std::size_t>(n));
+        if (mc_container_command_payload(store, x, y, z, version, slot, large.data(), n) != n) {
+            return nullptr;
+        }
+        data = large.data();
+    }
+    jbyteArray result = env->NewByteArray(n);
+    if (result && n > 0) env->SetByteArrayRegion(result, 0, n, reinterpret_cast<const jbyte*>(data));
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldContainerPayloadInDimension", nullptr)
+}
+
+jbyteArray JNICALL mc_jni_worldContainerPayload(JNIEnv* env, jclass klass, jint x, jint y, jint z,
+                                                jlong revision, jint slot) {
+    return mc_jni_worldContainerPayloadInDimension(env, klass, 0, x, y, z, revision, slot);
+}
+
+jint JNICALL mc_jni_worldContainerReplaceInDimension(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                          jlong revision, jint slot, jstring id, jint count,
+                                          jbyteArray payload) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = command_container_store(env, "worldContainerReplace", dim, x, y, z);
+    if (!store || !payload) return -1;
+    const int n = env->GetArrayLength(payload);
+    if (n < 0 || n > MC_CONTAINER_COMMAND_MAX_PAYLOAD) return -1;
+    std::string name;
+    if (id) {
+        const auto length = env->GetStringLength(id);
+        if (length > 65535) return -1;
+        name.resize(static_cast<std::size_t>(env->GetStringUTFLength(id)));
+        env->GetStringUTFRegion(id, 0, length, name.data());
+        if (env->ExceptionCheck()) return -1;
+    }
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(n));
+    if (n > 0) {
+        env->GetByteArrayRegion(payload, 0, n, reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return -1;
+    }
+    return mc_container_command_replace(store, x, y, z, static_cast<std::uint64_t>(revision),
+                                        slot, name.c_str(), count, bytes.data(), n);
+    MC_JNI_GUARD_END(env, "mc_jni_worldContainerReplaceInDimension", -1)
+}
+
+jint JNICALL mc_jni_worldContainerReplace(JNIEnv* env, jclass klass, jint x, jint y, jint z,
+                                          jlong revision, jint slot, jstring id, jint count,
+                                          jbyteArray payload) {
+    return mc_jni_worldContainerReplaceInDimension(env, klass, 0, x, y, z, revision, slot, id, count, payload);
+}
+
+jint JNICALL mc_jni_worldContainerCopyInDimension(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                       jlong revision, jint slot, jint sx, jint sy, jint sz,
+                                       jlong source_revision, jint source_slot) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = command_container_store(env, "worldContainerCopy", dim, x, y, z);
+    if (!store) return -1;
+    if (sy < (dim == 0 ? -64 : 0) || sy >= (dim == 0 ? 320 : 256) ||
+        sx < -30000000 || sx >= 30000000 || sz < -30000000 || sz >= 30000000) return -1;
+    return mc_container_command_copy(store, x, y, z, static_cast<std::uint64_t>(revision),
+                                     slot, sx, sy, sz, static_cast<std::uint64_t>(source_revision),
+                                     source_slot);
+    MC_JNI_GUARD_END(env, "mc_jni_worldContainerCopyInDimension", -1)
+}
+
+jint JNICALL mc_jni_worldContainerCopy(JNIEnv* env, jclass klass, jint x, jint y, jint z,
+                                       jlong revision, jint slot, jint sx, jint sy, jint sz,
+                                       jlong source_revision, jint source_slot) {
+    return mc_jni_worldContainerCopyInDimension(env, klass, 0, x, y, z, revision, slot, sx, sy, sz, source_revision, source_slot);
+}
+
+jint JNICALL mc_jni_blockTagKnown(JNIEnv* env, jclass, jstring tag_id) {
+    MC_JNI_GUARD_BEGIN
+    if (!tag_id) return 0;
+    const char* tag = env->GetStringUTFChars(tag_id, nullptr);
+    if (!tag) return 0;
+    const auto known = mc_block_tag_is_known(tag);
+    env->ReleaseStringUTFChars(tag_id, tag);
+    return known;
+    MC_JNI_GUARD_END(env, "mc_jni_blockTagKnown", -1)
+}
+
+jint JNICALL mc_jni_worldReadCommandBlocks(JNIEnv* env, jclass, jint dim,
+        jint x, jint y, jint z, jint nx, jint ny, jint nz, jlongArray out) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldReadCommandBlocks"), dim);
+    if (!store) return mc::command::unloaded;
+    if (!out) return mc::command::invalid;
+    const int length = env->GetArrayLength(out);
+    if (length <= 0 || length > mc::command::kReadWords * mc::command::kMaxCells) {
+        return mc::command::invalid;
+    }
+    std::vector<std::int64_t> data(static_cast<std::size_t>(length));
+    const int count = mc_command_blocks_read(store, x, y, z, nx, ny, nz, data.data(), length);
+    if (count > 0) {
+        auto* target = env->GetPrimitiveArrayCritical(out, nullptr);
+        if (!target) return mc::command::capacity;
+        std::memcpy(target, data.data(),
+                    static_cast<std::size_t>(count) * mc::command::kReadWords * sizeof(jlong));
+        env->ReleasePrimitiveArrayCritical(out, target, 0);
+    }
+    return count;
+    MC_JNI_GUARD_END(env, "mc_jni_worldReadCommandBlocks", mc::command::capacity)
+}
+
+static jint apply_command_batch(JNIEnv* env, jint dim, jlongArray rows, jint count,
+                                jboolean destroy, jbyteArray entities) {
+    auto* store = locate_store(world_data_for_java(env, "worldApplyCommandBlocks"), dim);
+    if (!store) return mc::command::unloaded;
+    if (!rows || count < 1 || count > mc::command::kMaxEdits ||
+        env->GetArrayLength(rows) < count * mc::command::kEditWords) return mc::command::invalid;
+    std::vector<std::int64_t> data(static_cast<std::size_t>(count) * mc::command::kEditWords);
+    static_assert(sizeof(jlong) == sizeof(std::int64_t));
+    auto* source = env->GetPrimitiveArrayCritical(rows, nullptr);
+    if (!source) return mc::command::capacity;
+    std::memcpy(data.data(), source, data.size() * sizeof(jlong));
+    env->ReleasePrimitiveArrayCritical(rows, source, JNI_ABORT);
+    if (!entities) {
+        return mc_command_blocks_apply(store, data.data(), count, destroy == JNI_TRUE ? 1 : 0);
+    }
+    const auto size = env->GetArrayLength(entities);
+    if (size < 1 || size > mc::command::kTemplateBytes) return mc::command::invalid_entity;
+    std::vector<std::uint8_t> payload(static_cast<std::size_t>(size));
+    env->GetByteArrayRegion(entities, 0, size, reinterpret_cast<jbyte*>(payload.data()));
+    if (env->ExceptionCheck()) return mc::command::invalid_entity;
+    return mc_command_templates_apply(store, data.data(), count, payload.data(), size);
+}
+
+jint JNICALL mc_jni_worldApplyCommandBlocks(JNIEnv* env, jclass, jint dim,
+        jlongArray rows, jint count, jboolean destroy) {
+    MC_JNI_GUARD_BEGIN
+    return apply_command_batch(env, dim, rows, count, destroy, nullptr);
+    MC_JNI_GUARD_END(env, "mc_jni_worldApplyCommandBlocks", mc::command::capacity)
+}
+
+jint JNICALL mc_jni_worldApplyCommandTemplate(JNIEnv* env, jclass, jint dim,
+        jlongArray rows, jint count, jbyteArray entities) {
+    MC_JNI_GUARD_BEGIN
+    if (!entities) return mc::command::invalid_entity;
+    return apply_command_batch(env, dim, rows, count, JNI_FALSE, entities);
+    MC_JNI_GUARD_END(env, "mc_jni_worldApplyCommandTemplate", mc::command::capacity)
+}
+
+jint JNICALL mc_jni_worldCompareBlocks(JNIEnv* env, jclass, jint dim,
+                                        jint sx, jint sy, jint sz, jint dx, jint dy, jint dz,
+                                        jint nx, jint ny, jint nz, jboolean masked) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldCompareBlocks"), dim);
+    if (!store) return -3;
+    std::lock_guard<std::mutex> guard(mc::net::play_store_write_mutex());
+    return mc_store_compare_blocks(store, sx, sy, sz, dx, dy, dz, nx, ny, nz, masked == JNI_TRUE);
+    MC_JNI_GUARD_END(env, "mc_jni_worldCompareBlocks", -4)
 }
 
 // /execute if loaded（round 136）：区块是否已在权威 store 加载（含 forceload /
@@ -2459,6 +2754,23 @@ jint JNICALL mc_jni_worldContainerSetSlot(JNIEnv* env, jclass, jint x, jint y, j
 
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
+}
+
+// The generated emission table is immutable. Transfer it to Java in one
+// call on first BlockData use, without looking up a world or taking a chunk lock.
+jbyteArray JNICALL mc_jni_blockStateTraits(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    constexpr auto size = static_cast<jsize>(mc_light_data::kStateCount);
+    jbyteArray result = env->NewByteArray(size);
+    if (!result) return nullptr;
+    std::vector<jbyte> values(mc_light_data::kStateCount);
+    for (std::uint32_t state = 0; state < mc_light_data::kStateCount; ++state) {
+        const auto light = mc_light_data::emission(mc_light_data::profile_for_state(state));
+        values[state] = static_cast<jbyte>(light & 15);
+    }
+    env->SetByteArrayRegion(result, 0, size, values.data());
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_blockStateTraits", nullptr)
 }
 
 jstring JNICALL mc_jni_blockStateString(JNIEnv* env, jclass, jint state) {
@@ -2677,7 +2989,7 @@ jlong JNICALL mc_jni_worldLightVerify(JNIEnv* env, jclass) {
                 continue;
             }
             int err = 0;
-            mc_light_chunk* const cached = host_light_resolve(*wd, cx, cz, &err);
+            mc_light_chunk* const cached = host_light_fast(*wd, cx, cz, &err);
             if (cached == nullptr) {
                 ++mismatched; // 缓存缺失本身计 1（调用方据此判失败）
                 continue;
@@ -2738,6 +3050,18 @@ int JNICALL mc_jni_worldSummon(JNIEnv* env, jclass, jstring type, jdouble x, jdo
     env->ReleaseStringUTFChars(type, utf);
     return wire;
     MC_JNI_GUARD_END(env, "mc_jni_worldSummon", -1)
+}
+
+int JNICALL mc_jni_worldSummonInDimension(JNIEnv* env, jclass, jstring type,
+                                         jdouble x, jdouble y, jdouble z, jint dimension) {
+    MC_JNI_GUARD_BEGIN
+    if (!type || dimension < 0 || dimension > 2) return -3;
+    const char* utf = env->GetStringUTFChars(type, nullptr);
+    if (!utf) return -3;
+    const int wire = mc::mobs::summon(dimension, utf, x, y, z);
+    env->ReleaseStringUTFChars(type, utf);
+    return wire;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSummonInDimension", -1)
 }
 
 jstring JNICALL mc_jni_worldLastError(JNIEnv* env, jclass) {
@@ -2820,6 +3144,44 @@ void JNICALL mc_jni_setIdleTimeoutMinutes(JNIEnv*, jclass, jint minutes) {
 }
 
 // /fillbiome：群系 key（namespace:path）→ 线缆 biome id（-1 = 未知）。
+jint JNICALL mc_jni_worldFillBiomeInDimension(JNIEnv* env, jclass, jint dimension,
+                                               jint x0, jint y0, jint z0, jint x1, jint y1,
+                                               jint z1, jintArray targets, jintArray filters,
+                                               jintArray out_counts) {
+    MC_JNI_GUARD_BEGIN
+    using namespace mc::biomeoverrides;
+    if (!targets || (out_counts && env->GetArrayLength(out_counts) < 2)) return kInvalid;
+    auto* store = locate_store(world_data_for_java(env, "worldFillBiomeInDimension(...)"), dimension);
+    if (!store) return kNotLoaded;
+    const jsize count = env->GetArrayLength(targets);
+    const jsize filter_count = filters ? env->GetArrayLength(filters) : 0;
+    if (count < 1 || count > kBiomeCount || filter_count > kBiomeCount) return kInvalid;
+    std::array<jint, kBiomeCount> ids{};
+    std::array<int, kBiomeCount> to{}, from{};
+    env->GetIntArrayRegion(targets, 0, count, ids.data());
+    if (env->ExceptionCheck()) return kInvalid;
+    std::copy_n(ids.begin(), count, to.begin());
+    if (filter_count) {
+        env->GetIntArrayRegion(filters, 0, filter_count, ids.data());
+        if (env->ExceptionCheck()) return kInvalid;
+        std::copy_n(ids.begin(), filter_count, from.begin());
+    }
+    int cells = 0, chunks = 0;
+    std::string err;
+    const auto status = mc::biomeoverrides::fill(store, x0, y0, z0, x1, y1, z1, to.data(), count,
+                                                   from.data(), filter_count, &cells, &chunks, &err);
+    if (out_counts) {
+        const jint vals[] = {static_cast<jint>(cells), static_cast<jint>(chunks)};
+        env->SetIntArrayRegion(out_counts, 0, 2, vals);
+    }
+    if (!err.empty()) {
+        std::fprintf(stderr, "[fillbiome] dimension=%d status=%d: %s\n",
+                     static_cast<int>(dimension), static_cast<int>(status), err.c_str());
+    }
+    return static_cast<jint>(status);
+    MC_JNI_GUARD_END(env, "mc_jni_worldFillBiomeInDimension", -2)
+}
+
 // /fillbiome 群系 tag：应用已量化区域，每个 cell 从 wire_ids 中确定性选一个。
 // 返回 FillStatus（0 ok / -1 not loaded / -2 invalid / -3 persist failed）；outCounts[0]=cells。
 jint JNICALL mc_jni_worldFillBiomeTags(JNIEnv* env, jclass, jint min_x, jint min_y, jint min_z,
@@ -2830,7 +3192,7 @@ jint JNICALL mc_jni_worldFillBiomeTags(JNIEnv* env, jclass, jint min_x, jint min
     std::string err;
     if (wire_ids == nullptr) return -2;
     const jsize n = env->GetArrayLength(wire_ids);
-    if (n < 1 || n > 64) return -2;
+    if (n < 1 || n > mc::biomeoverrides::kBiomeCount) return -2;
     std::vector<jint> jids(static_cast<std::size_t>(n));
     env->GetIntArrayRegion(wire_ids, 0, n, jids.data());
     std::vector<int> ids(jids.begin(), jids.end());
@@ -2885,6 +3247,601 @@ jint JNICALL mc_jni_playerDimension(JNIEnv*, jclass, jint entity_id) {
     return static_cast<jint>(mc_play_player_dimension(static_cast<int>(entity_id)));
 }
 
+bool valid_dimension_position(int dim, int x, int y, int z) {
+    return dim >= 0 && dim < 3 && x >= -30000000 && x < 30000000 &&
+           z >= -30000000 && z < 30000000 &&
+           (dim == 0 ? y >= -64 && y < 320 : y >= 0 && y < 256);
+}
+
+jint JNICALL mc_jni_worldRollbackInDimension(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                              jint expected, jint prior) {
+    MC_JNI_GUARD_BEGIN
+    if (!valid_dimension_position(dim, x, y, z) || expected < 0 || expected > 0xffff ||
+        prior < 0 || prior > 0xffff || expected == prior) return 0;
+    auto* store = locate_store(world_data_for_java(env, "worldRollbackInDimension"), dim);
+    const auto before = static_cast<std::uint32_t>(expected);
+    const auto after = static_cast<std::uint32_t>(prior);
+    if (!store || !mc::net::play_store_write_state_silent(store, x, y, z, before, after)) return 0;
+    mc::net::play_light_mark_change_dim(dim, x, y, z, before, after);
+    mc::net::play_broadcast_block_update(x, y, z, after, dim);
+    return 1;
+    MC_JNI_GUARD_END(env, "mc_jni_worldRollbackInDimension", 0)
+}
+
+jint JNICALL mc_jni_worldDimensionMask(JNIEnv*, jclass) {
+    auto* wd = g_host_world_data.load(std::memory_order_acquire);
+    if (!wd || g_host_world_data_thread.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+        return 0;
+    }
+    int mask = 0;
+    for (int dim = 0; dim < 3; ++dim) if (locate_store(wd, dim)) mask |= 1 << dim;
+    return mask;
+}
+
+jboolean JNICALL mc_jni_worldChunkLoadedInDimension(JNIEnv* env, jclass, jint dim, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldChunkLoadedInDimension"), dim);
+    return mc_store_chunk_is_loaded(store, cx, cz) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkLoadedInDimension", JNI_FALSE)
+}
+
+static jlong bukkit_chunk_key(int cx, int cz) noexcept {
+    return static_cast<jlong>(static_cast<std::uint32_t>(cx) |
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cz)) << 32));
+}
+
+static jlongArray chunk_key_array(JNIEnv* env, const std::vector<jlong>& keys) {
+    const auto count = static_cast<jsize>(keys.size());
+    auto result = env->NewLongArray(count);
+    if (result && count) env->SetLongArrayRegion(result, 0, count, keys.data());
+    return result;
+}
+
+jlongArray JNICALL mc_jni_worldLoadedChunks(JNIEnv* env, jclass, jint dim) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldLoadedChunks"), dim);
+    if (!store) return nullptr;
+    std::vector<jlong> keys;
+    keys.reserve(static_cast<std::size_t>(mc_store_resident_count(store)));
+    mc_store_visit_chunks(store, [](void* ctx, int cx, int cz) {
+        static_cast<std::vector<jlong>*>(ctx)->push_back(bukkit_chunk_key(cx, cz));
+    }, &keys);
+    return chunk_key_array(env, keys);
+    MC_JNI_GUARD_END(env, "mc_jni_worldLoadedChunks", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldChunkGenerated(JNIEnv* env, jclass, jint dim, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldChunkGenerated"), dim);
+    return mc_store_chunk_exists(store, cx, cz) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkGenerated", JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_worldLoadChunk(JNIEnv* env, jclass, jint dim, jint cx, jint cz, jboolean generate) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldLoadChunk"), dim);
+    if (!store) return JNI_FALSE;
+    char error[256]{};
+    auto load = generate == JNI_TRUE ? mc_store_load_chunk : mc_store_load_saved_chunk;
+    const auto rc = load(store, cx, cz, error, sizeof(error));
+    if (rc == MC_STORE_CHUNK_ERROR) world_data_throw(env, "worldLoadChunk", error);
+    return rc == MC_STORE_CHUNK_LOADED ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldLoadChunk", JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_playerSeesChunk(JNIEnv* env, jclass, jint id, jint dim, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    mc::net::PublishedView view{};
+    if (!mc::net::play_view_snapshot(id, view) || (dim >= 0 && dim != view.dimension)) return JNI_FALSE;
+    return mc::net::PlayChunkScope{view.cx, view.cz, view.radius}.contains(cx, cz) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_playerSeesChunk", JNI_FALSE)
+}
+
+jlongArray JNICALL mc_jni_playerSentChunks(JNIEnv* env, jclass, jint id, jint dim) {
+    MC_JNI_GUARD_BEGIN
+    mc::net::PublishedView view{};
+    std::vector<jlong> keys;
+    if (mc::net::play_view_snapshot(id, view) && (dim < 0 || dim == view.dimension)) {
+        const auto coords = mc::net::play_chunk_view_coordinates(view.cx, view.cz, view.radius);
+        keys.reserve(coords.size());
+        for (const auto& [x,z] : coords) keys.push_back(bukkit_chunk_key(x, z));
+    }
+    return chunk_key_array(env, keys);
+    MC_JNI_GUARD_END(env, "mc_jni_playerSentChunks", nullptr)
+}
+
+jboolean JNICALL mc_jni_playerOnGround(JNIEnv* env, jclass, jint id) {
+    MC_JNI_GUARD_BEGIN
+    return mc::net::play_player_on_ground(id) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_playerOnGround", JNI_FALSE)
+}
+
+jint JNICALL mc_jni_playerViewDistance(JNIEnv* env, jclass, jint id, jboolean requested) {
+    MC_JNI_GUARD_BEGIN
+    mc::net::PublishedView view{};
+    if (!mc::net::play_view_snapshot(id, view)) return 0;
+    return requested == JNI_TRUE && view.requested > 0 ? view.requested : view.radius;
+    MC_JNI_GUARD_END(env, "mc_jni_playerViewDistance", 0)
+}
+
+jint JNICALL mc_jni_serverViewDistance(JNIEnv* env, jclass, jboolean simulation) {
+    MC_JNI_GUARD_BEGIN
+    const auto config = mc::net::play_join_game_config();
+    return simulation == JNI_TRUE ? config.simulation_distance : config.view_distance;
+    MC_JNI_GUARD_END(env, "mc_jni_serverViewDistance", 0)
+}
+
+jint JNICALL mc_jni_worldChunkCount(JNIEnv* env, jclass, jint dim) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldChunkCount"), dim);
+    return static_cast<jint>(mc_store_resident_count(store));
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkCount", 0)
+}
+
+jbyteArray JNICALL mc_jni_worldHeightFlags(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    auto result = env->NewByteArray(65536);
+    if (result) env->SetByteArrayRegion(result, 0, 65536,
+        reinterpret_cast<const jbyte*>(mc_chunk_height_flags()));
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldHeightFlags", nullptr)
+}
+
+jint JNICALL mc_jni_worldColumnHeightFor(JNIEnv* env, jclass, jint dim, jint x, jint z, jint mask) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldColumnHeightFor"), dim);
+    const int bottom = dim ? 0 : -64;
+    if (!store || !mc_store_chunk_is_loaded(store, x >> 4, z >> 4)) return bottom;
+    const auto* flags = mc_chunk_height_flags();
+    const int offset = (z & 15) * 16 + (x & 15);
+    const int target = mask == 6 ? 2 : mask;
+    for (int section = dim ? 19 : 23; section >= (dim ? 4 : 0); --section) {
+        const auto* cells = mc_store_section_ptr(store, x >> 4, z >> 4, section);
+        if (!cells) continue;
+        for (int y = 15; y >= 0; --y) {
+            const auto state = std::atomic_ref<const std::uint16_t>(cells[y * 256 + offset])
+                .load(std::memory_order_relaxed);
+            if ((flags[state] & mask) == target) return section * 16 + y - 64;
+        }
+    }
+    return bottom - 1;
+    MC_JNI_GUARD_END(env, "mc_jni_worldColumnHeightFor", -64)
+}
+
+jint JNICALL mc_jni_worldColumnHeight(JNIEnv* env, jclass, jint dim, jint x, jint z) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldColumnHeight"), dim);
+    return mc_store_surface_y(store, x, z);
+    MC_JNI_GUARD_END(env, "mc_jni_worldColumnHeight", -64)
+}
+
+static mc_light_chunk* host_secondary_light(HostWorldData& wd, mc_chunk_store* store,
+                                            int dim, int cx, int cz) {
+    auto& slot = wd.secondary[dim - 1];
+    mc::lighting::LightStamp before;
+    const bool reusable = before.read(store, cx, cz, false);
+    if (!reusable || !slot.valid || slot.cx != cx || slot.cz != cz || slot.stamp != before) {
+        slot.valid = false;
+        if (!slot.light) slot.light = mc_light_create();
+        if (!slot.light || mc_light_compute(slot.light, store, cx, cz) != MC_LIGHT_OK) {
+            return nullptr;
+        }
+        slot.cx = cx;
+        slot.cz = cz;
+        mc::lighting::LightStamp after;
+        slot.valid = reusable && after.read(store, cx, cz, false) && after == before;
+        if (slot.valid) slot.stamp = after;
+    }
+    // No skylight or diurnal darkening in these dimension types.
+    return slot.light;
+}
+
+// A JNI bulk copy keeps snapshots independent of section lifetimes. The store
+// indexes sections from -64, even for the two 0..255 worlds. Light also has a
+// one-section border. Four consecutive light nibbles are packed in one short,
+// least significant first, independent of the native machine's byte order.
+jint JNICALL mc_jni_worldSaveInDimension(JNIEnv* env, jclass, jint dim) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldSaveInDimension"), dim);
+    return store ? save_world_store(store) : MC_WS_ERR_DATA;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSaveInDimension", MC_WS_ERR_IO)
+}
+
+jboolean JNICALL mc_jni_worldChunkForced(JNIEnv* env, jclass, jint dim, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldChunkForced"), dim);
+    if (!store) return JNI_FALSE;
+    std::string why;
+    if (!mc::tickets::restore(store, why)) {
+        world_data_throw(env, "worldChunkForced", why.c_str());
+        return JNI_FALSE;
+    }
+    return mc::tickets::contains(store, cx, cz) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkForced", JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_worldSetChunkForced(JNIEnv* env, jclass, jint dim, jint cx, jint cz, jboolean force) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldSetChunkForced"), dim);
+    if (!store) return JNI_FALSE;
+    std::string why;
+    if (!mc::tickets::update(store, cx, cz, force == JNI_TRUE, why)) {
+        std::fprintf(stderr, "[forceload] dim=%d (%d,%d): %s\n", dim, cx, cz, why.c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSetChunkForced", JNI_FALSE)
+}
+
+jlongArray JNICALL mc_jni_worldForcedChunks(JNIEnv* env, jclass, jint dim) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldForcedChunks"), dim);
+    std::vector<mc::tickets::Chunk> chunks;
+    if (!mc::tickets::snapshot(store, chunks)) return nullptr;
+    std::vector<jlong> keys;
+    keys.reserve(chunks.size());
+    for (const auto& [x,z] : chunks) keys.push_back(bukkit_chunk_key(x, z));
+    return chunk_key_array(env, keys);
+    MC_JNI_GUARD_END(env, "mc_jni_worldForcedChunks", nullptr)
+}
+
+jbyteArray chunk_document(JNIEnv* env, const std::shared_ptr<const mc::chunkdata::Bytes>& doc) {
+    const auto size = static_cast<jsize>(doc ? doc->size() : 0);
+    jbyteArray result = env->NewByteArray(size);
+    if (result && size > 0) env->SetByteArrayRegion(
+        result, 0, size, reinterpret_cast<const jbyte*>(doc->data()));
+    return result;
+}
+
+jintArray JNICALL mc_jni_worldSearchStructures(JNIEnv* env, jclass, jint dim, jint x, jint z,
+                                               jint radius, jboolean unexplored, jobjectArray keys) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldSearchStructures"), dim);
+    if (!store || !keys) return nullptr;
+    const jsize count = env->GetArrayLength(keys);
+    if (count <= 0 || count > 64) return nullptr;
+    int kinds[64]{};
+    for (jsize i = 0; i < count; ++i) {
+        jstring name = static_cast<jstring>(env->GetObjectArrayElement(keys, i));
+        if (!name || env->GetStringUTFLength(name) > 255) return nullptr;
+        char id[256]{};
+        env->GetStringUTFRegion(name, 0, env->GetStringLength(name), id);
+        env->DeleteLocalRef(name);
+        if (env->ExceptionCheck()) return nullptr;
+        kinds[i] = mc::structures::kind(id);
+        if (kinds[i] < 0) return nullptr;
+    }
+    int found[3]{};
+    if (!mc::structures::locate(store, x, z, radius, unexplored == JNI_TRUE,
+            std::span<const int>(kinds, static_cast<std::size_t>(count)), found)) return nullptr;
+    const jint values[] = {found[0], found[1], found[2]};
+    auto result = env->NewIntArray(3);
+    if (result) env->SetIntArrayRegion(result, 0, 3, values);
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSearchStructures", nullptr)
+}
+
+jbyteArray JNICALL mc_jni_worldChunkStructures(JNIEnv* env, jclass, jint dim, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldChunkStructures"), dim);
+    mc::chunkdata::Snapshot snapshot;
+    if (!mc::chunkdata::read(store, cx, cz, snapshot) || snapshot.invalid_structures) return nullptr;
+    return chunk_document(env, snapshot.structures);
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkStructures", nullptr)
+}
+
+bool copy_chunk_document(JNIEnv* env, jbyteArray data, mc::chunkdata::Bytes& bytes) {
+    const jsize size = env->GetArrayLength(data);
+    if (size < 0 || static_cast<std::size_t>(size) > mc::chunkdata::kMaxBytes) return false;
+    bytes.resize(static_cast<std::size_t>(size));
+    if (size > 0) {
+        env->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return false;
+    }
+    return true;
+}
+
+jboolean JNICALL mc_jni_worldSetStructureData(JNIEnv* env, jclass, jint dim, jint cx, jint cz,
+                                              jstring key, jboolean generated, jbyteArray data) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldSetStructureData"), dim);
+    if (!store || !key || env->GetStringUTFLength(key) > 255) return JNI_FALSE;
+    char id[256]{};
+    env->GetStringUTFRegion(key, 0, env->GetStringLength(key), id);
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    mc::chunkdata::Bytes bytes;
+    if (data && !copy_chunk_document(env, data, bytes)) return JNI_FALSE;
+    return mc::chunkdata::set_structure_data(store, cx, cz, id, generated == JNI_TRUE,
+                                             data == nullptr, bytes) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSetStructureData", JNI_FALSE)
+}
+
+jint JNICALL mc_jni_playerSaveData(JNIEnv* env, jclass, jint id, jint dim, jdouble x, jdouble y,
+                                  jdouble z, jfloat yaw, jfloat pitch, jint mode, jint held) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env, "playerSaveData")) return -6;
+    return mc::net::play_save_player_data(id, dim, x, y, z, yaw, pitch, mode, held);
+    MC_JNI_GUARD_END(env, "mc_jni_playerSaveData", -6)
+}
+
+jint JNICALL mc_jni_playerLoadData(JNIEnv* env, jclass, jint id) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env, "playerLoadData")) return -6;
+    return mc::net::play_load_player_data(env, id);
+    MC_JNI_GUARD_END(env, "mc_jni_playerLoadData", -6)
+}
+
+jbyteArray JNICALL mc_jni_worldPersistentData(JNIEnv* env, jclass, jint dim) {
+    MC_JNI_GUARD_BEGIN
+    if (!locate_store(world_data_for_java(env, "worldPersistentData"), dim)) return nullptr;
+    mc::chunkdata::Bytes bytes;
+    if (!mc::net::play_read_world_values(dim, bytes)) return nullptr;
+    const auto size = static_cast<jsize>(bytes.size());
+    auto result = env->NewByteArray(size);
+    if (result && size) env->SetByteArrayRegion(result, 0, size, reinterpret_cast<const jbyte*>(bytes.data()));
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldPersistentData", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldSetPersistentData(JNIEnv* env, jclass, jint dim, jbyteArray data) {
+    MC_JNI_GUARD_BEGIN
+    if (!locate_store(world_data_for_java(env, "worldSetPersistentData"), dim) || !data) return JNI_FALSE;
+    mc::chunkdata::Bytes bytes;
+    if (!copy_chunk_document(env, data, bytes)) return JNI_FALSE;
+    return mc::net::play_set_world_values(dim, std::move(bytes)) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSetPersistentData", JNI_FALSE)
+}
+
+jbyteArray JNICALL mc_jni_worldChunkData(JNIEnv* env, jclass, jint dim, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldChunkData"), dim);
+    mc::chunkdata::Snapshot snapshot;
+    if (!mc::chunkdata::read(store, cx, cz, snapshot) || snapshot.invalid_values) return nullptr;
+    return chunk_document(env, snapshot.values);
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkData", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldSetChunkData(JNIEnv* env, jclass, jint dim, jint cx, jint cz, jbyteArray data) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldSetChunkData"), dim);
+    if (!store || !data) return JNI_FALSE;
+    mc::chunkdata::Bytes bytes;
+    if (!copy_chunk_document(env, data, bytes)) return JNI_FALSE;
+    return mc::chunkdata::set_values(store, cx, cz, std::move(bytes)) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSetChunkData", JNI_FALSE)
+}
+
+jlong JNICALL mc_jni_worldChunkInhabitedTime(JNIEnv* env, jclass, jint dim, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldChunkInhabitedTime"), dim);
+    mc::chunkdata::Snapshot snapshot;
+    if (!mc::chunkdata::read(store, cx, cz, snapshot) || snapshot.invalid_time) return -1;
+    return snapshot.inhabited;
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkInhabitedTime", -1)
+}
+
+jboolean JNICALL mc_jni_worldSetChunkInhabitedTime(JNIEnv* env, jclass, jint dim, jint cx, jint cz, jlong ticks) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldSetChunkInhabitedTime"), dim);
+    return mc::chunkdata::set_time(store, cx, cz, ticks) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSetChunkInhabitedTime", JNI_FALSE)
+}
+
+jshortArray JNICALL mc_jni_worldChunkSnapshot(JNIEnv* env, jclass, jint dim,
+                                             jint cx, jint cz, jint flags) {
+    MC_JNI_GUARD_BEGIN
+    auto* wd = world_data_for_java(env, "worldChunkSnapshot");
+    auto* store = locate_store(wd, dim);
+    if (!store || !mc_store_chunk_is_loaded(store, cx, cz)) return nullptr;
+    const int sections = dim == 0 ? 24 : 16, base = dim == 0 ? 0 : 4;
+    const bool biomes = (flags & 1) != 0, lights = (flags & 2) != 0;
+    const int blocks = sections * 4096, quart_count = biomes ? sections * 64 : 0;
+    const int size = blocks + quart_count + (lights ? (dim ? 1 : 2) * blocks / 4 : 0);
+    std::vector<jshort> values(static_cast<std::size_t>(size));
+    if (biomes && dim == 0) (void)host_biomes_ensure(*wd);
+    {
+        std::lock_guard<std::mutex> guard(mc::net::play_store_write_mutex());
+        for (int i = 0; i < sections; ++i) {
+            auto* src = mc_store_section_ptr(store, cx, cz, base + i);
+            if (!src) continue;
+            auto* dst = values.data() + 4096 * i;
+            for (int n = 0; n < 4096; ++n) {
+                dst[n] = static_cast<jshort>(std::atomic_ref<const std::uint16_t>(src[n])
+                                                  .load(std::memory_order_relaxed));
+            }
+        }
+        for (int i = 0; i < quart_count; ++i) {
+            const int x = cx * 16 + (i & 3) * 4;
+            const int z = cz * 16 + (i & 12);
+            const int y = (dim == 0 ? -64 : 0) + (i >> 4) * 4;
+            values[blocks + i] = static_cast<jshort>(mc_worldgen_biome_at_store(store, x, y, z));
+        }
+        if (lights) {
+            int err = 0;
+            auto* light = dim == 0 ? host_light_fast(*wd, cx, cz, &err)
+                                   : host_secondary_light(*wd, store, dim, cx, cz);
+            if (!light) return nullptr;
+            auto* dst = values.data() + blocks + quart_count;
+            for (int layer = 0; layer < (dim ? 1 : 2); ++layer) {
+                for (int i = 0; i < sections; ++i) {
+                    const auto* data = layer ? mc_light_sky(light, base + i + 1)
+                                             : mc_light_block(light, base + i + 1);
+                    if (!data) return nullptr;
+                    for (int j = 0; j < 2048; j += 2) {
+                        *dst++ = static_cast<jshort>(data[j] | (data[j + 1] << 8));
+                    }
+                }
+            }
+        }
+    }
+    auto* result = env->NewShortArray(size);
+    if (result) env->SetShortArrayRegion(result, 0, size, values.data());
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkSnapshot", nullptr)
+}
+
+jint JNICALL mc_jni_worldLightInDimension(JNIEnv* env, jclass cls, jint dim, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    if (dim == 0) return mc_jni_worldLightAt(env, cls, x, y, z);
+    if (!valid_dimension_position(dim, x, y, z)) return MC_LIGHT_AT_Y_OUT;
+    auto* wd = world_data_for_java(env, "worldLightInDimension");
+    auto* store = locate_store(wd, dim);
+    const int cx = x >> 4, cz = z >> 4;
+    if (!store || !mc_store_chunk_is_loaded(store, cx, cz)) return MC_LIGHT_AT_NO_DATA;
+    auto* light = host_secondary_light(*wd, store, dim, cx, cz);
+    if (!light) return MC_LIGHT_AT_NO_DATA;
+    const int block = mc_light_block_at(light, x, y, z);
+    return block < 0 ? block : block << 4;
+    MC_JNI_GUARD_END(env, "mc_jni_worldLightInDimension", MC_LIGHT_AT_NO_DATA)
+}
+
+jint JNICALL mc_jni_worldStateInDimension(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    if (!valid_dimension_position(dim, x, y, z)) return -1;
+    auto* store = locate_store(world_data_for_java(env, "worldStateInDimension"), dim);
+    if (!store) return -1;
+    std::lock_guard<std::mutex> guard(mc::net::play_store_write_mutex());
+    if (!mc_store_chunk_is_loaded(store, x >> 4, z >> 4)) return -1;
+    return static_cast<jint>(mc::net::play_store_read_block(store, x, y, z));
+    MC_JNI_GUARD_END(env, "mc_jni_worldStateInDimension", -1)
+}
+
+jint JNICALL mc_jni_worldAdjustRespawnAnchor(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                             jint expected, jint delta) {
+    MC_JNI_GUARD_BEGIN
+    if (!valid_dimension_position(dim, x, y, z)) return -1;
+    auto* store = locate_store(world_data_for_java(env, "worldAdjustRespawnAnchor"), dim);
+    return mc::net::play_adjust_respawn_anchor(store, dim, x, y, z, static_cast<std::uint32_t>(expected), delta);
+    MC_JNI_GUARD_END(env, "mc_jni_worldAdjustRespawnAnchor", -1)
+}
+
+jboolean JNICALL mc_jni_itemDropDimension(JNIEnv*, jclass, jint slot, jint entity_id, jint dim) {
+    return mc_itemdrop_assign_dimension(slot, entity_id, dim) ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL mc_jni_itemDropOwner(JNIEnv*, jclass, jint slot, jint entity_id, jboolean claimed,
+                                      jboolean assigned, jlong most, jlong least) {
+    return mc_itemdrop_assign_owner(slot, entity_id, claimed != JNI_FALSE, assigned != JNI_FALSE,
+        static_cast<std::uint64_t>(most), static_cast<std::uint64_t>(least)) ? JNI_TRUE : JNI_FALSE;
+}
+
+jintArray JNICALL mc_jni_playerTrackers(JNIEnv* env, jclass, jint entity_id) {
+    MC_JNI_GUARD_BEGIN
+    std::vector<std::int32_t> players;
+    mc::net::player_tracking_players(entity_id, players);
+    const auto count = static_cast<jsize>(players.size());
+    auto result = env->NewIntArray(count);
+    if (result && count) {
+        const std::vector<jint> ids(players.begin(), players.end());
+        env->SetIntArrayRegion(result, 0, count, ids.data());
+    }
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_playerTrackers", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldBedSafe(JNIEnv* env, jclass, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    if (!valid_dimension_position(0, x, y, z) || !world_data_for_java(env, "worldBedSafe")) return JNI_FALSE;
+    // Consult only loaded overworld mobs, once per actual sleep attempt.
+    const int count = mc_mobs_count();
+    if (count <= 0) return JNI_TRUE;
+    std::vector<mc_mob_view> candidates(static_cast<std::size_t>(count));
+    const int end = mc_mobs_snapshot(candidates.data(), count);
+    for (int i = 0; i < end; ++i) {
+        const auto& mob = candidates[i];
+        if (!mob.hostile || mob.health <= 0.0) continue;
+        const auto* type = mc_mobs_type_by_id(mob.net_type);
+        const double radius = type ? type->width * 0.5 : 0.3;
+        const double height = type ? type->height : 1.8;
+        if (mob.x + radius > x - 7.5 && mob.x - radius < x + 8.5 &&
+            mob.z + radius > z - 7.5 && mob.z - radius < z + 8.5 &&
+            mob.y + height > y - 5.0 && mob.y < y + 5.0) return JNI_FALSE;
+    }
+    return JNI_TRUE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldBedSafe", JNI_FALSE)
+}
+
+jlong JNICALL mc_jni_worldSetBedOccupied(JNIEnv* env, jclass, jint x, jint y, jint z, jint head, jint foot,
+                                         jboolean occupied) {
+    MC_JNI_GUARD_BEGIN
+    if (!valid_dimension_position(0, x, y, z)) return 0;
+    auto* store = locate_store(world_data_for_java(env, "worldSetBedOccupied"), 0);
+    return mc::net::play_set_bed_occupied(store, x, y, z, static_cast<std::uint32_t>(head),
+            static_cast<std::uint32_t>(foot), occupied != JNI_FALSE);
+    MC_JNI_GUARD_END(env, "mc_jni_worldSetBedOccupied", 0)
+}
+
+jboolean JNICALL mc_jni_publishPlayerBed(JNIEnv* env, jclass, jint entity_id, jlong position, jboolean sleeping) {
+    MC_JNI_GUARD_BEGIN
+    return mc::net::publish_player_bed(entity_id, position, sleeping != JNI_FALSE) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_publishPlayerBed", JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_publishPlayerMotion(JNIEnv* env, jclass, jint entity_id, jint flags, jboolean echo) {
+    MC_JNI_GUARD_BEGIN
+    return mc::net::publish_player_motion(entity_id, flags, echo != JNI_FALSE) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_publishPlayerMotion", JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_publishPlayerSwing(JNIEnv* env, jclass, jint entity_id, jboolean off_hand) {
+    MC_JNI_GUARD_BEGIN
+    return mc::net::publish_player_swing(entity_id, off_hand != JNI_FALSE) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_publishPlayerSwing", JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_publishActiveHand(JNIEnv* env, jclass, jint entity_id, jint flags) {
+    MC_JNI_GUARD_BEGIN
+    return mc::net::publish_player_hand(entity_id, flags) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_publishActiveHand", JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_playerVisibility(JNIEnv* env, jclass, jint viewer, jlong most, jlong least, jboolean visible) {
+    MC_JNI_GUARD_BEGIN
+    return mc::net::update_player_visibility(viewer, static_cast<std::uint64_t>(most),
+                    static_cast<std::uint64_t>(least), visible != JNI_FALSE) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_playerVisibility", JNI_FALSE)
+}
+
+jintArray JNICALL mc_jni_itemDropTrackers(JNIEnv* env, jclass, jint dimension, jint entity_id) {
+    MC_JNI_GUARD_BEGIN
+    std::vector<std::int32_t> players;
+    mc::net::item_tracking_players(dimension, entity_id, players);
+    const auto count = static_cast<jsize>(players.size());
+    auto result = env->NewIntArray(count);
+    if (result && count) {
+        const std::vector<jint> ids(players.begin(), players.end());
+        env->SetIntArrayRegion(result, 0, count, ids.data());
+    }
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_itemDropTrackers", nullptr)
+}
+
+jlongArray JNICALL mc_jni_itemDropSnapshot(JNIEnv* env, jclass, jint dimension, jint wanted) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "itemDropSnapshot"), dimension);
+    if (env->ExceptionCheck()) return nullptr;
+    std::vector<std::int64_t> rows;
+    mc_itemdrop_snapshot(store, dimension, static_cast<std::uint32_t>(wanted), rows);
+    const auto count = static_cast<jsize>(rows.size());
+    auto result = env->NewLongArray(count);
+    if (result && count) env->SetLongArrayRegion(result, 0, count, rows.data());
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_itemDropSnapshot", nullptr)
+}
+
+jboolean JNICALL mc_jni_dimensionTeleportRelative(JNIEnv*, jclass, jint entity_id, jint dimension,
+                                                  jdouble x, jdouble y, jdouble z,
+                                                  jfloat yaw, jfloat pitch, jint relatives) {
+    return mc_play_request_dimension_tp_relative(entity_id, dimension, x, y, z, yaw, pitch, relatives)
+            ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL mc_jni_dimensionTeleportFacing(JNIEnv*, jclass, jint entity_id, jint dimension,
+                                                jdouble x, jdouble y, jdouble z, jfloat yaw, jfloat pitch) {
+    return mc_play_request_dimension_tp_facing(entity_id, dimension, x, y, z, yaw, pitch)
+            ? JNI_TRUE : JNI_FALSE;
+}
+
 // B2：/execute in <dimension> run tp —— 登记跨维度传送请求（连接线程消费）。
 jboolean JNICALL mc_jni_dimensionTeleport(JNIEnv*, jclass, jint entity_id, jint dimension,
                                           jdouble x, jdouble y, jdouble z) {
@@ -2907,8 +3864,13 @@ jboolean JNICALL mc_jni_dimensionTeleport(JNIEnv*, jclass, jint entity_id, jint 
 //  774 网络 NBT 字节后传进来，这里只加帧并写到目标连接。target=0 表示广播。
 //  返回实际写出成功的连接数；-1 表示参数/编码错误（不静默）。
 // ---------------------------------------------------------------------------
-jint JNICALL mc_jni_sendPlayPacket(JNIEnv* env, jclass, jint target, jint packet_id,
-                                   jbyteArray payload) {
+static std::vector<std::uint8_t>& play_payload_scratch() {
+    static thread_local std::vector<std::uint8_t> bytes;
+    return bytes;
+}
+
+template<class Route>
+static jint send_play_payload(JNIEnv* env, jbyteArray payload, const Route& route) {
     MC_JNI_GUARD_BEGIN
     if (env == nullptr || payload == nullptr) {
         return -1;
@@ -2921,7 +3883,7 @@ jint JNICALL mc_jni_sendPlayPacket(JNIEnv* env, jclass, jint target, jint packet
     const jsize length = env->GetArrayLength(payload);
     // P-perf4-H4：thread-local 复用缓冲 —— 原实现每次调用都构造 std::vector
     // （一次堆分配）。PLAY 消息是小包高频路径，容量在这里只增不减，稳态零分配。
-    static thread_local std::vector<std::uint8_t> bytes;
+    auto& bytes = play_payload_scratch();
     bytes.resize(static_cast<std::size_t>(length));
     if (length > 0) {
         env->GetByteArrayRegion(payload, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
@@ -2930,11 +3892,54 @@ jint JNICALL mc_jni_sendPlayPacket(JNIEnv* env, jclass, jint target, jint packet
             return -1;
         }
     }
-    const std::uint64_t sent = mc::net::play_send_encoded_packet(
-            static_cast<std::int32_t>(target), static_cast<std::int32_t>(packet_id),
-            bytes.empty() ? nullptr : bytes.data(), bytes.size());
+    const auto* data = bytes.empty() ? nullptr : bytes.data();
+    const std::uint64_t sent = route(data, bytes.size());
     return static_cast<jint>(sent > 0x7FFFFFFF ? 0x7FFFFFFF : sent);
     MC_JNI_GUARD_END(env, "mc_jni_sendPlayPacket", -1)
+}
+
+jint JNICALL mc_jni_sendPlayPacket(JNIEnv* env, jclass, jint target, jint packet_id,
+                                   jbyteArray payload) {
+    return send_play_payload(env, payload, [=](const std::uint8_t* data, std::size_t length) {
+        return mc::net::play_send_encoded_packet(target, packet_id, data, length);
+    });
+}
+
+jint JNICALL mc_jni_sendPlayPacketInDimension(JNIEnv* env, jclass, jint target, jint dimension,
+                                              jint packet_id, jbyteArray payload) {
+    if (target <= 0 || dimension < 0 || dimension > 2) return -1;
+    return send_play_payload(env, payload, [=](const std::uint8_t* data, std::size_t length) {
+        return mc::net::play_send_targeted_dimension_packet(target, dimension, packet_id, data, length);
+    });
+}
+
+jint JNICALL mc_jni_sendPlayPacketInChunk(JNIEnv* env, jclass, jint target, jint dimension, jint cx, jint cz,
+                                          jint packet_id, jbyteArray payload) {
+    if (target <= 0 || dimension < 0 || dimension > 2 || packet_id < 0) return -1;
+    return send_play_payload(env, payload, [=](const std::uint8_t* data, std::size_t length) {
+        return mc::net::play_send_targeted_chunk_packet(target, dimension, cx, cz, packet_id, data, length);
+    });
+}
+
+jint JNICALL mc_jni_sendPlayPacketInDimensionBatch(JNIEnv* env, jclass, jintArray targets,
+                                                   jint count, jint dimension, jint packet_id,
+                                                   jbyteArray payload) {
+    if (!env || !targets || !payload || dimension < 0 || dimension > 2 || packet_id < 0 ||
+            count < 0 || count > static_cast<jint>(mc::net::kPlayDimensionBatchLimit) ||
+            count > env->GetArrayLength(targets)) return -1;
+    if (!count || mc::net::play_slots_count() == 0) return 0;
+    std::array<jint, mc::net::kPlayDimensionBatchLimit> input;
+    env->GetIntArrayRegion(targets, 0, count, input.data());
+    if (env->ExceptionCheck()) return -1;
+    std::array<std::int32_t, mc::net::kPlayDimensionBatchLimit> ids;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+        if (input[i] <= 0) return -1;
+        ids[i] = input[i];
+    }
+    return send_play_payload(env, payload, [&](const std::uint8_t* data, std::size_t length) {
+        return mc::net::play_send_targeted_dimension_batch(
+                ids.data(), static_cast<std::size_t>(count), dimension, packet_id, data, length);
+    });
 }
 
 jint JNICALL mc_jni_storeRollback_host(JNIEnv* env, jclass cls, jint x, jint y, jint z,
@@ -3092,6 +4097,10 @@ void set_host_worldtime(struct mc_worldtime* world_time) noexcept {
 void set_host_world_data(struct mc_chunk_store* store, const char* region_dir) noexcept {
     HostWorldData& wd = host_world_storage();
     // 清空旧状态（幂等；重复调用以最后一次为准）：逐槽位释放 107 KB 光照块。
+    for (auto& slot : wd.secondary) {
+        mc_light_destroy(slot.light);
+        slot = {};
+    }
     for (HostLightSlot& slot : wd.slots) {
         if (slot.lc != nullptr) {
             mc_light_destroy(slot.lc);
@@ -3122,6 +4131,10 @@ void host_world_invalidate_light() noexcept {
     // 绝不与 tick 线程的查询/重算并发改槽位。
     if (g_host_world_data_thread.load(std::memory_order_acquire) != std::this_thread::get_id()) {
         return;
+    }
+    for (auto& slot : wd->secondary) {
+        mc_light_destroy(slot.light);
+        slot = {};
     }
     for (HostLightSlot& slot : wd->slots) {
         if (slot.lc != nullptr) {
@@ -3617,6 +4630,9 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldtimeSetAdvanceTime"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldtimeSetAdvanceTime)},
         {const_cast<char*>("worldtimeWeatherCycle"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldtimeWeatherCycle)},
         {const_cast<char*>("worldtimeSetWeatherCycle"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldtimeSetWeatherCycle)},
+        {const_cast<char*>("worldtimeWeatherFlags"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldtimeWeatherFlags)},
+        {const_cast<char*>("worldtimeWeatherDuration"), const_cast<char*>("(I)J"), to_jni_fn(&mc_jni_worldtimeWeatherDuration)},
+        {const_cast<char*>("worldtimeApplyWeather"), const_cast<char*>("(IJJJ)Z"), to_jni_fn(&mc_jni_worldtimeApplyWeather)},
         {const_cast<char*>("worldtimeCommandWeather"), const_cast<char*>("(II)V"), to_jni_fn(&mc_jni_worldtimeCommandWeather)},
         {const_cast<char*>("worldDifficulty"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldDifficulty)},
         {const_cast<char*>("worldSetDifficulty"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldSetDifficulty)},
@@ -3627,9 +4643,11 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("getPlayPluginChannels"), const_cast<char*>("(I)[Ljava/lang/String;"), to_jni_fn(&mc_jni_getPlayPluginChannels)},
         {const_cast<char*>("sendPlayPluginMessage"), const_cast<char*>("(ILjava/lang/String;[B)V"), to_jni_fn(&mc_jni_sendPlayPluginMessage)},
         // P1-12：世界群系 / 光照（数据源 = store + attrs side 表 + light BFS 引擎）
+        {const_cast<char*>("worldBiomeWireAt"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_worldBiomeWireAt)},
         {const_cast<char*>("worldBiomeAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldBiomeAt)},
-        {const_cast<char*>("worldLocateBiome"), const_cast<char*>("(IIIII)[I"), to_jni_fn(&mc_jni_worldLocateBiome)},
-        // round 147：/locate structure（kind, originX, originZ, radius）-> [found,x,z,flags]
+        {const_cast<char*>("worldLocateBiomeInDimension"), const_cast<char*>("(IIIIII)[I"), to_jni_fn(&mc_jni_worldLocateBiome)},
+        {const_cast<char*>("worldBiomeWireKey"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBiomeWireKey)},
+        // /locate structure（kind, originX, originZ, radius, dimension）-> [found,x,z,flags]
         {const_cast<char*>("worldLocateStructure"), const_cast<char*>("(IIIII)[I"), to_jni_fn(&mc_jni_worldLocateStructure)},
         {const_cast<char*>("requestShutdown"), const_cast<char*>("()V"), to_jni_fn(&mc_jni_requestShutdown)},
         {const_cast<char*>("blockStateString"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_blockStateString)},
@@ -3641,11 +4659,16 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldLightVerify"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldLightVerify)},
         // /summon → 原生生物子系统（mobs.*）
         {const_cast<char*>("worldSummon"), const_cast<char*>("(Ljava/lang/String;DDD)I"), to_jni_fn(&mc_jni_worldSummon)},
+        {const_cast<char*>("worldSummonInDimension"), const_cast<char*>("(Ljava/lang/String;DDDI)I"), to_jni_fn(&mc_jni_worldSummonInDimension)},
         {const_cast<char*>("mobsNaturalSpawning"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_mobsNaturalSpawning)},
         {const_cast<char*>("mobsSetNaturalSpawning"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mobsSetNaturalSpawning)},
         {const_cast<char*>("mobsLootEnabled"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_mobsLootEnabled)},
         {const_cast<char*>("mobsSetLootEnabled"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mobsSetLootEnabled)},
         {const_cast<char*>("worldplayDoFireTick"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldplayDoFireTick)},
+        {const_cast<char*>("worldLiveRule"), const_cast<char*>("(Ljava/lang/String;)I"), to_jni_fn(&mc_jni_worldLiveRule)},
+        {const_cast<char*>("worldSetLiveRule"), const_cast<char*>("(Ljava/lang/String;I)Z"), to_jni_fn(&mc_jni_worldSetLiveRule)},
+        {const_cast<char*>("worldplayFireSpreadRadius"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldplayFireSpreadRadius)},
+        {const_cast<char*>("worldplaySetFireSpreadRadius"), const_cast<char*>("(I)Z"), to_jni_fn(&mc_jni_worldplaySetFireSpreadRadius)},
         {const_cast<char*>("worldplaySetDoFireTick"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldplaySetDoFireTick)},
         {const_cast<char*>("worldplayRandomTickSpeed"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldplayRandomTickSpeed)},
         {const_cast<char*>("worldplaySetRandomTickSpeed"), const_cast<char*>("(I)Z"), to_jni_fn(&mc_jni_worldplaySetRandomTickSpeed)},
@@ -3656,6 +4679,21 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldBlockData"), const_cast<char*>("(III)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBlockData)},
         {const_cast<char*>("worldChunkLoaded"), const_cast<char*>("(II)Z"), to_jni_fn(&mc_jni_worldChunkLoaded)},
         {const_cast<char*>("worldContainerSetSlot"), const_cast<char*>("(IIIILjava/lang/String;I)I"), to_jni_fn(&mc_jni_worldContainerSetSlot)},
+        {const_cast<char*>("worldContainerReadInDimension"), const_cast<char*>("(IIII[J)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldContainerReadInDimension)},
+        {const_cast<char*>("worldContainerCommitInDimension"), const_cast<char*>("(IIIIJ[Ljava/lang/String;[I[I)I"), to_jni_fn(&mc_jni_worldContainerCommitInDimension)},
+        {const_cast<char*>("worldContainerPayloadInDimension"), const_cast<char*>("(IIIIJI)[B"), to_jni_fn(&mc_jni_worldContainerPayloadInDimension)},
+        {const_cast<char*>("worldContainerReplaceInDimension"), const_cast<char*>("(IIIIJILjava/lang/String;I[B)I"), to_jni_fn(&mc_jni_worldContainerReplaceInDimension)},
+        {const_cast<char*>("worldContainerCopyInDimension"), const_cast<char*>("(IIIIJIIIIJI)I"), to_jni_fn(&mc_jni_worldContainerCopyInDimension)},
+        {const_cast<char*>("worldContainerRead"), const_cast<char*>("(III[J)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldContainerRead)},
+        {const_cast<char*>("worldContainerCommit"), const_cast<char*>("(IIIJ[Ljava/lang/String;[I[I)I"), to_jni_fn(&mc_jni_worldContainerCommit)},
+        {const_cast<char*>("worldContainerPayload"), const_cast<char*>("(IIIJI)[B"), to_jni_fn(&mc_jni_worldContainerPayload)},
+        {const_cast<char*>("worldContainerReplace"), const_cast<char*>("(IIIJILjava/lang/String;I[B)I"), to_jni_fn(&mc_jni_worldContainerReplace)},
+        {const_cast<char*>("blockTagKnown"), const_cast<char*>("(Ljava/lang/String;)I"), to_jni_fn(&mc_jni_blockTagKnown)},
+        {const_cast<char*>("worldReadCommandBlocks"), const_cast<char*>("(IIIIIII[J)I"), to_jni_fn(&mc_jni_worldReadCommandBlocks)},
+        {const_cast<char*>("worldApplyCommandBlocks"), const_cast<char*>("(I[JIZ)I"), to_jni_fn(&mc_jni_worldApplyCommandBlocks)},
+        {const_cast<char*>("worldApplyCommandTemplate"), const_cast<char*>("(I[JI[B)I"), to_jni_fn(&mc_jni_worldApplyCommandTemplate)},
+        {const_cast<char*>("worldCompareBlocks"), const_cast<char*>("(IIIIIIIIIIZ)I"), to_jni_fn(&mc_jni_worldCompareBlocks)},
+        {const_cast<char*>("worldContainerCopy"), const_cast<char*>("(IIIJIIIIJI)I"), to_jni_fn(&mc_jni_worldContainerCopy)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},
@@ -3672,21 +4710,255 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("setIdleTimeoutMinutes"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_setIdleTimeoutMinutes)},
         // /fillbiome 群系覆盖（key -> wire id；区域覆盖 + 重发 + 侧车）
         {const_cast<char*>("worldBiomeWireId"), const_cast<char*>("(Ljava/lang/String;)I"), to_jni_fn(&mc_jni_worldBiomeWireId)},
+        {const_cast<char*>("worldFillBiomeInDimension"), const_cast<char*>("(IIIIIII[I[I[I)I"), to_jni_fn(&mc_jni_worldFillBiomeInDimension)},
         {const_cast<char*>("worldFillBiome"), const_cast<char*>("(IIIIIII[I)I"), to_jni_fn(&mc_jni_worldFillBiome)},
         // B2：/execute in <dimension> run tp → 跨维度传送
+        {const_cast<char*>("dimensionTeleportFacing"), const_cast<char*>("(IIDDDFF)Z"), to_jni_fn(&mc_jni_dimensionTeleportFacing)},
         {const_cast<char*>("dimensionTeleport"), const_cast<char*>("(IIDDD)Z"), to_jni_fn(&mc_jni_dimensionTeleport)},
         {const_cast<char*>("playerDimension"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_playerDimension)},
+        {const_cast<char*>("worldRollbackInDimension"), const_cast<char*>("(IIIIII)I"), to_jni_fn(&mc_jni_worldRollbackInDimension)},
+        {const_cast<char*>("worldDimensionMask"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldDimensionMask)},
+        {const_cast<char*>("worldChunkLoadedInDimension"), const_cast<char*>("(III)Z"), to_jni_fn(&mc_jni_worldChunkLoadedInDimension)},
+        {const_cast<char*>("worldChunkGenerated"), const_cast<char*>("(III)Z"), to_jni_fn(&mc_jni_worldChunkGenerated)},
+        {const_cast<char*>("worldLoadChunk"), const_cast<char*>("(IIIZ)Z"), to_jni_fn(&mc_jni_worldLoadChunk)},
+        {const_cast<char*>("worldHeightFlags"), const_cast<char*>("()[B"), to_jni_fn(&mc_jni_worldHeightFlags)},
+        {const_cast<char*>("worldColumnHeightFor"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_worldColumnHeightFor)},
+        {const_cast<char*>("worldChunkSnapshot"), const_cast<char*>("(IIII)[S"), to_jni_fn(&mc_jni_worldChunkSnapshot)},
+        {const_cast<char*>("worldLoadedChunks"), const_cast<char*>("(I)[J"), to_jni_fn(&mc_jni_worldLoadedChunks)},
+        {const_cast<char*>("playerSeesChunk"), const_cast<char*>("(IIII)Z"), to_jni_fn(&mc_jni_playerSeesChunk)},
+        {const_cast<char*>("playerSentChunks"), const_cast<char*>("(II)[J"), to_jni_fn(&mc_jni_playerSentChunks)},
+        {const_cast<char*>("playerViewDistance"), const_cast<char*>("(IZ)I"), to_jni_fn(&mc_jni_playerViewDistance)},
+        {const_cast<char*>("serverViewDistance"), const_cast<char*>("(Z)I"), to_jni_fn(&mc_jni_serverViewDistance)},
+        {const_cast<char*>("worldChunkCount"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_worldChunkCount)},
+        {const_cast<char*>("worldColumnHeight"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldColumnHeight)},
+        {const_cast<char*>("worldLightInDimension"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_worldLightInDimension)},
+        {const_cast<char*>("worldStateInDimension"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_worldStateInDimension)},
+        {const_cast<char*>("worldAdjustRespawnAnchor"), const_cast<char*>("(IIIIII)I"), to_jni_fn(&mc_jni_worldAdjustRespawnAnchor)},
+        {const_cast<char*>("itemDropDimension"), const_cast<char*>("(III)Z"), to_jni_fn(&mc_jni_itemDropDimension)},
+        {const_cast<char*>("itemDropOwner"), const_cast<char*>("(IIZZJJ)Z"), to_jni_fn(&mc_jni_itemDropOwner)},
         // round 143：/tp 服务端位置持久化（Java → native 待采纳队列）
         {const_cast<char*>("serverTeleport"), const_cast<char*>("(IDDDDD)V"), to_jni_fn(&mc_jni_serverTeleport)},
         // round 144：doImmediateRespawn（Java 死亡处理后请求自动重生）
         {const_cast<char*>("requestImmediateRespawn"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_requestImmediateRespawn)},
         // round 145：死亡规则镜像（keepInventory / doImmediateRespawn → 关停写 level.dat）
         {const_cast<char*>("mirrorDeathRules"), const_cast<char*>("(ZZ)V"), to_jni_fn(&mc_jni_mirrorDeathRules)},
+        {const_cast<char*>("mirrorNaturalRegeneration"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mirrorNaturalRegeneration)},
         // round 146：max_block_modifications 镜像（关停写 level.dat）
         {const_cast<char*>("mirrorMaxBlockModifications"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_mirrorMaxBlockModifications)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
+    // The targeted packet APIs and immutable state table landed independently.
+    // An older rt can expose any prefix of these without preventing startup.
+    JNINativeMethod optional_effects[] = {
+        {const_cast<char*>("sendPlayPacketInDimension"), const_cast<char*>("(III[B)I"),
+         to_jni_fn(&mc_jni_sendPlayPacketInDimension)},
+        {const_cast<char*>("sendPlayPacketInChunk"), const_cast<char*>("(IIIII[B)I"),
+         to_jni_fn(&mc_jni_sendPlayPacketInChunk)},
+        {const_cast<char*>("sendPlayPacketInDimensionBatch"), const_cast<char*>("([IIII[B)I"),
+         to_jni_fn(&mc_jni_sendPlayPacketInDimensionBatch)},
+        {const_cast<char*>("playerOnGround"), const_cast<char*>("(I)Z"),
+         to_jni_fn(&mc_jni_playerOnGround)},
+        {const_cast<char*>("blockStateTraits"), const_cast<char*>("()[B"),
+         to_jni_fn(&mc_jni_blockStateTraits)},
+    };
+    for (auto& method : optional_effects) {
+        if (rc != JNI_OK) break;
+        if (env_->GetStaticMethodID(local, method.name, method.signature)) {
+            rc = env_->RegisterNatives(local, &method, 1);
+            continue;
+        }
+        jthrowable pending = env_->ExceptionOccurred();
+        env_->ExceptionClear();
+        jclass missing = env_->FindClass("java/lang/NoSuchMethodError");
+        if (!pending || !missing || !env_->IsInstanceOf(pending, missing)) {
+            if (pending && missing) env_->Throw(pending);
+            rc = JNI_ERR;
+        }
+        if (pending) env_->DeleteLocalRef(pending);
+        if (missing) env_->DeleteLocalRef(missing);
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldForcedChunks", "(I)[J")) {
+            JNINativeMethod tickets[] = {
+                {const_cast<char*>("worldForcedChunks"), const_cast<char*>("(I)[J"), to_jni_fn(&mc_jni_worldForcedChunks)},
+                {const_cast<char*>("worldChunkForced"), const_cast<char*>("(III)Z"), to_jni_fn(&mc_jni_worldChunkForced)},
+                {const_cast<char*>("worldSetChunkForced"), const_cast<char*>("(IIIZ)Z"), to_jni_fn(&mc_jni_worldSetChunkForced)},
+                {const_cast<char*>("worldSaveInDimension"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_worldSaveInDimension)},
+            };
+            rc = env_->RegisterNatives(local, tickets, static_cast<jint>(std::size(tickets)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldBiomeSource", "(I)[J")) {
+            JNINativeMethod biomes[] = {
+                {const_cast<char*>("worldBiomeSource"), const_cast<char*>("(I)[J"), to_jni_fn(&mc_jni_worldBiomeSource)},
+                {const_cast<char*>("worldSampleBiome"), const_cast<char*>("(JIII)I"), to_jni_fn(&mc_jni_worldSampleBiome)},
+                {const_cast<char*>("worldFindBiome"), const_cast<char*>("(JIIIII[I)[I"), to_jni_fn(&mc_jni_worldFindBiome)},
+            };
+            rc = env_->RegisterNatives(local, biomes, static_cast<jint>(std::size(biomes)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldSearchStructures", "(IIIIZ[Ljava/lang/String;)[I")) {
+            JNINativeMethod search[] = {
+                {const_cast<char*>("worldSearchStructures"), const_cast<char*>("(IIIIZ[Ljava/lang/String;)[I"),
+                 to_jni_fn(&mc_jni_worldSearchStructures)},
+            };
+            rc = env_->RegisterNatives(local, search, static_cast<jint>(std::size(search)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldChunkStructures", "(III)[B")) {
+            JNINativeMethod structures[] = {
+                {const_cast<char*>("worldChunkStructures"), const_cast<char*>("(III)[B"), to_jni_fn(&mc_jni_worldChunkStructures)},
+                {const_cast<char*>("worldSetStructureData"), const_cast<char*>("(IIILjava/lang/String;Z[B)Z"),
+                 to_jni_fn(&mc_jni_worldSetStructureData)},
+            };
+            rc = env_->RegisterNatives(local, structures, static_cast<jint>(std::size(structures)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "playerSaveData", "(IIDDDFFII)I")) {
+            JNINativeMethod players[] = {
+                {const_cast<char*>("playerSaveData"), const_cast<char*>("(IIDDDFFII)I"), to_jni_fn(&mc_jni_playerSaveData)},
+                {const_cast<char*>("playerLoadData"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_playerLoadData)},
+            };
+            rc = env_->RegisterNatives(local, players, static_cast<jint>(std::size(players)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldPersistentData", "(I)[B")) {
+            JNINativeMethod data[] = {
+                {const_cast<char*>("worldPersistentData"), const_cast<char*>("(I)[B"), to_jni_fn(&mc_jni_worldPersistentData)},
+                {const_cast<char*>("worldSetPersistentData"), const_cast<char*>("(I[B)Z"), to_jni_fn(&mc_jni_worldSetPersistentData)},
+            };
+            rc = env_->RegisterNatives(local, data, static_cast<jint>(std::size(data)));
+        } else {
+            env_->ExceptionClear(); // Older runtime without level.dat plugin data.
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldChunkData", "(III)[B")) {
+            JNINativeMethod extras[] = {
+                {const_cast<char*>("worldChunkData"), const_cast<char*>("(III)[B"), to_jni_fn(&mc_jni_worldChunkData)},
+                {const_cast<char*>("worldSetChunkData"), const_cast<char*>("(III[B)Z"), to_jni_fn(&mc_jni_worldSetChunkData)},
+                {const_cast<char*>("worldChunkInhabitedTime"), const_cast<char*>("(III)J"), to_jni_fn(&mc_jni_worldChunkInhabitedTime)},
+                {const_cast<char*>("worldSetChunkInhabitedTime"), const_cast<char*>("(IIIJ)Z"), to_jni_fn(&mc_jni_worldSetChunkInhabitedTime)},
+            };
+            rc = env_->RegisterNatives(local, extras, static_cast<jint>(std::size(extras)));
+        } else {
+            env_->ExceptionClear(); // Older runtime without chunk metadata support.
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "itemDropSnapshot", "(II)[J")) {
+            JNINativeMethod drops[] = {
+                {const_cast<char*>("itemDropSnapshot"), const_cast<char*>("(II)[J"),
+                 to_jni_fn(&mc_jni_itemDropSnapshot)},
+            };
+            rc = env_->RegisterNatives(local, drops, static_cast<jint>(std::size(drops)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "itemDropTrackers", "(II)[I")) {
+            JNINativeMethod trackers[] = {
+                {const_cast<char*>("itemDropTrackers"), const_cast<char*>("(II)[I"),
+                 to_jni_fn(&mc_jni_itemDropTrackers)},
+            };
+            rc = env_->RegisterNatives(local, trackers, static_cast<jint>(std::size(trackers)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "playerTrackers", "(I)[I")) {
+            JNINativeMethod observer_methods[] = {
+                {const_cast<char*>("playerTrackers"), const_cast<char*>("(I)[I"),
+                 to_jni_fn(&mc_jni_playerTrackers)},
+                {const_cast<char*>("publishActiveHand"), const_cast<char*>("(II)Z"),
+                 to_jni_fn(&mc_jni_publishActiveHand)},
+                {const_cast<char*>("playerVisibility"), const_cast<char*>("(IJJZ)Z"),
+                 to_jni_fn(&mc_jni_playerVisibility)},
+            };
+            rc = env_->RegisterNatives(local, observer_methods,
+                    static_cast<jint>(std::size(observer_methods)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "publishPlayerSwing", "(IZ)Z")) {
+            JNINativeMethod animation = {const_cast<char*>("publishPlayerSwing"), const_cast<char*>("(IZ)Z"),
+                                        to_jni_fn(&mc_jni_publishPlayerSwing)};
+            rc = env_->RegisterNatives(local, &animation, 1);
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "publishPlayerMotion", "(IIZ)Z")) {
+            JNINativeMethod movement = {const_cast<char*>("publishPlayerMotion"), const_cast<char*>("(IIZ)Z"),
+                                       to_jni_fn(&mc_jni_publishPlayerMotion)};
+            rc = env_->RegisterNatives(local, &movement, 1);
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldSetBedOccupied", "(IIIIIZ)J")) {
+            JNINativeMethod bed[] = {
+                {const_cast<char*>("worldSetBedOccupied"), const_cast<char*>("(IIIIIZ)J"),
+                    to_jni_fn(&mc_jni_worldSetBedOccupied)},
+                {const_cast<char*>("publishPlayerBed"), const_cast<char*>("(IJZ)Z"),
+                    to_jni_fn(&mc_jni_publishPlayerBed)}
+            };
+            rc = env_->RegisterNatives(local, bed, 2);
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldBedSafe", "(III)Z")) {
+            JNINativeMethod safety = {const_cast<char*>("worldBedSafe"), const_cast<char*>("(III)Z"),
+                                     to_jni_fn(&mc_jni_worldBedSafe)};
+            rc = env_->RegisterNatives(local, &safety, 1);
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    // Optional so existing Java runtimes continue to load with the original facing API.
+    if (rc == JNI_OK) {
+        if (env_->GetStaticMethodID(local, "dimensionTeleportRelative", "(IIDDDFFI)Z")) {
+            JNINativeMethod relative[] = {
+                {const_cast<char*>("dimensionTeleportRelative"), const_cast<char*>("(IIDDDFFI)Z"),
+                 to_jni_fn(&mc_jni_dimensionTeleportRelative)},
+            };
+            rc = env_->RegisterNatives(local, relative, 1);
+        } else {
+            jthrowable pending = env_->ExceptionOccurred();
+            env_->ExceptionClear();
+            jclass missing = env_->FindClass("java/lang/NoSuchMethodError");
+            if (!pending || !missing || !env_->IsInstanceOf(pending, missing)) {
+                if (pending && missing) env_->Throw(pending);
+                rc = JNI_ERR;
+            }
+            if (missing) env_->DeleteLocalRef(missing);
+            if (pending) env_->DeleteLocalRef(pending);
+        }
+    }
     // Old test runtimes have neither method. Do not let a missing optional pair
     // prevent boot, but fail a mismatched or incomplete new bridge registration.
     if (rc == JNI_OK) {
@@ -3837,6 +5109,26 @@ bool JvmHost::start(std::uint64_t base_address, bool prepare_network_dispatch, s
     return true;
 }
 
+void JvmHost::advance_worldtime(mc_worldtime* clock) noexcept {
+    mc_worldtime_tick_guarded(clock, [](void* context, int32_t flags) -> int {
+        auto* env = static_cast<JvmHost*>(context)->env_;
+        if (env == nullptr) return 1;
+        // Resolve lazily so the normal tick path needs neither a JNI call nor an
+        // eager class load. The tick thread keeps no local refs after a transition.
+        jclass weather = env->FindClass("com/mcchajian/rt/bukkit/WeatherChanges");
+        jmethodID approve = weather ? env->GetStaticMethodID(weather, "natural", "(I)Z") : nullptr;
+        const jboolean accepted = approve
+                ? env->CallStaticBooleanMethod(weather, approve, static_cast<jint>(flags)) : JNI_FALSE;
+        if (weather) env->DeleteLocalRef(weather);
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+            return 0;
+        }
+        return accepted == JNI_TRUE ? 1 : 0;
+    }, this);
+}
+
 bool JvmHost::tick(std::uint64_t tick_index, std::string& error) {
     if (env_ == nullptr || bootstrap_class_ == nullptr || on_tick_method_ == nullptr) {
         error = "JVM not ready for onTick";
@@ -3947,6 +5239,20 @@ bool JvmHost::run_world_api_probe(std::string& error) {
         return false;
     }
     return true;
+}
+
+void JvmHost::finish_player_events() noexcept {
+    if (!env_ || !bootstrap_class_) return;
+    jclass players = env_->FindClass("com/mcchajian/rt/player/PlayerRegistry");
+    if (players) {
+        auto finalize = env_->GetStaticMethodID(players, "beforeNetworkShutdown", "()V");
+        if (finalize) {
+            env_->CallStaticVoidMethod(players, finalize);
+            if (env_->ExceptionCheck()) describe_and_clear_exception();
+        }
+        env_->DeleteLocalRef(players);
+    }
+    if (env_->ExceptionCheck()) env_->ExceptionClear(); // Older runtime.
 }
 
 void JvmHost::shutdown() noexcept {

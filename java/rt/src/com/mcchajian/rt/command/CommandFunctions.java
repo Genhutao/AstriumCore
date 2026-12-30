@@ -9,17 +9,16 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.mcchajian.rt.NativeBridge;
+import com.mcchajian.rt.command.builtin.CommandSupport;
+import com.mcchajian.rt.command.builtin.ExecuteCommand;
+import com.mcchajian.rt.inventory.Nbt;
 import com.mcchajian.rt.mod.ModLoader;
 import com.mcchajian.rt.playerdata.NativePlayerData;
 
@@ -45,9 +44,9 @@ import com.mcchajian.rt.playerdata.NativePlayerData;
  * 不静默截断）。{@code #minecraft:load} 在首个 tick 执行一次，{@code #minecraft:tick} 每 tick 执行
  * （标签为空时零开销）；{@code /schedule} 到期函数以控制台（服务器）身份执行。
  *
- * <p><b>诚实边界</b>：函数宏参数（行首 {@code $} 与 {@code /function <name> <args>}）未实现——
- * 遇到宏行或多余参数会明确报错；标签 JSON 只解析 {@code values}（字符串或 {@code {"id": ...}}），
- * 不实现 {@code replace} 合并语义；不支持 zip 形式的数据包（只读目录与模组 jar）。
+ * <p>宏在分派首条指令前按复合 NBT 参数展开。标签支持嵌套、可选引用与 replace。
+ * 自动函数在初次执行、数据包启停或重载后解析，普通 /function 仍按调用读取。
+ * 世界数据包只读目录和模组 jar。
  */
 public final class CommandFunctions {
 
@@ -56,7 +55,7 @@ public final class CommandFunctions {
     /** 单次顶层函数调用的命令链上限（包含嵌套函数内的命令）。 */
     public static final int MAX_COMMANDS = 65536;
 
-    private static final int MAX_TAG_EXPANSION_DEPTH = 8;
+    private static final int MAX_FUNCTION_BYTES = 2 * 1024 * 1024;
     private static final Pattern ID_PATTERN = Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
     private static final String PROP_DATAPACKS_DIR = "mcchajian.datapacks.dir";
 
@@ -68,34 +67,59 @@ public final class CommandFunctions {
                          Integer value) {
     }
 
+    /** A nested function consumes the same sequence budget as its caller. */
+    private static final class Chain {
+        final int limit;
+        final boolean automatic;
+        int activeBytes;
+        int dispatches;
+        int nested;
+        boolean exhausted;
+
+        Chain(final int limit, final boolean automatic) {
+            this.limit = limit;
+            this.automatic = automatic;
+        }
+
+        void consume(final String id) {
+            exhausted = dispatches >= limit;
+            check(id);
+            dispatches++;
+        }
+
+        void check(final String id) {
+            if (exhausted) {
+                throw new IllegalStateException("Command chain limit (" + limit
+                        + ") exceeded in function " + id);
+            }
+        }
+    }
+
     private static final class Frame {
-        final String id;
+        final Chain chain;
         boolean returned;
         boolean failed;
         Integer value;
 
-        Frame(final String id) {
-            this.id = id;
+        Frame(final Chain chain) {
+            this.chain = chain;
         }
     }
 
-    private record Scheduled(String name, long atTick) {
-    }
+    private static FunctionSchedule scheduled;
 
     private static final ThreadLocal<ArrayDeque<Frame>> FRAMES =
             ThreadLocal.withInitial(ArrayDeque::new);
-    private static final List<Scheduled> SCHEDULED = new ArrayList<Scheduled>();
 
     private static long lastTick;
-    private static int totalDispatches;
-    private static int totalNestedCalls;
     private static int lastScheduledRuns;
     private static int loadTagRunCount;
     private static int tickTagRunCount;
     private static boolean tagsInitialized;
     private static boolean loadTagsRun;
-    private static List<String> loadTagFunctions = List.of();
-    private static List<String> tickTagFunctions = List.of();
+    private static final FunctionProgram.Cache AUTO_NESTED = new FunctionProgram.Cache();
+    private static FunctionProgram loadTagFunctions = FunctionProgram.EMPTY;
+    private static FunctionProgram tickTagFunctions = FunctionProgram.EMPTY;
     /** 运行期禁用的世界数据包目录名（/datapack disable；仅本进程，不写 level.dat）。 */
     private static final java.util.Set<String> DISABLED_PACKS =
             new java.util.LinkedHashSet<String>();
@@ -143,10 +167,19 @@ public final class CommandFunctions {
         if (id.indexOf(':') < 0) {
             id = "minecraft:" + id;
         }
-        if (!ID_PATTERN.matcher(id).matches() || id.contains("..")) {
+        if (!ID_PATTERN.matcher(id).matches() || id.contains("..") || id.contains(":/")
+                || id.contains("//") || id.endsWith("/") || id.startsWith(".:")) {
             return null;
         }
         return id;
+    }
+
+    /** Canonical function or function-tag name used by commands and the schedule journal. */
+    public static String functionKey(final String raw) {
+        if (raw == null) return null;
+        final boolean tag = raw.startsWith("#");
+        final String name = normalizeId(tag ? raw.substring(1) : raw);
+        return name == null ? null : tag ? "#" + name : name;
     }
 
     /** 数据包目录名（单个包 override 用目录名；否则子目录名）。 */
@@ -213,13 +246,23 @@ public final class CommandFunctions {
         return out;
     }
 
+    private static String readText(final InputStream in, final String relativePath) throws IOException {
+        if (!relativePath.endsWith(".mcfunction")) return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        final byte[] bytes = in.readNBytes(MAX_FUNCTION_BYTES + 1);
+        if (bytes.length > MAX_FUNCTION_BYTES) throw new IllegalArgumentException("Function size limit exceeded");
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
     private static String readResource(final String ns, final String relativePath) {
         // 1) 世界数据包
         for (final Path pack : datapackDirs()) {
             final Path file = pack.resolve("data").resolve(ns).resolve(relativePath);
             if (Files.isRegularFile(file)) {
-                try {
-                    return Files.readString(file, StandardCharsets.UTF_8);
+                try (InputStream in = Files.newInputStream(file)) {
+                    if (relativePath.endsWith(".mcfunction") && !file.toRealPath().startsWith(pack.toRealPath())) {
+                        throw new IllegalArgumentException("Function escapes its data pack: " + relativePath);
+                    }
+                    return readText(in, relativePath);
                 } catch (IOException ignored) {
                     // 读失败继续找下一个来源；最终找不到会如实报 Unknown function。
                 }
@@ -235,7 +278,7 @@ public final class CommandFunctions {
                 final ZipEntry entry = zip.getEntry(entryName);
                 if (entry != null) {
                     try (InputStream in = zip.getInputStream(entry)) {
-                        return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                        return readText(in, relativePath);
                     }
                 }
             } catch (IOException ignored) {
@@ -278,7 +321,7 @@ public final class CommandFunctions {
             return null;
         }
         try (InputStream in = z.getInputStream(entry)) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return readText(in, relativePath);
         } catch (final IOException ignored) {
             return null;
         }
@@ -310,26 +353,31 @@ public final class CommandFunctions {
         return readFunction(rawId) != null;
     }
 
-    /** 解析函数文本为命令行（去注释/空行/前导斜杠；保留行内内容原样）。 */
+    /** One pass, including line continuations. Do not allocate an array for a file full of newlines. */
     static List<String> parseLines(final String content) {
-        final List<String> out = new ArrayList<String>();
-        if (content == null) {
-            return out;
-        }
-        String text = content;
-        if (text.startsWith("\uFEFF")) {
-            text = text.substring(1);
-        }
-        for (final String rawLine : text.split("\\r?\\n")) {
-            String line = rawLine.trim();
-            if (line.isEmpty() || line.startsWith("#")) {
+        final List<String> out = new ArrayList<>();
+        if (content == null) return out;
+        StringBuilder joined = null;
+        int offset = content.startsWith("\uFEFF") ? 1 : 0;
+        while (offset < content.length()) {
+            final int next = content.indexOf('\n', offset);
+            String line = content.substring(offset, next < 0 ? content.length() : next).trim();
+            offset = next < 0 ? content.length() : next + 1;
+            if (joined == null && (line.isEmpty() || line.startsWith("#"))) continue;
+            if (line.endsWith("\\")) {
+                if (joined == null) joined = new StringBuilder();
+                joined.append(line, 0, line.length() - 1);
                 continue;
             }
-            if (line.startsWith("/")) {
-                line = line.substring(1);
+            if (joined != null) {
+                line = joined.append(line).toString();
+                joined = null;
             }
+            if (line.startsWith("/")) line = line.substring(1);
+            if (out.size() >= FunctionProgram.MAX_LINES) throw new IllegalArgumentException("Function line limit exceeded");
             out.add(line);
         }
+        if (joined != null) throw new IllegalArgumentException("Unterminated function line continuation");
         return out;
     }
 
@@ -342,92 +390,74 @@ public final class CommandFunctions {
         return !FRAMES.get().isEmpty();
     }
 
-    /**
-     * 以 {@code sender} 身份执行一个函数（含嵌套 {@code function}）；不发送命令回复。
-     *
-     * @throws IllegalArgumentException 函数不存在 / id 非法 / 含未支持的宏行
-     * @throws IllegalStateException    递归深度或命令链超限
-     */
-    public static synchronized Result call(final org.bukkit.command.CommandSender sender,
-                                           final String rawId) {
-        final String id = normalizeId(rawId);
-        if (id == null) {
-            throw new IllegalArgumentException("Invalid function id: " + rawId);
-        }
-        final String content = readFunction(id);
-        if (content == null) {
-            throw new IllegalArgumentException("Unknown function: " + id);
-        }
-        final List<String> lines = parseLines(content);
-        for (final String line : lines) {
-            if (line.startsWith("$")) {
-                throw new IllegalArgumentException("Function '" + id + "' uses macro line '"
-                        + line + "'; mcfunction macro arguments are not supported");
-            }
-        }
-        final ArrayDeque<Frame> stack = FRAMES.get();
-        if (stack.size() >= MAX_DEPTH) {
+    /** A tag shares one command budget. Each member has a separate return frame. */
+    public static Result call(final org.bukkit.command.CommandSender sender, final String rawId) {
+        return callFromCommand(sender, rawId, null);
+    }
+
+    public static Result callFromCommand(final org.bukkit.command.CommandSender sender,
+                                         final String rawId) {
+        return callFromCommand(sender, rawId, null);
+    }
+
+    public static synchronized Result callFromCommand(final org.bukkit.command.CommandSender sender,
+                                                        final String rawId, final Nbt.CompoundTag arguments) {
+        final String id = functionKey(rawId);
+        if (id == null) throw new IllegalArgumentException("Invalid function id: " + rawId);
+        if (FRAMES.get().size() >= MAX_DEPTH) {
             throw new IllegalStateException("Max function call depth (" + MAX_DEPTH
                     + ") exceeded while calling " + id);
         }
-        final boolean topLevel = stack.isEmpty();
-        if (topLevel) {
-            totalDispatches = 0;
-            totalNestedCalls = 0;
-        }
-        if (!topLevel) {
-            totalNestedCalls++;
-        }
-        final Frame frame = new Frame(id);
-        stack.push(frame);
-        int budget = topLevel ? MAX_COMMANDS : MAX_COMMANDS;
-        try {
-            for (final String line : lines) {
-                if (frame.returned) {
-                    break;
-                }
-                if (budget-- <= 0) {
-                    throw new IllegalStateException("Command chain limit (" + MAX_COMMANDS
-                            + ") exceeded in function " + id);
-                }
-                totalDispatches++;
-                CommandRegistry.dispatch(sender, line);
-            }
-            return new Result(id, totalDispatches, totalNestedCalls, frame.returned,
-                    frame.failed, frame.value);
-        } finally {
-            stack.pop();
-            if (stack.isEmpty()) {
-                FRAMES.remove();
-            }
-        }
+        final Frame parent = FRAMES.get().peek();
+        final boolean automatic = parent != null && parent.chain.automatic;
+        final FunctionProgram template = automatic ? AUTO_NESTED.get(id) : FunctionProgram.read(id, true);
+        return execute(sender, id, template.bind(arguments), automatic);
     }
 
-    /**
-     * 顶层 {@code /function} 命令入口：与 {@link #call} 相同，但只统计本次调用子树
-     * （嵌套命令由同一路径累加）。{@code topLevel} 之外（如 {@code return run function}）
-     * 调用会正确累加嵌套计数。
-     */
-    public static synchronized Result callFromCommand(
-            final org.bukkit.command.CommandSender sender, final String rawId) {
-        final boolean alreadyInFunction = inFunction();
-        final int baseDispatches = totalDispatches;
-        final int baseNested = totalNestedCalls;
+    private static Result execute(final org.bukkit.command.CommandSender sender, final String id,
+                                  final FunctionProgram programs, final boolean automatic) {
+        final ArrayDeque<Frame> stack = FRAMES.get();
+        final Chain chain;
+        if (stack.isEmpty()) {
+            chain = new Chain(CommandSupport.commandLimit(sender, "max_command_sequence_length", MAX_COMMANDS), automatic);
+        } else {
+            chain = stack.peek().chain;
+            chain.nested++;
+        }
+        // A recursive macro can expand to megabytes before dispatching a single command.
+        if (programs.bytes() > 64 * 1024 * 1024 - chain.activeBytes) {
+            throw new IllegalStateException("Active function size limit exceeded in " + id);
+        }
+        chain.activeBytes += programs.bytes();
+        final int before = chain.dispatches;
+        final int beforeNested = chain.nested;
+        boolean returned = false;
+        boolean succeeded = false;
+        int sum = 0;
         try {
-            final Result result = call(sender, rawId);
-            if (alreadyInFunction) {
-                // 作为子调用（return run function ...）：保留 child 结果值，计数仅用于外层汇总。
-                return result;
+            for (final FunctionProgram.Member program : programs.members()) {
+                final Frame frame = new Frame(chain);
+                stack.push(frame);
+                try {
+                    for (final String line : program.lines()) {
+                        if (frame.returned) break;
+                        chain.consume(program.name());
+                        ExecuteCommand.dispatchNested(sender, line);
+                        // An inner command may have converted the exception to a chat error.
+                        chain.check(program.name());
+                    }
+                    returned |= frame.returned;
+                    succeeded |= frame.returned && !frame.failed;
+                    if (frame.value != null) sum += frame.value;
+                } finally {
+                    stack.pop();
+                }
             }
-            return new Result(result.id(), totalDispatches - baseDispatches,
-                    totalNestedCalls - baseNested, result.returned(), result.failed(),
-                    result.value());
+            return new Result(id, chain.dispatches - before, chain.nested - beforeNested,
+                    returned, returned && !succeeded, succeeded ? sum : null);
         } finally {
-            if (!alreadyInFunction && !inFunction()) {
-                // 顶层调用结束：计数归零，避免跨调用泄漏（下一次 call 的 topLevel 也会重置）。
-                totalDispatches = 0;
-                totalNestedCalls = 0;
-            }
+            chain.activeBytes -= programs.bytes();
+            if (stack.isEmpty()) FRAMES.remove();
         }
     }
 
@@ -448,29 +478,57 @@ public final class CommandFunctions {
     //  /schedule
     // ==================================================================
 
-    /** 调度一个函数在 {@code delayTicks} tick 后以控制台身份执行；返回目标 tick。 */
-    public static synchronized long schedule(final String rawId, final long delayTicks,
-                                             final boolean append) {
-        final String id = normalizeId(rawId);
-        final long atTick = lastTick + Math.max(0L, delayTicks);
-        if (!append) {
-            SCHEDULED.removeIf(entry -> entry.name().equals(id));
+    private static FunctionSchedule timer() {
+        if (scheduled == null) {
+            // Pure JVM callers without a storage context use memory only. Hosts and isolated
+            // integration tests use the same world-specific directory as command storage.
+            final boolean persistent = !System.getProperty("mcchajian.storage.dir", "").isEmpty()
+                    || System.getenv("MCCHAJIAN_LEVEL_DAT") != null;
+            scheduled = new FunctionSchedule(persistent
+                    ? CommandStorage.dataDir().resolve(FunctionSchedule.FILE) : null);
         }
-        SCHEDULED.add(new Scheduled(id, atTick));
-        return atTick;
+        return scheduled;
     }
 
-    /** 清除某函数的全部调度；返回清除条数。 */
+    private static long gameTime() {
+        try {
+            final long time = NativeBridge.worldtimeGameTime();
+            if (time < 0) throw new IllegalStateException("World game time is unavailable");
+            return time;
+        } catch (final LinkageError standalone) {
+            return lastTick;
+        }
+    }
+
+    /** Validate before replacing any prior timer. Callers cannot accidentally remove valid work. */
+    public static synchronized long schedule(final String rawId, final long delayTicks,
+                                             final boolean append) {
+        final String id = functionKey(rawId);
+        if (id == null || id.length() > 255) throw new IllegalArgumentException("Invalid function id: " + rawId);
+        if (delayTicks < 1 || delayTicks > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Schedule delay must be at least one tick");
+        }
+        final long now = gameTime();
+        if (now < 0 || now > Long.MAX_VALUE - delayTicks) {
+            throw new IllegalArgumentException("Scheduled game time is out of range");
+        }
+        FunctionProgram.read(id, true).bind(null);
+        return timer().schedule(id, now + delayTicks, append);
+    }
+
     public static synchronized int clearSchedule(final String rawId) {
-        final String id = normalizeId(rawId);
-        final int before = SCHEDULED.size();
-        SCHEDULED.removeIf(entry -> entry.name().equals(id));
-        return before - SCHEDULED.size();
+        final String id = functionKey(rawId);
+        if (id == null) throw new IllegalArgumentException("Invalid function id: " + rawId);
+        return timer().clear(id);
+    }
+
+    public static synchronized List<String> scheduledNames() {
+        return timer().pendingNames();
     }
 
     /** 当前待执行调度条数（诊断/自测用）。 */
     public static synchronized int pendingCount() {
-        return SCHEDULED.size();
+        return timer().size();
     }
 
     /** 最近一次 {@link #onTick} 执行的调度条数（诊断/自测用）。 */
@@ -482,80 +540,30 @@ public final class CommandFunctions {
     //  标签（#minecraft:load / #minecraft:tick）与 tick 钩子
     // ==================================================================
 
-    /** 解析函数标签（{@code #ns:tag} 或裸名 -> minecraft 命名空间）；支持嵌套 # 引用。 */
-    static List<String> resolveTag(final String rawTag) {
-        final List<String> out = new ArrayList<String>();
-        final LinkedHashSet<String> seen = new LinkedHashSet<String>();
-        resolveTagInto(rawTag, out, seen, 0);
-        return out;
-    }
-
-    private static void resolveTagInto(final String rawTag, final List<String> out,
-                                       final LinkedHashSet<String> seen, final int depth) {
-        if (depth > MAX_TAG_EXPANSION_DEPTH) {
-            return;
-        }
-        String id = rawTag == null ? "" : rawTag.trim().toLowerCase(Locale.ROOT);
-        if (id.startsWith("#")) {
-            id = id.substring(1);
-        }
-        if (id.indexOf(':') < 0) {
-            id = "minecraft:" + id;
-        }
-        if (!ID_PATTERN.matcher(id).matches() || !seen.add(id)) {
-            return;
-        }
-        final int colon = id.indexOf(':');
-        final String json = readResource(id.substring(0, colon),
-                "tags/function/" + id.substring(colon + 1) + ".json");
-        if (json == null) {
-            return;
-        }
+    /** Snapshot automatic functions at datapack load, not at every world tick. */
+    private static FunctionProgram automaticTag(final String name) {
         try {
-            final JsonElement root = JsonParser.parseString(json);
-            if (!root.isJsonObject()) {
-                return;
-            }
-            final JsonObject object = root.getAsJsonObject();
-            final JsonElement values = object.get("values");
-            if (values == null || !values.isJsonArray()) {
-                return;
-            }
-            final JsonArray array = values.getAsJsonArray();
-            for (final JsonElement element : array) {
-                String ref = null;
-                if (element.isJsonPrimitive()) {
-                    ref = element.getAsString();
-                } else if (element.isJsonObject()) {
-                    final JsonElement idValue = element.getAsJsonObject().get("id");
-                    if (idValue != null && idValue.isJsonPrimitive()) {
-                        ref = idValue.getAsString();
-                    }
-                }
-                if (ref == null || ref.isEmpty()) {
-                    continue;
-                }
-                if (ref.startsWith("#")) {
-                    resolveTagInto(ref, out, seen, depth + 1);
-                } else {
-                    final String fn = normalizeId(ref);
-                    if (fn != null && !out.contains(fn)) {
-                        out.add(fn);
-                    }
-                }
-            }
-        } catch (RuntimeException ignored) {
-            // 非法标签 JSON：忽略该标签（不静默伪造条目）。
+            return FunctionProgram.read(name, false).bind(null);
+        } catch (final IllegalArgumentException invalid) {
+            System.err.println("[command] Invalid function tag " + name + ": " + invalid.getMessage());
+            return FunctionProgram.EMPTY;
         }
     }
 
     private static void ensureTags() {
-        if (tagsInitialized) {
-            return;
-        }
+        if (tagsInitialized) return;
         tagsInitialized = true;
-        loadTagFunctions = resolveTag("#minecraft:load");
-        tickTagFunctions = resolveTag("#minecraft:tick");
+        loadTagFunctions = automaticTag("#minecraft:load");
+        tickTagFunctions = automaticTag("#minecraft:tick");
+    }
+
+    private static void runTag(final org.bukkit.command.CommandSender sender,
+                               final String name, final FunctionProgram programs) {
+        try {
+            execute(sender, name, programs, true);
+        } catch (final RuntimeException invalid) {
+            System.err.println("[command] " + name + " failed: " + invalid.getMessage());
+        }
     }
 
     /** 每个宿主 tick（{@code Bootstrap.onTick}）调用：load/tick 标签 + 到期 /schedule 函数。 */
@@ -570,32 +578,26 @@ public final class CommandFunctions {
         lastScheduledRuns = 0;
         final org.bukkit.command.CommandSender console = CommandRegistry.consoleSender();
         // #minecraft:load 只在首个 tick 执行一次；#minecraft:tick 每 tick 执行。
-        if (!loadTagsRun && !loadTagFunctions.isEmpty()) {
+        if (!loadTagsRun && !loadTagFunctions.members().isEmpty()) {
             loadTagsRun = true;
-            for (final String fn : loadTagFunctions) {
-                loadTagRunCount++;
-                runQuietly(console, fn, "load tag");
-            }
+            loadTagRunCount += loadTagFunctions.members().size();
+            runTag(console, "#minecraft:load", loadTagFunctions);
+            loadTagFunctions = FunctionProgram.EMPTY;
         }
-        if (!tickTagFunctions.isEmpty()) {
-            for (final String fn : tickTagFunctions) {
-                tickTagRunCount++;
-                runQuietly(console, fn, "tick tag");
-            }
+        if (!tickTagFunctions.members().isEmpty()) {
+            tickTagRunCount += tickTagFunctions.members().size();
+            runTag(console, "#minecraft:tick", tickTagFunctions);
         }
-        if (!SCHEDULED.isEmpty()) {
-            final List<Scheduled> due = new ArrayList<Scheduled>();
-            for (final Scheduled entry : SCHEDULED) {
-                if (entry.atTick() <= tick) {
-                    due.add(entry);
-                }
-            }
-            if (!due.isEmpty()) {
-                SCHEDULED.removeAll(due);
-                for (final Scheduled entry : due) {
+        final FunctionSchedule queue = timer();
+        if (queue.hasPending()) {
+            try {
+                for (final String name : queue.due(gameTime())) {
                     lastScheduledRuns++;
-                    runQuietly(console, entry.name(), "scheduled function");
+                    runQuietly(console, name, "scheduled function");
                 }
+            } catch (final IllegalStateException failure) {
+                // Persist failures disable this queue. Independent tick labels continue to run.
+                System.err.println("[command] Cannot drain scheduled functions: " + failure.getMessage());
             }
         }
     }
@@ -689,11 +691,27 @@ public final class CommandFunctions {
         }
     }
 
-    private static void invalidateTagCache() {
+    private static volatile long automaticGeneration = 1;
+
+    /** Manual forked commands can run /reload or change the pack order between sibling branches. */
+    public static long resourceGeneration() {
+        return automaticGeneration;
+    }
+
+    /** Zero outside load/tick functions. Resources compiled for one generation never cross a reload. */
+    public static long automaticGeneration() {
+        final Frame frame = FRAMES.get().peek();
+        return frame != null && frame.chain.automatic ? automaticGeneration : 0;
+    }
+
+    /** Refresh automatic tag membership and contents on the next game tick. */
+    public static synchronized void invalidateTagCache() {
         tagsInitialized = false;
         loadTagsRun = false;
-        loadTagFunctions = List.of();
-        tickTagFunctions = List.of();
+        loadTagFunctions = FunctionProgram.EMPTY;
+        tickTagFunctions = FunctionProgram.EMPTY;
+        AUTO_NESTED.clear();
+        ++automaticGeneration;
     }
 
     /**
@@ -770,12 +788,14 @@ public final class CommandFunctions {
     /** tab 补全：世界数据包里的函数 id（不扫模组 jar；按前缀过滤，最多 100 条）。 */
     public static List<String> listDatapackFunctions(final String prefix) {
         final String p = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
+        final boolean tags = p.startsWith("#");
+        final String suffix = tags ? ".json" : ".mcfunction";
         final List<String> out = new ArrayList<String>();
         for (final Path pack : datapackDirs()) {
             final Path data = pack.resolve("data");
             try (DirectoryStream<Path> namespaces = Files.newDirectoryStream(data)) {
                 for (final Path nsDir : namespaces) {
-                    final Path functionDir = nsDir.resolve("function");
+                    final Path functionDir = nsDir.resolve(tags ? "tags/function" : "function");
                     if (!Files.isDirectory(functionDir)) {
                         continue;
                     }
@@ -783,14 +803,14 @@ public final class CommandFunctions {
                     try (java.util.stream.Stream<Path> walk = Files.walk(functionDir, 8)) {
                         for (final Path file : (Iterable<Path>) walk::iterator) {
                             if (!Files.isRegularFile(file)
-                                    || !file.getFileName().toString().endsWith(".mcfunction")) {
+                                    || !file.getFileName().toString().endsWith(suffix)) {
                                 continue;
                             }
                             final String rel = functionDir.relativize(file).toString()
                                     .replace('\\', '/');
-                            final String id = ns + ":" + rel.substring(0,
-                                    rel.length() - ".mcfunction".length());
-                            if (id.startsWith(p)) {
+                            final String id = (tags ? "#" : "") + ns + ":" + rel.substring(0,
+                                    rel.length() - suffix.length());
+                            if (id.startsWith(p) && !out.contains(id)) {
                                 out.add(id);
                             }
                             if (out.size() >= 100) {
@@ -827,24 +847,24 @@ public final class CommandFunctions {
         return tickTagRunCount;
     }
 
-    /** 清空调度/标签缓存/计数（自测与关闭路径用；不改变正在执行的调用栈）。 */
+    /** 释放调度索引、标签缓存和计数，不修改磁盘调度或正在执行的调用栈。 */
     public static synchronized void resetForTest() {
-        SCHEDULED.clear();
+        scheduled = null;
         tagsInitialized = false;
         loadTagsRun = false;
-        loadTagFunctions = List.of();
-        tickTagFunctions = List.of();
+        loadTagFunctions = FunctionProgram.EMPTY;
+        tickTagFunctions = FunctionProgram.EMPTY;
+        AUTO_NESTED.clear();
+        ++automaticGeneration;
         loadTagRunCount = 0;
         tickTagRunCount = 0;
         lastScheduledRuns = 0;
         lastTick = 0L;
-        totalDispatches = 0;
-        totalNestedCalls = 0;
         DISABLED_PACKS.clear();
         PACK_ORDER.clear();
     }
 
-    /** 关闭路径：清空调度与标签缓存，避免持有命令/世界状态。 */
+    /** 关闭释放内存索引。已写入世界目录的调度在下一次启动恢复。 */
     public static void shutdown() {
         resetForTest();
         FRAMES.remove();

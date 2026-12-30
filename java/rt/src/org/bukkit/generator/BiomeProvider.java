@@ -11,8 +11,7 @@ import java.util.List;
  * {@code public BiomeProvider() throws Throwable { throw new UnsupportedOperationException("stub"); }}
  * —— 生成壳无法被子类化（子类构造器必然执行 super() 而抛异常）。为了给
  * {@code World#getBiomeProvider()} 返回一个<b>真实可查询</b>的 provider（P1-12：
- * 群系数据来自 native 存档，见 {@code com.mcchajian.rt.bukkit.McWorld} 的
- * {@code NativeBiomeProvider}），这里按 paper-api 的同一签名手写最小实现。
+ * 见 {@code com.mcchajian.rt.bukkit.GeneratorBiomes}），这里按 paper-api 的同一签名手写最小实现。
  *
  * <p>语义与 paper-api 一致：
  * <ul>

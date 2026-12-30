@@ -110,10 +110,12 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
      * 猜值。
      */
     protected int stateId() {
-        if (StoreView.isAttached()) {
-            return StoreView.getState(x, y, z);
-        }
-        return WorldView.rawState(x, y, z);
+        return readState(x, y, z);
+    }
+
+    private int readState(int x, int y, int z) {
+        if (world instanceof McWorld handle) return handle.stateAt(x, y, z);
+        return StoreView.isAttached() ? StoreView.getState(x, y, z) : WorldView.rawState(x, y, z);
     }
 
     /**
@@ -126,13 +128,7 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
      */
     @Override
     public int stateAt(final int dx, final int dy, final int dz) {
-        final int nx = x + dx;
-        final int ny = y + dy;
-        final int nz = z + dz;
-        if (StoreView.isAttached()) {
-            return StoreView.getState(nx, ny, nz);
-        }
-        return WorldView.rawState(nx, ny, nz);
+        return readState(x + dx, y + dy, z + dz);
     }
 
     @Override
@@ -178,6 +174,11 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         if (state < 0 || (state & ~0xFFFF) != 0) {
             return false;
         }
+        // StoreView is a zero-copy view of the primary only. Capture both
+        // state and container revision before invoking any reentrant listener.
+        final McWorld target = world instanceof McWorld w && w.dimensionId() != 0 ? w : null;
+        final long[] change = target == null ? null : prepareChange(target, x, y, z, state);
+        if (target != null && change == null) return false;
         // P6b：先触发 BlockPlaceEvent；被取消则不写（世界保持写前值）。
         // P8a：事件语义完全不变——只在"未取消"之后分流写入目标。
         final SimplePluginManager pm = BukkitBridge.pluginManager();
@@ -188,6 +189,7 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
                 return false;
             }
         }
+        if (target != null) return commitChange(target, change);
         if (StoreView.isAttached()) {
             // P8a/P15：已挂载真实存档镜像。事件语义（上面的 BlockPlaceEvent）完全不变；
             // "未取消之后"走 StoreView.setState 直写快路径——命中已分配段时 0 JNI（直写同一块
@@ -212,6 +214,26 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         return WorldView.setState(x, y, z, state);
     }
 
+    // A single edit uses the same state/revision validation, storage
+    // transaction, dirty tracking and scoped packet flush as a command batch.
+    static long[] prepareChange(McWorld target, int x, int y, int z, int state) {
+        final long[] row = new long[6];
+        if (NativeBridge.worldReadCommandBlocks(target.dimensionId(), x, y, z, 1, 1, 1, row) != 1) {
+            return null;
+        }
+        row[2] = row[1]; // container revision
+        row[1] = row[0]; // prior state
+        row[0] = (long) x << 38 | (long) (z & 0x3ffffff) << 12 | (y & 0xfff);
+        row[3] = state;
+        row[4] = Long.MIN_VALUE; // no source copy
+        return row;
+    }
+
+    static boolean commitChange(McWorld target, long[] change) {
+        return change[1] == change[3] ||
+                NativeBridge.worldApplyCommandBlocks(target.dimensionId(), change, 1, false) == 1;
+    }
+
     @Override
     public World getWorld() {
         // implemented: 构造时注入的世界句柄（McWorld.getBlockAt 传 this）；未注入返回 null（不假造）
@@ -231,68 +253,23 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         return new Location(world, x, y, z);
     }
 
-    /**
-     * P5：相邻方块（Bukkit {@code Block#getRelative(BlockFace)}）。
-     *
-     * <p>语义来源：Bukkit 用 {@code face.getModX()/getModY()/getModZ()} 作为偏移。本仓库的
-     * {@code org.bukkit.block.BlockFace} 是<b>生成壳</b>（{@code getModX()} 等方法体为
-     * {@code throw UnsupportedOperationException("stub")}），因此<b>不能</b>调用它；
-     * 这里按枚举名映射到 Bukkit 冻结的偏移表（由 paper-api {@code BlockFace.<clinit>}
-     * 反汇编逐项核对：对角/次方位 = 两个基向量相加，故次方位可出现 ±2）。
-     *
-     * @param face 方向（非 null）
-     * @return 偏移后的新方块句柄（同一世界）
-     * @throws IllegalArgumentException face 为 null
-     */
-    public Block getRelative(final BlockFace face) {
-        // implemented: BlockFace 枚举名 → Bukkit 冻结 (modX,modY,modZ) 偏移表（生成壳不可调用 getModX）
-        if (face == null) {
-            throw new IllegalArgumentException("face == null");
-        }
-        return new McBlock(world, x + modX(face), y + modY(face), z + modZ(face));
+    @Override public Block getRelative(BlockFace face) {
+        return getRelative(face, 1);
     }
 
     /** Returns a read-only snapshot of the exact state read from the world. */
     public BlockData getBlockData() {
-        final int state = StoreView.isAttached()
-                ? StoreView.getState(x, y, z)
-                : WorldView.rawState(x, y, z);
+        final int state = stateId();
         return BukkitBridge.blockDataOf(state);
     }
 
-    // ------------------------------------------------------------------
-    // BlockFace → Bukkit 冻结偏移（对照 paper-api BlockFace.<clinit> 反汇编）
-    // ------------------------------------------------------------------
-
-    /** {@code face.getModX()} 的等价实现（BlockFace 生成壳的 getModX 是 stub，不可调用）。 */
-    private static int modX(final BlockFace face) {
-        return switch (face) {
-            case EAST, NORTH_EAST, NORTH_NORTH_EAST, SOUTH_EAST, SOUTH_SOUTH_EAST -> 1;
-            case WEST, NORTH_WEST, NORTH_NORTH_WEST, SOUTH_WEST, SOUTH_SOUTH_WEST -> -1;
-            case EAST_NORTH_EAST, EAST_SOUTH_EAST -> 2;
-            case WEST_NORTH_WEST, WEST_SOUTH_WEST -> -2;
-            default -> 0;
-        };
+    @Override public boolean equals(Object value) {
+        return this == value || value instanceof McBlock other && x == other.x && y == other.y && z == other.z
+                && java.util.Objects.equals(world, other.world);
     }
 
-    /** {@code face.getModY()} 的等价实现。 */
-    private static int modY(final BlockFace face) {
-        return switch (face) {
-            case UP -> 1;
-            case DOWN -> -1;
-            default -> 0;
-        };
-    }
-
-    /** {@code face.getModZ()} 的等价实现。 */
-    private static int modZ(final BlockFace face) {
-        return switch (face) {
-            case SOUTH, SOUTH_EAST, SOUTH_WEST, EAST_SOUTH_EAST, WEST_SOUTH_WEST -> 1;
-            case NORTH, NORTH_EAST, NORTH_WEST, EAST_NORTH_EAST, WEST_NORTH_WEST -> -1;
-            case SOUTH_SOUTH_EAST, SOUTH_SOUTH_WEST -> 2;
-            case NORTH_NORTH_EAST, NORTH_NORTH_WEST -> -2;
-            default -> 0;
-        };
+    @Override public int hashCode() {
+        return ((y + z * 31) * 31 + x) ^ java.util.Objects.hashCode(world);
     }
 
     @Override
@@ -314,17 +291,9 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
     public  org.bukkit.block.Block getRelative(int p0, int p1, int p2) {
         return new com.mcchajian.rt.bukkit.McBlock(world, x + p0, y + p1, z + p2);
     }
-    public  org.bukkit.block.Block getRelative(org.bukkit.block.BlockFace p0, int p1) {
-        if (p0 == null) { throw new IllegalArgumentException("face == null"); }
-        int dist = p1;
-        int dx = 0, dy = 0, dz = 0;
-        if (dist == 0) {
-            dist = 1;
-        }
-        dx = modX(p0) * dist;
-        dy = modY(p0) * dist;
-        dz = modZ(p0) * dist;
-        return new com.mcchajian.rt.bukkit.McBlock(world, x + dx, y + dy, z + dz);
+    @Override public Block getRelative(BlockFace face, int distance) {
+        if (face == null) throw new IllegalArgumentException("face == null");
+        return getRelative(face.getModX() * distance, face.getModY() * distance, face.getModZ() * distance);
     }
     /**
      * P1-12：本地原始亮度（Bukkit {@code Block#getLightLevel} 语义 =
@@ -374,14 +343,13 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         return new org.bukkit.Location(world, x, y, z);
     }
     public  org.bukkit.Chunk getChunk() {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.getChunk（缺 Chunk 实现）");
+        return requireWorld("getChunk").getChunkAt(x >> 4, z >> 4);
     }
     public  void setBlockData(org.bukkit.block.data.BlockData p0) {
-        setType(com.mcchajian.rt.bukkit.BukkitBridge.materialOfData(p0));
+        setBlockData(p0, true);
     }
     public  void setBlockData(org.bukkit.block.data.BlockData p0, boolean p1) {
-        setType(com.mcchajian.rt.bukkit.BukkitBridge.materialOfData(p0), p1);
+        setBlockState(BukkitBridge.stateOfData(p0), p1);
     }
     public  org.bukkit.block.BlockFace getFace(org.bukkit.block.Block p0) {
         if (p0 == null) {
@@ -390,11 +358,8 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         final int dx = p0.getX() - x;
         final int dy = p0.getY() - y;
         final int dz = p0.getZ() - z;
-        if (dx == 0 && dy == 0 && dz == 0) {
-            return null;
-        }
         for (final org.bukkit.block.BlockFace face : org.bukkit.block.BlockFace.values()) {
-            if (modX(face) == dx && modY(face) == dy && modZ(face) == dz) {
+            if (face.getModX() == dx && face.getModY() == dy && face.getModZ() == dz) {
                 return face;
             }
         }
@@ -442,9 +407,7 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
 
     /** 读当前 state → 构造真实状态快照（{@link #getType()} 同源读路径）。 */
     private org.bukkit.block.BlockState stateSnapshot() {
-        final int state = StoreView.isAttached()
-                ? StoreView.getState(x, y, z)
-                : WorldView.rawState(x, y, z);
+        final int state = stateId();
         return new McBlockState(world, x, y, z, state);
     }
     /** P1-12：真实群系（native 存档 sections[].biomes；与 {@link McWorld#getBiome} 同源）。 */
@@ -458,10 +421,8 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
     public  org.bukkit.block.Biome getComputedBiome() {
         return requireWorld("getComputedBiome").getComputedBiome(x, y, z);
     }
-    public  void setBiome(org.bukkit.block.Biome p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.setBiome（缺 biome 写回通道：native 只有只读群系查询，"
-                + "没有「改区块 biome 调色板 + 写回 region」的路径；静默成功会伪装「已改动」）");
+    public void setBiome(org.bukkit.block.Biome biome) {
+        requireWorld("setBiome").setBiome(x, y, z, biome);
     }
     public  boolean isBlockPowered() {
         throw new UnsupportedOperationException(
@@ -550,16 +511,13 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         return BlockBehavior.isCollidable(stateId());
     }
     public  double getTemperature() {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.getTemperature（缺生物群系数据）");
+        return requireWorld("getTemperature").getTemperature(x, y, z);
     }
     public  double getHumidity() {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.getHumidity（缺生物群系数据）");
+        return requireWorld("getHumidity").getHumidity(x, y, z);
     }
-    public  org.bukkit.block.PistonMoveReaction getPistonMoveReaction() {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.getPistonMoveReaction（缺方块属性数据）");
+    public org.bukkit.block.PistonMoveReaction getPistonMoveReaction() {
+        return getBlockData().getPistonMoveReaction();
     }
     public  boolean breakNaturally() {
         throw new UnsupportedOperationException(
@@ -632,21 +590,11 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         BlockBehavior.collectDrops(stateId(), p0, p1, out, this);
         return out;
     }
-    public  boolean isPreferredTool(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.isPreferredTool（缺 ItemStack 实现）");
+    @Override public boolean isPreferredTool(org.bukkit.inventory.ItemStack tool) {
+        return BlockMining.preferred(getType(), tool);
     }
-    /**
-     * A 类接线（task-120）：破坏速度（Paper {@code Block#getBreakSpeed(Player)}）。
-     *
-     * <p>数据源 = native 注册表 {@code hardness_bits}（IEEE-754 float32，0 JNI 直读，
-     * 见 {@link com.mcchajian.rt.RegAttrs#hardness}）。当前返回方块的 <b>base</b>
-     * destroy speed（=hardness：stone=1.5、air=0）；工具效率/附魔/急迫等修正属未实现的
-     * 破坏速度计算（B 类），本方法<b>不编造</b>这些加成，{@code p0} 不参与计算。
-     */
-    public  float getBreakSpeed(org.bukkit.entity.Player p0) {
-        // implemented: base destroy speed ← C++ kAttrs[].hardness_bits（工具修正未实现）
-        return com.mcchajian.rt.RegAttrs.hardness(getType());
+    @Override public float getBreakSpeed(org.bukkit.entity.Player player) {
+        return BlockMining.progress(getType(), player);
     }
     /**
      * A 类接线（task-120）：{@code Block#isPassable()} —— 可穿过。
@@ -659,55 +607,43 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         // **逐 state** 分类由 NMS 探针导出 → BlockBehavior.collisionClass）
         return BlockBehavior.isPassable(stateId());
     }
-    /**
-     * A 类接线（task-120）：{@code Block#getDestroySpeed(ItemStack)} —— 破坏速度。
-     *
-     * <p>Paper 语义 = 该方块在给定工具下的 destroy speed；本运行时的 native 注册表只有
-     * hardness 数据，故返回 <b>base</b> destroy speed（=hardness，air=0、stone=1.5）。
-     * 工具参数 {@code tool} 暂不参与（工具效率/附魔加成属 B 类未实现），此处不编造加成。
-     *
-     * @param tool 工具（可为 {@code null}；当前不参与计算）
-     * @return 方块 hardness（IEEE-754 float32 还原值）
-     */
-    @Override
-    public float getDestroySpeed(final org.bukkit.inventory.ItemStack tool) {
-        // implemented: base destroy speed ← C++ kAttrs[].hardness_bits（工具修正未实现）
-        return com.mcchajian.rt.RegAttrs.hardness(getType());
+    @Override public float getDestroySpeed(org.bukkit.inventory.ItemStack tool) {
+        return getDestroySpeed(tool, false);
     }
-    public  org.bukkit.util.RayTraceResult rayTrace(org.bukkit.Location p0, org.bukkit.util.Vector p1, double p2, org.bukkit.FluidCollisionMode p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.rayTrace（缺射线追踪实现）");
+    @Override public float getDestroySpeed(org.bukkit.inventory.ItemStack tool, boolean enchantments) {
+        return BlockMining.destroySpeed(getType(), tool, enchantments);
     }
-    /**
-     * {@code Block#getBoundingBox()} —— 方块描边形状的世界坐标包围盒（逐 state）。
-     *
-     * <p>Paper 语义：形状为空 → 全零 {@code BoundingBox}；否则形状 AABB 平移方块坐标。
-     * 只精确支持整格/空（NMS 逐 state 分类），非整格形状明确否决并抛 UOE。
-     */
-    public  org.bukkit.util.BoundingBox getBoundingBox() {
+    @Override public org.bukkit.util.RayTraceResult rayTrace(org.bukkit.Location start,
+            org.bukkit.util.Vector direction, double distance, org.bukkit.FluidCollisionMode fluid) {
+        if (!(world instanceof McWorld handle)) {
+            throw new IllegalStateException("Block ray tracing requires a live world");
+        }
+        if (start != null) start.checkFinite();
+        return WorldRays.blocks(handle, start, direction, distance, fluid,
+                io.papermc.paper.raytracing.BlockCollisionMode.OUTLINE, null, this);
+    }
+    @Override public org.bukkit.util.BoundingBox getBoundingBox() {
         return BlockBehavior.boundingBox(x, y, z, stateId());
     }
-    /**
-     * {@code Block#getCollisionShape()} —— 碰撞形状（逐 state）。
-     *
-     * <p>精确支持 {@code FULL_BLOCK}/{@code EMPTY}（由 NMS 探针逐 state 分类）；
-     * 部分/动态形状（楼梯/台阶/栅栏/告示牌等）<b>明确否决</b>并抛 UOE —— 需要完整
-     * VoxelShape 系统，不在 P1-03 切片内。
-     */
-    public  org.bukkit.util.VoxelShape getCollisionShape() {
-        return BlockBehavior.collisionShape(stateId());
+
+    @Override public org.bukkit.util.VoxelShape getCollisionShape() {
+        return BlockBehavior.collisionShape(stateId(), x, z);
     }
-    public  boolean canPlace(org.bukkit.block.data.BlockData p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.canPlace（缺方块放置规则实现）");
+
+    public boolean canPlace(org.bukkit.block.data.BlockData candidate) {
+        if (candidate == null) throw new IllegalArgumentException("Block data is required");
+        return BlockPlacementSupport.supported(RegistryBlockData.stateOf(candidate), this);
     }
-    public  com.destroystokyo.paper.block.BlockSoundGroup getSoundGroup() {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.getSoundGroup（缺声音系统实现）");
+    public com.destroystokyo.paper.block.BlockSoundGroup getSoundGroup() {
+        return soundProfile();
     }
-    public  org.bukkit.SoundGroup getBlockSoundGroup() {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.getBlockSoundGroup（缺声音系统实现）");
+    public org.bukkit.SoundGroup getBlockSoundGroup() {
+        return soundProfile();
+    }
+
+    private BlockSoundProfile soundProfile() {
+        int state = stateId();
+        return BlockDataMetadata.sound(com.mcchajian.rt.BlockRegistry.materialOfState(state), state);
     }
     public  java.lang.String getTranslationKey() {
         // 真实数据：Material.getBlockTranslationKey()（block.minecraft.<name>）

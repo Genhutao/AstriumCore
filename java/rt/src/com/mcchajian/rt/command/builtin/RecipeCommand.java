@@ -93,11 +93,12 @@ public final class RecipeCommand implements BuiltinCommand {
         }
         int total = 0;
         for (final Player target : targets) {
-            if (!(target instanceof McPlayer)) {
+            final McPlayer player = CommandSupport.networkPlayer(target);
+            if (player == null) {
                 return CommandSupport.error(sender, "Unsupported player implementation: "
                         + target.getName());
             }
-            final int entityId = ((McPlayer) target).getNetworkEntityId();
+            final int entityId = player.getNetworkEntityId();
             final int rc = "give".equals(action)
                     ? PlayerProgression.recipeGive(entityId, ids)
                     : PlayerProgression.recipeTake(entityId, ids);

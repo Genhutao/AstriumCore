@@ -30,6 +30,11 @@ void* mc_store_view_build_ptr(struct mc_chunk_store* s, int cx0, int cz0, int cx
 // 指针表是 build 时快照，store 按需分配新段后必须 refresh 才能让 Java 读到新段。
 void mc_store_view_set_current_ptr(void* base);
 
+// Caller owns each successful build/build_ptr allocation. Release only at a
+// quiescent boundary after detaching and dropping all Java references. Returns
+// 1 on success, 0 for current, unknown or reader-pinned views.
+int mc_store_view_release(void* base);
+
 // 就用当前已登记的 v2 视图，读头字段就地重填全部 chunk×24 段指针槽位（含按需新分配的
 // 段）；原地写、不重新分配。未启用 / s 为空 / 头非法时空操作。
 void mc_store_view_refresh_ptrs(struct mc_chunk_store* s);
@@ -70,7 +75,7 @@ void mc_store_view_epoch_bump(void);
 uint64_t mc_store_view_epoch(void);
 
 // C++ 读者读区进入 / 离开（QSBR）。返回槽位下标（>= 0），失败 -1。
-// 注意：enter/leave 必须成对；enter 之后到 leave 之前的读都受 retire 保护。
+// 同线程配对，可嵌套。最外层 leave 后槽位即可复用。-1 表示全部槽位繁忙。
 int  mc_store_view_reader_enter(void);
 void mc_store_view_reader_leave(int slot);
 
@@ -84,7 +89,7 @@ void mc_store_view_retire_section(void* ptr);
 
 // 尝试回收（幂等；epoch bump / 读者 leave / retire 时自动调用）。
 void mc_store_view_retire_flush(void);
-// 强制回收：忽略宽限期与读者（只允许在确定没有读者时调用，例如 store_destroy）。
+// 跳过 Java 宽限期，仅限已停止 Java 读取时调用。活跃的 C++ 读者仍受保护。
 void mc_store_view_retire_flush_force(void);
 
 // 诊断计数：待回收段数 / 已回收段数。

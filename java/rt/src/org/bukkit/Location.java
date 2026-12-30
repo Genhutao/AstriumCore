@@ -11,7 +11,8 @@ package org.bukkit;
  * <p><b>限制</b>：{@link World} 仍是生成的大接口（宿主未提供实现），因此
  * {@link #getWorld()} 允许返回 {@code null}；坐标运算本身不依赖世界对象。
  */
-public class Location implements Cloneable {
+public class Location implements Cloneable, org.bukkit.configuration.serialization.ConfigurationSerializable,
+        io.papermc.paper.math.FinePosition {
     /** 配置反序列化：Number → double（缺失/非数字按 0.0，即 Bukkit 默认值语义）。 */
     private static double numOf(final Object value) {
         return (value instanceof Number) ? ((Number) value).doubleValue() : 0.0d;
@@ -219,12 +220,11 @@ public class Location implements Cloneable {
 
     // ==== 以下为 B1（task-114）补齐的 API 面：由 paper-api javap 对比生成，只增不改 ====
     public  boolean isWorldLoaded() {
-        final World w = getWorld();
-        return w != null && w.isChunkLoaded(getBlockX() >> 4, getBlockZ() >> 4);
+        final World value = getWorld();
+        return value != null && org.bukkit.Bukkit.getWorld(value.getUID()) == value;
     }
     public  org.bukkit.Chunk getChunk() {
-        throw new UnsupportedOperationException(
-                "not implemented: Location.getChunk（缺 Chunk 实现）");
+        return requireWorld("getChunk").getChunkAt(getBlockX() >> 4, getBlockZ() >> 4);
     }
     public  org.bukkit.block.Block getBlock() {
         final World w = getWorld();
@@ -305,8 +305,7 @@ public class Location implements Cloneable {
         return x * x + y * y + z * z;
     }
     public  boolean isChunkLoaded() {
-        final World w = getWorld();
-        return w == null || w.isChunkLoaded(getBlockX() >> 4, getBlockZ() >> 4);
+        return requireWorld("isChunkLoaded").isChunkLoaded(getBlockX() >> 4, getBlockZ() >> 4);
     }
     public  boolean isGenerated() {
         throw new UnsupportedOperationException(

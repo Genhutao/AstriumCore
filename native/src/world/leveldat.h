@@ -37,6 +37,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "gameplay_rules.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,7 +116,7 @@ typedef struct mc_leveldat {
     // random_tick_speed / advance_weather / fire_spread_radius_around_player /
     // keep_inventory / immediate_respawn）；旧式 GameRules 字符串亦兼容读取。
     // has_*=0 表示存档未写该规则 -> 调用方保持运行期默认（不覆盖）。
-    // do_fire_tick：从 fire_spread_radius_around_player(Int) 投影：>0 为 true、0 为 false。
+    // do_fire_tick：从 fire_spread_radius_around_player(Int) 投影：-1 或 >0 为 true、0 为 false。
     int32_t has_pvp;              int32_t pvp;
     int32_t has_do_tile_drops;    int32_t do_tile_drops;
     int32_t has_do_mob_loot;      int32_t do_mob_loot;
@@ -137,6 +138,9 @@ typedef struct mc_leveldat {
 int mc_leveldat_load(const char* path, mc_leveldat* out);
 // Optional spawn.pitch output, zero for legacy data. Keep the old C struct layout.
 int mc_leveldat_load_with_pitch(const char* path, mc_leveldat* out, double* pitch);
+// Additional gameplay outputs leave the original mc_leveldat layout unchanged.
+int mc_leveldat_load_gameplay(const char* path, mc_leveldat* out, double* pitch,
+                              int* fire_radius, mc_gameplay_values* gameplay);
 
 // 释放/清空（结构体无堆分配，等价于清零；nullptr 安全，可重复调用）。
 void mc_leveldat_free(mc_leveldat* out);

@@ -65,6 +65,7 @@ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.dimension.DimensionType;
 
 final class Modern778RegistryMojang extends Varint21LengthFieldPrepender {
+    private static final java.io.PrintStream OUTPUT = System.out;  // before stock logging redirects System.out
     record Loaded(CloseableResourceManager resources, LayeredRegistryAccess<RegistryLayer> layers,
                   WorldDataConfiguration config) implements AutoCloseable {
         public void close() {
@@ -128,12 +129,17 @@ final class Modern778RegistryMojang extends Varint21LengthFieldPrepender {
     }
 
     static void bootstrap() {
+        bootstrap(778);
+    }
+
+    static void bootstrap(int protocol) {
         SharedConstants.tryDetectVersion();
-        require(SharedConstants.getProtocolVersion() == 778, "Expected protocol 778");
+        require((protocol == 777 || protocol == 778) && SharedConstants.getProtocolVersion() == protocol,
+                "Unexpected stock registry protocol, expected " + protocol);
         Bootstrap.bootStrap();
     }
 
-    private static Loaded loadVanilla() {
+    static Loaded loadVanilla() {
         var defaults = new DedicatedServerProperties(new Properties());
         var config = new WorldDataConfiguration(defaults.initialDataPackConfiguration, FeatureFlags.DEFAULT_FLAGS);
         var packs = new WorldLoader.PackConfig(ServerPacksSource.createVanillaTrustedRepository(), config, false, true);
@@ -227,16 +233,27 @@ final class Modern778RegistryMojang extends Varint21LengthFieldPrepender {
         var suffix = new StringBuilder();
         clientbound(suffix, "finish", finish);
         frame(suffix, "C>S finish", ConfigurationProtocols.SERVERBOUND, ServerboundFinishConfigurationPacket.INSTANCE);
-        Files.writeString(outputDir.resolve(mode + ".hex"), output.append(suffix), StandardCharsets.US_ASCII);
-        Files.writeString(outputDir.resolve(mode + "-sorted.hex"), sorted.append(suffix), StandardCharsets.US_ASCII);
+        write(outputDir.resolve(mode + ".hex"), output.append(suffix));
+        write(outputDir.resolve(mode + "-sorted.hex"), sorted.append(suffix));
+    }
+
+    static void write(Path path, CharSequence text) throws Exception {
+        if (Path.of("-").equals(path.getParent())) {
+            // A source-file launcher can supply verified bytes over stdout
+            // even on hosts which restrict writes by external Java runtimes.
+            var encoded = java.util.Base64.getEncoder().encodeToString(text.toString().getBytes(StandardCharsets.UTF_8));
+            OUTPUT.println("ASTRIUM_FILE " + path.getFileName() + " " + encoded);
+        } else {
+            Files.writeString(path, text, StandardCharsets.UTF_8);
+        }
     }
 
     private static void json(Path path, Object value) throws Exception {
         var gson = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
-        Files.writeString(path, gson.toJson(value) + '\n', StandardCharsets.UTF_8);
+        write(path, gson.toJson(value) + '\n');
     }
 
-    private void generate(Path output, Loaded loaded) throws Exception {
+    void generate(Path output, Loaded loaded) throws Exception {
         var offered = loaded.resources().listPacks().flatMap(pack -> pack.location().knownPackInfo().stream()).toList();
         require(offered.equals(List.of(BuiltInPackSource.CORE_PACK_INFO)), "Expected only the Mojang core pack");
         var featureNames = FeatureFlags.REGISTRY.toNames(loaded.config().enabledFeatures());
@@ -291,7 +308,8 @@ final class Modern778RegistryMojang extends Varint21LengthFieldPrepender {
         transcript(output, "matching-core", features, offer, offered, core.subList(0, core.size() - 1),
                 tagsPacket, sortedTags, finish.getFirst());
         json(output.resolve("tags.json"), tags);
-        json(output.resolve("manifest.json"), new Manifest("26.4", SharedConstants.getProtocolVersion(),
+        json(output.resolve("manifest.json"), new Manifest(SharedConstants.getProtocolVersion() == 777 ? "26.3" : "26.4",
+                SharedConstants.getProtocolVersion(),
                 featureNames.stream().map(Identifier::toString).sorted().toList(),
                 offered.stream().map(pack -> new Pack(pack.namespace(), pack.id(), pack.version())).toList(),
                 totalEntries, totalEntries, 0, tags.size(), tags.values().stream().mapToInt(Map::size).sum(),

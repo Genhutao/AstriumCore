@@ -1,0 +1,11 @@
+name: GameRuleProbe
+version: '1.0.0'
+main: probe.GameRuleProbe
+api-version: '1.21'
+commands:
+  ruleprobe:
+    description: Check the live registry and world in an isolated test.
+    permission: ruleprobe.admin
+permissions:
+  ruleprobe.admin:
+    default: op

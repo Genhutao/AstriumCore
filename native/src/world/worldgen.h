@@ -9,8 +9,8 @@
 //  诚实边界（详见 docs/audits/2026-12-16-worldgen-p0.md）：
 //    - **不是** vanilla 逐 seed 复刻：自研 value-noise/fBm + 规则，与 Mojang
 //      noise router / density function / biome climate 参数无对应关系；
-//    - 无结构（村庄/神庙/矿洞结构/要塞）、无气候/温度/降水、无下界/末地/维度；
-//    - 群系只由高度 + 湿度噪声决定（6 个群系），写入 chunk 包 biome 字段；
+//    - 由 worldgen_sites.h 统一规划三维度结构，覆盖主世界 13 群系、下界 5 群系和末地；
+//    - 结构定位返回本生成器的预测站点，不扫描外部存档结构；
 //    - 生成区块仅驻留内存（`flat_completion=none`，不主动标脏/写回）；
 //    - 确定性：同 seed + 同坐标 → 逐格相同；与调用线程/装载顺序/chunk 邻域无关。
 //
@@ -20,8 +20,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <span>
+#include <vector>
 
 struct mc_chunk_store;
+namespace mc::structures { struct Piece; }
 
 namespace mc::worldgen {
 
@@ -77,7 +81,7 @@ struct Config {
 //   - flat 世界永不生成：flat_preset.data_version != 0（含 fixture world-20261209），
 //     或 level.dat 的 overworld generator.type 明确为 minecraft:flat（含 features=1 /
 //     自定义图层等 load_preset 不支持的 flat 变体）；
-//   - 下界/末地（路径含 DIM-1 / DIM1）永不生成。
+//   - 下界/末地使用独立 store，除显式关闭外均可生成，不受主世界 flat 设置影响。
 // 返回值：-1 = 自动（默认），0 = 关闭，1 = 强制开启。
 int env_switch();
 bool env_enabled();                       // env_switch() != 0
@@ -102,6 +106,11 @@ Biome biome_at(std::int64_t seed, int wx, int wz); // 群系（按列）
 struct ChunkSink {
     void* ctx = nullptr;
     void (*emit)(void* ctx, int lx, int y, int lz, std::uint16_t state) = nullptr;
+    // Optional for private, unpublished chunks only. The sink owns the returned
+    // zeroed storage in (y,z,x) order, stable for the duration of generation.
+    std::uint16_t* (*acquire_section)(void* ctx, int section) = nullptr;
+    // Omitted by terrain-only callers such as the transient light sampler.
+    std::vector<structures::Piece>* pieces = nullptr;
 };
 int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                    char* err = nullptr, std::size_t err_n = 0);
@@ -119,6 +128,23 @@ void chunk_biome_cells(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x6
 // B2：维度版群系 cells（nether → nether_wastes；end → the_end；overworld 同原函数）。
 void chunk_biome_cells_dim(std::int64_t seed, int dimension, int cx, int cz,
                            std::uint8_t* out_24x64);
+
+// Read the generator definition once on the tick thread. Subsequent provider
+// queries are pure, including when the requested chunk is not resident.
+int biome_source_ids(const mc_chunk_store* store, std::span<int> ids);
+int sample_biome_source(std::int64_t seed, int dimension, int x, int z);
+bool search_biome_source(std::int64_t seed, int dimension, int x, int z, int radius,
+                         int spacing, std::span<const int> ids, int (&result)[3]);
+
+// Map queries use a square chunk radius and the structure set's locate
+// offset. A saved or resident chunk always supersedes the predicted site.
+struct StructureScope {
+    int chunks;
+    std::function<bool(int, int)> vacant;
+};
+bool locate_structure_impl(std::int64_t seed, int dimension, int kind, int origin_x,
+                           int origin_z, int radius, int* out_x, int* out_z,
+                           const StructureScope* scope = nullptr);
 
 } // namespace mc::worldgen
 
@@ -142,6 +168,8 @@ int mc_worldgen_biome_by_key(const char* key);
 // /fillbiome：任意群系 key（namespace:path）→ 线缆 biome id（tag 生成注册表
 // minecraft:worldgen/biome 的条目序）；未知 key 返回 -1。
 int mc_worldgen_biome_wire_id(const char* key);
+// Effective registry ID at a loaded cell, or -1 when unavailable. Includes overrides.
+int mc_worldgen_biome_at_store(const struct mc_chunk_store* store, int x, int y, int z);
 // out 指向 24*64 字节；返回 0 成功。
 int mc_worldgen_chunk_biomes(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64);
 int mc_worldgen_chunk_biomes_dim(std::int64_t seed, int dimension, int cx, int cz,
@@ -156,11 +184,15 @@ int mc_worldgen_locate_biome(std::int64_t seed, int dimension, int wire_id,
                              int origin_x, int origin_z, int radius,
                              int* out_x, int* out_z);
 
-// /locate structure（round 147）：纯世界生成结构选址（overworld 地表 10 类 +
-// 固定站点 3 类；kind 表见 worldgen.cpp 内 locate_structure_impl 注释）。
-// 条件镜像 generate_chunk() 的结构选址（hash/群系/足迹/互斥），返回锚点块坐标
-// （村庄中心/金字塔中心等，见注释）。dimension != 0、未索引 kind 或半径内无站点
-// -> 1（未找到）；参数非法 -> -1；找到 -> 0。
+// 混合定位：out[4] = x, z, flags (1=worldgen, 2=存档, 4=覆盖), 原点 wire id。
+// 取指定 store 的维度、种子和生成开关。返回码与纯生成接口相同。
+int mc_worldgen_locate_biome_store(const struct mc_chunk_store* store, int wire_id,
+                                   int x, int y, int z, int radius, int* out);
+const char* mc_worldgen_biome_key(int wire_id);  // 未知 -> nullptr
+
+// /locate structure 的编号见 worldgen_sites.h。维度不匹配或半径内无站点
+// 返回 1，参数非法返回 -1，找到返回 0。仅成功写坐标。
+int mc_worldgen_locate_structure_dim(int kind);  // 0..2，非法 kind 返回 -1
 int mc_worldgen_locate_structure(std::int64_t seed, int dimension, int kind,
                                  int origin_x, int origin_z, int radius,
                                  int* out_x, int* out_z);

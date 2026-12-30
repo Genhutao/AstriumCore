@@ -420,8 +420,8 @@ class Probe:
             time.sleep(0.15)
         return joined
 
-    def run_bot(self, name: str, index: int, timeout: float = 6.0):
-        bot, ok, err = self._start_bot(name, index, timeout)
+    def run_bot(self, name: str, index: int, timeout: float = 6.0, deadline_s: float = 45.0):
+        bot, ok, err = self._start_bot(name, index, timeout, deadline_s)
         if not ok or err:
             raise RuntimeError(name + ' did not reach PLAY: ' + str(err))
         return bot
@@ -450,19 +450,1299 @@ def region_digest(world: Path):
     return files
 
 
+def install_place_fixtures(world: Path) -> None:
+    """Reuse the tiny generated templates exercised by the mod compatibility probe."""
+    import gzip
+    from heavy_join_probe import write_place_template_pack
+    from template_fixture import write_container_templates, write_palette_templates
+    write_place_template_pack(world)
+    write_container_templates(world)
+    write_palette_templates(world)
+    root = world / 'datapacks' / 'r19place' / 'data' / 'r19place'
+    templates = root / 'structure'
+    valid = gzip.decompress((templates / 'place_test.nbt').read_bytes())
+    legacy = root / 'structures'
+    legacy.mkdir(exist_ok=True)
+    (legacy / 'network.nbt').write_bytes(valid[:1] + valid[3:])
+    (templates / 'truncated.nbt').write_bytes(gzip.compress(valid[:-1]))
+    (templates / 'length.nbt').write_bytes(b'\x0a\x00\x00\x0c\x00\x01a\x7f\xff\xff\xff\x00')
+    (templates / 'depth.nbt').write_bytes(b'\x0a\x00\x00' + b'\x0a\x00\x01x' * 65 + b'\x00' * 66)
+    (templates / 'bomb.nbt').write_bytes(gzip.compress(b'\x00' * (4 * 1024 * 1024 + 1)))
+    (templates / 'property.nbt').write_bytes(gzip.compress(valid.replace(b'facing', b'nosuch')))
+    (root / 'worldgen' / 'template_pool' / 'cycle.json').write_text(json.dumps({
+        'fallback': 'r19place:cycle', 'elements': []}), encoding='utf8')
+
+
+def install_feature_fixtures(world: Path) -> None:
+    """Exercise live pack loading in the probe's disposable world, including bad inputs."""
+    pack = world / 'datapacks' / 'featureprobe'
+    root = pack / 'data' / 'featprobe' / 'worldgen'
+    cfg = root / 'configured_feature'
+    placed = root / 'placed_feature'
+    cfg.mkdir(parents=True)
+    placed.mkdir()
+    (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
+        'pack_format': 94, 'description': 'configured feature command tests'}}), encoding='utf8')
+
+    functions = root.parent / 'function'
+    functions.mkdir()
+    for name, lines in {
+        'context': ['setblock ~ ~ ~ barrel',
+                    'item replace block ~ ~ ~ container.0 with bread 7',
+                    'return run execute if dimension the_nether run function featprobe:context_child'],
+        'context_child': ['execute positioned ~1 ~ ~ run setblock ^ ^ ^1 emerald_block',
+                          'return run execute if items block ~ ~ ~ container.0 bread'],
+        'context_macro': ['$return $(count)'],
+        'context_condition': ['return run execute if dimension the_nether if block ~ ~ ~ barrel'],
+        'context_forbidden': ['return run weather clear'],
+        'context_eyes': ['return run execute run setblock ^ ^ ^1 glass'],
+    }.items():
+        (functions / (name + '.mcfunction')).write_text('\n'.join(lines) + '\n', encoding='utf8')
+
+    def feature(name, kind, **config):
+        (cfg / (name + '.json')).write_text(json.dumps({
+            'type': 'minecraft:' + kind, 'config': config}), encoding='utf8')
+
+    def state(block, **props):
+        return {'Name': 'minecraft:' + block, **({'Properties': props} if props else {})}
+
+    def simple(block, **props):
+        return {'type': 'minecraft:simple_state_provider', 'state': state(block, **props)}
+
+    feature('log', 'simple_block', to_place=simple('oak_log', axis='x'))
+    feature('double', 'simple_block', to_place=simple('tall_grass', half='lower'))
+    feature('weighted', 'simple_block', to_place={'type': 'minecraft:weighted_state_provider',
+            'entries': [{'weight': 3, 'data': state('emerald_block')}]})
+    feature('bad_weight', 'simple_block', to_place={'type': 'minecraft:weighted_state_provider',
+            'entries': [{'weight': 1, 'data': state('emerald_block')},
+                        {'weight': 0, 'data': state('gold_block')}]})
+    feature('bad_state', 'simple_block', to_place=simple('oak_log', axis='nonsense'))
+    feature('unsupported', 'unsupported_kind')
+    feature('replace', 'replace_single_block', targets=[
+        {'state': state('diamond_ore'),
+         'target': {'predicate_type': 'minecraft:block_match', 'block': 'minecraft:stone'}}])
+    feature('protected', 'replace_single_block', targets=[
+        {'state': state('diamond_ore'),
+         'target': {'predicate_type': 'minecraft:block_match', 'block': 'minecraft:chest'}}])
+    feature('tree', 'tree', trunk_provider=simple('birch_log', axis='y'),
+            foliage_provider=simple('birch_leaves'), dirt_provider=simple('dirt'), decorators=[],
+            trunk_placer={'type': 'minecraft:straight_trunk_placer', 'base_height': 5,
+                          'height_rand_a': 0, 'height_rand_b': 0},
+            foliage_placer={'type': 'minecraft:blob_foliage_placer',
+                            'height': 3, 'radius': 2, 'offset': 0},
+            minimum_size={'type': 'minecraft:two_layers_feature_size'})
+    (placed / 'filtered.json').write_text(json.dumps({'feature': 'featprobe:weighted', 'placement': [
+        {'type': 'minecraft:block_predicate_filter',
+         'predicate': {'type': 'minecraft:matching_blocks', 'blocks': 'minecraft:air'}}]}),
+        encoding='utf8')
+    feature('selector', 'simple_random_selector', features=['featprobe:filtered'])
+    feature('boolean', 'random_boolean_selector',
+            feature_true={'feature': 'featprobe:log', 'placement': []},
+            feature_false={'feature': 'featprobe:log', 'placement': []})
+    feature('patch', 'random_patch', tries=3, xz_spread=0, y_spread=0,
+            feature={'feature': 'featprobe:selector', 'placement': []})
+    feature('chain', 'random_selector', features=[{'chance': 0.0,
+            'feature': {'feature': 'featprobe:log', 'placement': []}}],
+            default={'feature': 'featprobe:patch', 'placement': []})
+    feature('cycle', 'simple_random_selector', features=['featprobe:loop'])
+    (placed / 'loop.json').write_text(json.dumps({'feature': 'featprobe:cycle',
+                                                 'placement': []}), encoding='utf8')
+    for index in range(8):
+        feature('deep' + str(index), 'simple_random_selector', features=[{
+                'feature': 'featprobe:deep' + str(index + 1), 'placement': []}])
+    feature('huge_patch', 'random_patch', tries=1024, xz_spread=0, y_spread=0,
+            feature={'feature': 'featprobe:patch', 'placement': []})
+    feature('illegal_modifier', 'simple_random_selector', features=[{
+            'feature': 'featprobe:log', 'placement': [{'type': 'minecraft:in_square'}]}])
+    (cfg / 'malformed.json').write_text('{"type":', encoding='utf8')
+    (cfg / 'oversize.json').write_text(' ' * 131073, encoding='utf8')
+    (cfg / 'nested.json').write_text('[' * 66 + ']' * 66, encoding='utf8')
+    override = pack / 'data' / 'minecraft' / 'worldgen' / 'configured_feature'
+    override.mkdir(parents=True)
+    (override / 'single_piece_of_grass.json').write_text(json.dumps({
+            'type': 'minecraft:simple_block', 'config': {'to_place': simple('diamond_block')}}),
+            encoding='utf8')
+
+    mods = pack / 'data' / 'featprobe' / 'item_modifier'
+    mods.mkdir()
+    add = {'function': 'minecraft:set_count', 'count': {
+        'type': 'minecraft:uniform', 'min': 4, 'max': 4}, 'add': True}
+    gear = [{'function': 'minecraft:set_enchantments', 'add': True,
+             'enchantments': {'minecraft:sharpness': 1, 'minecraft:unbreaking': 2}},
+            {'function': 'minecraft:set_damage', 'damage': 0.5}]
+    definitions = {
+        'add': add,
+        'cap': [{'function': 'minecraft:reference', 'name': 'featprobe:add'},
+                {'function': 'minecraft:limit_count', 'limit': {'min': 1, 'max': 9}}],
+        'bread': {'function': 'minecraft:set_item', 'item': 'minecraft:bread'},
+        'zero': {'function': 'minecraft:set_count', 'count': 0},
+        'rename': {'function': 'minecraft:set_name', 'name': 'Example'},
+        'book': {'function': 'minecraft:set_enchantments', 'add': True,
+                 'enchantments': {'minecraft:mending': 1}},
+        'gear': {'function': 'minecraft:sequence', 'functions': [
+            *gear, {'function': 'minecraft:set_custom_data', 'tag': {'rating': 42}},
+            {'function': 'minecraft:set_components', 'components': {'minecraft:repair_cost': 3}},
+            {'function': 'minecraft:set_lore', 'mode': 'replace_all', 'lore': ['Item test']}]},
+        'guarded': {**add, 'conditions': [{'condition': 'minecraft:inverted',
+                     'term': {'condition': 'minecraft:random_chance', 'chance': 1}}]},
+        'cycle': {'function': 'minecraft:reference', 'name': 'featprobe:cycle'},
+        'bad_condition': {**add, 'conditions': [{'condition': 'minecraft:unknown_condition'}]},
+        'bad_function': [add, {'function': 'minecraft:unknown_action'}],
+        'bad_payload': [add, {'function': 'minecraft:set_components',
+                              'components': {'unknown:unsupported': True}}],
+        'too_many': [add] * 150,
+    }
+    for key, definition in definitions.items():
+        (mods / (key + '.json')).write_text(json.dumps(definition), encoding='utf8')
+
+
+def probe_placements(p, a, b, extended=False):
+    """One write set per template or assembly. Check packets as well as authoritative state."""
+    def expect(label, line, text):
+        p.expect('place.batch.' + label, a, line, text, 5.0)
+
+    def state(label, coords, block):
+        expect(label, '/execute if block ' + coords + ' ' + block, 'Test passed, count: 1')
+
+    p.expect('place.batch.denied', b, '/place template r19place:place_test 15 236 22',
+             'do not have permission')
+    expect('place', '/execute positioned 15 236 22 run place template r19place:place_test ~ ~ ~',
+           'Loaded template "r19place:place_test" at 15, 236, 22')
+    state('first', '15 236 22', 'stone')
+    state('cross_chunk', '16 236 22', 'oak_stairs[facing=north]')
+    state('last', '17 236 22', 'oak_log[axis=x]')
+    expect('strict', '/place template r19place:property 20 236 22 none none 1.0 3 strict',
+           'Failed to place template')
+    state('strict.intact', '20 236 22', 'air')
+    expect('legacy', '/place template r19place:network 20 236 22 clockwise_90',
+           'Loaded template "r19place:network"')
+    state('legacy.rotated', '21 236 24', 'oak_log[axis=z]')
+    expect('directions', '/place template r19place:directions 11 248 30 clockwise_90 left_right',
+           'Loaded template "r19place:directions"')
+    state('directions.default', '11 249 30', 'oak_stairs[facing=west,shape=straight]')
+    state('directions.rail', '11 249 31', 'rail[shape=south_west]')
+    state('directions.fence', '11 249 32', 'oak_fence[west=true,north=false,south=false,east=false]')
+    state('directions.corner', '11 249 33', 'oak_stairs[facing=west,shape=inner_right]')
+    state('directions.axis', '11 249 34', 'oak_log[axis=z]')
+
+    expect('outside', '/place template r19place:place_test 62 236 22', 'That position is not loaded')
+    state('outside.intact', '62 236 22', 'air')
+    expect('height', '/place template r19place:place_test 24 319 22', 'out of this world')
+    state('height.intact', '24 319 22', 'air')
+    expect('jigsaw', '/place jigsaw r19place:jig_start_pool r19place:start 1 31 236 31',
+           'Generated jigsaw at 31, 236, 31')
+    state('jigsaw.final', '31 236 31', 'gold_block')
+    state('jigsaw.cross_chunk', '32 236 31', 'diamond_block')
+    state('jigsaw.child', '31 236 29', 'emerald_block')
+    expect('structure', '/place structure r19place:jig_struct 36 236 31',
+           'Generated structure "r19place:jig_struct"')
+    state('structure.child', '36 236 29', 'emerald_block')
+    expect('items', '/place template r19place:items 15 240 25', 'Loaded template')
+    expect('items.custom_data', '/execute if items block 16 240 25 container.1 apple[custom_data~{marker:52}]',
+           'Test passed, count: 4')
+    expect('items.opaque', '/execute if items block 16 240 25 container.3 stone', 'Test passed, count: 2')
+    expect('items.changed', '/item replace block 16 240 25 container.1 with bread 3', 'Replaced container.1')
+    expect('items.again', '/place template r19place:items_legacy 15 240 25', 'Loaded template')
+    expect('items.replaced_same_state',
+           '/execute if items block 16 240 25 container.1 apple[custom_data~{marker:52}]', 'Test passed, count: 4')
+    expect('items.rotated', '/place template r19place:items 24 240 25 clockwise_90', 'Loaded template')
+    expect('items.rotated.position', '/execute if items block 24 240 26 container.1 apple', 'Test passed, count: 4')
+    expect('disable', '/datapack disable r19place', 'Disabled data pack r19place')
+    expect('hidden.template', '/place template r19place:place_test 24 236 22', 'There is no template with id')
+    expect('hidden.jigsaw', '/place jigsaw r19place:jig_start_pool r19place:start 1 24 236 22',
+           'There is no template pool with type')
+    expect('hidden.structure', '/place structure r19place:jig_struct 24 236 22', 'There is no structure with type')
+    expect('enable', '/datapack enable r19place first', 'Enabled data pack r19place')
+    expect('restored', '/place template r19place:place_test 24 236 22', 'Loaded template')
+    if not extended:
+        return
+    for suffix, error in (('duplicate', 'Invalid or duplicate slot'), ('count', 'Invalid count in block Items'),
+                          ('type', 'Template block entity id does not match'), ('id', 'Invalid item id'),
+                          ('slot', 'Invalid or duplicate slot'), ('loot', 'unresolved loot table')):
+        expect('items.reject.' + suffix, f'/place template r19place:items_{suffix} 25 236 31', error)
+    state('items.reject.first', '25 236 31', 'air')
+    state('items.reject.last', '26 236 31', 'air')
+    for suffix, seed, block in (('first', 0, 'diamond_block'), ('second', 4096, 'stone'),
+                                ('repeat', 0, 'diamond_block')):
+        expect('palette.' + suffix, '/place template r19place:multi 25 236 34 none none 1 ' + str(seed),
+               'Loaded template')
+        state('palette.state.' + suffix, '25 236 34', block)
+    expect('palette.width', '/place template r19place:multi_bad 25 236 34', 'palettes have different sizes')
+    expect('palette.duplicate', '/place template r19place:multi_dup 25 236 34', 'duplicate template block')
+    state('palette.intact', '25 236 34', 'diamond_block')
+    expect('weights.overflow', '/place jigsaw r19place:weight_overflow r19place:start 0 29 236 39',
+           'Invalid template pool weight')
+    expect('weights.last', '/place jigsaw r19place:weights r19place:start 0 29 236 39', 'Generated jigsaw')
+    state('weights.last.state', '29 236 39', 'gold_block')
+    expect('shared_tags', '/place jigsaw r19place:over_budget r19place:start 0 25 236 31',
+           'Failed to load template')
+    state('shared_tags.intact', '25 236 31', 'air')
+    for name in ('truncated', 'length', 'depth', 'bomb'):
+        expect('reject.' + name, f'/place template r19place:{name} 25 236 31', 'Failed to load template')
+    state('reject.intact', '25 236 31', 'air')
+    expect('cycle', '/place jigsaw r19place:cycle minecraft:empty 2 25 236 31', 'Failed to generate jigsaw')
+    expect('low', '/gamerule max_block_modifications 2', 'Gamerule max_block_modifications is now set to: 2')
+    expect('limited', '/place template r19place:place_test 25 236 31',
+           'Template exceeds block modification limit 2')
+    state('limited.intact', '25 236 31', 'air')
+    expect('normal', '/gamerule max_block_modifications 32768',
+           'Gamerule max_block_modifications is now set to: 32768')
+    # The second cell is vetoed by the real DemoPlugin. The first would erase a populated barrel.
+    setup = len(a.packets), len(b.packets)
+    expect('barrel', '/setblock 2 5 5 barrel', 'Changed the block')
+    for label, player, first in zip(('issuer', 'observer'), (a, b), setup):
+        visible = wait_until(lambda: decode_block_updates(player.packets, first).get((2, 5, 5)), 2.0)
+        p.check('place.batch.prepared.' + label, bool(visible), visible)
+    expect('contents', '/item replace block 2 5 5 container.0 with apple[custom_data={mark:42}] 3',
+           'Replaced container.0')
+    before = (len(a.packets), len(b.packets))
+    expect('cancelled', '/place template r19place:place_test 2 5 5', 'placement cancelled at 3, 5, 5')
+    expect('cancelled.items', '/place template r19place:items 2 5 5', 'placement cancelled at 3, 5, 5')
+    expect('intact', '/execute if items block 2 5 5 container.0 apple[custom_data~{mark:42}]',
+           'Test passed, count: 3')
+    state('cancelled.last', '4 5 5', 'air')
+    for label, player, first in zip(('issuer', 'observer'), (a, b), before):
+        updates = decode_block_updates(player.packets, first)
+        leaked = {pos: value for pos, value in updates.items()
+                  if 2 <= pos[0] <= 4 and 5 <= pos[1] <= 6 and 5 <= pos[2] <= 6}
+        p.check('place.batch.cancelled.packets.' + label, not leaked, leaked)
+    expect('cleanup', '/setblock 2 5 5 air', 'Changed the block')
+    # An attached child, rather than the starting piece, reaches the plugin's veto.
+    expect('cancelled.child', '/place structure r19place:jig_struct 3 5 7', 'placement cancelled at 3, 5, 5')
+    state('cancelled.parent', '3 5 7', 'air')
+    state('cancelled.child.intact', '2 5 4', 'air')
+
+
+def probe_dimension_block_events(p, a, b):
+    """Two players in different stores. Include the real DemoPlugin veto and item drops."""
+    def expect(label, line, wanted):
+        p.expect('blocks.remote.' + label, a, line, wanted)
+
+    def switch(label, target, pos):
+        start = len(a.packets)
+        args = ' '.join(str(n) for n in pos)
+        p.expect('blocks.remote.' + label, a, f'/execute in {target} run tp @s {args}', 'Teleported', 5.0)
+        p.check('blocks.remote.' + label + '.respawn',
+                bool(wait_until(lambda: {0x46, 0x50, 0x2C}.issubset(pids_since(a, start)), 6.0)),
+                pids_since(a, start))
+        expect(label + '.arrived', '/execute if dimension ' + target, 'Test passed, count: 1')
+
+    old_pos = tuple(a.pos[:3])
+    switch('nether', 'the_nether', (0.5, 211, 0.5))
+    # Listener cancellation requires a dimension-specific event and snapshot even
+    # though Bukkit currently has one ordinary world handle.
+    expect('cancelled', '/setblock 3 5 5 gold_block', 'placement cancelled at 3, 5, 5')
+    before_a, before_b = len(a.packets), len(b.packets)
+    expect('local', '/setblock 8 211 6 stone', 'Changed the block')
+    expect('remote', '/execute in overworld run setblock 8 211 6 emerald_block', 'Changed the block')
+    expect('local_check', '/execute if block 8 211 6 stone', 'Test passed')
+    expect('remote_check', '/execute in overworld if block 8 211 6 emerald_block', 'Test passed')
+    marker = (8, 211, 6)
+    for label, bot, start, same in (('nether', a, before_a, True), ('overworld', b, before_b, False)):
+        updates = wait_until(lambda: decode_block_updates(bot.packets, start).get(marker), 2.0)
+        p.check('blocks.remote.peer_' + label, bool(updates) and (updates == 1) == same, updates)
+    drop_a, drop_b = len(a.packets), len(b.packets)
+    expect('destroy', '/execute in the_nether run setblock 8 211 6 air destroy', 'Changed the block')
+
+    def drops(bot, start):
+        return [eid for eid, et, x, y, z in decode_add_entities(bot.packets, start)
+                if et == 71 and abs(x - 8.5) < 0.8 and abs(z - 6.5) < 0.8 and 209 < y < 213]
+
+    seen = wait_until(lambda: drops(a, drop_a), 2.0)
+    other = drops(b, drop_b)
+    p.check('blocks.remote.destroy_visibility', bool(seen) and not other, (seen, other))
+    expect('other_place', '/place structure missing 8 211 6', 'There is no structure with type')
+    expect('local_place', '/place template r19place:place_test 14 211 6',
+           'Loaded template "r19place:place_test" at 14, 211, 6')
+    expect('local_placed', '/execute if block 16 211 6 oak_log[axis=x]', 'Test passed')
+    expect('local_isolated', '/execute in overworld if block 16 211 6 air', 'Test passed')
+    expect('remote_feature', '/execute in overworld positioned 16 211 6 run place feature featprobe:log ^ ^ ^',
+           'Generated feature "featprobe:log" at 16, 211, 6')
+    expect('other_feature', '/execute in overworld if block 16 211 6 oak_log[axis=x]', 'Test passed')
+    expect('local_limit', '/place template r19place:place_test 17 255 6', 'out of this world')
+    expect('other_structure', '/execute in overworld run place structure r19place:jig_struct 22 211 8',
+           'Generated structure "r19place:jig_struct"')
+    expect('child', '/execute in overworld if block 22 211 6 emerald_block', 'Test passed')
+    expect('child_isolated', '/execute if block 22 211 6 air', 'Test passed')
+    expect('prepare', '/fill 10 211 6 11 211 6 barrel', 'Successfully filled 2 block(s)')
+    expect('main_prepare', '/execute in overworld run setblock 10 211 6 barrel', 'Changed the block')
+    expect('main_item', '/execute in overworld run item replace block 10 211 6 container.1 with bread 7',
+           'Replaced container.1')
+    expect('item', '/item replace block 10 211 6 container.0 with apple[custom_data={v:2}] 5',
+           'Replaced container.0')
+    expect('edit', '/execute positioned 10 211 6 run data modify block ~ ~ ~ Items[0].count set value 11',
+           'Modified block data')
+    expect('copy', '/item replace block 11 211 6 container.1 from block 10 211 6 container.0',
+           'Replaced container.1')
+    expect('payload', '/execute if items block 11 211 6 container.1 apple[custom_data~{v:2}]',
+           'Test passed, count: 11')
+    expect('not_main', '/execute in overworld unless items block 10 211 6 container.* apple', 'Test passed')
+    expect('binding', '/execute store result block 10 211 6 Items[0].count int 2 in overworld '
+           'if items block 10 211 6 container.1 bread', 'Test passed, count: 7')
+    expect('bound', '/execute if items block 10 211 6 container.0 apple[custom_data~{v:2}]', 'Test passed, count: 14')
+    expect('loot', '/execute in the_nether run loot insert 10 211 6 loot minecraft:blocks/conduit',
+           'Inserted 1 item stack(s)')
+    expect('check_loot', '/execute if data block 10 211 6 Items[{Slot:1b,id:"minecraft:conduit"}]', 'Test passed')
+    expect('replace', '/loot replace block 11 211 6 container.2 loot minecraft:carve/pumpkin', 'Replaced 1 slot(s)')
+    expect('inspect', '/data get block 11 211 6 Items[1]', 'id:"minecraft:pumpkin_seeds",count:4')
+    expect('reject_high', '/data get block 10 256 6 Items', 'out of this world')
+    expect('unloaded', '/execute in the_nether run item replace block 32768 211 6 container.0 with stone',
+           'That position is not loaded')
+    expect('main_recheck', '/execute in overworld run data get block 10 211 6 Items',
+           '[{Slot:1b,id:"minecraft:bread",count:7}]')
+    spawn_a, spawn_b = len(a.packets), len(b.packets)
+    expect('spawn_from_cursor', '/execute in overworld positioned 12 211 6 run loot spawn ~ ~ ~ '
+           'loot minecraft:blocks/conduit', 'Dropped 1 item stack(s)')
+    def remote_drops(bot, start):
+        return [eid for eid, et, x, y, z in decode_add_entities(bot.packets, start)
+                if et == 71 and abs(x - 12.5) < 0.8 and abs(z - 6.5) < 0.8 and 209 < y < 213]
+    remote_seen = wait_until(lambda: remote_drops(b, spawn_b), 2.0)
+    local_seen = remote_drops(a, spawn_a)
+    p.check('blocks.remote.loot_visibility', bool(remote_seen) and not local_seen, (remote_seen, local_seen))
+    expect('spread.floor', '/execute in overworld run fill 11 216 8 13 216 10 stone',
+           'Successfully filled 9 block(s)')
+    expect('spread.floor_isolated', '/execute if block 12 216 9 air', 'Test passed')
+    spawn_start = len(a.packets)
+    expect('spread.transfer', '/execute in overworld run spreadplayers 12.5 9.5 0 1 under 217 false @s',
+           'Spread 1 player(s)')
+    arrived = wait_until(lambda: a.pos and 11.5 <= a.pos[0] <= 13.5 and a.pos[1] == 217
+                         and 8.5 <= a.pos[2] <= 10.5 and {0x46, 0x50, 0x2C}.issubset(
+                             pids_since(a, spawn_start)), 6.0)
+    p.check('blocks.remote.spread.transfer_packet', bool(arrived), a.pos)
+    expect('spread.arrived', '/execute if dimension overworld if block ~ ~-1 ~ stone', 'Test passed')
+    # Both stores are now mounted. A has returned to the overworld. Test the same coordinates in both mounted stores.
+    origin = '/execute in the_nether positioned 12.5 225 12.5 rotated 0 0 '
+    expect('context.score', '/scoreboard objectives add ctxout dummy', "Added objective 'ctxout'")
+    expect('context.run', origin + 'store result score ProbeA ctxout run function featprobe:context',
+           'Function featprobe:context returned 7')
+    expect('context.result', '/scoreboard players get ProbeA ctxout', "Score for ProbeA on 'ctxout' is 7")
+    expect('context.macro', origin + 'run function featprobe:context_macro with block ~ ~ ~ Items[0]',
+           'Function featprobe:context_macro returned 7')
+    expect('context.condition', origin + 'if function featprobe:context_condition run scoreboard players add ProbeA ctxout 5',
+           '12')
+    expect('context.result_again', '/scoreboard players get ProbeA ctxout', "Score for ProbeA on 'ctxout' is 12")
+    expect('context.child', origin + 'if block 13 225 13 emerald_block', 'Test passed')
+    expect('context.isolated', '/execute if block 12 225 12 air if block 13 225 13 air', 'Test passed')
+    expect('context.anchored', origin + 'anchored eyes run function featprobe:context_eyes',
+           'Function featprobe:context_eyes returned 1')
+    expect('context.eye_height', origin + 'if block 12 226 13 glass if block 12 225 13 air', 'Test passed')
+    expect('context.rejected', origin + 'store success score ProbeA ctxout run function featprobe:context_forbidden',
+           'Function featprobe:context_forbidden returned fail')
+    expect('context.rejected_result', '/scoreboard players get ProbeA ctxout', "Score for ProbeA on 'ctxout' is 0")
+    expect('context.cleanup', '/scoreboard objectives remove ctxout', "Removed objective 'ctxout'")
+    p.expect('blocks.remote.context.denied', b, origin + 'run function featprobe:context', 'do not have permission')
+
+    expect('spread.cleanup', '/fill 11 216 8 13 216 10 air', 'Successfully filled 9 block(s)')
+    switch('nether_again', 'the_nether', (0.5, 211, 0.5))
+    switch('overworld', 'overworld', old_pos)
+    expect('restored', '/execute if block 8 211 6 emerald_block', 'Test passed')
+    expect('cleanup', '/setblock 8 211 6 air', 'Changed the block')
+
+
+def probe_block_commands(p, a, b):
+    """Exercise the native batch path, event cancellation and stateful overlapping moves."""
+    def result(label, line, expected):
+        p.expect('blocks.batch.' + label, a, line, expected)
+
+    def match(label, pos, what):
+        result(label, f'/execute if block {pos} {what}', 'Test passed, count: 1')
+
+    p.expect('blocks.batch.nonop', b, '/execute in overworld run fill 14 188 6 16 188 6 stone',
+             'do not have permission')
+    match('denied_unchanged', '14 188 6', 'air')
+    result('relative_fill', '/execute positioned 14 188 6 run fill ~ ~ ~ ~2 ~ ~ oak_log[axis=x]',
+           'Successfully filled 3 block(s)')
+    result('relative_set', '/execute positioned 15 188 6 run setblock ^ ^ ^ birch_log[axis=y]',
+           'Changed the block at 15, 188, 6')
+    match('tag_short', '14 188 6', '#logs[axis=x]')
+    match('tag_full', '15 188 6', '#minecraft:logs[axis=y]')
+    result('tag_mismatch', '/execute unless block 15 188 6 #logs[axis=x]', 'Test passed, count: 1')
+    result('filter_subset', '/fill 16 188 6 14 188 6 glass replace #minecraft:logs[axis=x]',
+           'Successfully filled 2 block(s)')
+    match('filter_left', '14 188 6', 'glass')
+    match('filter_other_state', '15 188 6', 'birch_log[axis=y]')
+    match('filter_right', '16 188 6', 'glass')
+    result('filter_unknown', '/fill 14 188 6 16 188 6 stone replace #missing:logs', 'Unknown block tag')
+    result('filter_bad', '/fill 14 188 6 16 188 6 stone replace #logs[axis=x,axis=y]',
+           'can only be set once')
+    result('filtered_setup', '/fill 14 188 7 16 188 7 gold_block', 'Successfully filled 3 block(s)')
+    result('filtered_clone', '/execute positioned 14 188 6 run clone ~ ~ ~ ~2 ~ ~ ~ ~ ~1 filtered #logs normal',
+           'Successfully cloned 1 block(s)')
+    match('filtered_skipped_a', '14 188 7', 'gold_block')
+    match('filtered_selected', '15 188 7', 'birch_log[axis=y]')
+    match('filtered_skipped_b', '16 188 7', 'gold_block')
+    result('filtered_move', '/clone 14 188 7 16 188 7 16 188 8 filtered #logs[axis=y] move',
+           'Successfully cloned 1 block(s)')
+    match('filtered_move_unselected', '14 188 7', 'gold_block')
+    match('filtered_move_cleared', '15 188 7', 'air')
+    match('filtered_move_copied', '17 188 8', 'birch_log[axis=y]')
+    result('overlap_denied', '/clone 14 188 6 16 188 6 15 188 6 replace normal', 'cannot overlap')
+    result('overlap_forced', '/clone 14 188 6 16 188 6 15 188 6 replace force',
+           'Successfully cloned 3 block(s)')
+    match('overlap_original', '14 188 6', 'glass')
+    match('overlap_first', '15 188 6', 'glass')
+    match('overlap_middle', '16 188 6', 'birch_log[axis=y]')
+    match('overlap_last', '17 188 6', 'glass')
+    result('setup_containers', '/fill 15 188 10 16 188 10 barrel', 'Successfully filled 2 block(s)')
+    for x in (15, 16):
+        result('seed_' + str(x), f'/data merge block {x} 188 10 '
+               + '{Items:[{Slot:2b,id:"minecraft:apple",count:' + str(x) + '}]}', 'Modified block data')
+    result('destroy_nonempty', '/fill 14 188 10 16 188 10 stone destroy', 'Cannot destroy a non-empty container')
+    match('destroy_nonempty_prefix', '14 188 10', 'air')
+    result('copy_container', '/clone 15 188 10 16 188 10 15 188 11 masked', 'Successfully cloned 2 block(s)')
+    result('copy_contents', '/execute if blocks 15 188 10 16 188 10 15 188 11 all', 'Test passed, count: 2')
+    result('move_containers', '/clone 15 188 10 16 188 10 16 188 10 masked move',
+           'Successfully cloned 2 block(s)')
+    match('move_empty', '15 188 10', 'air')
+    result('move_independent', '/execute if blocks 15 188 11 16 188 11 16 188 10 all', 'Test passed, count: 2')
+    for x in (16, 17):
+        result('move_contents_' + str(x), f'/data get block {x} 188 10 Items[0]', 'count:' + str(x - 1))
+    result('change_one', '/data modify block 16 188 10 Items[0].count set value 3', 'Modified block data')
+    result('copy_unaffected', '/data get block 15 188 11 Items[0]', 'count:15')
+    result('move_changed', '/execute unless blocks 15 188 11 16 188 11 16 188 10 all', 'Test passed')
+    for name, command, message in (
+            ('overflow_axes', '/fill -2147483648 100 0 2147483647 100 0 glass', 'out of this world'),
+            ('overflow_dest', '/clone 14 188 6 16 188 6 2147483647 188 7', 'out of this world'),
+            ('overflow_extent', '/clone 14 188 6 16 188 6 29999999 188 7', 'out of this world'),
+            ('above', '/clone 14 188 6 14 189 6 2 319 0', 'out of this world'),
+            ('invalid_mode', '/clone 14 188 6 16 188 6 2 188 6 replace invalid', 'Unknown clone behavior'),
+            ('mixed', '/setblock ^ ~ ~ glass', 'must be used for all three axes')):
+        result(name, command, message)
+    result('sign_place', '/setblock 15 188 9 oak_sign', 'Changed the block')
+    result('sign_clone', '/clone 15 188 9 15 188 9 14 188 9', 'Cannot safely edit')
+    match('unsupported_no_write', '14 188 9', 'air')
+    result('sign_clear', '/setblock 15 188 9 air', 'Changed the block')
+
+    # DemoPlugin vetoes (3,5,5). The earlier cells must not change or reach either client.
+    for x in (2, 4):
+        result('veto_control_' + str(x), f'/setblock {x} 5 5 air', 'Changed the block')
+    start_a, start_b = len(a.packets), len(b.packets)
+    result('veto_fill', '/fill 2 5 5 4 5 5 gold_block', 'placement cancelled at 3, 5, 5')
+    result('veto_move', '/clone 15 188 11 16 188 11 2 5 5 replace move', 'placement cancelled at 3, 5, 5')
+    match('veto_prefix', '2 5 5', 'air')
+    match('veto_tail', '4 5 5', 'air')
+    result('veto_source', '/data get block 15 188 11 Items[0]', 'count:15')
+    for label, bot, start in (('a', a, start_a), ('b', b, start_b)):
+        updates = decode_block_updates(bot.packets, start)
+        p.check('blocks.batch.veto_no_packet_' + label,
+                not any(updates.get((x, 5, 5), 0) for x in (2, 3, 4)), updates)
+
+
+def probe_features(p, a, b, all_presets=False):
+    """Read back both sides of a chunk boundary and check rejected plans leave no residue."""
+    def result(label, cmd, expected):
+        p.expect('place.feature.' + label, a, cmd, expected)
+
+    def changed(label, pos, block):
+        result(label, f'/setblock {pos} {block}', 'Changed the block')
+
+    def readback(label, pos, state):
+        result(label, f'/execute if block {pos} {state}', 'Test passed, count: 1')
+
+    def generated(label, feature, pos):
+        name = feature if ':' in feature else 'minecraft:' + feature
+        result(label, f'/place feature {feature} {pos}',
+               f'Generated feature "{name}" at ' + pos.replace(' ', ', '))
+
+    p.expect('place.feature.denied', b, '/place feature featprobe:log 13 170 52',
+             'do not have permission')
+    readback('denied.unchanged', '13 170 52', 'air')
+    generated('log', 'featprobe:log', '13 170 52')
+    readback('log.axis', '13 170 52', 'oak_log[axis=x]')
+    result('log.occupied', '/place feature featprobe:weighted 13 170 52', 'Failed to place feature')
+    readback('log.original', '13 170 52', 'oak_log[axis=x]')
+    generated('selector.patch', 'featprobe:chain', '14 170 52')
+    readback('selector.patch.state', '14 170 52', 'emerald_block')
+    changed('double.ground', '15 169 52', 'dirt')
+    generated('double', 'featprobe:double', '15 170 52')
+    readback('double.bottom', '15 170 52', 'tall_grass[half=lower]')
+    readback('double.top', '15 171 52', 'tall_grass[half=upper]')
+    changed('double.obstacle', '16 171 52', 'glass')
+    changed('double.obstacle.ground', '16 169 52', 'dirt')
+    result('double.obstructed', '/place feature featprobe:double 16 170 52', 'Failed to place feature')
+    readback('double.obstructed.no_bottom', '16 170 52', 'air')
+    readback('double.obstructed.top_intact', '16 171 52', 'glass')
+    for key, expected in (
+            ('missing', 'There is no feature with id'),
+            ('cycle', 'Cyclic feature reference'),
+            ('deep0', 'Feature reference limit exceeded'),
+            ('unsupported', 'Unsupported configured feature type'),
+            ('bad_state', "does not accept 'nonsense'"),
+            ('bad_weight', 'Expected feature weight'),
+            ('nested', 'Feature JSON nesting limit exceeded'),
+            ('malformed', 'Malformed feature JSON'),
+            ('oversize', 'Feature resource size limit exceeded'),
+            ('illegal_modifier', 'Unsupported feature placement modifier'),
+            ('huge_patch', 'Feature execution limit exceeded')):
+        result('invalid.' + key, f'/place feature featprobe:{key} 17 170 52', expected)
+    readback('invalid.no_residue', '17 170 52', 'air')
+
+    generated('override', 'single_piece_of_grass', '18 170 52')
+    readback('override.pack_wins', '18 170 52', 'diamond_block')
+    result('pack.disable', '/datapack disable featureprobe', 'Disabled data pack featureprobe')
+    result('pack.hidden', '/place feature featprobe:log 19 170 52', 'There is no feature with id')
+    changed('builtin.grass.ground', '19 169 52', 'dirt')
+    generated('builtin.grass', 'single_piece_of_grass', '19 170 52')
+    readback('builtin.grass.state', '19 170 52', 'short_grass')
+    result('pack.enable', '/datapack enable featureprobe first', 'Enabled data pack featureprobe')
+    generated('pack.restored', 'featprobe:log', '20 170 52')
+    readback('pack.restored.state', '20 170 52', 'oak_log[axis=x]')
+
+    changed('oak.ground', '31 175 44', 'grass_block')
+    generated('oak', 'minecraft:oak', '31 176 44')
+    readback('oak.ground.changed', '31 175 44', 'dirt')
+    readback('oak.trunk', '31 176 44', 'oak_log[axis=y]')
+    readback('oak.next_chunk', '32 179 44', 'oak_leaves[distance=1,persistent=false]')
+    changed('tree.ground', '39 175 44', 'dirt')
+    generated('tree.custom', 'featprobe:tree', '39 176 44')
+    readback('tree.custom.height', '39 180 44', 'birch_log')
+    readback('tree.custom.cap', '39 181 44', 'birch_leaves[distance=1]')
+    changed('tree.obstacle.ground', '46 175 44', 'grass_block')
+    changed('tree.obstacle', '46 179 44', 'stone')
+    result('tree.blocked', '/place feature oak 46 176 44', 'Failed to place feature')
+    readback('tree.blocked.trunk', '46 176 44', 'air')
+    readback('tree.blocked.ground', '46 175 44', 'grass_block')
+    changed('edge.ground', '63 175 44', 'grass_block')
+    result('edge.blocked', '/place feature oak 63 176 44', 'That position is not loaded')
+    readback('edge.no_trunk', '63 176 44', 'air')
+    readback('edge.ground.original', '63 175 44', 'grass_block')
+    changed('height.ground', '48 315 37', 'grass_block')
+    result('height.blocked', '/place feature oak 48 316 37', 'That position is out of this world!')
+    readback('height.no_trunk', '48 316 37', 'air')
+    readback('height.ground.original', '48 315 37', 'grass_block')
+    changed('budget.ground', '52 175 44', 'grass_block')
+    result('budget.low', '/gamerule max_block_modifications 2',
+           'Gamerule max_block_modifications is now set to: 2')
+    result('budget.blocked', '/place feature oak 52 176 44', 'Feature exceeds block modification limit 2')
+    readback('budget.no_trunk', '52 176 44', 'air')
+    readback('budget.ground.original', '52 175 44', 'grass_block')
+    result('budget.restore', '/gamerule max_block_modifications 32768',
+           'Gamerule max_block_modifications is now set to: 32768')
+    changed('pile.support', '35 165 25', 'stone')
+    generated('pile', 'pile_hay', '35 166 25')
+    readback('pile.hay', '35 166 25', 'hay_block')
+    changed('ore.stone', '35 168 25', 'stone')
+    generated('ore', 'ore_iron', '35 168 25')
+    readback('ore.state', '35 168 25', 'iron_ore')
+    changed('ore.deepslate', '35 169 25', 'deepslate')
+    generated('ore.deep', 'ore_copper_small', '35 169 25')
+    readback('ore.deep.state', '35 169 25', 'deepslate_copper_ore')
+    changed('ore.exposed', '35 170 25', 'stone')
+    result('ore.exposure.discard', '/place feature ore_diamond_buried 35 170 25',
+           'Failed to place feature')
+    readback('ore.exposure.intact', '35 170 25', 'stone')
+    generated('replace', 'featprobe:replace', '35 170 25')
+    readback('replace.state', '35 170 25', 'diamond_ore')
+    changed('protected.container', '35 171 25', 'chest')
+    result('protected.contents',
+           '/data merge block 35 171 25 {Items:[{Slot:0b,id:"minecraft:apple",count:3}]}',
+           'Modified block data of 35, 171, 25')
+    result('protected.refused', '/place feature featprobe:protected 35 171 25',
+           'Unsupported feature replacement target')
+    readback('protected.intact', '35 171 25', 'chest')
+    result('protected.contents.intact', '/data get block 35 171 25 Items[0]',
+           '{Slot:0b,id:"minecraft:apple",count:3}')
+
+    if not all_presets:
+        return
+
+    # The packaged DemoPlugin cancels exactly (3, 5, 5). The deterministic 5-log trunk must
+    # avoid publishing any trunk, soil or leaf changes, including packets to either client.
+    ground_start = len(a.packets), len(b.packets)
+    changed('rollback.ground', '3 2 5', 'grass_block')
+    for label, player, first in zip(('issuer', 'observer'), (a, b), ground_start):
+        visible = wait_until(lambda: decode_block_updates(player.packets, first).get((3, 2, 5)), 2.0)
+        p.check('place.feature.rollback.prepared.' + label, bool(visible), visible)
+    rollback_start = len(a.packets), len(b.packets)
+    result('rollback.veto', '/place feature featprobe:tree 3 3 5',
+           'placement cancelled at 3, 5, 5')
+    readback('rollback.soil', '3 2 5', 'grass_block')
+    for y in (3, 4, 5, 6):
+        readback(f'rollback.trunk.{y}', f'3 {y} 5', 'air')
+    readback('rollback.canopy', '3 8 5', 'air')
+    for label, player, first in zip(('issuer', 'observer'), (a, b), rollback_start):
+        updates = decode_block_updates(player.packets, first)
+        leaked = {pos: value for pos, value in updates.items()
+                  if 1 <= pos[0] <= 5 and 2 <= pos[1] <= 8 and 3 <= pos[2] <= 7}
+        p.check('place.feature.rollback.packets.' + label, not leaked, leaked)
+    generated('boolean', 'featprobe:boolean', '25 170 52')
+    readback('boolean.state', '25 170 52', 'oak_log[axis=x]')
+
+    # Keep one deterministic origin per ID. A buried vein always has six non-air neighbours
+    # at its origin. The outer shape is random and intentionally not compared block by block.
+    exercised = {'oak', 'single_piece_of_grass', 'pile_hay', 'ore_iron', 'ore_copper_small'}
+
+    def block_choice(label, pos, valid):
+        value = p.state('place.feature.' + label + '.block', a, '/cmdstate block ' + pos,
+                        'STATE ' + pos)
+        p.check('place.feature.' + label + '.material',
+                value.strip().split('[', 1)[0] in {'minecraft:' + token for token in valid}, value)
+
+    for x, name, log in ((12, 'birch', 'birch_log'), (25, 'spruce', 'spruce_log'),
+                         (38, 'pine', 'spruce_log')):
+        changed(name + '.ground', f'{x} 204 30', 'dirt')
+        generated(name, name, f'{x} 205 30')
+        readback(name + '.trunk', f'{x} 205 30', log + '[axis=y]')
+        exercised.add(name)
+    for x, name, choices in ((8, 'pile_snow', ('snow',)), (17, 'pile_melon', ('melon',)),
+                             (26, 'pile_ice', ('packed_ice', 'blue_ice')),
+                             (35, 'pile_pumpkin', ('pumpkin', 'jack_o_lantern'))):
+        changed(name + '.support', f'{x} 203 18', 'stone')
+        generated(name, name, f'{x} 204 18')
+        block_choice(name, f'{x} 204 18', choices)
+        exercised.add(name)
+    changed('spore.ceiling', '44 206 24', 'stone')
+    generated('spore', 'spore_blossom', '44 205 24')
+    readback('spore.state', '44 205 24', 'spore_blossom')
+    exercised.add('spore_blossom')
+    for x, name, support, choices in (
+            (45, 'moss_vegetation', 'moss_block',
+             ('flowering_azalea', 'azalea', 'moss_carpet', 'short_grass', 'tall_grass')),
+            (46, 'pale_moss_vegetation', 'pale_moss_block',
+             ('pale_moss_carpet', 'short_grass', 'tall_grass'))):
+        changed(name + '.ground', f'{x} 204 24', support)
+        generated(name, name, f'{x} 205 24')
+        block_choice(name, f'{x} 205 24', choices)
+        exercised.add(name)
+    for x, name, material in ((12, 'patch_grass', 'short_grass'),
+                              (32, 'patch_tall_grass', 'tall_grass')):
+        # Three levels match the +/-3 vertical patch spread. Split preparation so a slow
+        # client can drain its block updates between rows in the same two chunks.
+        for y in (200, 203, 206):
+            for z in (43, 48, 53):
+                result(f'{name}.soil.{y}.{z}', f'/fill {x-7} {y} {z} {x+7} {y} {z+4} dirt',
+                       'Successfully filled 75 block(s)')
+        generated(name, name, f'{x} 204 50')
+        result(name + '.plants', f'/fill {x-7} 201 43 {x+7} 208 57 air replace {material}',
+               'Successfully filled')
+        exercised.add(name)
+    changed('rock.ground', '54 204 26', 'stone')
+    generated('rock', 'forest_rock', '54 205 26')
+    readback('rock.state', '54 205 26', 'mossy_cobblestone')
+    exercised.add('forest_rock')
+
+    ores = {}
+    for material, variants in (
+            ('coal', ('coal', 'coal_buried')), ('copper', ('copper_large',)),
+            ('iron', ('iron_small',)), ('gold', ('gold', 'gold_buried')),
+            ('lapis', ('lapis', 'lapis_buried')), ('redstone', ('redstone',)),
+            ('emerald', ('emerald',)),
+            ('diamond', ('diamond_small', 'diamond_medium', 'diamond_large', 'diamond_buried'))):
+        for suffix in variants:
+            ores[suffix] = ('stone', material + '_ore')
+    ores['infested'] = ('stone', 'infested_stone')
+    for material in ('dirt', 'gravel', 'clay', 'granite', 'diorite', 'andesite', 'tuff'):
+        ores[material] = ('stone', material)
+    for suffix, material in (('nether_gold', 'nether_gold_ore'), ('quartz', 'nether_quartz_ore'),
+                             ('magma', 'magma_block'), ('soul_sand', 'soul_sand'),
+                             ('blackstone', 'blackstone'), ('gravel_nether', 'gravel')):
+        ores[suffix] = ('netherrack', material)
+    for index, (suffix, (host, expected)) in enumerate(ores.items()):
+        name = 'ore_' + suffix
+        x, z = 8 + 4 * (index % 10), 5 + 4 * (index // 10)
+        if expected == 'gravel':
+            # A full 3x3x3 vein can replace every support block and then fall before readback.
+            result(name + '.foundation', f'/fill {x-1} 233 {z-1} {x+1} 233 {z+1} bedrock',
+                   'Successfully filled 9 block(s)')
+        result(name + '.substrate', f'/fill {x-1} 234 {z-1} {x+1} 236 {z+1} {host}',
+               'Successfully filled 27 block(s)')
+        generated(name, name, f'{x} 235 {z}')
+        readback(name + '.origin', f'{x} 235 {z}', expected)
+        exercised.add(name)
+    p.check('place.feature.all_46_preset_ids_exercised', len(exercised) == 46, sorted(exercised))
+
+
+def probe_filtered_players(p, a, b):
+    """Filtered selectors and shared registration paths. Keep both players' positions intact."""
+    def expect(label, line, fragment):
+        return p.expect('selector.' + label, a, line, fragment)[0]
+
+    for label, token, count in (
+            ('named', '@a[name=ProbeA]', 1), ('exclude', '@a[name=!ProbeB]', 1),
+            ('quoted', '@a[name="ProbeB"]', 1), ('live', '@e[type=minecraft:player]', 2),
+            ('level', '@a[level=0..,gamemode=!spectator]', 2),
+            ('pick', '@r[name=ProbeB]', 1), ('limit', '@a[limit=1]', 1),
+            ('self', '@s[name=ProbeA,distance=..0.01]', 1)):
+        expect(label, '/execute if entity ' + token, 'Test passed, count: ' + str(count))
+    expect('cursor', '/execute positioned as ProbeB if entity @a[name=ProbeB,distance=..0.01]',
+           'Test passed, count: 1')
+    expect('cursor.actor', '/execute positioned 5 270 8 unless entity @s[distance=..8]', 'Test passed, count: 1')
+    expect('cursor.at', '/execute positioned 5 270 8 at @s[name=ProbeA] if entity @s[distance=..0.01]',
+           'Test passed, count: 1')
+    expect('dimension', '/execute in the_nether unless entity @a[distance=..1000]', 'Test passed, count: 1')
+    # The sender captures command replies, and positioned adds a second proxy. Only the real
+    # player's connection should receive each non-chat packet.
+    packet_a, packet_b = len(a.packets), len(b.packets)
+    expect('self.sound', '/execute positioned 4 88 12 run playsound block.chest.open block @s ~ ~ ~ 16',
+           "Played sound 'block.chest.open' (id=329, source=block) for 1 player(s)")
+    expect('self.stop', '/stopsound @s block block.chest.open',
+           "Stopped sound 'minecraft:block.chest.open' on source 'block' for 1 player(s)")
+    expect('self.particle', '/particle flame 4 88 12 0 0 0 0 3 force @s', 'Displaying particle minecraft:flame for 1 player(s)')
+    expect('self.title', '/execute positioned 4 88 12 run title @s title selector-title', 'Displayed title for 1 player(s)')
+    expect('self.recipe.add', '/recipe give @s minecraft:melon', 'Unlocked 1 recipe(s) for ProbeA')
+    expect('self.recipe.take', '/execute positioned 4 88 12 run recipe take @s minecraft:melon',
+           'Took 1 recipe(s) from ProbeA')
+
+    def packet_counts(bot, start):
+        title = sum(pid == 0x70 and fp.body_has(body, 'selector-title') for pid, body, _ in bot.packets[start:])
+        recipes = [sum(pid == packet and fp.read_vi(body, 0)[0] == 1 for pid, body, _ in bot.packets[start:])
+                   for packet in (0x48, 0x49)]
+        sounds = sum(rec[:5] == (330, 4, 32, 704, 96) for rec in decode_sound_events(bot.packets, start))
+        stops = decode_stop_sounds(bot.packets, start).count((3, 4, 'minecraft:block.chest.open'))
+        flames = sum(rec[2:5] == (4.0, 88.0, 12.0) and rec[9:] == (3, 32)
+                     for rec in decode_level_particles(bot.packets, start))
+        return [sounds, stops, flames, title, *recipes]
+
+    wait_until(lambda: all(packet_counts(a, packet_a)), 2.0)
+    for bot, start, label, count in ((a, packet_a, 'self', 1), (b, packet_b, 'peer', 0)):
+        actual = packet_counts(bot, start)
+        for kind, value in zip(('sound', 'stop', 'particle', 'title', 'add', 'take'), actual):
+            p.check('selector.packets.' + label + '.' + kind, value == count, actual)
+    expect('nearest', '/data get entity @p[name=ProbeB] Dimension', 'ProbeB has the following entity data:')
+    expect('type.nearest', '/data get entity @n[type=player,name=ProbeA] Dimension',
+           'ProbeA has the following entity data:')
+    expect('furthest', '/data get entity @a[name=ProbeB,sort=furthest,limit=1] Dimension',
+           'ProbeB has the following entity data:')
+    expect('no_match', '/execute unless entity @a[name=Absent]', 'Test passed, count: 1')
+    expect('self.camera.reject', '/execute positioned 4 90 8 run spectate ProbeA @s', 'Cannot spectate yourself')
+    expect('self.camera.reverse', '/spectate @s ProbeA', 'Cannot spectate yourself')
+    expect('self.camera.mode', '/gamemode spectator @s', 'Set own game mode to Spectator mode')
+    before = len(a.packets)
+    expect('self.camera.target', '/execute positioned 4 90 8 run spectate @a[name=ProbeB] @s',
+           'Now spectating ProbeB')
+    expect('self.camera.stop', '/spectate', 'No longer spectating')
+    cameras = wait_until(lambda: [fp.read_vi(body, 0)[0] for pid, body, _ in a.packets[before:] if pid == 0x5B]
+                         if sum(pid == 0x5B for pid, _, _ in a.packets[before:]) >= 2 else [], 2.0)
+    p.check('selector.self.camera.packets', cameras == [b.entity_id, a.entity_id], cameras)
+    expect('self.camera.restore', '/gamemode survival @a[name=ProbeA]', 'Set own game mode to Survival mode')
+    expect('self.camera.not_spectator', '/spectate', 'is not in spectator mode')
+    before = len(b.packets)
+    expect('private', '/w @a[name=ProbeB] routed-whisper', 'You whisper to ProbeB: routed-whisper')
+    packets = wait_until(lambda: packets_with(b, before, 0x77, 'ProbeA whispers to you: routed-whisper'), 2.0)
+    p.check('selector.private.target_once', len(packets) == 1, len(packets))
+    p.expect('selector.private.reject', b, '/msg @a cannot-bypass', 'permission to use entity selectors')
+    expect('tag.add', '/tag @a[name=ProbeB] add spblue', "Added tag 'spblue' to ProbeB")
+    expect('tag.select', '/execute if entity @a[tag=spblue]', 'Test passed, count: 1')
+    expect('tag.exclude', '/execute if entity @a[tag=!spblue,name=ProbeA]', 'Test passed, count: 1')
+    expect('team.add', '/team add spblue', "Added team 'spblue'")
+    expect('team.join', '/team join spblue @a[tag=spblue]', "Added ProbeB to team 'spblue'")
+    expect('team.select', '/data get entity @a[team=spblue] Dimension', 'ProbeB has the following entity data:')
+    expect('team.none', '/data get entity @a[team=] Dimension', 'ProbeA has the following entity data:')
+    expect('scores.obj', '/scoreboard objectives add sppoints dummy', "Added objective 'sppoints'")
+    expect('scores.other', '/scoreboard objectives add spflag dummy', "Added objective 'spflag'")
+    expect('mode.multi', '/execute store result score ProbeA spflag run gamemode survival @a[level=0..]',
+           'Set game mode to Survival mode for 2 players')
+    expect('mode.count', '/scoreboard players get ProbeA spflag', "Score for ProbeA on 'spflag' is 2")
+    expect('scores.missing', '/execute unless entity @a[scores={sppoints=0}]', 'Test passed, count: 1')
+    expect('scores.set', '/scoreboard players set @a[team=spblue] sppoints -4', 'to -4')
+    expect('scores.nested', '/scoreboard players set @a[scores={sppoints=..-4}] spflag 1', 'to 1')
+    expect('scores.set_a', '/scoreboard players set ProbeA sppoints 6', 'to 6')
+    expect('scores.select', '/execute if entity @a[scores={sppoints=-4..6,spflag=1}]', 'Test passed, count: 1')
+    expect('scores.range', '/execute if entity @a[scores={sppoints=-4..6}]', 'Test passed, count: 2')
+    expect('scores.store', '/execute store result score @a[team=spblue] spflag if entity @a[scores={sppoints=-4..6}]',
+           'Test passed, count: 2')
+    expect('scores.read', '/scoreboard players get ProbeB spflag', "Score for ProbeB on 'spflag' is 2")
+    expect('eq.clear_a', '/clear ProbeA', 'Cleared the inventory of ProbeA')
+    expect('eq.clear_b', '/clear ProbeB', 'Cleared the inventory of ProbeB')
+    expect('filter.give_multi', '/execute store result score ProbeA spflag run give @a[level=0..] '
+           'apple[custom_name="Red apple", custom_data={v: 4}] 3', 'Gave 6 apple to 2 players')
+    expect('filter.give_count', '/scoreboard players get ProbeA spflag', "Score for ProbeA on 'spflag' is 2")
+    expect('filter.give_total', '/execute if items entity @a container.* apple', 'Test passed, count: 6')
+    expect('pred.both', '/execute if items entity @a container.* '
+           'apple[count=3,custom_name="Red apple",custom_data~{v:4}]', 'Test passed, count: 6')
+    expect('pred.typed', '/execute unless items entity @a container.* apple[custom_data~{v:4b}]',
+           'Test passed, count: 1')
+    expect('pred.choice', '/execute if items entity @a container.* *[count=4|count~{min:3,max:3},!damage]',
+           'Test passed, count: 6')
+    expect('pred.query', '/execute store result score ProbeA spflag run clear @a apple[custom_data~{v:4}] 0',
+           'Found 6 matching item(s) on 2 players')
+    expect('pred.query_count', '/scoreboard players get ProbeA spflag', "Score for ProbeA on 'spflag' is 6")
+    expect('pred.invalid', '/clear @a apple[count~{min:5,max:3}]', 'Invalid item predicate')
+    expect('pred.reject', '/clear @a apple[missing_component]', 'unsupported component')
+    expect('pred.unchanged', '/execute if items entity @a container.* apple[count=3]', 'Test passed, count: 6')
+    expect('pred.partial', '/execute store result score ProbeA spflag run clear @a apple[custom_name="Red apple"] 1',
+           'Cleared 2 item(s) from 2 players')
+    expect('pred.partial_count', '/scoreboard players get ProbeA spflag', "Score for ProbeA on 'spflag' is 2")
+    expect('pred.preserved', '/execute if items entity @a container.* '
+           'apple[count=2,custom_name="Red apple",custom_data={v:4}]', 'Test passed, count: 4')
+    expect('filter.give', '/item give @a[team=spblue] bread 4', 'Gave 4 bread to ProbeB')
+    expect('filter.loot', '/loot give @a[tag=!spblue] loot minecraft:blocks/conduit', 'player(s) [ProbeA]')
+    expect('filter.loot_count', '/execute if items entity @a container.* conduit', 'Test passed, count: 1')
+    expect('filter.replace', '/item replace entity @a[scores={sppoints=..0}] offhand with '
+           'diamond_sword[enchantments={"minecraft:sharpness":2}, custom_name="Blue Blade"]',
+           'Replaced offhand of ProbeB with 1 diamond_sword')
+    for label, token in (('all_entities', '@e[limit=1]'), ('unknown_type', '@e[type=zombie]'),
+                         ('invalid_sort', '@a[sort=wrong]'), ('invalid_count', '@a[limit=0]'),
+                         ('duplicate', '@a[name=ProbeA,name=ProbeB]'), ('broken', '@a[scores={sppoints=4..3}]'),
+                         ('missing_arg', '@a[distance=..]'), ('unknown', '@a[unknown=1]')):
+        expect('reject.' + label, f'/item clear {token} offhand', 'Invalid player selector')
+    expect('reject.no_write', '/execute if items entity @a[team=spblue] offhand diamond_sword',
+           'Test passed, count: 1')
+    p.expect('selector.reject.permission', b, '/item clear @a[tag=spblue] offhand', 'do not have permission')
+    expect('filter.clear', '/item clear @a[tag=spblue] offhand', 'Cleared offhand of ProbeB')
+    expect('filter.cleared', '/execute unless items entity @a offhand *', 'Test passed, count: 1')
+    expect('clean_a', '/clear ProbeA', 'Cleared the inventory of ProbeA')
+    expect('clean_b', '/clear ProbeB', 'Cleared the inventory of ProbeB')
+    expect('tag.remove', '/tag @a[tag=spblue] remove spblue', "Removed tag 'spblue' from ProbeB")
+    expect('team.remove', '/team remove spblue', "Removed team 'spblue'")
+    probe_positioned_teleport(p, a, b)
+    expect('scores.cleanup', '/scoreboard objectives remove sppoints', "Removed objective 'sppoints'")
+    expect('scores.other_cleanup', '/scoreboard objectives remove spflag', "Removed objective 'spflag'")
+
+
+def probe_spread_plans(p, a, b):
+    """Only two columns are safe beneath a magma ceiling. Both clients start on one team."""
+    def expect(label, line, reply):
+        p.expect('spread.plan.' + label, a, line, reply)
+
+    expect('score', '/scoreboard objectives add spreadcnt dummy', "Added objective 'spreadcnt'")
+    expect('support', '/fill 44 225 42 46 225 44 magma_block', 'Successfully filled 9 block(s)')
+    expect('roof', '/fill 44 229 42 46 229 44 magma_block', 'Successfully filled 9 block(s)')
+    expect('first', '/setblock 45 225 43 stone', 'Changed the block')
+    before = (len(a.packets), len(b.packets))
+    expect('hazard', '/spreadplayers 45.5 43.5 0 1 true @a', 'Could not spread players')
+    expect('unloaded', '/spreadplayers 20000 20000 0 1 false @s', 'Could not spread players')
+    expect('shortage', '/execute store success score ProbeA spreadcnt run spreadplayers '
+           '45.5 43.5 1 1 under 226 false @a', 'Could not spread players')
+    expect('failed_score', '/scoreboard players get ProbeA spreadcnt', "Score for ProbeA on 'spreadcnt' is 0")
+    for label, bot, start in zip(('issuer', 'observer'), (a, b), before):
+        p.check('spread.plan.no_partial.' + label, 0x46 not in pids_since(bot, start), pids_since(bot, start))
+    expect('team', '/execute positioned 45.5 226 43.5 store result score ProbeA spreadcnt '
+           'run spreadplayers ~ ~ 1 1 under 226 true @a ProbeA', 'Spread 2 player(s) around 45.5, 43.5')
+    here = (45.5, 226, 43.5)
+    for label, bot in (('issuer', a), ('observer', b)):
+        seen = wait_until(lambda: bot.pos and tuple(bot.pos[:3]) == here, 2.0)
+        p.check('spread.plan.under.' + label, bool(seen), bot.pos)
+    expect('group_count', '/scoreboard players get ProbeA spreadcnt', "Score for ProbeA on 'spreadcnt' is 1")
+    expect('second', '/setblock 46 225 43 stone', 'Changed the block')
+    expect('individuals', '/execute store result score ProbeA spreadcnt run spreadplayers '
+           '45.5 43.5 1 1 under 226 false @a', 'Spread 2 player(s)')
+    expected = {here, (46.5, 226, 43.5)}
+    both = wait_until(lambda: a.pos and b.pos and {tuple(a.pos[:3]), tuple(b.pos[:3])} == expected, 2.0)
+    p.check('spread.plan.separation', bool(both), (a.pos, b.pos))
+    expect('individual_count', '/scoreboard players get ProbeA spreadcnt',
+           "Score for ProbeA on 'spreadcnt' is 2")
+    expect('cleanup.score', '/scoreboard objectives remove spreadcnt', "Removed objective 'spreadcnt'")
+    expect('cleanup.move', '/tp @a 8.5 -59 8.5', 'Teleported 2 player(s)')
+    expect('cleanup.terrain', '/fill 44 225 42 46 229 44 air', 'Successfully filled 45 block(s)')
+
+
+def probe_player_rides(p, a, b):
+    """The sender may be wrapped by capture and a nested execute cursor."""
+    def passengers(bot, start, ids):
+        expected = (b.entity_id, ids)
+        seen = wait_until(lambda: expected in decode_passengers(bot.packets, start), 3.0)
+        p.check('ride.0x69.' + ('mount.' if ids else 'dismount.') + ('rider' if bot is a else 'carrier'),
+                seen, decode_passengers(bot.packets, start)[:3])
+
+    st_a, st_b = len(a.packets), len(b.packets)
+    p.expect('ride ProbeA mount ProbeB', a, '/execute positioned ~ ~ ~ run ride @s mount ProbeB',
+             'Mounted ProbeA on ProbeB')
+    passengers(a, st_a, [a.entity_id])
+    passengers(b, st_b, [a.entity_id])
+    st_a, st_b = len(a.packets), len(b.packets)
+    p.expect('ride.duplicate', a, '/ride @s mount ProbeB', 'ProbeA is already riding ProbeB')
+    p.expect('ride.cycle', a, '/ride ProbeB mount @s', 'Unable to mount ProbeB on ProbeA')
+    p.expect('ride.captured self', a, '/ride @s mount ProbeA', 'A player cannot ride themselves')
+    p.expect('ride.captured vehicle self', a, '/ride ProbeA mount @s', 'A player cannot ride themselves')
+    p.expect('ride.multiple', a, '/ride @a mount ProbeB', 'requires exactly one')
+    p.expect('ride.vehicle', a, '/execute on vehicle if dimension overworld', 'Test passed, count: 1')
+    p.expect('ride.passengers', a, '/execute on vehicle on passengers if entity @s[name=ProbeA]',
+             'Test passed, count: 1')
+    p.expect('ride.no passengers', a, '/execute on passengers run random value 1',
+             'No online player for relation passengers')
+    p.expect('ride.unsupported', a, '/execute on owner run random value 1', 'Expected on vehicle|passengers')
+    p.check('ride.invalid operations keep original mount without duplicate packets',
+            not decode_passengers(a.packets, st_a) and not decode_passengers(b.packets, st_b),
+            (decode_passengers(a.packets, st_a), decode_passengers(b.packets, st_b)))
+    st_a, st_b = len(a.packets), len(b.packets)
+    p.expect('ride ProbeA dismount', a, '/ride @s dismount', 'Dismounted ProbeA')
+    passengers(a, st_a, [])
+    passengers(b, st_b, [])
+    p.expect('ride.no vehicle', a, '/execute on vehicle run random value 1',
+             'No online player for relation vehicle')
+    p.expect('ride dismount when not riding', a, '/ride ProbeA dismount',
+             'ProbeA is not riding anything')
+    p.expect('ride mount self rejected', a, '/ride ProbeA mount ProbeA',
+             'A player cannot ride themselves')
+    p.expect('ride mount missing vehicle', a, '/ride ProbeA mount Nobody',
+             'Player not found: Nobody')
+    p.expect('nonop.ride', b, '/ride ProbeA mount ProbeB', 'do not have permission')
+
+
+def probe_server_teleport_fall(p, a, b):
+    """A server teleport between two solid surfaces must not charge the Y delta as a fall."""
+    p.expect('teleport.fall.survival', a, '/gamemode survival ProbeB', 'Survival')
+    p.expect('teleport.fall.before', a, '/execute if entity @e[type=player,name=ProbeB,gamemode=survival]',
+             'Test passed, count: 1')
+    p.expect('teleport.fall.platform', a, '/setblock 18 127 11 stone', 'Changed the block')
+    old = tuple(b.pos[:3])
+    for phase, y in (('up', 128), ('down', -59)):
+        start = len(b.packets)
+        p.expect('teleport.fall.' + phase, a, f'/tp ProbeB 18.5 {y} 11.5', 'Teleported ProbeB')
+        arrived = wait_until(lambda: b.pos and tuple(b.pos[:3]) == (18.5, y, 11.5), 2.5)
+        p.check('teleport.fall.packet_' + phase, arrived and 0x46 in pids_since(b, start), b.pos)
+        time.sleep(0.25)
+        damage = [pid for pid, body, _ in b.packets[start:]
+                  if pid == 0x42 or (pid == 0x19 and fp.read_vi(body, 0)[0] == b.entity_id)]
+        health = decode_set_health(b.packets, start)
+        p.check('teleport.fall.no_damage_' + phase, not damage and all(v > 0 for v in health),
+                (damage, health))
+    p.expect('teleport.fall.after', a, '/execute if entity @e[type=player,name=ProbeB,gamemode=survival]',
+             'Test passed, count: 1')
+    p.expect('teleport.fall.restore', a, '/tp ProbeB ' + ' '.join(str(n) for n in old), 'Teleported ProbeB')
+    p.expect('teleport.fall.cleanup', a, '/setblock 18 127 11 air', 'Changed the block')
+
+
+def probe_positioned_teleport(p, a, b):
+    """Validate the player's packet and server-side position/rotation, including the @s proxy."""
+    def expect(label, line, text):
+        p.expect('teleport.' + label, a, line, text)
+
+    def sync(bot, start):
+        for pid, body, _ in bot.packets[start:]:
+            if pid == 0x46:
+                _, off = fp.read_vi(body, 0)
+                return (*struct.unpack_from('>ddd', body, off), *struct.unpack_from('>ff', body, off + 48))
+        return None
+
+    def check(label, bot, start, expected):
+        actual = wait_until(lambda: sync(bot, start), 2.0)
+        p.check('teleport.packet.' + label,
+                actual is not None and all(abs(x - y) < 0.0001 for x, y in zip(actual, expected)), actual)
+
+    old_a, old_b = tuple(a.pos[:3]), tuple(b.pos[:3])
+    aa, bb = len(a.packets), len(b.packets)
+    expect('cursor', '/execute positioned 8 -59 8 rotated 0 30 run teleport @s ^ ^2 ^2 ~120 ~20',
+           'Teleported ProbeA to')
+    y, z = -60 + 3 ** 0.5, 9 + 3 ** 0.5
+    check('cursor', a, aa, (8, y, z, 120, 50))
+    p.check('teleport.cursor.peer_unchanged', sync(b, bb) is None, sync(b, bb))
+    expect('cursor.after', f'/execute positioned 8 {y} {z} if entity @s[distance=..0.01,y_rotation=120,x_rotation=50]',
+           'Test passed, count: 1')
+    aa = len(a.packets)
+    expect('facing', '/execute positioned 3 -58 5 run tp @s ~2 ~-1 ~1 facing 6 -59 6',
+           'Teleported ProbeA to 5, -59, 6')
+    check('facing', a, aa, (5, -59, 6, -90, 0))
+    bb = len(b.packets)
+    expect('destination', '/tp @a[name=ProbeB] @s', 'Teleported ProbeB to ProbeA')
+    check('destination', b, bb, (5, -59, 6, -90, 0))
+    aa = len(a.packets)
+    expect('entity', '/tp @s 5 -59 2 facing entity ProbeB feet', 'Teleported ProbeA to 5, -59, 2')
+    check('entity', a, aa, (5, -59, 2, 0, 0))
+    aa, bb = len(a.packets), len(b.packets)
+    expect('both', '/execute store result score ProbeA spflag run tp @a[level=0..] 4 -59 4 390 -120',
+           'Teleported 2 player(s) to 4, -59, 4')
+    for name, bot, start in (('a', a, aa), ('b', b, bb)):
+        check('both.' + name, bot, start, (4, -59, 4, 30, -90))
+    expect('count', '/scoreboard players get ProbeA spflag', "Score for ProbeA on 'spflag' is 2")
+    aa, bb = len(a.packets), len(b.packets)
+    for label, args, failure in (('targets', '@a @a', 'Only one destination player'),
+                                 ('bounds', '@a 30000000 80 3', 'Invalid position for teleport'),
+                                 ('mixed', '@s ^1 ~ ^', 'Local coordinates'),
+                                 ('angle', '@s 0 71 0 nan 30', 'Invalid rotation'),
+                                 ('bad_anchor', '@a 3 71 4 facing entity @s wrong', 'Unknown anchor'),
+                                 ('bad_face', '@a 3 71 4 facing entity @a feet', 'Only one destination')):
+        expect('reject.' + label, '/tp ' + args, failure)
+    p.expect('teleport.nonop', b, '/tp @a 3 71 4', 'do not have permission')
+    p.check('teleport.reject.no_packets', sync(a, aa) is None and sync(b, bb) is None,
+            (sync(a, aa), sync(b, bb)))
+    for name, pos in (('ProbeA', old_a), ('ProbeB', old_b)):
+        expect('restore.' + name, '/tp ' + name + ' ' + ' '.join(map(str, pos)) + ' 0 0',
+               'Teleported ' + name + ' to')
+
+
+def probe_owned_give(p, a, b):
+    """Both clients share the initial spawn point. Only the second client owns the spills."""
+    def expect(label, line, fragment):
+        return p.expect('give.owner.' + label, a, line, fragment, 6.0)[0]
+
+    expect('nearby', '/execute if entity @a[distance=..1]', 'Test passed, count: 2')
+    expect('empty_a', '/clear ProbeA', 'Cleared the inventory of ProbeA')
+    expect('empty_b', '/clear ProbeB', 'Cleared the inventory of ProbeB')
+    expect('fill', '/give ProbeB stone 2304', 'Gave 2304 stone to ProbeB')
+    expect('full', '/execute if items entity ProbeB container.* stone', 'Test passed, count: 2304')
+    expect('bad_count', '/give ProbeB diamond_sword 101', 'Invalid amount: 101')
+    start = len(a.packets)
+    expect('sword', '/execute positioned 22 200 22 run give ProbeB '
+           'diamond_sword[enchantments={"minecraft:sharpness":2}, custom_name="Owned Sword"]',
+           'Gave 1 diamond_sword to ProbeB (1 dropped for owner)')
+    expect('split', '/item give ProbeB apple 66', 'Gave 66 apple to ProbeB (66 dropped for owner)')
+    expect('loot', '/loot give ProbeB loot minecraft:blocks/conduit', '[ProbeB] (1 dropped for owner)')
+    time.sleep(1.1)
+    entities = [ent for ent in decode_add_entities(a.packets, start) if ent[1] == 71]
+    p.check('give.owner.four_entities', len(entities) == 4, entities)
+    if b.pos is not None:
+        p.check('give.owner.actual_origin', len(entities) == 4 and all(
+            sum((ent[2 + i] - b.pos[i]) ** 2 for i in range(3)) < 4 for ent in entities),
+            (b.pos, entities))
+    expect('observer_empty', '/execute unless items entity ProbeA container.* *', 'Test passed, count: 1')
+    expect('still_full', '/execute if items entity ProbeB container.* stone', 'Test passed, count: 2304')
+    expect('no_armor', '/execute unless items entity ProbeB armor.* *', 'Test passed, count: 1')
+    expect('no_offhand', '/execute unless items entity ProbeB offhand *', 'Test passed, count: 1')
+    expect('make_room', '/clear ProbeB', 'Cleared the inventory of ProbeB')
+    time.sleep(1.2)
+    for name, expected in [('apple', 66), ('conduit', 1), ('diamond_sword', 1), ('*', 68)]:
+        expect('retrieved.' + name, f'/execute if items entity ProbeB container.* {name}',
+               'Test passed, count: ' + str(expected))
+    expect('other_untouched', '/execute unless items entity ProbeA container.* *', 'Test passed, count: 1')
+    reply = expect('sword.find', '/data get entity ProbeB Inventory[{id:"minecraft:diamond_sword"}].Slot',
+                   'following entity data:')
+    match = re.search(r'following entity data: (\d+)b', reply)
+    if match:
+        expect('sword.move', '/item replace entity ProbeB mainhand from entity ProbeB container.' + match.group(1),
+               'Replaced mainhand of ProbeB')
+        state = p.state('give.owner.hand', a, '/cmdstate hand ProbeB', 'HAND ProbeB')
+        p.check('give.owner.enchantment_retained', 'item=diamond_sword' in state and 'sharpness:2' in state, state)
+    else:
+        p.check('give.owner.enchantment_retained', False, reply)
+    expect('cleanup', '/clear ProbeB', 'Cleared the inventory of ProbeB')
+
+
+def probe_stored_enchantments(p, a, barrel):
+    def expect(label, cmd, reply):
+        p.expect('item.books.' + label, a, cmd, reply)
+
+    copied = f'/execute if items block {barrel} container.20 '
+    book = 'enchanted_book[stored_enchantments={"minecraft:mending":2},custom_data={edition:3}]'
+    expect('clear', '/clear ProbeB', 'Cleared the inventory of ProbeB')
+    expect('give', '/give ProbeB ' + book, 'Gave 1 enchanted_book to ProbeB')
+    expect('given', '/execute if items entity ProbeB hotbar.0 ' + book, 'Test passed, count: 1')
+    expect('query', '/clear ProbeB enchanted_book[stored_enchantments~'
+           '[{enchantments:mending,levels:{min:2,max:2}}]] 0', 'Found 1 matching item(s) on ProbeB')
+    expect('inactive', '/execute unless items entity ProbeB container.* '
+           'enchanted_book[enchantments~[{enchantments:mending}]]', 'Test passed')
+    expect('copy', f'/item replace block {barrel} container.20 from entity ProbeB hotbar.0',
+           'Replaced container.20')
+    expect('copied', copied + book, 'Test passed, count: 1')
+    expect('modify', f'/item modify block {barrel} container.20 featprobe:book', 'Modified 1 item(s)')
+    expect('stored', copied + 'enchanted_book[stored_enchantments={mending:3},custom_data~{edition:3}]',
+           'Test passed, count: 1')
+    expect('source', '/execute if items entity ProbeB hotbar.0 ' + book, 'Test passed, count: 1')
+    expect('remove', '/clear ProbeB enchanted_book[stored_enchantments={mending:2}]',
+           'Cleared 1 item(s) from ProbeB')
+    expect('legacy', f'/item replace block {barrel} container.20 with '
+           'enchanted_book[enchantments={"minecraft:mending":1}]', 'Replaced container.20')
+    expect('compat', copied + 'enchanted_book[stored_enchantments={mending:1}]', 'Test passed, count: 1')
+    expect('upgrade', f'/item modify block {barrel} container.20 featprobe:book', 'Modified 1 item(s)')
+    expect('upgraded', copied + 'enchanted_book[stored_enchantments={mending:2},'
+           '!enchantments~[{enchantments:mending}]]', 'Test passed')
+    expect('stack', f'/item replace block {barrel} container.20 with book 2', 'Replaced container.20')
+    expect('stack_guard', f'/item modify block {barrel} container.20 featprobe:book', 'requires a single book')
+    expect('intact', copied + 'book[count=2]', 'Test passed, count: 2')
+    expect('cleanup', f'/item replace block {barrel} container.20 with air', 'Replaced container.20')
+
+
+def probe_item_transfers(p, a, b):
+    """Copy both plain and enchanted stacks across live inventories, including native vetoes."""
+    def result(label, cmd, expected):
+        p.expect('item.transfer.' + label, a, cmd, expected)
+
+    def read_slot(label, pos, index, item, amount):
+        result(label, f'/data get block {pos} Items[{{Slot:{index}b}}]',
+               f'{{Slot:{index}b,id:"minecraft:{item}",count:{amount}}}')
+
+    def empty(label, pos, slot):
+        result(label, f'/execute unless items block {pos} container.{slot} *', 'Test passed, count: 1')
+
+    def hand(label, name, expected):
+        value = p.state('item.transfer.' + label, a, '/cmdstate hand ' + name, 'HAND ' + name)
+        p.check('item.transfer.' + label + '.content', all(text in value for text in expected), value)
+
+    chest, barrel, brewing = '24 143 52', '26 143 52', '28 143 52'
+    for block, pos in (('chest', chest), ('barrel', barrel), ('brewing_stand', brewing)):
+        result(block + '.place', f'/setblock {pos} {block}', 'Changed the block')
+    p.expect('item.transfer.nonop', b, f'/item replace block {chest} container.0 with stone 6',
+             'do not have permission')
+    empty('nonop.no_write', chest, 0)
+    pair = '30 143 52'
+    result('compare.setup', f'/setblock {pair} barrel', 'Changed the block')
+    same = f'/execute if blocks {pair} {pair} {barrel} all'
+    result('compare.same', same, 'Test passed, count: 1')
+    result('compare.put', f'/item replace block {pair} container.0 with apple[custom_data={{v:2}}]',
+           'Replaced container.0')
+    result('compare.different', same, 'Condition failed: if blocks')
+    result('compare.other', f'/item replace block {barrel} container.0 with apple[custom_data={{v:2b}}]',
+           'Replaced container.0')
+    result('compare.typed', same, 'Condition failed: if blocks')
+    result('compare.copy', f'/item replace block {barrel} container.0 from block {pair} container.0',
+           'Replaced container.0')
+    result('compare.matched_copy', same, 'Test passed, count: 1')
+    result('compare.bounds', '/execute if blocks 0 143 0 17 145 2 2147483647 143 0',
+           'position is out of this world')
+    result('compare.max', '/execute if blocks 0 256 0 31 287 31 0 288 0 all', 'Test passed, count: 32768')
+    result('compare.too_large', '/execute if blocks 0 256 0 31 288 31 0 288 0 all', 'area too large')
+    result('compare.clean', f'/item replace block {barrel} container.0 with air', 'Replaced container.0')
+    result('with', f'/item replace block {chest} container.0 with apple 13',
+           'Replaced container.0 of block 24, 143, 52 with 13 apple')
+    read_slot('with.state', chest, 0, 'apple', 13)
+    result('positioned', '/execute positioned 24 143 52 run item replace block ~ ~ ~ container.26'
+           ' with minecraft:bread 4', 'Replaced container.26 of block 24, 143, 52 with 4 bread')
+    read_slot('positioned.last', chest, 26, 'bread', 4)
+    result('same_container', f'/item replace block {chest} container.1 from block {chest} container.0',
+           'Replaced container.1 of block 24, 143, 52 with container.0 of block 24, 143, 52')
+    read_slot('same_container.source', chest, 0, 'apple', 13)
+    read_slot('same_container.dest', chest, 1, 'apple', 13)
+    result('copy.cross', f'/item replace block {barrel} container.4 from block {chest} container.26',
+           'Replaced container.4 of block 26, 143, 52 with container.26 of block 24, 143, 52')
+    read_slot('copy.cross.state', barrel, 4, 'bread', 4)
+    result('clear.air', f'/item replace block {chest} container.26 with minecraft:air',
+           'Replaced container.26 of block 24, 143, 52 with air')
+    empty('clear.air.state', chest, 26)
+    result('copy.empty', f'/item replace block {barrel} container.4 from block {chest} container.26',
+           'Replaced container.4 of block 26, 143, 52')
+    empty('copy.empty.state', barrel, 4)
+    for label, suffix, message in (
+            ('unknown', 'with no_such_item_xyz', 'Unknown item: no_such_item_xyz'),
+            ('non_item', 'with water', 'Unknown item: water'),
+            ('over_stack', 'with diamond_sword 2', 'Invalid amount: 2'),
+            ('under_stack', 'with apple 0', 'Invalid amount: 0'),
+            ('bad_amount', 'with apple NaN', 'Invalid amount: NaN'),
+            ('multi_source', 'from entity @a mainhand', 'Only one source player is allowed'),
+            ('bad_slot', f'from block {barrel} container.27', 'Invalid container slot: 27'),
+            ('no_source', 'from entity Nobody mainhand', 'Player not found: Nobody'),
+            ('missing', 'from block 29 143 52 container.0', 'The target block is not a block entity'),
+            ('unloaded', 'from block 8192 143 52 container.0', 'That position is not loaded'),
+            ('height', 'from block 22 320 52 container.0', 'That position is out of this world!'),
+            ('extra', 'with apple 3 leftovers', 'Usage: /item')):
+        result('reject.' + label, f'/item replace block {chest} container.0 {suffix}', message)
+    read_slot('reject.original', chest, 0, 'apple', 13)
+    result('reject.target_slot', f'/item replace block {barrel} container.27 with apple',
+           'Invalid container slot: 27')
+    result('reject.fuel', f'/item replace block {brewing} container.4 from block {chest} container.0',
+           'Container rejected slot update')
+    empty('reject.fuel.empty', brewing, 4)
+    result('fuel', f'/item replace block {brewing} container.4 with blaze_powder 3',
+           'Replaced container.4 of block 28, 143, 52 with 3 blaze_powder')
+    # A brewing stand consumes one powder on its next tick to charge 20 uses.
+    result('fuel.charged', f'/data get block {brewing} Fuel', 'has the following block data: 20')
+    read_slot('fuel.state', brewing, 4, 'blaze_powder', 2)
+    result('multi.score', '/scoreboard objectives add itemxfer dummy', "Added objective 'itemxfer'")
+    result('multi.copy', '/execute store result score ProbeA itemxfer run item replace entity @a'
+           f' offhand from block {chest} container.0', 'Replaced offhand of 2 players')
+    result('multi.result', '/scoreboard players get ProbeA itemxfer', "Score for ProbeA on 'itemxfer' is 2")
+    for name in ('ProbeA', 'ProbeB'):
+        result('multi.offhand.' + name, f'/execute if items entity {name} weapon.offhand apple',
+               'Test passed, count: 13')
+        result('multi.cleanup.' + name, f'/item clear {name} offhand', f'Cleared offhand of {name}')
+    result('multi.score_cleanup', '/scoreboard objectives remove itemxfer',
+           "Removed objective 'itemxfer'")
+
+    result('sword', '/item replace entity @s mainhand with diamond_sword',
+           'Replaced mainhand of ProbeA with 1 diamond_sword')
+    result('enchant', '/enchant ProbeA sharpness 2', "Applied enchantment sharpness II to ProbeA's item")
+    result('player_to_block', f'/item replace block {chest} container.5 from entity ProbeA weapon.mainhand',
+           'Replaced container.5 of block 24, 143, 52 with weapon.mainhand of ProbeA')
+    result('block_to_block', f'/item replace block {barrel} container.9 from block {chest} container.5',
+           'Replaced container.9 of block 26, 143, 52 with container.5 of block 24, 143, 52')
+    result('source_clear', '/item clear ProbeA mainhand', 'Cleared mainhand of ProbeA')
+    result('block_to_player', f'/item replace entity ProbeB mainhand from block {barrel} container.9',
+           'Replaced mainhand of ProbeB with container.9 of block 26, 143, 52')
+    hand('round_trip', 'ProbeB', ('item=diamond_sword', 'count=1', 'sharpness:2'))
+    result('copy_enchant', '/enchant ProbeB unbreaking 2', "Applied enchantment unbreaking II to ProbeB's item")
+    result('original', f'/item replace entity ProbeA mainhand from block {chest} container.5',
+           'Replaced mainhand of ProbeA with container.5 of block 24, 143, 52')
+    original = p.state('item.transfer.original.hand', a, '/cmdstate hand ProbeA', 'HAND ProbeA')
+    p.check('item.transfer.no_alias', 'sharpness:2' in original and 'unbreaking' not in original, original)
+    result('clear_empty_player', f'/item replace block {barrel} container.9 from entity @s offhand',
+           'Replaced container.9 of block 26, 143, 52 with offhand of ProbeA')
+    empty('clear_empty_player.state', barrel, 9)
+    result('clear_empty_block', f'/item replace entity ProbeB mainhand from block {barrel} container.9',
+           'Replaced mainhand of ProbeB with container.9 of block 26, 143, 52')
+    hand('clear_empty_block.state', 'ProbeB', ('empty',))
+    result('clear_source', '/item clear ProbeA mainhand', 'Cleared mainhand of ProbeA')
+
+    probe_stored_enchantments(p, a, barrel)
+    result('modify.ready', f'/item replace block {barrel} container.12 with apple 7',
+           'Replaced container.12 of block 26, 143, 52 with 7 apple')
+    result('modify.sequence', f'/item modify block {barrel} container.12 featprobe:cap',
+           'Modified 1 item(s) in container.12 of block 26, 143, 52 using featprobe:cap')
+    read_slot('modify.sequence.bounded', barrel, 12, 'apple', 9)
+    for name, expected in (
+            ('cap', 'No items were modified'),
+            ('guarded', 'No items were modified'),
+            ('unknown', 'Unknown item modifier'),
+            ('cycle', 'Cyclic item modifier reference'),
+            ('bad_condition', 'Unsupported item modifier condition'),
+            ('bad_function', 'Unsupported item modifier function'),
+            ('bad_payload', 'Invalid or unsupported item components'),
+            ('too_many', 'Item modifier expansion limit exceeded')):
+        result('modify.reject.' + name, f'/item modify block {barrel} container.12 featprobe:{name}', expected)
+    read_slot('modify.reject.intact', barrel, 12, 'apple', 9)
+    result('modify.copy', f'/item replace block {chest} container.8 from block {barrel}'
+           ' container.12 featprobe:add', 'Replaced container.8 of block 24, 143, 52')
+    read_slot('modify.copy.new_count', chest, 8, 'apple', 13)
+    read_slot('modify.copy.source', barrel, 12, 'apple', 9)
+    result('modify.set_item', f'/item modify block {chest} container.8 featprobe:bread',
+           'Modified 1 item(s)')
+    read_slot('modify.set_item.result', chest, 8, 'bread', 13)
+    result('modify.clear', f'/item modify block {chest} container.8 featprobe:zero', 'Modified 1 item(s)')
+    empty('modify.clear.state', chest, 8)
+    result('modify.empty', f'/item modify block {chest} container.8 featprobe:add', 'No items were modified')
+
+    result('component.sword', '/item replace entity ProbeA mainhand with '
+           'diamond_sword[enchantments={"minecraft:sharpness":1},damage=4]',
+           'Replaced mainhand of ProbeA with 1 diamond_sword')
+    hand('component.sword.state', 'ProbeA', ('item=diamond_sword', 'sharpness:1'))
+    result('component.invalid', '/item replace entity ProbeA mainhand with '
+           'diamond_sword[unsupported_component=1]', 'Invalid or unsupported item components')
+    result('component.duplicate', '/item replace entity ProbeA mainhand with '
+           'stone[custom_name="x",minecraft:custom_name="y"]', 'Duplicate item component')
+    result('component.unsuitable_target', '/item replace entity ProbeB mainhand with stone',
+           'Replaced mainhand of ProbeB with 1 stone')
+    result('modify.multi.preflight', '/item modify entity @a mainhand featprobe:gear',
+           'Item does not have durability')
+    hand('modify.multi.original', 'ProbeA', ('item=diamond_sword', 'sharpness:1'))
+    hand('modify.multi.other', 'ProbeB', ('item=stone', 'count=1'))
+    result('modify.copy_to_block', f'/item replace block {barrel} container.16 from entity @s mainhand'
+           ' featprobe:gear', 'Replaced container.16 of block 26, 143, 52')
+    hand('modify.copy_to_block.source', 'ProbeA', ('item=diamond_sword', 'sharpness:1'))
+    result('modify.rename_block', f'/item modify block {barrel} container.16 featprobe:rename',
+           'Modified 1 item(s)')
+    result('modify.copy_to_player', f'/item replace entity ProbeB mainhand from block {barrel}'
+           ' container.16 featprobe:gear', 'Replaced mainhand of ProbeB with container.16')
+    hand('modify.copy_to_player.result', 'ProbeB', ('item=diamond_sword', 'sharpness:3', 'unbreaking:4'))
+    result('modify.entity', '/item modify entity ProbeA mainhand featprobe:gear', 'Modified 1 item(s)')
+    hand('modify.entity.result', 'ProbeA', ('item=diamond_sword', 'sharpness:2', 'unbreaking:2'))
+    result('predicate.player', '/execute if items entity @s mainhand '
+           'diamond_sword[enchantments~[{enchantments:"minecraft:sharpness",levels:{min:2}}],'
+           'custom_data~{rating:42},repair_cost=3]', 'Test passed, count: 1')
+    result('predicate.player.other', '/execute unless items entity @s mainhand '
+           '*[enchantments~[{enchantments:"minecraft:sharpness",levels:{min:3}}]]', 'Test passed, count: 1')
+    result('predicate.block', f'/execute if items block {barrel} container.16 '
+           'diamond_sword[count=1,custom_name="Example",custom_data~{rating:42},'
+           'enchantments={unbreaking:2,sharpness:2}]', 'Test passed, count: 1')
+    result('predicate.block.damage', f'/execute if items block {barrel} container.16 '
+           '*[damage~{damage:{min:1},durability:{min:1}}]', 'Test passed, count: 1')
+    result('predicate.block.reject', f'/execute unless items block {barrel} container.16 '
+           'diamond_sword[custom_data~{rating:42b}]', 'Test passed, count: 1')
+    result('component.give', '/give ProbeA stone[custom_name="Probe",custom_data={v:2}] 2',
+           'Gave 2 stone to ProbeA')
+    result('component.clean_a', '/clear ProbeA', 'Cleared the inventory of ProbeA')
+    result('component.clean_b', '/item clear ProbeB mainhand', 'Cleared mainhand of ProbeB')
+
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', type=Path, required=True)
     ap.add_argument('--world-dir', type=Path, required=True)
+    ap.add_argument('--classes', help='Absolute JVM classpath for isolated builds')
     ap.add_argument('--plugins', type=Path)
+    ap.add_argument('--give-overflow', action='store_true',
+                    help='Verify owned overflow drops and component-preserving pickup with both clients')
+    ap.add_argument('--all-feature-presets', action='store_true',
+                    help='Exercise all feature presets, template budgets and atomic plugin cancellation')
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--seconds', type=int, default=60)
+    ap.add_argument('--startup-timeout', type=int, default=45,
+                    help='Seconds allowed for listener, each main login and initial inventory/player-list sync')
     args = ap.parse_args()
 
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     root = Path(__file__).resolve().parents[2]
-    classes = f'{root}/java/rt/build/classes;{root}/java/demo/build/classes'
+    classes = args.classes or f'{root}/java/rt/build/classes;{root}/java/demo/build/classes'
     port = fp.free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
     env['ASTRIUM_LITE'] = '0'
@@ -487,6 +1767,9 @@ def main() -> int:
             shutil.copytree(src, world / name)
         elif src.exists():
             (world / name).write_bytes(src.read_bytes())
+
+    install_feature_fixtures(world)
+    install_place_fixtures(world)
 
     # plugin dir: copy jars into the run dir
     plugins_dir = None
@@ -523,7 +1806,8 @@ def main() -> int:
     try:
         # ---- listener up ----
         st = None
-        for _ in range(200):
+        listening_by = time.monotonic() + max(1, args.startup_timeout)
+        while proc.poll() is None and time.monotonic() < listening_by:
             try:
                 st = fp.status_query(port)
                 break
@@ -533,13 +1817,20 @@ def main() -> int:
             raise RuntimeError('host listener did not start')
         p.check('status.protocol_774', st.get('version', {}).get('protocol') == 774)
 
-        a = p.run_bot('ProbeA', 1)
-        for _ in range(120):
-            if a.chunks >= 16:
-                break
-            time.sleep(0.05)
-        b = p.run_bot('ProbeB', 2)
-        time.sleep(1.0)
+        # Position synchronization can precede Java player registration and the first
+        # inventory snapshot on a cold host. Check each client against its own ID.
+        def main_player(name, index):
+            limit = max(1, args.startup_timeout)
+            bot = p.run_bot(name, index, timeout=limit, deadline_s=limit)
+            try:
+                fp.wait_initial_sync(bot, timeout=limit)
+            except Exception:
+                bot.close()
+                raise
+            return bot
+
+        a = main_player('ProbeA', 1)
+        b = main_player('ProbeB', 2)
         p.check('join.a', a.entity_id is not None and a.pos is not None)
         p.check('join.b', b.entity_id is not None and b.pos is not None)
 
@@ -562,6 +1853,14 @@ def main() -> int:
         p.expect('deop.idempotent', a, '/deop ProbeB',
                  "Nothing changed. The player isn't an operator")
         p.expect('deop.effective ProbeB denied again', b, '/seed', 'do not have permission')
+
+        if args.give_overflow:
+            probe_owned_give(p, a, b)
+        probe_features(p, a, b, all_presets=args.all_feature_presets)
+        probe_placements(p, a, b, extended=args.all_feature_presets)
+        probe_block_commands(p, a, b)
+        if args.all_feature_presets:
+            probe_dimension_block_events(p, a, b)
 
         # ================= 2. gamerule（真实 advancetime + fill 上限） =================
         p.expect('gamerule.advance.false', a, '/gamerule advance_time false',
@@ -876,9 +2175,9 @@ def main() -> int:
                  'That position is not loaded')
         p.expect('fill.out of world', a, '/fill 10 100 10 10 400 10 stone',
                  'That position is out of this world!')
-        p.expect('fill.filter tag unsupported', a,
+        p.expect('fill.filter registered tag with no matching states', a,
                  '/fill 12 100 10 14 100 12 stone replace #minecraft:logs',
-                 'Block tag predicates are not supported')
+                 'No blocks were filled')
         p.expect('fill.filter bad block', a,
                  '/fill 12 100 10 14 100 12 stone replace notablock',
                  "Unknown block type 'notablock'")
@@ -1475,7 +2774,15 @@ def main() -> int:
                  'Storage exec:cond has the following contents: 1')
         p.expect('execute.if.data.storage.multi', a,
                  '/execute if data storage exec:cond b[] run tps',
-                 'Condition failed: if data storage exec:cond b[]')
+                 'TPS')
+        p.expect('execute.if.data.path.count', a,
+                 '/execute if data storage exec:cond b[]', 'Test passed, count: 2')
+        p.expect('execute.if.loaded.terminal', a,
+                 '/execute if loaded ~ ~ ~', 'Test passed, count: 1')
+        p.expect('execute.if.entity.terminal.both', a,
+                 '/execute if entity @a', 'Test passed, count: 2')
+        p.expect('execute.unless.entity.terminal.none', a,
+                 '/execute unless entity Nobody', 'Test passed, count: 1')
         p.expect('execute.if.data.storage.miss', a,
                  '/execute if data storage exec:cond nope run tps',
                  'Condition failed: if data storage exec:cond nope')
@@ -1818,10 +3125,10 @@ def main() -> int:
                  'Unknown scoreboard objective: no_such_obj')
         p.expect('execute.store.without_run', a,
                  '/execute store result score ProbeA storeres',
-                 'execute store requires a final run <command> in this runtime')
-        p.expect('execute.store.block.unsupported', a,
+                 'execute store requires a final run <command> or if/unless <condition>')
+        p.expect('execute.store.block.requires_numeric_path', a,
                  '/execute store result block 20 100 24 Items int 1 run random value 1',
-                 'execute store block is not supported by this runtime')
+                 'store block requires Items[index].count or Items[index].Slot')
         p.expect('execute.store.entity.unsupported', a,
                  '/execute store result entity ProbeA Pos int 1 run random value 1',
                  'Unable to modify player data')
@@ -1837,6 +3144,163 @@ def main() -> int:
         p.expect('execute.store.unknown_target', a,
                  '/execute store result bogus x 1 run random value 1',
                  'Unknown store target: bogus')
+        # Terminal condition outputs and resource-bound transactions.
+        p.expect('execute.store.if.count', a,
+                 '/execute store result score ProbeA storeres store success score ProbeB storeres'
+                 ' if data storage exec:cond b[]', 'Test passed, count: 2')
+        p.expect('execute.store.if.count.read', a, '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 2")
+        p.expect('execute.store.if.success.read', a, '/scoreboard players get ProbeB storeres',
+                 "Score for ProbeB on 'storeres' is 1")
+        p.expect('execute.if.score.compare', a,
+                 '/execute if score ProbeA storeres > ProbeB storeres', 'Test passed, count: 1')
+        p.expect('execute.if.score.no_zero_default', a,
+                 '/execute if score NeverSet storeres matches 0', 'Condition failed')
+        p.expect('execute.if.score.open_range', a,
+                 '/execute if score ProbeA storeres matches 2..', 'Test passed, count: 1')
+        p.expect('execute.store.unless.failed', a,
+                 '/execute store result score ProbeA storeres store success score ProbeB storeres'
+                 ' unless entity @a', 'Condition failed: unless entity @a')
+        for name in ('ProbeA', 'ProbeB'):
+            p.expect('execute.store.unless.zero.' + name, a, '/scoreboard players get ' + name + ' storeres',
+                     "Score for " + name + " on 'storeres' is 0")
+        p.expect('execute.store.capture.subject', a,
+                 '/execute store result score @s storeres as ProbeB if dimension overworld',
+                 'Test passed, count: 1')
+        p.expect('execute.store.capture.before_as', a, '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 1")
+        p.expect('execute.store.capture.other_unchanged', a, '/scoreboard players get ProbeB storeres',
+                 "Score for ProbeB on 'storeres' is 0")
+        st_b = len(b.packets)
+        p.run(a, '/execute store success score ProbeA storeres as ProbeB run seed', None, 0.5)
+        p.check('execute.store.permission.inner_denied', b.wait_text('do not have permission', 2.0, st_b)
+                is not None, texts_since(b, st_b)[:200])
+        p.expect('execute.store.permission.zero', a, '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 0")
+        p.expect('execute.store.masked.empty', a,
+                 '/execute store result score ProbeA storeres store success score ProbeB storeres'
+                 ' if blocks 20 100 23 20 100 23 20 100 28 masked', 'Test passed, count: 0')
+        p.expect('execute.store.masked.zero_result', a, '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 0")
+        p.expect('execute.store.masked.empty_success', a, '/scoreboard players get ProbeB storeres',
+                 "Score for ProbeB on 'storeres' is 1")
+        p.expect('execute.if.block.setup.variant', a,
+                 '/setblock 21 100 32 oak_stairs[facing=east,half=top]', 'Changed the block')
+        p.expect('execute.if.block.variant', a, '/execute if block 21 100 32 oak_stairs',
+                 'Test passed, count: 1')
+        p.expect('execute.if.block.partial', a, '/execute if block 21 100 32 oak_stairs[facing=east]',
+                 'Test passed, count: 1')
+        p.expect('execute.if.block.partial.mismatch', a,
+                 '/execute unless block 21 100 32 oak_stairs[half=bottom]', 'Test passed, count: 1')
+        p.expect('execute.store.signed.setup', a,
+                 '/data modify storage exec:cond neg set value -0.25d', 'Modified storage exec:cond')
+        p.expect('execute.store.signed.nested', a,
+                 '/execute store result score ProbeA storeres run execute run data get storage exec:cond neg',
+                 'contents: -0.25d')
+        p.expect('execute.store.signed.read', a, '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is -1")
+        p.expect('execute.if.blocks.count', a,
+                 '/execute if blocks 20 100 33 20 100 34 20 100 33 all', 'Test passed, count: 2')
+        p.expect('execute.if.items.block.stack_counts', a,
+                 '/execute if items block 20 100 24 container.* *', 'Test passed, count: 5')
+        p.expect('execute.store.block.place', a, '/setblock 21 100 30 chest',
+                 'Changed the block at 21, 100, 30')
+        p.expect('loot.replace.block.canonical', a,
+                 '/loot replace block 21 100 30 container.2 loot minecraft:carve/pumpkin',
+                 'Replaced 1 slot(s)')
+        p.expect('loot.replace.block.readback', a, '/data get block 21 100 30 Items[0]',
+                 '{Slot:2b,id:"minecraft:pumpkin_seeds",count:4}')
+        p.expect('execute.store.block.relative.before_positioned', a,
+                 '/execute positioned 21 100 30 store result block ~ ~ ~ Items[0].count int 3'
+                 ' positioned 20 100 24 if entity @a', 'Test passed, count: 2')
+        p.expect('execute.store.block.relative.readback', a, '/data get block 21 100 30 Items[0]',
+                 '{Slot:2b,id:"minecraft:pumpkin_seeds",count:6}')
+        p.expect('execute.store.block.other_unchanged', a, '/data get block 20 100 24 Items[0]',
+                 '{Slot:0b,id:"minecraft:conduit",count:1}')
+        p.expect('execute.store.block.slot.move', a,
+                 '/execute store result block 21 100 30 Items[0].Slot byte 2 run data get block'
+                 ' 21 100 30 Items[0].count', 'has the following block data: 6')
+        p.expect('execute.store.block.move.readback', a, '/data get block 21 100 30 Items[0]',
+                 '{Slot:12b,id:"minecraft:pumpkin_seeds",count:6}')
+        p.expect('execute.store.block.success', a,
+                 '/execute store success block 21 100 30 Items[0].count short 9 if data'
+                 ' storage exec:cond b[]', 'Test passed, count: 2')
+        p.expect('execute.store.block.success.readback', a,
+                 '/execute if items block 21 100 30 container.12 minecraft:pumpkin_seeds',
+                 'Test passed, count: 9')
+        p.expect('execute.store.block.invalid_count', a,
+                 '/execute store result block 21 100 30 Items[0].count int 40 if entity @a',
+                 'Invalid count in block Items: 80')
+        p.expect('execute.store.block.invalid_type', a,
+                 '/execute store result block 21 100 30 Items[0].Slot double 1 if entity @a',
+                 'store block Items requires an integral type')
+        p.expect('execute.store.block.unknown_item', a,
+                 '/data modify block 21 100 30 Items[0].id set value "minecraft:invalid_probe_item"',
+                 'Invalid item id in block Items')
+        p.expect('loot.replace.block.overflow', a,
+                 '/loot replace block 21 100 30 container.26 2 loot minecraft:blocks/conduit',
+                 'Slot range out of bounds')
+        p.expect('execute.store.block.rollback', a, '/data get block 21 100 30 Items',
+                 '[{Slot:12b,id:"minecraft:pumpkin_seeds",count:9}]')
+        p.expect('loot.replace.block.clears_tail', a,
+                 '/loot replace block 21 100 30 container.11 2 loot minecraft:blocks/conduit',
+                 'Replaced 2 slot(s)')
+        p.expect('loot.replace.block.cleared', a, '/data get block 21 100 30 Items',
+                 '[{Slot:11b,id:"minecraft:conduit",count:1}]')
+        p.expect('loot.insert.canonical', a,
+                 '/loot insert 21 100 30 loot minecraft:carve/pumpkin', 'Inserted 1 item stack(s)')
+        p.expect('execute.store.block.duplicate.reject', a,
+                 '/execute store result block 21 100 30 Items[0].Slot byte 11 if dimension overworld',
+                 'Duplicate slot in block Items: 11')
+        p.expect('execute.store.block.duplicate.unchanged', a, '/data get block 21 100 30 Items',
+                 '[{Slot:0b,id:"minecraft:pumpkin_seeds",count:4},'
+                 '{Slot:11b,id:"minecraft:conduit",count:1}]')
+        p.expect('execute.store.block.by_slot', a,
+                 '/execute store result block 21 100 30 Items[{Slot:11b}].count int 5 if entity @a',
+                 'Test passed, count: 2')
+        p.expect('execute.store.block.by_slot.read', a, '/data get block 21 100 30 Items[-1]',
+                 '{Slot:11b,id:"minecraft:conduit",count:10}')
+        p.expect('execute.if.data.filter.by_id', a,
+                 '/execute if data block 21 100 30 Items[{id:"minecraft:conduit"}].count',
+                 'Test passed, count: 1')
+        p.expect('execute.store.block.all', a,
+                 '/execute store result block 21 100 30 Items[].count int 4 if entity @a',
+                 'Test passed, count: 2')
+        p.expect('execute.store.block.all.read', a, '/execute if items block 21 100 30 container.* *',
+                 'Test passed, count: 16')
+        p.expect('execute.store.block.all.duplicate', a,
+                 '/execute store result block 21 100 30 Items[].Slot int 1 if entity @a',
+                 'Duplicate slot in block Items: 2')
+        p.expect('execute.store.block.all.rollback', a, '/data get block 21 100 30 Items',
+                 '[{Slot:0b,id:"minecraft:pumpkin_seeds",count:8},'
+                 '{Slot:11b,id:"minecraft:conduit",count:8}]')
+        p.expect('data.block.remove.by_slot', a, '/data remove block 21 100 30 Items[{Slot:11b}]',
+                 'Modified block data of 21, 100, 30')
+        p.expect('data.block.remove.by_slot.read', a, '/data get block 21 100 30 Items',
+                 '[{Slot:0b,id:"minecraft:pumpkin_seeds",count:8}]')
+        p.expect('data.positioned.relative', a,
+                 '/execute positioned 21 100 30 run data get block ~ ~ ~ Items[0].count',
+                 'has the following block data: 8')
+        p.expect('data.positioned.entity_self', a,
+                 '/execute positioned 21 100 30 run data get entity @s Dimension',
+                 'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('data.string.source.block', a,
+                 '/data modify storage exec:cond id set string block 21 100 30 Items[0].id 10',
+                 'Modified storage exec:cond')
+        p.expect('data.string.source.block.read', a, '/data get storage exec:cond id',
+                 'contents: pumpkin_seeds')
+        p.expect('loot.replace.block.relative', a,
+                 '/execute positioned 21 100 30 run loot replace block ~ ~ ~ container.6'
+                 ' loot minecraft:blocks/conduit', 'Replaced 1 slot(s)')
+        p.expect('loot.replace.block.relative.read', a, '/data get block 21 100 30 Items[{Slot:6b}].id',
+                 'has the following block data: "minecraft:conduit"')
+        p.expect('data.atomic.brewing.place', a, '/setblock 21 100 31 brewing_stand',
+                 'Changed the block at 21, 100, 31')
+        p.expect('data.atomic.brewing.invalid_fuel', a,
+                 '/data merge block 21 100 31 {Items:[{Slot:0b,id:"minecraft:potion",count:1},'
+                 '{Slot:4b,id:"minecraft:stone",count:1}]}', 'Container rejected slot update')
+        p.expect('data.atomic.brewing.rollback', a, '/data get block 21 100 31 Items',
+                 'has the following block data: []')
         p.expect('execute.store.score.cleanup', a,
                  '/scoreboard objectives remove storeres', "Removed objective 'storeres'")
         p.expect('execute.store.bossbar.cleanup', a,
@@ -1952,8 +3416,10 @@ def main() -> int:
                  'Gamerule doImmediateRespawn is currently set to: true')
         # keepInventory=false + doImmediateRespawn=true：6,-59,6 死亡（掉落留原地），
         # 无需客户端 0x0B 自动重生回出生点；掉落/清背包/清 XP/清效果照常。
-        p.expect('imm.off.tp_away', a, '/tp ProbeA 6 -59 6',
-                 'Teleported ProbeA to 6, -59, 6')
+        # Unlike the shared manual-respawn pickup above, these drops must stay uncollected.
+        # Keep both sites beyond the eight-block XP attraction range, allowing for drift.
+        p.expect('imm.off.tp_away', a, '/tp ProbeA 13 -59 22',
+                 'Teleported ProbeA to 13, -59, 22')
         time.sleep(0.6)
         p.expect('imm.off.spawn_glass', a, '/setblock 0 -58 0 minecraft:glass',
                  'Changed the block at 0, -58, 0')
@@ -2002,8 +3468,8 @@ def main() -> int:
                  '/execute unless items entity ProbeB mainhand * run say r144-b-empty',
                  'r144-b-empty')
         # 第二次死亡同样自动重生（重生标记已清除、可重复）。
-        p.expect('imm.repeat.tp_away', a, '/tp ProbeA 6 -59 6',
-                 'Teleported ProbeA to 6, -59, 6')
+        p.expect('imm.repeat.tp_away', a, '/tp ProbeA 22 -59 13',
+                 'Teleported ProbeA to 22, -59, 13')
         time.sleep(0.6)
         p.expect('imm.repeat.xp_set', a, '/xp set ProbeA 3 levels',
                  'Set 3 experience levels on ProbeA')
@@ -2029,6 +3495,8 @@ def main() -> int:
                  'Replaced offhand of ProbeA with 1 shield')
         p.expect('imm.on.xp_set', a, '/xp set ProbeA 7 levels',
                  'Set 7 experience levels on ProbeA')
+        p.expect('imm.on.xp_before', a, '/xp query ProbeA levels',
+                 'ProbeA has 7 experience levels')
         st_b3 = len(b.packets)
         st_a3 = len(a.packets)
         p.expect('imm.on.kill', a, '/kill ProbeA', 'Killed ProbeA')
@@ -2137,10 +3605,17 @@ def main() -> int:
                 flat_struct[:260])
         p.expect('locate.structure unknown id', a, '/locate structure notastructure',
                  'Unknown structure: notastructure')
-        p.expect('locate.structure known unindexed', a, '/locate structure minecraft:stronghold',
-                 'Structure minecraft:stronghold is known but not indexed')
-        p.expect('locate.structure tag unsupported', a, '/locate structure #mineshaft',
-                 'Structure tags are not supported')
+        p.expect('locate.structure known unindexed', a, '/locate structure minecraft:mineshaft_mesa',
+                 'Structure minecraft:mineshaft_mesa is known but not indexed')
+        p.expect('locate.structure unknown tag', a, '/locate structure #badtag',
+                 'Unknown structure tag')
+        p.expect('locate.structure mineshaft tag flat', a, '/locate structure #mineshaft',
+                 'worldgen disabled for flat world')
+        p.expect('locate.structure deep flat', a, '/locate structure trial_chambers',
+                 'worldgen disabled for flat world')
+        p.expect('locate.structure fortress dimension mismatch before flat', a,
+                 '/locate structure minecraft:fortress',
+                 'current: minecraft:overworld, expected: minecraft:the_nether')
         p.expect('locate.structure village tag alias flat', a, '/locate structure #village',
                  'Could not find structure minecraft:village_plains within 1024 blocks')
         p.expect('locate.structure missing arg usage', a, '/locate structure',
@@ -2181,6 +3656,12 @@ def main() -> int:
         p.expect('execute.if dimension nether false', a,
                  '/execute if dimension minecraft:the_nether run tps',
                  'Condition failed: if dimension minecraft:the_nether')
+        p.expect('execute.if biome overworld tag at origin', a,
+                 '/execute in overworld if biome %d %d %d #minecraft:is_overworld'
+                 % (origin_x, origin_y, origin_z), 'Test passed, count: 1')
+        p.expect('execute.if biome unknown tag', a,
+                 '/execute if biome 0 100 0 #minecraft:invalid_biome_tag',
+                 'Unknown biome: #minecraft:invalid_biome_tag')
         p.expect('execute.if biome at origin true', a,
                  '/execute if biome %d %d %d %s run tps'
                  % (origin_x, origin_y, origin_z, origin_biome_key), 'TPS')
@@ -2240,37 +3721,34 @@ def main() -> int:
         # ================= 6i-3. /playsound（真实 0x73 Sound Effect 包） =================
         st_a = len(a.packets)
         st_b = len(b.packets)
-        p.expect('playsound block.chest.open @a at 10 100 10 0.8 1.2', a,
-                 '/playsound block.chest.open block @a 10 100 10 0.8 1.2',
+        p.expect('playsound block.chest.open @a at 10 -59 10 0.8 1.2', a,
+                 '/playsound block.chest.open block @a 10 -59 10 0.8 1.2',
                  "Played sound 'block.chest.open' (id=329, source=block) for 2 player(s)")
         sa = wait_until(lambda: [s for s in decode_sound_events(a.packets, st_a)
                                  if s[0] == 330 and s[1] == 4], 2.0)
         sb = wait_until(lambda: [s for s in decode_sound_events(b.packets, st_b)
                                  if s[0] == 330 and s[1] == 4], 2.0)
-        p.check('playsound 0x73 to ProbeA: holder=330(329+1) source=4 BLOCK pos=(80,800,80) vol=.8 pitch=1.2',
-                bool(sa) and (sa[0][2], sa[0][3], sa[0][4]) == (80, 800, 80)
+        p.check('playsound 0x73 to ProbeA: holder=330(329+1) source=4 BLOCK pos=(80,-472,80) vol=.8 pitch=1.2',
+                bool(sa) and (sa[0][2], sa[0][3], sa[0][4]) == (80, -472, 80)
                 and abs(sa[0][5] - 0.8) < 0.01 and abs(sa[0][6] - 1.2) < 0.01,
                 sa[:2])
         p.check('playsound 0x73 to ProbeB: same holder/source/pos/vol/pitch',
-                bool(sb) and (sb[0][2], sb[0][3], sb[0][4]) == (80, 800, 80)
+                bool(sb) and (sb[0][2], sb[0][3], sb[0][4]) == (80, -472, 80)
                 and abs(sb[0][5] - 0.8) < 0.01 and abs(sb[0][6] - 1.2) < 0.01,
                 sb[:2])
         st_b = len(b.packets)
-        p.expect('playsound block.chest.close ProbeB at target position', a,
+        p.expect('playsound block.chest.close ProbeB at source position', a,
                  '/playsound block.chest.close block ProbeB',
                  "Played sound 'block.chest.close' (id=327, source=block) for 1 player(s)")
         sb = wait_until(lambda: [s for s in decode_sound_events(b.packets, st_b)
                                  if s[0] == 328 and s[1] == 4], 2.0)
-        if sb and b.pos:
-            near = (abs(sb[0][2] - b.pos[0] * 8.0) <= 8 and
-                    abs(sb[0][3] - b.pos[1] * 8.0) <= 8 and
-                    abs(sb[0][4] - b.pos[2] * 8.0) <= 8)
-        else:
-            near = False
-        p.check('playsound 0x73 no-pos uses target position (fixed-point x8)', near,
-                (sb[:1], b.pos))
-        p.expect('playsound.unknown sound', a, '/playsound not_a_sound block ProbeA',
-                 'Unknown sound: not_a_sound')
+        near = bool(sb and a.pos) and all(abs(sb[0][i + 2] - int(a.pos[i] * 8)) <= 1 for i in range(3))
+        p.check('playsound 0x73 no-pos uses command source (fixed-point x8)', near,
+                (sb[:1], a.pos, b.pos))
+        p.expect('playsound.invalid identifier', a, '/playsound BadName block ProbeA',
+                 'Invalid sound identifier: BadName')
+        p.expect('playsound.inline resource pack', a, '/playsound probe:effects.bell block ProbeA',
+                 "Played sound 'probe:effects.bell' (inline, source=block) for 1 player(s)")
         p.expect('playsound.unknown source', a, '/playsound block.chest.open bogus ProbeA',
                  'Unknown sound source: bogus')
         p.expect('nonop.playsound', b, '/playsound block.chest.open block ProbeA',
@@ -2370,25 +3848,25 @@ def main() -> int:
 
         st_a = len(a.packets)
         st_b = len(b.packets)
-        p.expect('particle flame 10 100 10 0 0 0 0 1', a,
-                 '/particle flame 10 100 10 0 0 0 0 1',
+        p.expect('particle flame 10 -59 10 0 0 0 0 1', a,
+                 '/particle flame 10 -59 10 0 0 0 0 1',
                  'Displaying particle minecraft:flame for 2 player(s)')
         sa = wait_until(lambda: _particles(a, st_a, 32), 2.0)
         sb = wait_until(lambda: _particles(b, st_b, 32), 2.0)
-        p.check('particle 0x2E to ProbeA: flame id=32 force=0 always=0 pos=(10,100,10) delta=0 speed=0 count=1',
-                bool(sa) and _pt_close(sa[0], 0, 0, (10.0, 100.0, 10.0), (0.0, 0.0, 0.0),
+        p.check('particle 0x2E to ProbeA: flame id=32 force=0 always=0 pos=(10,-59,10) delta=0 speed=0 count=1',
+                bool(sa) and _pt_close(sa[0], 0, 0, (10.0, -59.0, 10.0), (0.0, 0.0, 0.0),
                                        0.0, 1, 32), sa[:1])
         p.check('particle 0x2E to ProbeB: same payload (default viewers=all online)',
                 bool(sb) and bool(sa) and sb[0] == sa[0], (sa[:1], sb[:1]))
         st_a = len(a.packets)
         st_b = len(b.packets)
         p.expect('particle smoke ... force ProbeB', a,
-                 '/particle smoke 10 100 10 0.5 0.25 0.5 0.1 20 force ProbeB',
+                 '/particle smoke 10 -59 10 0.5 0.25 0.5 0.1 20 force ProbeB',
                  'Displaying particle minecraft:smoke for 1 player(s)')
         sb = wait_until(lambda: _particles(b, st_b, 60), 2.0)
         time.sleep(0.2)
         p.check('particle 0x2E force=1 always=0 smoke id=60 delta=(0.5,0.25,0.5) speed~0.1 count=20 to ProbeB',
-                bool(sb) and _pt_close(sb[0], 1, 0, (10.0, 100.0, 10.0),
+                bool(sb) and _pt_close(sb[0], 1, 0, (10.0, -59.0, 10.0),
                                        (0.5, 0.25, 0.5), 0.1, 20, 60), sb[:1])
         p.check('particle 0x2E force ProbeB only (ProbeA gets none)',
                 not _particles(a, st_a, 60), decode_level_particles(a.packets, st_a)[:3])
@@ -2405,12 +3883,12 @@ def main() -> int:
         st_a = len(a.packets)
         st_b = len(b.packets)
         p.expect('particle happy_villager ... normal ProbeB', a,
-                 '/particle happy_villager 0 100 0 0 0 0 0 1 normal ProbeB',
+                 '/particle happy_villager 0 -59 0 0 0 0 0 1 normal ProbeB',
                  'Displaying particle minecraft:happy_villager for 1 player(s)')
         sb = wait_until(lambda: _particles(b, st_b, 43), 2.0)
         time.sleep(0.2)
         p.check('particle 0x2E normal force=0 happy_villager id=43 to ProbeB only',
-                bool(sb) and _pt_close(sb[0], 0, 0, (0.0, 100.0, 0.0), (0.0, 0.0, 0.0),
+                bool(sb) and _pt_close(sb[0], 0, 0, (0.0, -59.0, 0.0), (0.0, 0.0, 0.0),
                                        0.0, 1, 43) and not _particles(a, st_a, 43), sb[:1])
         pos_a = a.pos
         st_a = len(a.packets)
@@ -2426,46 +3904,34 @@ def main() -> int:
         p.check('particle 0x2E short form broadcast to both bots', bool(sb), sb[:1])
         p.expect('particle.unknown name', a, '/particle not_a_particle',
                  'Unknown particle: not_a_particle')
-        p.expect('particle.complex type rejected', a, '/particle dust 0 100 0 0 0 0 0 1',
-                 "Particle 'dust' requires options; complex particle option encoding is not implemented")
-        p.expect('particle.local coords rejected', a, '/particle flame ^ ^ ^',
-                 'Local coordinates (^) are not supported by /particle')
-        p.expect('particle.invalid speed', a, '/particle flame 0 100 0 0 0 0 -1 1',
+        p.expect('particle.missing dust options', a, '/particle dust 0 -59 0 0 0 0 0 1',
+                 "Particle 'dust' requires options")
+        st_a = len(a.packets)
+        p.expect('particle.local', a,
+                 '/execute positioned 6 -59 6 rotated 0 0 run particle flame ^1 ^2 ^3 0 0 0 0 4 normal @s',
+                 'Displaying particle minecraft:flame for 1 player(s)')
+        local = wait_until(lambda: _particles(a, st_a, 32), 2.0)
+        p.check('particle.local.decoded', bool(local) and local[0][2:5] == (7, -57, 9), local[:1])
+        p.expect('particle.mixed', a, '/particle flame ^ ~ ^',
+                 'Local coordinates (^) must be used for all three axes')
+        p.expect('particle.invalid speed', a, '/particle flame 0 -59 0 0 0 0 -1 1',
                  'Invalid speed: -1')
-        p.expect('particle.invalid count', a, '/particle flame 0 100 0 0 0 0 0 -1',
+        p.expect('particle.invalid count', a, '/particle flame 0 -59 0 0 0 0 0 -1',
                  'Invalid count: -1')
-        p.expect('particle.invalid mode', a, '/particle flame 0 100 0 0 0 0 0 1 maybe',
+        p.expect('particle.invalid mode', a, '/particle flame 0 -59 0 0 0 0 0 1 maybe',
                  'Invalid particle mode: maybe')
-        p.expect('particle.missing viewer', a, '/particle flame 0 100 0 0 0 0 0 1 normal Nobody',
+        p.expect('particle.missing viewer', a, '/particle flame 0 -59 0 0 0 0 0 1 normal Nobody',
                  'Player not found: Nobody')
         p.expect('nonop.particle', b, '/particle flame', 'do not have permission')
         cands = suggest(a, '/particle fla')
-        p.check('tab.particle fla -> flame', cands == ['flame'], cands)
-        cands = suggest(a, '/particle flame 0 100 0 0 0 0 0 1 f')
+        p.check('tab.particle fla -> flame, flash', cands == ['flame', 'flash'], cands)
+        cands = suggest(a, '/particle flame 0 -59 0 0 0 0 0 1 f')
         p.check('tab.particle mode f -> force', cands == ['force'], cands)
 
-        # ================= 6i-4. /ride（真实乘客侧车 + 0x69 Set Passengers） =================
-        st_a = len(a.packets)
-        st_b = len(b.packets)
-        p.expect('ride ProbeA mount ProbeB', a, '/ride ProbeA mount ProbeB',
-                 'Mounted ProbeA on ProbeB')
-        pax = wait_until(lambda: [x for x in decode_passengers(b.packets, st_b)
-                                  if x == (b.entity_id, [a.entity_id])], 2.0)
-        p.check('ride 0x69 Set Passengers vehicle=ProbeB passengers=[ProbeA] delivered',
-                bool(pax), decode_passengers(b.packets, st_b)[:3])
-        st_a = len(a.packets)
-        p.expect('ride ProbeA dismount', a, '/ride ProbeA dismount', 'Dismounted ProbeA')
-        pax = wait_until(lambda: [x for x in decode_passengers(a.packets, st_a)
-                                  if x[0] == b.entity_id and x[1] == []], 2.0)
-        p.check('ride dismount 0x69 Set Passengers vehicle=ProbeB passengers=[] delivered',
-                bool(pax), decode_passengers(a.packets, st_a)[:3])
-        p.expect('ride dismount when not riding', a, '/ride ProbeA dismount',
-                 'ProbeA is not riding anything')
-        p.expect('ride mount self rejected', a, '/ride ProbeA mount ProbeA',
-                 'A player cannot ride themselves')
-        p.expect('ride mount missing vehicle', a, '/ride ProbeA mount Nobody',
-                 'Player not found: Nobody')
-        p.expect('nonop.ride', b, '/ride ProbeA mount ProbeB', 'do not have permission')
+        # /ride uses reciprocal player relationships, visible over 0x69.
+        probe_player_rides(p, a, b)
+        probe_server_teleport_fall(p, a, b)
+        probe_spread_plans(p, a, b)
 
         # ================= 6j. /spreadplayers（真实 teleport + 0x46 同步，同队同点） =================
         old_a = a.pos
@@ -2603,6 +4069,8 @@ def main() -> int:
         p.expect('item.unknown item', a, '/item give ProbeA notaitem', 'Unknown item: notaitem')
         p.expect('item.missing player', a, '/item give Nobody stone', 'Player not found: Nobody')
         p.expect('nonop.item', b, '/item give ProbeA stone', 'do not have permission')
+        probe_item_transfers(p, a, b)
+        probe_filtered_players(p, a, b)
 
         # ================= 6k-2. /execute if items（真实背包槽位 + 物品标签） =================
         p.expect('items.if.setup mainhand oak_log', a,
@@ -2640,8 +4108,44 @@ def main() -> int:
                  '/execute if items entity ProbeA weapon.offhand minecraft:bread'
                  ' run data get entity ProbeA Dimension',
                  'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('data.inventory.selected', a, '/data get entity @s SelectedItem',
+                 '{id:"minecraft:oak_log",count:2}')
+        p.expect('data.inventory.offhand', a,
+                 '/data get entity @s Inventory[{Slot:-106b}].count', 'following entity data: 3')
+        p.expect('execute.if.data.inventory.filter', a,
+                 '/execute if data entity @s Inventory[{Slot:-106b,id:"minecraft:bread"}]',
+                 'Test passed, count: 1')
+        p.expect('execute.if.data.inventory.wrong_item', a,
+                 '/execute unless data entity @s Inventory[{Slot:-106b,id:"minecraft:stone"}]',
+                 'Test passed, count: 1')
+        p.expect('execute.store.inventory.amount', a,
+                 '/execute store result storage exec:cond amount int 2 run data get entity @s SelectedItem.count',
+                 'following entity data: 2')
+        p.expect('execute.store.inventory.amount.read', a, '/data get storage exec:cond amount',
+                 'contents: 4')
+        p.expect('data.inventory.player_remains_readonly', a,
+                 '/data modify entity @s SelectedItem.count set value 99', 'Unable to modify player data')
+        p.expect('execute.if.items.weapon.wildcard', a,
+                 '/execute if items entity ProbeA weapon.* *', 'Test passed, count: 5')
+        p.expect('loot.replace.entity.canonical', a,
+                 '/loot replace entity ProbeA weapon.mainhand loot minecraft:carve/pumpkin',
+                 'Replaced 1 slot(s)')
+        p.expect('loot.replace.entity.readback', a,
+                 '/execute if items entity ProbeA weapon.mainhand minecraft:pumpkin_seeds',
+                 'Test passed, count: 4')
+        p.expect('loot.replace.entity.bad_range', a,
+                 '/loot replace entity ProbeA weapon.offhand 2 loot minecraft:carve/pumpkin',
+                 'Slot range out of bounds')
+        p.expect('loot.replace.entity.no_partial_mutation', a,
+                 '/execute if items entity ProbeA weapon.offhand minecraft:bread',
+                 'Test passed, count: 3')
+        p.expect('item.replace.from.invalid_slot', a,
+                 '/item replace entity ProbeA mainhand from entity ProbeB bogus',
+                 'Unknown item slot: bogus')
         p.expect('items.if.clear mainhand', a, '/item clear ProbeA mainhand',
                  'Cleared mainhand of ProbeA')
+        p.expect('data.inventory.no_selection_when_empty', a,
+                 '/execute unless data entity @s SelectedItem', 'Test passed, count: 1')
         p.expect('execute.if.items.empty_any_false', a,
                  '/execute if items entity ProbeA weapon.mainhand * run tps',
                  'Condition failed: if items entity ProbeA weapon.mainhand *')
@@ -2658,12 +4162,22 @@ def main() -> int:
         p.expect('execute.if.items.unknown_item', a,
                  '/execute if items entity ProbeA weapon.mainhand notaitem run tps',
                  'Unknown item: notaitem')
-        p.expect('execute.if.items.components_unsupported', a,
-                 '/execute if items entity ProbeA weapon.mainhand'
-                 ' minecraft:bread[count=1] run tps',
-                 'item predicate components/count are not supported')
+        p.expect('execute.if.items.count_match', a,
+                 '/execute if items entity ProbeA weapon.offhand minecraft:bread[count=3]',
+                 'Test passed, count: 3')
+        p.expect('execute.if.items.count_rejected', a,
+                 '/execute if items entity ProbeA weapon.offhand minecraft:bread[count=1]',
+                 'Condition failed: if items entity ProbeA weapon.offhand')
 
         # ================= 7. kick（真实 Disconnect 0x20 + /list 更新 + 重连） =================
+        # Empty equipment deliberately omits 0x64. Rejoin must still have a positive
+        # initial-sync signal: our 0x44 ADD_PLAYER entry and the 0x12 inventory.
+        p.expect('kick.empty.prepare', a, '/item replace entity ProbeB mainhand with stone',
+                 'Replaced mainhand of ProbeB with 1 stone')
+        p.expect('kick.empty.clear', a, '/clear ProbeB', 'Cleared the inventory of ProbeB')
+        for slot in ('container.*', 'armor.*', 'offhand'):
+            p.expect('kick.empty.' + slot, a, '/execute unless items entity ProbeB ' + slot + ' *',
+                     'Test passed')
         st_b = len(b.packets)
         p.expect('kick ProbeB with reason', a, '/kick ProbeB probe-kick-reason',
                  'Kicked ProbeB: probe-kick-reason')
@@ -2681,9 +4195,11 @@ def main() -> int:
         joined = p.wait_list(a, 'There are 1 of')
         p.check('kick ProbeB removed from /list (1 online)', 'There are 1 of' in joined, joined[:200])
         p.expect('kick offline player fails', a, '/kick ProbeB', 'Player not found: ProbeB')
-        b = p.run_bot('ProbeB', 3)
+        b = main_player('ProbeB', 3)
         joined = p.wait_list(a, 'There are 2 of')
         p.check('kick ProbeB rejoin -> 2 online', 'There are 2 of' in joined, joined[:200])
+        p.expect('kick.empty.rejoined', a, '/execute unless items entity ProbeB container.* *',
+                 'Test passed')
 
         # ================= 8. whitelist（真实 whitelist.json + 登录拦截） =================
         p.expect('whitelist.list initial empty', a, '/whitelist list',
@@ -2726,11 +4242,11 @@ def main() -> int:
         p.check('ban.persisted banned-players.json has ProbeC',
                 (out / 'banned-players.json').is_file()
                 and 'ProbeC' in (out / 'banned-players.json').read_text(encoding='utf8'))
-        joined, _ = p.run(a, '/banlist players', 'There are')
+        joined, _ = p.run(a, '/banlist players', 'ProbeC was banned by ProbeA: griefing')
         p.check('banlist.players lists ProbeC with source/reason',
                 'There are 1 ban(s):' in joined and 'ProbeC was banned by ProbeA: griefing' in joined,
                 joined[:300])
-        joined, _ = p.run(a, '/banlist', 'There are')
+        joined, _ = p.run(a, '/banlist', 'ProbeC was banned by ProbeA: griefing')
         p.check('banlist.all lists ProbeC', 'ProbeC was banned by ProbeA: griefing' in joined,
                 joined[:300])
         reached, err = p.try_login('ProbeC', 6)
@@ -2750,7 +4266,7 @@ def main() -> int:
         p.check('ban-ip.persisted banned-ips.json has ip',
                 (out / 'banned-ips.json').is_file()
                 and '203.0.113.7' in (out / 'banned-ips.json').read_text(encoding='utf8'))
-        joined, _ = p.run(a, '/banlist ips', 'There are')
+        joined, _ = p.run(a, '/banlist ips', '203.0.113.7 was banned by ProbeA: spam')
         p.check('banlist.ips lists 203.0.113.7',
                 'There are 1 ban(s):' in joined
                 and '203.0.113.7 was banned by ProbeA: spam' in joined, joined[:300])
@@ -2780,7 +4296,7 @@ def main() -> int:
         p.check('ban.online relogin denied', not reached and err is not None
                 and 'banned' in err.lower(), (reached, err))
         p.expect('pardon ProbeB', a, '/pardon ProbeB', 'Unbanned ProbeB')
-        b = p.run_bot('ProbeB', 9)
+        b = main_player('ProbeB', 9)
         joined = p.wait_list(a, 'There are 2 of')
         p.check('ban.online ProbeB rejoin after pardon -> 2 online',
                 'There are 2 of' in joined, joined[:200])

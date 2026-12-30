@@ -345,8 +345,9 @@ public final class McOfflinePlayer implements org.bukkit.OfflinePlayer {
 
     @Override
     public io.papermc.paper.persistence.PersistentDataContainerView getPersistentDataContainer() {
-        throw new UnsupportedOperationException(
-                "not implemented: OfflinePlayer#getPersistentDataContainer（缺 PDC 持久化）");
+        var player = onlinePlayer();
+        if (player != null) return new com.mcchajian.rt.inventory.PdcView(player::getPersistentDataContainer);
+        return PlayerAccounts.savedData(uuid);
     }
 
     @Override

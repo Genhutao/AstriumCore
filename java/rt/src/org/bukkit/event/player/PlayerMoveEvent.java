@@ -64,11 +64,13 @@ public class PlayerMoveEvent extends PlayerEvent implements Cancellable {
         this.to = to;
     }
 
-    /** 位置是否发生改变（真实 Bukkit：x/y/z 或 yaw/pitch 任一不同）。 */
+    /** Bukkit includes a world change even at identical coordinates. */
     public boolean hasChangedPosition() {
-        return from != null && to != null
-                && (from.getX() != to.getX() || from.getY() != to.getY()
-                    || from.getZ() != to.getZ());
+        return hasExplicitlyChangedPosition() || changedWorld();
+    }
+
+    private boolean changedWorld() {
+        return from != null && to != null && !java.util.Objects.equals(from.getWorld(), to.getWorld());
     }
 
     /** 是否显式改变位置（真实 Bukkit：非零位移）。 */
@@ -78,17 +80,15 @@ public class PlayerMoveEvent extends PlayerEvent implements Cancellable {
                     || from.getZ() != to.getZ());
     }
 
-    /** 是否跨方块（block 坐标改变）。 */
     public boolean hasChangedBlock() {
+        return hasExplicitlyChangedBlock() || changedWorld();
+    }
+
+    public boolean hasExplicitlyChangedBlock() {
         return from != null && to != null
                 && (from.getBlockX() != to.getBlockX()
                     || from.getBlockY() != to.getBlockY()
                     || from.getBlockZ() != to.getBlockZ());
-    }
-
-    /** 是否显式跨方块。 */
-    public boolean hasExplicitlyChangedBlock() {
-        return hasChangedBlock();
     }
 
     /** 朝向（yaw/pitch）是否改变。 */
@@ -108,8 +108,8 @@ public class PlayerMoveEvent extends PlayerEvent implements Cancellable {
     }
 
     private static void validateLocation(final Location location) {
-        if (location == null) {
-            throw new IllegalArgumentException("Location cannot be null");
+        if (location == null || location.getWorld() == null) {
+            throw new IllegalArgumentException("Location and world cannot be null");
         }
     }
 

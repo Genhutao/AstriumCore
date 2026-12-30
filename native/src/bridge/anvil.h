@@ -31,12 +31,27 @@ int mc_anvil_probe(const char* path, mc_anvil_stats* out);
 #include <memory>
 #include <vector>
 
+struct mc_nbt_tag;
 namespace mc::flat { struct Preset; }
+namespace mc::chunkdata { struct Snapshot; }
 namespace mc::anvil {
 using RegionFileLease = std::shared_ptr<const std::vector<std::uint8_t>>;
 // Check the saved file at path and lease its immutable bytes. Missing or unreadable
 // files return an empty lease. The bytes remain valid after eviction or a save.
 RegionFileLease lease_region_file(const char* path);
+// Patch an existing root long or append one before TAG_End. Reject ambiguous
+// or malformed fields and leave all unrelated payload bytes untouched.
+bool put_inhabited_time(std::vector<std::uint8_t>& nbt, std::int64_t ticks);
+
+// The record includes its compression byte. An empty slot has length zero.
+// Do not let a bad length consume bytes from another chunk's sectors.
+const char* inline_record(const std::vector<std::uint8_t>& file, std::size_t index,
+                          const std::uint8_t*& record, std::size_t& length) noexcept;
+// Extract a named structures compound without constructing a terrain tree.
+std::shared_ptr<const std::vector<std::uint8_t>> read_structure_record(const std::uint8_t* record,
+                                                                        std::size_t length);
+mc_nbt_tag* parse_chunk_record(const std::uint8_t* record, std::size_t length);
+mc_nbt_tag* parse_chunk_nbt(const std::vector<std::uint8_t>& file, int cx, int cz);
 
 struct RegionFileVersion {
     std::uint64_t size = 0;
@@ -49,6 +64,10 @@ struct RegionFileVersion {
     bool operator==(const RegionFileVersion&) const = default;
 };
 
+// A missing region returns a zero version. Refuse to reuse unreadable
+// files or filesystems without a reliable replacement/modify identity.
+bool region_file_version_at(const char* dir, int rx, int rz, RegionFileVersion& out);
+
 struct ChunkRecordSource {
     RegionFileLease region;
     std::vector<std::uint8_t> record; // Starts with compression byte.
@@ -56,6 +75,7 @@ struct ChunkRecordSource {
     const char* error = nullptr;
     RegionFileVersion version{}; // Version of successfully read oversized record.
     bool unchanged = false;      // Matches caller's parsed oversized record.
+    bool cacheable = false;      // Safe to publish a newly read oversized record.
 };
 
 // Never retain a large image. A known version must describe this path and slot.
@@ -75,7 +95,8 @@ struct PaletteEntry {
 };
 using PaletteVisitor = void (*)(void*, int, int, int, PaletteEntry&);
 int visit_palette_chunk(const char* region_dir, int cx, int cz, PaletteVisitor visit, void* ctx,
-                        mc_anvil_stats* out, const flat::Preset* flat_preset, bool* can_finish_flat);
+                        mc_anvil_stats* out, const flat::Preset* flat_preset, bool* can_finish_flat,
+                        std::uint64_t load_id = 0, chunkdata::Snapshot* extras = nullptr);
 // Discard cached region images following a successful atomic rewrite.
 void invalidate_region_cache();
 int visit_chunk(const char* region_dir, int cx, int cz, BlockVisitor visit, void* ctx,

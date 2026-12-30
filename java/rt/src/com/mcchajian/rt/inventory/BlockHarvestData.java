@@ -94,7 +94,7 @@ final class BlockHarvestData {
         }));
         TOOLS.put("copper_sword", new Tool(1f, new Rule[]{
             new Rule(java.util.Set.of("cobweb"), 15f, true, true, true),
-            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.40282e+38f, true, false, false),
+            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.4028235e+38f, true, false, false),
             new Rule(java.util.Set.of("acacia_leaves", "azalea_leaves", "big_dripleaf", "big_dripleaf_stem", "birch_leaves", "carved_pumpkin", "cherry_leaves", "chorus_flower", "chorus_plant", "cocoa", "dark_oak_leaves", "flowering_azalea_leaves", "glow_lichen", "jack_o_lantern", "jungle_leaves", "mangrove_leaves", "melon", "oak_leaves", "pale_oak_leaves", "pumpkin", "spruce_leaves", "vine"), 1.5f, true, false, false),
         }));
         TOOLS.put("diamond_axe", new Tool(1f, new Rule[]{
@@ -115,7 +115,7 @@ final class BlockHarvestData {
         }));
         TOOLS.put("diamond_sword", new Tool(1f, new Rule[]{
             new Rule(java.util.Set.of("cobweb"), 15f, true, true, true),
-            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.40282e+38f, true, false, false),
+            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.4028235e+38f, true, false, false),
             new Rule(java.util.Set.of("acacia_leaves", "azalea_leaves", "big_dripleaf", "big_dripleaf_stem", "birch_leaves", "carved_pumpkin", "cherry_leaves", "chorus_flower", "chorus_plant", "cocoa", "dark_oak_leaves", "flowering_azalea_leaves", "glow_lichen", "jack_o_lantern", "jungle_leaves", "mangrove_leaves", "melon", "oak_leaves", "pale_oak_leaves", "pumpkin", "spruce_leaves", "vine"), 1.5f, true, false, false),
         }));
         TOOLS.put("golden_axe", new Tool(1f, new Rule[]{
@@ -136,7 +136,7 @@ final class BlockHarvestData {
         }));
         TOOLS.put("golden_sword", new Tool(1f, new Rule[]{
             new Rule(java.util.Set.of("cobweb"), 15f, true, true, true),
-            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.40282e+38f, true, false, false),
+            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.4028235e+38f, true, false, false),
             new Rule(java.util.Set.of("acacia_leaves", "azalea_leaves", "big_dripleaf", "big_dripleaf_stem", "birch_leaves", "carved_pumpkin", "cherry_leaves", "chorus_flower", "chorus_plant", "cocoa", "dark_oak_leaves", "flowering_azalea_leaves", "glow_lichen", "jack_o_lantern", "jungle_leaves", "mangrove_leaves", "melon", "oak_leaves", "pale_oak_leaves", "pumpkin", "spruce_leaves", "vine"), 1.5f, true, false, false),
         }));
         TOOLS.put("iron_axe", new Tool(1f, new Rule[]{
@@ -157,7 +157,7 @@ final class BlockHarvestData {
         }));
         TOOLS.put("iron_sword", new Tool(1f, new Rule[]{
             new Rule(java.util.Set.of("cobweb"), 15f, true, true, true),
-            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.40282e+38f, true, false, false),
+            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.4028235e+38f, true, false, false),
             new Rule(java.util.Set.of("acacia_leaves", "azalea_leaves", "big_dripleaf", "big_dripleaf_stem", "birch_leaves", "carved_pumpkin", "cherry_leaves", "chorus_flower", "chorus_plant", "cocoa", "dark_oak_leaves", "flowering_azalea_leaves", "glow_lichen", "jack_o_lantern", "jungle_leaves", "mangrove_leaves", "melon", "oak_leaves", "pale_oak_leaves", "pumpkin", "spruce_leaves", "vine"), 1.5f, true, false, false),
         }));
         TOOLS.put("mace", new Tool(1f, new Rule[]{
@@ -180,7 +180,7 @@ final class BlockHarvestData {
         }));
         TOOLS.put("netherite_sword", new Tool(1f, new Rule[]{
             new Rule(java.util.Set.of("cobweb"), 15f, true, true, true),
-            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.40282e+38f, true, false, false),
+            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.4028235e+38f, true, false, false),
             new Rule(java.util.Set.of("acacia_leaves", "azalea_leaves", "big_dripleaf", "big_dripleaf_stem", "birch_leaves", "carved_pumpkin", "cherry_leaves", "chorus_flower", "chorus_plant", "cocoa", "dark_oak_leaves", "flowering_azalea_leaves", "glow_lichen", "jack_o_lantern", "jungle_leaves", "mangrove_leaves", "melon", "oak_leaves", "pale_oak_leaves", "pumpkin", "spruce_leaves", "vine"), 1.5f, true, false, false),
         }));
         TOOLS.put("shears", new Tool(1f, new Rule[]{
@@ -207,7 +207,7 @@ final class BlockHarvestData {
         }));
         TOOLS.put("stone_sword", new Tool(1f, new Rule[]{
             new Rule(java.util.Set.of("cobweb"), 15f, true, true, true),
-            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.40282e+38f, true, false, false),
+            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.4028235e+38f, true, false, false),
             new Rule(java.util.Set.of("acacia_leaves", "azalea_leaves", "big_dripleaf", "big_dripleaf_stem", "birch_leaves", "carved_pumpkin", "cherry_leaves", "chorus_flower", "chorus_plant", "cocoa", "dark_oak_leaves", "flowering_azalea_leaves", "glow_lichen", "jack_o_lantern", "jungle_leaves", "mangrove_leaves", "melon", "oak_leaves", "pale_oak_leaves", "pumpkin", "spruce_leaves", "vine"), 1.5f, true, false, false),
         }));
         TOOLS.put("trident", new Tool(1f, new Rule[]{
@@ -230,7 +230,7 @@ final class BlockHarvestData {
         }));
         TOOLS.put("wooden_sword", new Tool(1f, new Rule[]{
             new Rule(java.util.Set.of("cobweb"), 15f, true, true, true),
-            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.40282e+38f, true, false, false),
+            new Rule(java.util.Set.of("bamboo", "bamboo_sapling"), 3.4028235e+38f, true, false, false),
             new Rule(java.util.Set.of("acacia_leaves", "azalea_leaves", "big_dripleaf", "big_dripleaf_stem", "birch_leaves", "carved_pumpkin", "cherry_leaves", "chorus_flower", "chorus_plant", "cocoa", "dark_oak_leaves", "flowering_azalea_leaves", "glow_lichen", "jack_o_lantern", "jungle_leaves", "mangrove_leaves", "melon", "oak_leaves", "pale_oak_leaves", "pumpkin", "spruce_leaves", "vine"), 1.5f, true, false, false),
         }));
     }

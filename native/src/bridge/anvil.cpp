@@ -9,10 +9,11 @@
 //  只读，不修改文件；不新增 JNI 导出。
 // ============================================================================
 #include "anvil.h"
+#include "chunk_extras.h"
+#include "structure_starts.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -616,10 +617,8 @@ static_assert(sizeof(void*) != 8 || sizeof(pal_view) == 32);
 //    - 按完整路径缓存文件字节，同一次装载内每个 region 文件只读一次；
 //    - (size, mtime) **按装载代次只探测一次**：同代次内重复访问直接复用上次的
 //      探测结果，空区块与命中区块都不再触发任何文件系统调用；
-//    - 装载代次（load epoch）由“访问静默间隔”界定：当前没有任何 anvil_visit_chunk
-//      在飞、且距上次访问 ≥ kQuietGapNs(2 ms) 时，下一次访问开启新代次。真实宿主按
-//      tick 装载（间隔远大于 2 ms），每次装载必定重新探测；同一次装载（含
-//      --bench-rounds 连续压测）的 20 轮共享一次探测，正是要省掉的开销。
+//    - 每次 mc_store_load_region 分配独立的装载代次，批内工作线程共用。
+//      单区块及发包读取不属于任何批次，每次都核验路径。
 // Bound cache-owned bytes as well as paths. An active lease can outlive eviction.
 // While retained, world loading reuses its first result for the epoch, including
 // a missing region. Packet side data checks the saved file on every lookup.
@@ -641,10 +640,37 @@ const region_cache_budget& region_budget() noexcept {
     return budget;
 }
 
-// 装载代次判定：无在飞访问、且静默 ≥ 该间隔 → 视为新一次装载。
-constexpr std::int64_t kQuietGapNs = 2 * 1000 * 1000; // 2 ms
-
 using region_file_version = mc::anvil::RegionFileVersion;
+
+// Same-inode, equal-length rewrites can share both timestamps within one
+// filesystem clock tick. Never publish an image/record read inside that
+// interval for reuse by independent loads. Evaluate this *before* disk I/O so
+// a slow read can't make a fresh timestamp look old. The current batch may
+// still share its immutable lease. Allow for coarser whole-second timestamps.
+bool cacheable_version(const region_file_version& version) noexcept {
+#ifdef _WIN32
+    FILETIME clock{};
+    GetSystemTimeAsFileTime(&clock);
+    const std::int64_t now = (static_cast<std::int64_t>(clock.dwHighDateTime) << 32) |
+                             clock.dwLowDateTime;
+    const auto old = [now](std::int64_t stamp) {
+        constexpr std::int64_t second = 10'000'000;
+        return stamp > 0 && stamp < now - (stamp % second ? second / 10 : 2 * second);
+    };
+    return old(version.changed) && old(version.modified);
+#else
+    using namespace std::chrono;
+    const auto now = system_clock::now().time_since_epoch();
+    const auto old = [now](std::int64_t stamp, long ns) {
+        const auto cutoff = now - milliseconds(ns == 0 ? 2000 : 100);
+        const auto whole = duration_cast<seconds>(cutoff);
+        return stamp < whole.count() ||
+               (stamp == whole.count() && nanoseconds(ns) < cutoff - whole);
+    };
+    return old(version.changed, version.changed_ns) &&
+           old(version.modified, version.modified_ns);
+#endif
+}
 
 struct region_file_stamp {
     region_file_version version;
@@ -881,59 +907,19 @@ struct region_cache_view {
     bool oversized = false;
     bool unchanged = false;
     region_file_version oversized_version{};
-};
-
-// ---- 装载代次（第19轮）-----------------------------------------------------
-// 语义：把“连续不断的一批 anvil_visit_chunk 调用”视为同一次装载；两次装载之间
-// 必然存在一段访问静默期。进入访问时若发现当前无在飞调用且静默 ≥ kQuietGapNs，
-// 就开启新代次。每代次内每个 region 的 (size, mtime) 只探测一次。
-std::atomic<std::uint64_t> g_region_epoch{0};
-std::atomic<std::int64_t>  g_region_quiet_ns{0}; // 最近一次“在飞数归零”的时刻
-std::atomic<int>           g_region_inflight{0};
-
-std::int64_t steady_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
-// 进入一次区块访问：返回本次访问所属装载代次。
-std::uint64_t region_epoch_enter() {
-    const std::int64_t now = steady_ns();
-    if (g_region_inflight.fetch_add(1, std::memory_order_acq_rel) == 0) {
-        const std::int64_t quiet = g_region_quiet_ns.load(std::memory_order_relaxed);
-        // 注意：首次调用时 quiet=0，now-quiet 必然 ≥ 间隔，故会开启代次 1。
-        if (now - quiet >= kQuietGapNs) {
-            g_region_epoch.fetch_add(1, std::memory_order_acq_rel);
-        }
-    }
-    return g_region_epoch.load(std::memory_order_acquire);
-}
-
-void region_epoch_leave() {
-    if (g_region_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        g_region_quiet_ns.store(steady_ns(), std::memory_order_relaxed);
-    }
-}
-
-// RAII：保证异常/提前 return 时也能正确退出访问。
-struct region_epoch_guard {
-    std::uint64_t epoch = 0;
-    region_epoch_guard() : epoch(region_epoch_enter()) {}
-    ~region_epoch_guard() { region_epoch_leave(); }
-    region_epoch_guard(const region_epoch_guard&) = delete;
-    region_epoch_guard& operator=(const region_epoch_guard&) = delete;
+    bool cacheable_record = false;
 };
 
 region_cache_view refresh_region_file(const char* path, region_cache_entry& entry,
                                       bool bypass_oversized) {
     const region_file_stamp before = stat_region_file(path);
-    if (before.reusable && entry.bytes != nullptr && entry.version == before.version) {
+    const bool cacheable = before.reusable && cacheable_version(before.version);
+    if (cacheable && entry.bytes != nullptr && entry.version == before.version) {
         return {entry.bytes, nullptr};
     }
     entry.bytes.reset();
     if (bypass_oversized && before.exists && before.reusable && before.version.size > region_budget().bytes) {
-        return {nullptr, nullptr, true, false, before.version};
+        return {nullptr, nullptr, true, false, before.version, cacheable};
     }
     if (!before.exists) {
         return {nullptr, before.error};
@@ -952,7 +938,7 @@ region_cache_view refresh_region_file(const char* path, region_cache_entry& entr
         return {nullptr, "region file changed during read"};
     }
     auto bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(fresh));
-    if (after.reusable) {
+    if (cacheable) {
         entry.version = after.version;
         entry.bytes = bytes;
     }
@@ -1024,17 +1010,19 @@ mc::anvil::RegionFileLease remember_record(const region_file_version& version, s
     return payload;
 }
 
-region_cache_view region_cache_get(const char* path, const region_epoch_guard* load,
+region_cache_view region_cache_get(const char* path, std::uint64_t load_id,
                                    bool bounded_record = false,
                                    const region_file_version* known = nullptr) {
     // Packet probes run concurrently. Only a cache miss or a changed stamp needs
     // to probe again under the lock before publishing a new image.
     region_file_stamp packet_stamp;
-    if (load == nullptr) {
+    if (load_id == 0) {
         packet_stamp = stat_region_file(path);
         if (!packet_stamp.exists) return {nullptr, packet_stamp.error};
         if (bounded_record && packet_stamp.reusable && packet_stamp.version.size > region_budget().bytes) {
-            return {nullptr, nullptr, true, known != nullptr && *known == packet_stamp.version};
+            const bool cacheable = cacheable_version(packet_stamp.version);
+            return {nullptr, nullptr, true, cacheable && known != nullptr && *known == packet_stamp.version,
+                    packet_stamp.version, cacheable};
         }
     }
     auto& cache = region_cache();
@@ -1049,11 +1037,11 @@ region_cache_view region_cache_get(const char* path, const region_epoch_guard* l
         if (found) {
             if (entry + 1 != cache.end()) std::rotate(entry, entry + 1, cache.end());
             auto& recent = cache.back();
-            if (load != nullptr && recent.epoch_probed && recent.probed_epoch == load->epoch) {
+            if (load_id != 0 && recent.epoch_probed && recent.probed_epoch == load_id) {
                 return {recent.epoch_bytes, nullptr};
             }
-            if (load == nullptr && packet_stamp.reusable && recent.bytes != nullptr &&
-                recent.version == packet_stamp.version) {
+            if (load_id == 0 && packet_stamp.reusable && recent.bytes != nullptr &&
+                recent.version == packet_stamp.version && cacheable_version(packet_stamp.version)) {
                 return {recent.bytes, nullptr};
             }
         }
@@ -1068,15 +1056,15 @@ region_cache_view region_cache_get(const char* path, const region_epoch_guard* l
     auto& target = found ? cache.back() : new_entry;
     // 只有新路径读入局部对象时才放开 LRU 锁；已有条目原位刷新，不另存旧镜像。
     if (!found) lk.unlock();
-    auto view = refresh_region_file(path, target, bounded_record || load != nullptr);
+    auto view = refresh_region_file(path, target, bounded_record || load_id != 0);
     if (!found) lk.lock();
     if (view.oversized) {
         if (found) cache.pop_back();
         return view;
     }
-    if (load != nullptr && view.error == nullptr) {
+    if (load_id != 0 && view.error == nullptr) {
         target.epoch_bytes = view.bytes;
-        target.probed_epoch = load->epoch;
+        target.probed_epoch = load_id;
         target.epoch_probed = true;
     }
     if (retained_bytes(target) > region_budget().bytes) {
@@ -1379,7 +1367,9 @@ bool walk_root(Reader& r, std::size_t& root_payload) {
     return true;
 }
 
-bool scan_root(Reader& r, root_scan& info) {
+bool scan_root(Reader& r, root_scan& info, mc::chunkdata::Snapshot* extras = nullptr,
+               std::size_t* time_offset = nullptr, bool structures_only = false) {
+    bool have_time = false;
     for (;;) {
         const std::uint8_t ct = r.u8();
         if (!r.ok()) {
@@ -1412,8 +1402,37 @@ bool scan_root(Reader& r, root_scan& info) {
                 name == "minecraft:structure_starts" || name == "minecraft:structure_references";
             continue;
         }
-        if (!skip_tag(r, ct, 0)) {
-            return false;
+        // Capture chunk metadata in the existing root scan. Preserve the complete named
+        // tag (including modified UTF-8) without allocating a second parsed tree.
+        if (extras && klen == sizeof(mc::chunkdata::kTime) - 1 &&
+            std::memcmp(key, mc::chunkdata::kTime, klen) == 0) {
+            if (have_time || ct != TAG_LONG) extras->invalid_time = true;
+            have_time = true;
+            if (ct == TAG_LONG) {
+                if (time_offset) *time_offset = off;
+                const auto ticks = r.u64();
+                if (!r.ok()) return false;
+                if (ticks > static_cast<std::uint64_t>(INT64_MAX)) extras->invalid_time = true;
+                else extras->inhabited = static_cast<std::int64_t>(ticks);
+                continue;
+            }
+        }
+        if (!skip_tag(r, ct, 0)) return false;
+        if (!extras || time_offset) continue;
+        const auto copy_document = [&](auto& bytes, bool& invalid) {
+            const auto start = off - (3U + klen);
+            if (bytes || ct != TAG_COMPOUND || r.pos() - start > mc::chunkdata::kMaxBytes) {
+                invalid = true;
+            } else if (!invalid) {
+                bytes = std::make_shared<const mc::chunkdata::Bytes>(r.data() + start, r.data() + r.pos());
+            }
+        };
+        if (!structures_only && klen == sizeof(mc::chunkdata::kValues) - 1 &&
+            std::memcmp(key, mc::chunkdata::kValues, klen) == 0) {
+            copy_document(extras->values, extras->invalid_values);
+        } else if (klen == sizeof(mc::structures::kRoot) - 1 &&
+                   std::memcmp(key, mc::structures::kRoot, klen) == 0) {
+            copy_document(extras->structures, extras->invalid_structures);
         }
     }
 }
@@ -1669,21 +1688,112 @@ nbt_walk parse_palette(Reader& r, chunk_arena& a, std::size_t& palette_count) {
 
 } // namespace
 
+bool mc::anvil::put_inhabited_time(std::vector<std::uint8_t>& nbt, std::int64_t ticks) {
+    if (ticks < 0) return false;
+    Reader reader(nbt.data(), nbt.size());
+    root_scan info;
+    std::size_t root = 0, offset = 0;
+    chunkdata::Snapshot field;
+    if (!walk_root(reader, root) || !scan_root(reader, info, &field, &offset) ||
+        field.invalid_time || reader.pos() != nbt.size()) return false;
+    if (!offset) {
+        constexpr auto length = sizeof(chunkdata::kTime) - 1;
+        const auto end = nbt.size() - 1;
+        offset = end + 3 + length;
+        nbt.resize(offset + 9, 0);
+        nbt[end] = TAG_LONG;
+        nbt[end + 2] = static_cast<std::uint8_t>(length);
+        std::memcpy(nbt.data() + end + 3, chunkdata::kTime, length);
+    }
+    for (int i = 0; i < 8; ++i) {
+        nbt[offset + i] = static_cast<std::uint8_t>(ticks >> (56 - 8 * i));
+    }
+    return true;
+}
+
 mc::anvil::RegionFileLease mc::anvil::lease_region_file(const char* path) {
-    auto view = region_cache_get(path, nullptr);
+    auto view = region_cache_get(path, 0);
     // A zero-length file is unreadable for packet side data. Anvil's visitor
     // still reports its existing short-header error for the same file.
     if (view.bytes != nullptr && view.bytes->empty()) return {};
     return std::move(view.bytes);
 }
 
+const char* mc::anvil::inline_record(const std::vector<std::uint8_t>& file, std::size_t index,
+                                     const std::uint8_t*& record, std::size_t& length) noexcept {
+    record = nullptr;
+    length = 0;
+    if (file.size() < kHeaderBytes) return "file smaller than .mca header";
+    if (index >= 1024U) return "invalid chunk index";
+    const auto entry = read_be32(file.data() + index * 4U);
+    if (entry == 0U) return nullptr;
+    const auto sector_offset = entry >> 8;
+    const auto sector_count = entry & 0xFFU;
+    if (sector_offset < 2U || sector_count == 0U ||
+        (static_cast<std::uint64_t>(sector_offset) + sector_count) * kSectorSize > file.size()) {
+        return "invalid chunk sector allocation";
+    }
+    const auto offset = static_cast<std::size_t>(sector_offset) * kSectorSize;
+    const auto size = read_be32(file.data() + offset);
+    if (size == 0U) return "chunk payload length invalid";
+    if (size > sector_count * kSectorSize - 4U) return "chunk payload out of range";
+    record = file.data() + offset + 4U;
+    length = size;
+    return nullptr;
+}
+
+bool mc::anvil::region_file_version_at(const char* dir, int rx, int rz, RegionFileVersion& out) {
+    out = {};
+    if (!dir || !*dir) return true;
+    std::string path(dir);
+    if (path.back() != '/' && path.back() != '\\') path.push_back('/');
+    char name[64];
+    std::snprintf(name, sizeof(name), "r.%d.%d.mca", rx, rz);
+    path += name;
+    const auto stamp = stat_region_file(path.c_str());
+    if (stamp.error || (stamp.exists && (!stamp.reusable || !cacheable_version(stamp.version)))) return false;
+    out = stamp.version;
+    return true;
+}
+
+std::shared_ptr<const mc::chunkdata::Bytes> mc::anvil::read_structure_record(
+        const std::uint8_t* record, std::size_t length) {
+    if (!record || length < 2) return {};
+    std::vector<std::uint8_t> raw;
+    std::string why;
+    if (!mc_nbt::decompress_payload(record + 1, length - 1, record[0], raw, why)) return {};
+    Reader reader(raw.data(), raw.size());
+    root_scan info;
+    std::size_t offset = 0;
+    chunkdata::Snapshot extra;
+    if (!walk_root(reader, offset) || !scan_root(reader, info, &extra, nullptr, true) ||
+        extra.invalid_structures) return {};
+    return extra.structures;
+}
+
+mc_nbt_tag* mc::anvil::parse_chunk_record(const std::uint8_t* record, std::size_t length) {
+    if (!record || length == 0) return nullptr;
+    std::vector<std::uint8_t> raw;
+    std::string why;
+    if (!mc_nbt::decompress_payload(record + 1, length - 1, record[0], raw, why)) return nullptr;
+    return mc_nbt_parse(raw.data(), raw.size());
+}
+
+mc_nbt_tag* mc::anvil::parse_chunk_nbt(const std::vector<std::uint8_t>& file, int cx, int cz) {
+    const auto index = static_cast<std::size_t>(cz & 31) * 32U + static_cast<std::size_t>(cx & 31);
+    const std::uint8_t* record = nullptr;
+    std::size_t length = 0;
+    return inline_record(file, index, record, length) ? nullptr : parse_chunk_record(record, length);
+}
+
 mc::anvil::ChunkRecordSource mc::anvil::read_chunk_record_source(const char* path, int cx, int cz,
                                                                const RegionFileVersion* known) {
-    auto view = region_cache_get(path, nullptr, true, known);
+    auto view = region_cache_get(path, 0, true, known);
     ChunkRecordSource result{std::move(view.bytes), {}, view.oversized, view.error, {}, view.unchanged};
     if (result.oversized && !result.unchanged) {
         const auto index = static_cast<std::size_t>(cz & 31) * 32U + static_cast<std::size_t>(cx & 31);
         result.error = read_region_chunk_record(path, index, result.record, &result.version);
+        result.cacheable = !result.error && view.cacheable_record && view.oversized_version == result.version;
     }
     return result;
 }
@@ -1701,7 +1811,8 @@ void mc::anvil::invalidate_region_cache() {
 
 int mc::anvil::visit_palette_chunk(const char* region_dir, int cx, int cz,
                                   PaletteVisitor visit, void* ctx, mc_anvil_stats* out,
-                                  const flat::Preset* flat_preset, bool* can_finish_flat) {
+                                  const flat::Preset* flat_preset, bool* can_finish_flat,
+                                  std::uint64_t load_id, chunkdata::Snapshot* extras) {
     mc_anvil_stats local{};
     if (out == nullptr) out = &local;
     *out = mc_anvil_stats{};
@@ -1710,9 +1821,6 @@ int mc::anvil::visit_palette_chunk(const char* region_dir, int cx, int cz,
         set_error_msg(out, "invalid argument");
         return 1;
     }
-
-    // 本次访问所属装载代次（RAII：所有 return/异常路径都会退出）。
-    const region_epoch_guard epoch_guard;
 
     // region 文件路径：<dir>/r.<cx>.<cz>.mca
     std::string path(region_dir);
@@ -1732,7 +1840,7 @@ int mc::anvil::visit_palette_chunk(const char* region_dir, int cx, int cz,
 
     const std::size_t loc_index = static_cast<std::size_t>(cz & 31) * 32U +
                                   static_cast<std::size_t>(cx & 31);
-    const region_cache_view cached = region_cache_get(path.c_str(), &epoch_guard);
+    const region_cache_view cached = region_cache_get(path.c_str(), load_id, true);
     if (cached.error != nullptr) {
         set_error_msg(out, cached.error);
         return 1;
@@ -1743,7 +1851,8 @@ int mc::anvil::visit_palette_chunk(const char* region_dir, int cx, int cz,
     mc::anvil::RegionFileLease compressed;
     if (cached.oversized) {
         std::uint64_t generation = 0;
-        if (region_budget().lite) {
+        const bool cacheable = region_budget().lite && cached.cacheable_record;
+        if (cacheable) {
             compressed = lookup_record(cached.oversized_version, loc_index, generation);
         }
         if (!compressed) {
@@ -1753,34 +1862,20 @@ int mc::anvil::visit_palette_chunk(const char* region_dir, int cx, int cz,
                 return 1;
             }
             if (record.empty()) return 0;
-            if (region_budget().lite) compressed = remember_record(actual, loc_index, generation, record);
+            if (cacheable && cached.oversized_version == actual) {
+                compressed = remember_record(actual, loc_index, generation, record);
+            }
         }
         const auto& bytes = compressed ? *compressed : record;
         payload = bytes.data();
         length = bytes.size();
     } else {
         if (!cached.bytes) return 0;
-        const auto& file = *cached.bytes;
-        if (file.size() < kHeaderBytes) {
-            set_error_msg(out, "file smaller than .mca header");
+        if (const auto* error = inline_record(*cached.bytes, loc_index, payload, length)) {
+            set_error_msg(out, error);
             return 1;
         }
-        const auto entry = read_be32(file.data() + loc_index * 4U);
-        if (entry == 0U) return 0;
-        const auto sector_offset = entry >> 8;
-        const auto sector_count = entry & 0xFFU;
-        if (sector_offset < 2U || sector_count == 0U ||
-            (static_cast<std::uint64_t>(sector_offset) + sector_count) * kSectorSize > file.size()) {
-            set_error_msg(out, "invalid chunk sector allocation");
-            return 1;
-        }
-        const auto offset = static_cast<std::size_t>(sector_offset) * kSectorSize;
-        length = read_be32(file.data() + offset);
-        if (length < 1U || length > sector_count * kSectorSize - 4U) {
-            set_error_msg(out, length == 0 ? "chunk payload length invalid" : "chunk payload out of range");
-            return 1;
-        }
-        payload = file.data() + offset + 4U;
+        if (!payload) return 0;
     }
 
     // 回调内嵌套读取时隔离临时缓冲，避免覆盖或释放外层仍在使用的视图。
@@ -1814,7 +1909,7 @@ int mc::anvil::visit_palette_chunk(const char* region_dir, int cx, int cz,
     }
     root_scan root_info;
     r.seek(root_payload);
-    if (!scan_root(r, root_info)) {
+    if (!scan_root(r, root_info, extras)) {
         set_error_msg(out, "NBT parse failed");
         return 1;
     }

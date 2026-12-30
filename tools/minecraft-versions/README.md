@@ -16,9 +16,9 @@ python -B tools/minecraft-versions/verify_references.py `
     --output build/tmp/minecraft-versions/reference-verification.json
 ```
 
-53 个版本均保留已校验的官方 JAR 和版本元数据；这不等于每版均已运行 PLAY 验收。对已经执行的联机用例，按各用例报告记录 Java、实际使用的 Astrium 制品和存档校验信息。复测游戏行为时使用独立副本，不写入源存档；1.13 方块状态扁平化、1.18 高度扩展和 1.20.2 登录后配置阶段须分别保留同版本输入和证据。测试端点使用本机回环地址。
+53 个版本均保留已校验的官方 JAR 和版本元数据。下文分别记录制品核验、经 ViaProxy 的逐版线协议进服和原生直连预览。Python 探针使用指定 Java 版的协议号和包格式，实际客户端 GUI 证据单独列出。每次运行使用独立存档副本，测试端点只绑定本机回环地址。
 
-## 1.13 / protocol 393 ViaProxy 探针（预备）
+## 1.13 / protocol 393 双后端 ViaProxy 探针
 
 `play393.py` 是独立的线协议诊断工具，不修改现有 340 探针。实现以 [ViaVersion 1.13 chunk serializer](https://raw.githubusercontent.com/ViaVersion/ViaVersion/deab6a0caca366c447be35a25f2b1b84703593d1/api/src/main/java/com/viaversion/viaversion/api/type/types/chunk/ChunkType1_13.java)、[1.13 section serializer](https://raw.githubusercontent.com/ViaVersion/ViaVersion/deab6a0caca366c447be35a25f2b1b84703593d1/api/src/main/java/com/viaversion/viaversion/api/type/types/chunk/ChunkSectionType1_13.java) 与 [393 protocol history](https://c4k3.github.io/wiki.vg/Protocol_History.html#1.10.1#1) 为参考；1.13 chunk 格式不含后续版本的 heightmap。运行前需要已启动两个不同回环端口的 ViaProxy 3.5.0 前端：两个前端均以 offline/no-auth 模式连接各自的 1.21.11 / 774 后端，其中一端是 Mojang 控制后端，另一端是 Astrium。先检查两端隔离副本与后端启动记录；本工具不会替你启动代理或服务端。Mojang 1.13 JAR 在本流程中用于核验固定身份，不会由该命令运行；官方 1.13 GUI 验收另列。
 
@@ -57,7 +57,210 @@ python -B tools/minecraft-versions/run_play393_dual.py `
 ```powershell
 python -B -m unittest discover -s tools/minecraft-versions -p 'test_play393.py'
 python -B -m unittest discover -s tools/minecraft-versions -p 'test_viaproxy.py'
+python -B -m unittest discover -s tools/minecraft-versions -p 'test_release_play.py'
 ```
+
+## 1.12.2 至 26.4 逐版 PLAY 矩阵
+
+`run_release_play.py` 启动隔离的 AstriumCore 774 和 ViaProxy 3.5.0。每个版本都新建一次 STATUS/Pong 连接和一次 LOGIN/PLAY 连接。同协议的补丁版也各有独立用户名、连接编号、双向记录和玩家存档。1.20.2 起只在 CONFIG 发送客户端设置。测试要求解析出生点附近的完整地形、确认传送、移动、回发两个不同的心跳，再收到本人的 `/list` 回复。断开后核对宿主统计、玩家 UUID 和玩家数据根级 Pos。探针支持已验证的 774 超平坦固定世界，出生点须在旧版视野内。
+
+```powershell
+$batch = 'build/tmp/minecraft-versions'
+$out = "$batch/release-play-01"
+$java = 'F:/JDK21/jdk-21.0.3+9/bin/java.exe'
+$via = 'J:/MC-chajian/build/minecraft-versions/translation/v3.5.0/1.21.11/ViaProxy-3.5.0.jar'
+python -B tools/minecraft-versions/run_release_play.py `
+    --catalog "$batch/staged-release-catalog.json" --references "$batch/references" `
+    --java $java --via-jar $via --world "$batch/translated-340-02/astrium/backend/world" `
+    --native-views --out $out
+python -B tools/minecraft-versions/replay_release_play.py `
+    --catalog "$batch/staged-release-catalog.json" --java $java --via-jar $via `
+    --run $out --all --native-views --output "$out/replay.json"
+```
+
+首次运行提供 `--references`，检查全量 JAR。开发复测可改用 `--reference-report <已核验的 reference-verification.json>`，报告会标记复用记录。重复 `--release 1.13 --release 1.13.1` 只跑选定条目，离线重放子集时省略 `--all`。`--native-views` 额外直连同一 774 宿主，核对 CONFIG 前后发送、最后值生效、距离上下限、重连回退、PLAY 视距变化的逐区块加载与卸载集合。完整记录见[版本覆盖审计](../../docs/audits/2026-12-29-version-coverage.md)。
+
+## ViaProxy 创造模式与跨进程存档
+
+同一份 774 超平坦输入还可以用 [玩法探针](run_release_gameplay.py) 做三轮测试。要求出生点 `(8.5, 5, 8.5)` 周围是空地，草方块在 Y=4，新玩家第一格有 64 个石头。工具为每个标签分配独立的普通玩家、石头数量和测试坐标。第一轮用创造物品栏包写入快捷栏，向草方块上表面放置石头。关服重启后从区块和玩家菜单读取方块与数量，再修改数量并破坏同一块石头。第二次重启后逐个检查该位置为空气和快捷栏数量。每轮都核对服务端操作统计、退出保存的玩家 NBT、命令响应和客户端数据，全部写入只发生在新的运行目录中。
+
+```powershell
+$game = "$batch/release-gameplay-01"
+python -B tools/minecraft-versions/run_release_gameplay.py `
+    --catalog "$batch/staged-release-catalog.json" --references "$batch/references" `
+    --java $java --via-jar $via --world "$batch/translated-340-02/astrium/backend/world" `
+    --out $game
+if ($LASTEXITCODE -ne 0) { throw 'Translated gameplay failed' }
+python -B tools/minecraft-versions/replay_release_gameplay.py `
+    --catalog "$batch/staged-release-catalog.json" --java $java --via-jar $via `
+    --run $game --all --output "$game/replay.json"
+```
+
+开发时可以沿用上一节的 `--reference-report` 和 `--release`。离线复核需要保留运行目录中的原生程序、Java 类和副本世界。重放时可追加 `--archive "$game/offline-replay.zip"`，将复核所需文件写入新压缩包。解压至空目录后将 `--run` 指向该目录，使用相同清单、Java 和 ViaProxy 即可再次核对。该测试覆盖真实回环协议交互，不启动桌面客户端，未覆盖生存挖掘用时、任意物品组件或任意地形。
+
+同一组命令在运行和重放时加 `--cross-release`，会在第二轮为每个账号匹配另一个协议的客户端。第三轮仍使用该账号原来的协议。保持用户名和离线 UUID 不变。子集也必须能逐一配对，不能只选协议号相同的补丁版。
+
+### 箱子存取和拒绝失效操作
+
+`--containers` 把三轮操作改成存入、取出和复查。独立的普通玩家先直连本机 774，用物品栏和放置包准备箱子。每个发行标签操作自己的格子，开箱时比对整整 27 格和玩家持有量。首次关服前存入，第一次重启后取回，第二次重启后检查箱中已空且玩家持有量正确。
+
+1.12.2 至 1.16.5 使用两次左键，跟踪中间光标和最终清空。1.17 起使用数字键交换。固定 ViaProxy 内的 ViaBackwards 会为早于 1.17 的客户端把 `PICKUP` 以外的点击标为状态号 -1。原生 774 继续拒绝未匹配的菜单状态。可在运行和重放两端再加 `--reject-stale`，验证无效操作被拒、整箱未改变，随后仍能正常操作。1.17 本身没有状态号且使用新版点击格式，不计入该拒绝用例。
+
+```powershell
+$chests = "$batch/release-chests-01"
+python -B tools/minecraft-versions/run_release_gameplay.py `
+    --catalog "$batch/staged-release-catalog.json" --references "$batch/references" `
+    --java $java --via-jar $via --world "$batch/translated-340-02/astrium/backend/world" `
+    --containers --cross-release --out $chests
+if ($LASTEXITCODE -ne 0) { throw 'Translated chest test failed' }
+python -B tools/minecraft-versions/replay_release_gameplay.py `
+    --catalog "$batch/staged-release-catalog.json" --java $java --via-jar $via `
+    --run $chests --all --containers --cross-release --output "$chests/replay.json"
+```
+
+## 原生只读预览与导航
+
+两种原生预览都在本机回环地址上离线运行。进入旁观模式后输入 `/preview` 查看帮助。用 `/preview where` 查看当前位置和区块，`/preview mark` 标记当前坐标和朝向，`/preview back` 返回标记，`/preview spawn` 返回出生点，`/preview clear` 删除标记。每个世界最多保留 128 个离线 UUID 的标记，每个 UUID 一处，写入一小时后过期。重连可取回，关服即清空。离线身份按用户名生成，未经过账号验证。
+
+`--legacy-world` 始终读取 1.12.2 的 DataVersion 1343 存档。缺省选用协议 340，显式传入 `--legacy-protocol` 选择其他线协议。每个监听端口只接受选定协议，普通 774 监听器行为保持不变。
+
+预览端的区块编码缓存默认 8 MiB，上限 256 项。可在 `--server-properties` 指定的文件中设置 `legacy-preview-cache-mib=0` 关闭，合法范围为 0 到 32。下次读取区块时检查区域文件身份。已经发送给在线客户端的区块不会主动撤回。下方的缓存回归只会在新建副本上替换区域文件，测试保留文件长度和修改时间的情况下能否正确识别外圈和出生点缺口。
+
+| 客户端协议版本 | 可选协议号（依补丁顺序） | 地形范围 |
+| --- | --- | --- |
+| 1.12.2 | 340 | 原有 1.12.2 存档读取器 |
+| 1.13 至 1.13.2 | 393、401、404 | 扁平化方块状态和 256 个整数群系 |
+| 1.14 至 1.14.4 | 477、480、485、490、498 | 高度图、独立光照更新、区块缓存中心和半径 |
+| 1.15 至 1.15.2 | 573、575、578 | 三维群系，每区块 4×4×64 个采样 |
+| 1.16 至 1.16.5 | 735、736、751、753、754、754 | 单一主世界的维度和群系注册表，带填充位的高度图 |
+| 1.17 与 1.17.1 | 755、756 | 按存档声明 Y=0..255，位集掩码，带长度的光照数组 |
+| 1.18 至 1.18.2 | 757、757、758 | 16 段区块与内嵌群系、光照，显式模拟距离 |
+| 1.19 至 1.19.4 | 759、760、760、761、762 | 命令与系统消息分离，按版本选择聊天与伤害注册表 |
+| 1.20 与 1.20.1 | 763、763 | 传送门冷却、区块光照格式变更 |
+| 1.20.2 至 1.20.4 | 764、765、765 | 登录确认、配置阶段、区块批次与回执，1.20.3 起使用二进制文本组件 |
+| 1.20.5 至 1.21.1 | 766、766、767、767 | 已知数据包协商、按表发送注册信息和完整条目 |
+| 1.21.2 至 1.21.4 | 768、768、769 | 传送速度、移动标志，1.21.4 起等待 Player Loaded |
+| 1.21.5 至 1.21.8 | 770、771、772、772 | 三张带类型编号的高度图、隐式区块容器长度 |
+| 1.21.9 至 1.21.11 | 773、773、774 | 出生点维度和朝向，1.21.11 环境属性与静态时间线 |
+| 26.1 至 26.1.2 | 775、775、775 | 主世界时钟、独立流体计数和新版变体定义 |
+| 26.2 与 26.3 | 776、777 | 独立登录会话 ID、按方块直接引用的永久燃烧集合，26.3 的小端字节光照掩码和带坐标的传送确认 |
+
+1.13 起的预览限定经典超平坦样本，要求平原群系和空气、基岩、泥土、普通草方块。遇到未验证状态或方块实体时拒绝投影该区块。1.14 起还要求从底部连续存有区块段，避免猜测中间缺失部分的光照。出生点必需的 3×3 区块不满足条件时，宿主拒绝启动。无法读取的外围区块不下发，移动到缺口会退回之前的位置。这里没有新版本存档读取、世界生成和可写玩法。
+
+默认不压缩。用 `--server-properties` 指定属性文件并写入 `network-compression-threshold=256` 可开启压缩。支持 `-1` 至 `2097152`，`-1` 禁用，`0` 压缩协商结束后的所有包。错误协议、无效用户名和满员连接都在压缩协商之前拒绝。自动验收同时记录两个方向的原始 Minecraft 帧和解压后包体，逐包检查阈值、zlib 结束位置与还原字节。
+
+```powershell
+$hostExe = 'build/native/msvc-x64-rel/mcchajian_host.exe'
+$batch = 'build/tmp/minecraft-versions'
+$legacy = "$batch/vanilla-1.12.2-spawn2/world"
+& $hostExe --legacy-world $legacy --legacy-protocol 393 --net-port 26941 --hold-seconds 120
+```
+
+[自动导航验收](run_preview_navigation.py) 另起隔离宿主副本与自动分配的端口。下例使用固定 1.12.2 存档、26.4 普通地形以及此前由 Mojang 26.4 编解码器核对的参考帧。[重放工具](verify_legacy_preview.py) 在每个对应的官方服务端 JAR 内检查方块与群系注册表，用官方包编解码器逐帧校验双向记录。1.18 起的合包会先按内嵌清单校验服务器和依赖 JAR 再加载。1.x 使用 Java 21，26.x 使用 Java 25，输出目录均为新目录。
+
+使用 `--legacy-release` 按发行标签单独运行，或用 `--legacy-protocol` 选择协议。共享协议的补丁版都看到该组最新版本名，各自开独立宿主和连接，各用自身的原版 JAR 检查。单版工具省略 `--legacy-threshold` 可重测无压缩的默认模式。1.20.2 起登录和配置期间占用容量，首屏 PLAY 成功发出后才计入 STATUS 在线人数。验收另测配置握手顺序、异常断开后的容量回收和在线计数。
+
+[批量工具](run_preview_matrix.py) 按清单运行 52 个投影标签和 40 个协议。默认压缩阈值为 256，每次只运行一个原版 JVM。可设置 `--hosts 2` 并行运行两个轻量宿主，或重复 `--release 1.20.5 --release 1.20.6` 指定子集。输出包含 `summary.json`、`stock/result.json` 和仅包含证据的 `evidence.zip`。26.4 保留单独的官方普通地形预览入口。常规 1.21.11 宿主无需开启任何预览开关。
+
+1.12.2 存档预览以 `view-distance` 为每个连接的上限，配置文件允许的预览范围为 2 到 8，默认 4。未发送客户端设置时使用该上限。1.20.2 起，配置阶段的最后一次有效设置决定初始视距。进入游戏后可以调整客户端视距，低于 2 时按 2 处理。已发送的重叠区块保留，缺失的存档区块不会生成。此设置只控制地形传输，旁观预览不运行实体模拟。
+
+[视距测试](run_preview_views.py) 使用同一个 1.12.2 出生点样本。省略 `--protocol` 时依次验证 40 个协议，每次只启动一个回环宿主。测试检查半径变更、坐标越过负边界、批次确认、相同 UUID 重连和非法设置断开。使用 `--server-view 2` 时只检查服务端限幅、重连和非法设置。把 `--hold` 调大可在低速磁盘上延长每个宿主的存活时间。
+
+[发送节奏测试](run_preview_pacing.py) 等待空闲客户端的心跳，并在支持批次确认的协议中通告每刻 0.5 块，延迟第二个批次的确认。加 `--timeout` 时还会故意漏掉最后一个确认，持续应答心跳，核对断开原因。复核时保持相同的测试选项，将 `--host` 换成 `--replay` 并指定已有结果目录。复核以录制的帧时间为准。仅测旧构建时使用 `--baseline`，该选项关闭速率断言。
+
+```powershell
+$java25 = "$batch/runtime-25/bin/java.exe"
+python -B tools/minecraft-versions/run_preview_matrix.py --host $hostExe `
+    --legacy-world $legacy --references "$batch/references" --java $java --java25 $java25 `
+    --out "$batch/navigation-all"
+if ($LASTEXITCODE -ne 0) { throw 'Preview matrix failed' }
+python -B tools/minecraft-versions/run_preview_navigation.py --host $hostExe `
+    --legacy-world $legacy --legacy-release 1.13 --out "$batch/navigation-1.13"
+python -B tools/minecraft-versions/run_preview_cache.py --host $hostExe `
+    --legacy-world $legacy --legacy-protocol 777 --hold 40 --repeats 8 `
+    --out "$batch/preview-cache-777"
+python -B tools/minecraft-versions/run_preview_views.py --host $hostExe `
+    --legacy-world $legacy --protocol 340 477 764 777 --server-view 4 `
+    --out "$batch/preview-views"
+if ($LASTEXITCODE -ne 0) { throw 'Preview view test failed' }
+python -B tools/minecraft-versions/replay_preview_views.py --legacy-world $legacy `
+    --run "$batch/preview-views" --protocol 340 477 764 777 --server-view 4 `
+    --output "$batch/preview-views/replay.json" --archive "$batch/preview-views/evidence.zip"
+python -B tools/minecraft-versions/run_preview_pacing.py --host $hostExe `
+    --legacy-world $legacy --idle --timeout --out "$batch/preview-paced"
+python -B tools/minecraft-versions/verify_legacy_preview.py --java $java `
+    --references "$batch/references" --run "$batch/navigation-1.13" --out "$batch/navigation-stock"
+python -B tools/minecraft-versions/run_preview_navigation.py --host $hostExe `
+    --modern-world "$batch/official-26-4-natural-04/server/world" `
+    --registry "$batch/native-778-natural-wire-01/registry" `
+    --oracle "$batch/native-778-roam-wire-A02" --out "$batch/navigation-778"
+```
+
+## 原生跨版本建造
+
+`--legacy-world` 默认单席、只读。指定 `--legacy-preview-room <独立目录>` 可直接启动四席混合建造房间。同一块 1.12.2 平地支持清单 53 个发行版本、41 种协议。常规 1.21.11 和自然 26.4 预览仍使用各自独立的入口。房间绑定 `127.0.0.1`，使用离线身份，只应允许本机可信玩家接入。
+
+```powershell
+$hostExe = 'build/native/msvc-x64-rel/mcchajian_host.exe'
+$batch = 'build/tmp/minecraft-versions'
+$legacy = "$batch/vanilla-1.12.2-spawn2/world"
+& $hostExe --legacy-world $legacy --legacy-preview-room "$batch/flat-creative" `
+    --net-port 26941 --hold-seconds 300
+```
+
+- 使用 `--legacy-preview-sessions 2` 或 `3` 可以缩小房间。1.18 及以后的玩家需在客户端允许列表显示，队友才能看到其角色。更早的版本没有该选项。距离不超过 24 格时显示角色，超过 28 格时仅保留列表项。断开后释放角色与名字，姓名大小写不同也不能同时登录。
+- 同一视野内可以看到对方手中材料、数量变化和挥手动作。26.3 起客户端不再单独上报挥手，服务器在成功建造或破坏时生成相应动作。对同一玩家最多每 100 毫秒展示一次，旧动作不会在重新进入视野时补播。
+- 要保留原来的独立视角，改用 `--legacy-preview-build <独立目录>`。默认单席且仅接受选定协议，可用 `--legacy-preview-sessions 2` 至 `4` 增加席位，附加 `--legacy-preview-mixed` 允许根据握手协议选择版本。
+- 建造限定带种子的 DataVersion 1343 经典平原。可读取空气、草方块、泥土和基岩，拒绝方块实体。默认固定出生点 3×3 区块。26.4 的此入口仍显示 256 格高的旧版平地。
+- 可在启动时增加 `--legacy-preview-radius 2` 至 `6`，读取 5×5 至 13×13 范围内已保存的区块。每个玩家的 3×3 窗口随位置移动，窗口外的玩家实体会被移除。未分配槽位会保留为空，移入时纠正位置。出生点 3×3 需要完整。已分配区块若损坏或无法投影，宿主拒绝启动。请为不同半径使用独立目录。所有协议共享 `legacy-preview-cache-mib` 设置的缓存预算，默认 8 MiB，设为 0 可不保留已编码的区块。
+- 在启用互见的房间可用 `/preview say <内容>` 发送消息。消息显示为带离线名字的系统文本，支持中文与表情，限 192 个 UTF-8 字节。只向允许列表显示、已启用完整聊天且无需内容过滤的同房玩家投递。每人间隔至少 500 毫秒，每位收件人最多排队 8 条，5 秒后过期。房间不保存聊天记录。测试脚本保留自己发送的消息及网络证据。
+- 初始为 64 个石头。可使用石头、花岗岩、闪长岩、安山岩及后三者的磨制变种，限无额外数据的普通堆叠。可放置在完整支撑块旁的空气格中，不能占用出生位或其他玩家所在位置。只能破坏房间新增的方块。最长触及距离为 5 格，每位玩家每秒最多补充 20 次修改额度，突发上限 16 次。
+- 从 1.21.4 至 26.4 的 14 个发行标签支持中键选取房间内的七种石材。优先选中已有快捷栏格，其次从主背包移到快捷栏，缺少材料时创建普通堆叠。超距、携带额外数据及选取不在清单中的地形会被拒绝，并发回服务端当前选择。
+- 独立目录须在源存档外，末级目录可由宿主创建。锁与增量文件名为 `preview.lock` 和 `preview.dat`。确认写入后才向其他玩家发送变化。房间最多保留 4,096 个方块和 64 份非默认物品栏。每份物品栏包含 9 格快捷栏、27 格主背包和副手。支持切换手持栏位、按 F 交换双手物品并用副手建造。穿戴、合成、掉落和源世界容器未开放。以原种子、坐标、半径和地形重新启动时，可按离线 UUID 跨协议恢复物品。主背包、副手或房间共享箱有内容时保存为扩展记录，旧版宿主会拒绝读取。清空这些格子后，下一次正常保存自动恢复原格式。源世界、原版玩家 NBT、常规 774 的保存路径不变。
+- 1.12.2 至 26.4 的建造玩家可用 `/preview chest` 打开房间共用的 27 格虚拟箱。支持左右键拿取、拆分、放入空格或合并同类堆叠，Shift 点击快速移动，数字键 1 至 9 交换快捷栏。物品限同样的七种石材。拖拽、丢弃、克隆和任意组件不在支持范围内。第一次拿取只对操作者显示鼠标上的堆叠，放入时才原子保存来源和目标。关窗、断线或另一人先提交会取消未完成的选择。客户端状态过期或预测不符时，宿主发回完整内容。
+- 1.17.1 及以上玩家可以同时打开共享箱。更早版本没有窗口状态号，需要在其他玩家关窗后独占箱子，关窗、断开或空闲 60 秒自动释放。1.12.2 至 1.16.5 额外使用旧版交易号和拒绝确认。1.17 则核对每个更改槽位及光标。所有版本使用同一份房间数据，轮流取放时无需重启。
+- [单席测试](run_legacy_build.py) 在 53 个独立宿主进程间传递同一建造目录，每个版本分别完成建造、另一 UUID 读取和原 UUID 重连。[混合房间测试](run_legacy_shared.py) 在同一宿主同时接入不同协议玩家，核对跨版本放置与破坏、空间占用、满员、重复身份和被动断开。两项都实际等待心跳并留存双向网络记录。使用 `--no-heartbeat` 仅能做快速诊断，不能通过全量验收。
+- 第一项使用[固定包号](legacy_build_packets.json)，也可追加 `--java $java --via-jar $via` 从对应 ViaProxy 3.5.0 枚举重新提取并比对哈希。两项实测都直接连接 AstriumCore，运行时不需要代理。离线验收读取固定官方 JAR，检查 26.4 延后到登录确认后的压缩切换、注册表和双向逐包重编码。未指定 Java 时仅执行 Python 帧重放。
+
+```powershell
+$java = (Get-Command java -CommandType Application).Source  # Java 21
+$java25 = "$batch/runtime-25/bin/java.exe"
+foreach ($kind in @('build', 'shared')) {
+    $capture = "$batch/flat-$kind"
+    $extra = @('--inventory')
+    if ($kind -eq 'shared') { $extra += @('--room', '--chat', '--hands', '--radius', '6') }
+    python -B "tools/minecraft-versions/run_legacy_$kind.py" --host $hostExe `
+        --world $legacy --out $capture @extra
+    if ($LASTEXITCODE -ne 0) { throw "Direct $kind run failed" }
+    python -B "tools/minecraft-versions/verify_legacy_$kind.py" --run $capture --full --archive `
+        --out "$capture/verified" --java $java --java25 $java25 --references "$batch/references" `
+        --stock-cache "$capture/receipts" @extra
+    if ($LASTEXITCODE -ne 0) { throw "Direct $kind replay failed" }
+}
+
+# 仅在新建的工作副本注入缺块与损坏。复核原始世界未改变、重启能恢复数据。
+python -B tools/minecraft-versions/run_legacy_frozen.py --host $hostExe --world $legacy `
+    --out "$batch/flat-frozen" --archive
+if ($LASTEXITCODE -ne 0) { throw 'Frozen room isolation failed' }
+
+$pick = "$batch/flat-pick"
+python -B tools/minecraft-versions/run_legacy_build.py --host $hostExe --world $legacy --out $pick --pick
+if ($LASTEXITCODE -ne 0) { throw 'Direct pick test failed' }
+python -B tools/minecraft-versions/verify_legacy_build.py --run $pick --out "$pick/verified" `
+    --pick --all-picks --archive --java $java --java25 $java25 --references "$batch/references"
+if ($LASTEXITCODE -ne 0) { throw 'Direct pick replay failed' }
+
+$chest = "$batch/flat-chest"
+python -B tools/minecraft-versions/run_legacy_shared.py --host $hostExe --world $legacy `
+    --out $chest --room --hands --chest --hold 365
+if ($LASTEXITCODE -ne 0) { throw 'Direct chest test failed' }
+python -B tools/minecraft-versions/verify_legacy_shared.py --run $chest --out "$chest/verified" `
+    --room --hands --inventory --chest --old-chests --all-chests --full --archive --stock-cache "$chest/receipts" `
+    --java $java --java25 $java25 --references "$batch/references"
+if ($LASTEXITCODE -ne 0) { throw 'Direct chest replay failed' }
+```
+
+每次实测使用新目录。复核时可将 `evidence.zip` 解压到空目录后传给 `--run`，官方 JAR 由本地 `--references` 提供。缓存按发行标签、报告哈希、编解码适配器和固定制品标识分开，仍会重新核对原始网络数据与存档样本。要强制重新调用所有官方编解码器，换用新缓存目录。
 
 ## 验收记录
 
@@ -79,7 +282,9 @@ python -B -m unittest discover -s tools/minecraft-versions -p 'test_viaproxy.py'
 | 53 个正式版经 ViaProxy 到 1.21.11 | 涵盖 41 个协议号。逐协议实测状态和 Pong，后端保持同一 AstriumCore 774 实例 | [状态验收](../../build/tmp/minecraft-versions/release-status-01/report.json) |
 | 1.12.2 原生 340 | 原版 GUI 与外部模组直连 C++ 监听器，核对旁观模式、真实存档区块、位置确认、心跳和存档哈希 | [GUI 验收](../../build/tmp/minecraft-versions/native-340-gui-05/result.json) · [协议探针](../../build/tmp/minecraft-versions/native-340-wire-02/result.json) |
 | 1.12.2 经 ViaProxy 到 1.21.11 | 340 协议探针在 Mojang、Astrium 两端均完成登录、区块接收、位置确认和心跳 | [配对报告](../../build/tmp/minecraft-versions/translated-340-02/report.json) |
-| 1.13 / protocol 393 探针 | 已新增独立的 LOGIN/PLAY 线协议探针、393 区块解析及离线 transcript 测试；这只证明解析器和测试替身的预期行为，不表示真实代理/后端或官方 GUI 验收已通过。探针还会校验 Mojang 1.13 JAR 与 ViaProxy 3.5.0 身份，并从 pin 制品确认 1.13→393 映射 | [探针与离线测试](play393.py) · [测试](test_play393.py) |
+| 1.13 / protocol 393 探针 | 已通过两套独立 ViaProxy 连接 Mojang 与 Astrium 1.21.11 后端，逐端验证进服、区块、传送与心跳 | [双端工具](run_play393_dual.py) · [本地实测](../../build/tmp/continuation/versions/393-dual03/run-report.json) |
+| 53 个正式版经 ViaProxy 到 774 的 PLAY | 53 次独立登录，覆盖 41 个协议，各自解码 117 个不同区块并验证移动、命令和玩家保存。只覆盖线协议路径 | [实测](../../build/tmp/continuation/versions/matrix-confirm03/report.json) · [重放](../../build/tmp/continuation/versions/matrix-confirm03/replay.json) |
+| 1.12.2 至 1.21.11 原生投影预览 | 47 个发行标签、37 个协议，六批合计 188 个完整会话、19,443 个双向包体的原版编解码对照 | [版本范围和边界](../../docs/audits/2026-12-29-version-coverage.md#原生只读预览的版本对照) |
 | 1.21.11 原生 774 | 保留官方客户端到 Astrium、Paper、CraftBukkit 的双向帧及回声记录；用支持 778 的同一构建复验双客户端 PLAY、区块与玩家保存，默认监听仍拒绝 340/778 登录 | [三端验收](<../../docs/10轮三端流量验收记录.md>) · [回声验收](<../../tests/astrium-echo/README.md>) · [同构建 774 对照](<../../build/tmp/server-play-bench/native-778-774-regression-01/summary.json>) · [默认端口分流](<../../build/tmp/server-play-bench/native-778-774-gate-01/astrium/result.json>) |
 | 26.4 官方客户端对 Mojang | Java 25 原版客户端加载外部模组后加入 Mojang；C++ 登录、配置、PLAY 与地形编码各有原版编解码器复核 | [Mojang GUI](../../build/tmp/minecraft-versions/official-26-4-gui-04/result.json) · [778 登录](../../native/tests/modern778_verify.py) · [778 配置](../../native/tests/modern778_config_verify.py) · [778 PLAY](../../native/tests/modern778_play_verify.py) |
 | 26.4 原生 778，超平坦 | 官方客户端不经 ViaProxy 直连，实读 5×5 存档区块；旁观、移动、心跳、正常退出及全部 29 个源世界文件哈希验证通过 | [GUI 验收](<../../build/tmp/minecraft-versions/native-778-direct-02/result.json>) · [宿主退出](<../../build/tmp/minecraft-versions/native-778-direct-host-02/result.json>) · [普通地形版构建的超平坦回归](<../../build/tmp/minecraft-versions/native-778-flat-regression-03/result.json>) |
@@ -87,11 +292,11 @@ python -B -m unittest discover -s tools/minecraft-versions -p 'test_viaproxy.py'
 | 26.4 原生 778，有界动态窗口 | 显式开启后只加载、卸载视野差集。28 次线协议切换及往返通过；现已用官方 GUI 测试夹具完成半径 5 的出程、回程、七个批次确认及干净退出 | [线协议往返](<../../build/tmp/minecraft-versions/native-778-roam-wire-A02/result.json#L5089-L5108>) · [原版区块对照](<../../build/tmp/minecraft-versions/native-778-roam-wire-A02/stock-comparison.log#L131>) · [官方 GUI 往返](<../../build/tmp/minecraft-versions/native-778-direct-roam-script-r30-03/result.json>) · [宿主退出和 30 个存档哈希](<../../build/tmp/minecraft-versions/native-778-direct-roam-script-r30-03-host/result.json>) · [客户端键控事件](<../../build/tmp/minecraft-versions/native-778-direct-roam-script-r30-03/control/input.txt>) · [鼠标隔离校验](<../../build/tmp/minecraft-versions/native-778-direct-roam-script-r30-03/mouse-proof.json>) |
 | 26.4 原生 778，独立只读旁观会话 | 默认仍为 1；显式开启可同时接入最多 4 路。双会话分别控制移动和区块批次，满员拒绝、断开补位及共享缓存均有线协议证据 | [双会话隔离](<../../build/tmp/minecraft-versions/native-778-sessions-test-cap2-01/result.json>) · [四会话上限](<../../build/tmp/minecraft-versions/native-778-preview-r24-cap4-01/result.json>) |
 
-1.12.2 的原生 C++ 入口当前是回环地址上的单人只读旁观预览。它要求存档有完整的出生点区块范围，源世界保持原样。1.12.2 的一次原始抓包记录了约 `0.512` 格客户端输入位移和匹配心跳。另一轮完整退出的抓包证明登录、区块和心跳，记录位移为 `0.0`。 [有位移抓包](../../build/tmp/minecraft-versions/native-340-gui-03/frames.jsonl) · [完整退出抓包](../../build/tmp/minecraft-versions/native-340-gui-05/result.json)
+1.12.2 的原生 C++ 入口默认在回环地址上提供单人只读旁观预览。它要求存档有完整的出生点区块范围，源世界保持原样。1.12.2 的一次原始抓包记录了约 `0.512` 格客户端输入位移和匹配心跳。另一轮完整退出的抓包证明登录、区块和心跳，记录位移为 `0.0`。另可显式开启[原生跨版本建造](#原生跨版本建造)。 [有位移抓包](../../build/tmp/minecraft-versions/native-340-gui-03/frames.jsonl) · [完整退出抓包](../../build/tmp/minecraft-versions/native-340-gui-05/result.json)
 
 26.4 的状态探针已通过。首次官方 GUI 经 ViaProxy 连接 AstriumCore 时，1.21.11 后端在客户端未命中核心包的情况下只发了 3 个注册表，导致客户端配置失败。修复后后端在 `core=no` 分支发送 23 个注册表 / 371 个带完整 NBT 的条目与 602 个标签；相同路线复测已进 PLAY，服务端接受客户端位置和心跳，客户端插件收到 `CLIENT_START` 和 `CLIENT_TICK`，源世界哈希未变。这是协议转换接入，不是原生 26.4 或完整玩法验收。 [首次失败日志](../../build/tmp/minecraft-versions/translated-778-gui-01/client.log#L136) · [修复后注册表日志](../../build/tmp/minecraft-versions/translated-778-gui-02/server.log#L79) · [复测结果](../../build/tmp/minecraft-versions/translated-778-gui-02/result.json)
 
-## 26.4 原生只读旁观预览
+## 26.4 原生预览
 
 使用 `DataVersion=5136`、仅启用 `vanilla` 数据包的 26.4 主世界存档。支持已验证的超平坦预设，以及 `minecraft:noise` / `minecraft:overworld` 默认主世界预设。出生点周围必须有完整、已点亮的 5×5 区块。不能读取的区块或不支持的数据会在监听前拒绝启动，不用空气或默认群系代填。两种模式都需要由固定 Mojang 制品生成的 [CONFIG 注册表](<../../native/tests/modern778_registry_reference.md>)；普通地形还要求同目录下的 `terrain-778.tsv`，使用 [状态表生成器](<../../native/tests/modern778_terrain_registry_generate.py>) 生成，含 37,840 个方块状态、68 个群系，启动时校验长度和 SHA-256。超平坦不需要这张表。
 
@@ -121,7 +326,7 @@ python -B tools/minecraft-versions/test_native_778.py `
 - **协议与启动回归：** [同一宿主和 DLL 的记录](<../../build/tmp/minecraft-versions/native-778-wire-02/result.json>) 证明精确匹配核心包的 `74,796 B` 和不匹配时完整 NBT 的 `274,824 B` 都与固定参考逐字节一致，两路都发送真实 5×5 区块及本地玩家信息。另验证状态/Pong、340/774 登录拒绝、第二连接拒绝、断线释放名额，以及监听前拒绝非回环绑定、开启在线认证、世界写入选项与等长损坏的注册表。
 - **普通主世界：** 原版 Mojang 26.4 生成的种子 `1234567890` 存档，关闭结构生成，出生点 `(0, 71, 0)`。对监听器实发的 25 个区块帧（共 `1,952,868 B`），原版编解码器逐格核对了 600 个区段、`2,457,600` 个方块状态、`2,457,600` 个逐格群系、`19,200` 个高度值和 `5,324,800` 个光照值。核对宝箱无初始同步标签，刷怪笼保留 `SpawnData` 和计时字段但不发送存档专用字段。此处比较的是光照值，不要求掩码字节相同。官方客户端直连后读到了同一个旧版 4×4×4 采样格里的 `lush_caves` 与 `jungle`，还核对了横放橡木原木、宝箱和刷怪笼。实际移动 `0.276756914` 格，坐标与宿主一致，心跳 `id=1` 匹配，关服前后 30 个存档文件哈希一致。[原版夹具](<../../build/tmp/minecraft-versions/official-26-4-natural-04/generation.json>) · [协议回归与帧哈希](<../../build/tmp/minecraft-versions/native-778-natural-wire-01/result.json>) · [逐区块对照](<../../build/tmp/minecraft-versions/natural-778-stock-verify/native-778-natural-wire-01.txt>) · [直连观测](<../../build/tmp/minecraft-versions/native-778-direct-natural-01/result.json>) · [关服哈希](<../../build/tmp/minecraft-versions/native-778-direct-natural-01-host/result.json>)
 - **同构建回归：** 超平坦官方客户端仍可直连，29 个存档文件哈希不变；同一超平坦区块在普通区域文件和偏移 36 MiB 的区域文件中编码结果逐字节相同。774 两端各有两名官方客户端，每人完成两次跨区，区块范围、地形及玩家保存通过，母本未变。默认 774 监听器仍拒绝 340、778 登录；独立 778 预览仍拒绝 340、774 登录。[超平坦复验](<../../build/tmp/minecraft-versions/native-778-direct-flat-03-host/result.json>) · [超平坦独立测试](<../../native/tests/modern778_world_verify.py>) · [774 双客户端配对](<../../build/tmp/server-play-bench/native-778-natural-774-regression-01/summary.json>) · [构建指纹与默认端口分流](<../../build/tmp/minecraft-versions/native-778-natural-774-gate-01/result.json>)
-- **适用范围：** 默认仍为回环地址上的单会话离线只读旁观预览。普通地形仅验证 26.4 默认主世界存档，方块实体仅支持已对照的宝箱和刷怪笼。不同会话共用地形，不同步玩家实体；区块生成、实体模拟、生存玩法、存档写回和插件不在此模式内。预览不进入默认 774 的玩家注册、世界保存或插件生命周期。
+- 默认使用本机回环地址和单会话离线只读旁观预览。普通地形仅验证 26.4 默认主世界存档，方块实体仅支持已对照的宝箱和刷怪笼。多个会话可共用地形，玩家互见需另行开启。预览不生成区块、不运行生存玩法，也不进入常规 774 的玩家注册、世界保存或插件生命周期。
 
 ### 并发只读旁观会话（显式启用）
 
@@ -145,6 +350,78 @@ python -B tools/minecraft-versions/test_native_778_sessions.py `
     --scenario cap2 --host $hostExe --expect-host-sha256 $sha --port 45680 `
     --output "$batch/native-778-sessions-test-cap2-retest"
 ```
+
+### 26.4 旁观者互见（显式启用）
+
+在支持此功能的新构建中，同时传入 `--modern-preview-sessions 2` 至 `4` 和 `--modern-preview-presence`。默认关闭互见。启用后，客户端需要在 CONFIG 或 PLAY 中允许列名。未提供设置或禁止列名的连接仍可查看已同意列名的玩家，其他人看不到该连接的名称和实体。在线人数统计仍包含隐藏连接。同一预览内拒绝重复的离线身份和仅大小写不同的重名。
+
+旁观者完成自身区块、载入和传送确认后进入玩家列表。只有对方位于接收者的 5×5 区块窗口内时才下发玩家实体与移动姿态。超出窗口时只保留列表项。窗口切换中的未确认位姿不会提前公开。断开连接或撤回列名许可后，其他观察者会依次移除玩家实体和列表项。该功能没有玩家碰撞、攻击、皮肤下载或跨世界同步。
+
+使用新构建运行[多人探针](run_preview_presence.py)，再用[回放工具](verify_preview_presence.py)核对收发记录。加上本地 Java 25 和固定发行包路径可进一步逐帧调用 26.4 官方客户端和服务端编解码器。探针不启动游戏窗口。
+
+```powershell
+$room = "$batch/preview-rooms"
+python -B tools/minecraft-versions/run_preview_presence.py --host $hostExe `
+    --modern-world "$batch/official-26-4-natural-04/server/world" `
+    --registry "$batch/native-778-natural-wire-01/registry" `
+    --oracle "$batch/native-778-roam-wire-A02" --second-room --timeout --out $room
+if ($LASTEXITCODE -ne 0) { throw 'Spectator presence test failed' }
+python -B tools/minecraft-versions/verify_preview_presence.py --run $room --out "$room/verified" `
+    --full --archive --java "$batch/runtime-25/bin/java.exe" --references "$batch/references"
+```
+
+### 26.4 多人创造建造（显式启用）
+
+默认预览继续只读。需要共同建造时，给直接监听回环地址的 778 入口同时传入 `--modern-preview-sessions 2` 至 `4`、`--modern-preview-presence` 和 `--modern-preview-build <独立目录>`。该目录须在存档和注册表目录之外，父目录已存在，末级目录可留空或由宿主新建。请使用固定的源世界、种子和漫游半径重开同一目录。房间会比对预读区块的完整 SHA-256 指纹，遇到文件损坏、来源不符或目录已被另一宿主占用时拒绝启动。
+
+每位离线玩家初始持有一组石头。九格快捷栏、27 格主背包和副手接受石头、花岗岩、闪长岩、安山岩，以及后三者的磨制变种，每格最多 64 个，限无额外组件的普通堆叠。玩家可以在已有完整支撑块的相邻空气处放置材料，并破坏本房间玩家所放的方块。同一视野内可以看到其他玩家的手持物品和挥手。越距操作、重复序号、未确认区块以及破坏原地形的请求不会修改存档。下次进入会恢复该离线 UUID 的物品栏。离线身份不提供账户认证，此入口只适合本机可信玩家。
+
+一个房间最多保留 4,096 个新增方块和 64 份非默认物品栏。输入 `/preview chest` 可以使用同一建造目录中的 27 格共享箱。每次操作先写入独立目录的 `preview.dat`，原子替换成功后才向其他玩家同步。MCA、玩家 NBT 和注册表保持只读。各客户端在传送与区块确认后收到可见范围内的改动。当前没有生存掉落、源存档容器交互、动态光照重算或物理模拟。使用常规 774 入口的原版存档不会看到这些增量。
+
+下例使用固定自然世界的草地区域。它运行三个独立宿主进程，核验两位玩家切换区块、断线重入、放置、破坏和快捷栏存取，最后独立解析持久文件与双向 TCP 记录。每次运行选择新的输出目录。
+
+```powershell
+$room = "$batch/preview-build"
+python -B tools/minecraft-versions/run_preview_build.py --host $hostExe `
+    --modern-world "$batch/official-26-4-natural-04/server/world" `
+    --registry "$batch/native-778-natural-wire-01/registry" `
+    --oracle "$batch/native-778-roam-wire-A02" --out $room
+if ($LASTEXITCODE -ne 0) { throw 'Creative preview test failed' }
+python -B tools/minecraft-versions/verify_preview_build.py --run $room --out "$room/verified" `
+    --hands --archive --java "$batch/runtime-25/bin/java.exe" --references "$batch/references"
+```
+
+### 26.3 与 26.4 共用天然世界
+
+给 `--modern-world` 增加 `--modern-preview-26-3 <目录>` 后，26.3 与 26.4 的客户端可直接进入同一份 26.4 主世界。默认仅限旁观。开启多人互见和建造时，共享同一组席位、离线身份、物品栏、方块增量及持久文件。常规 774 监听器不受此参数影响。未指定时，天然世界仍只接受 26.4。
+
+此入口只读取指定范围内已生成的 26.4 标准噪声地形。每种协议各自保留一份只读区块缓存，各限 32 MiB。状态按完整方块名称、属性和空气与流体标记匹配。遇到 26.3 无法表示的方块或群系，宿主在打开建造目录前拒绝启动并报告区块坐标。26.4 每个方块存储一个群系，26.3 每 4×4×4 格只有一个采样点。旧版视图读取各立方体内偏移 (2,2,2) 的值，颜色与群系边界可能不同。宿主不会把采样数据回写到源地图。
+
+下例在新目录中生成并检查注册表，然后依次启动七个独立宿主进程，验证两种协议共同旁观、双人建造、共享箱存取和五次建造重启。去掉 `--chest` 可跳过最后三轮。重放读取双方实际 TCP 数据。官方客户端与服务端 JAR 分别检查双向包，并用原版区块编解码器和磁盘 NBT 核对两种视图。需要本地 26.3、26.4 官方制品和 Java 25。不给脚本传入外部地址。
+
+```powershell
+$natural = "$batch/official-26-4-natural-04/server/world"
+$registry = "$batch/native-778-natural-wire-01/registry"
+$run = "$batch/projected-natural"
+python -B tools/minecraft-versions/run_modern_projection.py --host $hostExe --modern-world $natural `
+    --registry $registry --oracle "$batch/native-778-roam-wire-A02" --out $run --chest `
+    --java "$batch/runtime-25/bin/java.exe" --references "$batch/references"
+if ($LASTEXITCODE -ne 0) { throw 'Projected natural terrain check failed' }
+
+# 只在新目录中修改专用副本，验证默认门禁、制品校验和无法映射的 26.4 地形。
+python -B tools/minecraft-versions/run_projection_guards.py --host $hostExe --modern-world $natural `
+    --registry $registry --registry-777 "$run/generated-777" --out "$batch/projected-guards"
+if ($LASTEXITCODE -ne 0) { throw 'Projected terrain guard failed' }
+
+& $hostExe --modern-world $natural --modern-registry $registry `
+    --modern-preview-26-3 "$run/generated-777" --modern-roam-radius 3 `
+    --modern-preview-sessions 2 --modern-preview-presence --modern-preview-build "$batch/projected-room" `
+    --bind-ip 127.0.0.1 --net-port 26942 --hold-seconds 300
+```
+
+已有注册表时给实测脚本增加 `--registry-777 <目录>` 可以复用。只生成注册表时使用 [generate_modern777.py](generate_modern777.py)，传入 `--java`、`--references`、`--registry` 和新建的 `--out`。轻量复核可将证据包解压到空目录后运行 `verify_modern_projection.py --run <解压目录> --out <新目录>`。官方 JAR 逐格复核还需要原始运行目录中的世界和区块样本。
+
+[启动保护测试](run_projection_guards.py) 使用该样本的 (0,0) 区块，将专用副本中的一处石头换成雪砖，另一轮把一个丛林群系换成冰洞。两个副本先分别通过 26.4 单版本启动，再要求 26.3 投影在打开建造目录和监听端口前准确报出坐标。另有三次单独修改注册表或转换表的校验测试，以及重复参数、缺失参数、空目录名和建造目录嵌套检查。运行时保留原始输入、每次启动日志和摘要，结束时复核副本已还原。使用现成注册表时将示例中的 `"$run/generated-777"` 换成实际目录。
 
 ### 有界动态区块窗口（显式启用）
 

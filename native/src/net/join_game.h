@@ -170,4 +170,17 @@ int mc_net_encode_sync_position(double x, double y, double z, float yaw, float p
 
 #ifdef __cplusplus
 }  // extern "C"
+
+namespace mc::net {
+// Extended PLAY encoder. The standalone C ABI and its 128-byte buffer remain
+// unchanged. PLAY may append one dimension key and an 8-byte packed BlockPos.
+inline constexpr size_t kJoinGameWithDeathMaxBytes = 160;
+// Only DELTA_X/Y/Z and ROTATE_DELTA can be retained by an absolute teleport.
+inline constexpr uint32_t kVelocityRelatives = 0x1e0U;
+int encode_sync_position_velocity(double x, double y, double z, float yaw, float pitch,
+                                  int32_t teleport_id, uint32_t relatives,
+                                  uint8_t* out, size_t cap, size_t* out_len);
+int encode_join_game_with_death(const mc_join_game_params* params, int dimension,
+                                int64_t packed, uint8_t* out, size_t cap, size_t* out_len);
+}
 #endif

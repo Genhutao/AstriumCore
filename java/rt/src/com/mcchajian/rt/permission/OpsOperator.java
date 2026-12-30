@@ -16,6 +16,7 @@ import org.bukkit.permissions.ServerOperator;
 public final class OpsOperator implements ServerOperator {
 
     private final String name;
+    private final String lookupName;
     private final UUID uuid;
 
     /**
@@ -24,6 +25,7 @@ public final class OpsOperator implements ServerOperator {
      */
     public OpsOperator(final String name, final UUID uuid) {
         this.name = name;
+        this.lookupName = name == null ? null : name.toLowerCase(java.util.Locale.ROOT);
         this.uuid = uuid;
     }
 
@@ -37,7 +39,7 @@ public final class OpsOperator implements ServerOperator {
 
     @Override
     public boolean isOp() {
-        return PermissionService.isOp(name, uuid);
+        return PermissionService.ops().isOpCanonical(lookupName, uuid);
     }
 
     @Override

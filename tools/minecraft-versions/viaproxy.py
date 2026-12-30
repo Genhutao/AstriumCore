@@ -99,8 +99,8 @@ def require_distinct_ports(*ports):
         raise ValueError('loopback ports must be distinct')
 
 
-def proxy_command(java, jar, frontend, backend):
-    return [str(java), '-Djava.awt.headless=true', '-DskipUpdateCheck=true', '-Xmx512M',
+def proxy_command(java, jar, frontend, backend, *, heap_mib=512):
+    return [str(java), '-Djava.awt.headless=true', '-DskipUpdateCheck=true', f'-Xmx{heap_mib}M',
             '-jar', str(jar), 'cli',
             '--bind-address', f'{LOOPBACK}:{frontend}',
             '--backend-address', f'{LOOPBACK}:{backend}',
@@ -109,6 +109,25 @@ def proxy_command(java, jar, frontend, backend):
             '--wildcard-domain-handling', 'none', '--rewrite-transfer-packets', 'false',
             '--bungeecord-player-info-passthrough', 'false',
             '--frontend-haproxy', 'false', '--backend-haproxy', 'false']
+
+
+def loopback_java_hosts(directory):
+    """Make a fresh JVM hosts file containing only the test endpoint."""
+    hosts = directory / 'loopback.hosts'
+    with hosts.open('x', encoding='ascii') as stream:
+        stream.write('127.0.0.1 localhost\n')
+    return f'-Djdk.net.hosts.file={hosts.resolve()}'
+
+
+def local_proxy_command(proxy, java, jar, frontend, backend):
+    """Build a one-off loopback proxy without external update lookups."""
+    # skipUpdateCheck only controls ViaProxy. Its embedded ViaVersion may
+    # still try to look up updates, so restrict the JVM to a local hosts file.
+    # The loopback matrix has only one connection at a time. Bound Netty's
+    # default event loops and allocator arenas on high-core build machines.
+    command = proxy_command(java, jar, frontend, backend, heap_mib=320)
+    command[1:1] = [loopback_java_hosts(proxy), '-XX:ActiveProcessorCount=2', '-XX:+UseSerialGC']
+    return command
 
 
 def stage(args):

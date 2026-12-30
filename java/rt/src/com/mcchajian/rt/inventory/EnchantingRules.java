@@ -76,35 +76,8 @@ final class EnchantingRules {
         }
     }
 
-    private static boolean compatible(final int a, final int b) {
-        if (a == b) {
-            return true;
-        }
-        return !commaContains(EnchantingData.CONFLICTS[a], EnchantingData.KEYS[b])
-                && !commaContains(EnchantingData.CONFLICTS[b], EnchantingData.KEYS[a]);
-    }
-
-    private static boolean commaContains(final String row, final String value) {
-        if (row == null || row.isEmpty()) {
-            return false;
-        }
-        int start = 0;
-        while (start <= row.length()) {
-            final int comma = row.indexOf(',', start);
-            final int end = comma < 0 ? row.length() : comma;
-            if (end - start == value.length() && row.regionMatches(start, value, 0, value.length())) {
-                return true;
-            }
-            if (comma < 0) {
-                break;
-            }
-            start = comma + 1;
-        }
-        return false;
-    }
-
     private static boolean primaryContains(final int enchant, final String itemName) {
-        return commaContains(EnchantingData.PRIMARY[enchant], itemName);
+        return EnchantmentRules.commaContains(EnchantingData.PRIMARY[enchant], itemName);
     }
 
     /** 候选 [wireId, level, weight]（按 IN_TABLE_ORDER 顺序，供加权随机保持 vanilla 顺序）。 */
@@ -172,7 +145,7 @@ final class EnchantingRules {
         while (rnd.nextInt(50) <= level && guard++ < 64) {
             if (!out.isEmpty()) {
                 final int last = out.get(out.size() - 1)[0];
-                avail.removeIf(candidate -> !compatible(last, candidate[0]));
+                avail.removeIf(candidate -> !EnchantmentRules.compatible(last, candidate[0]));
             }
             if (avail.isEmpty()) {
                 break;
@@ -272,7 +245,8 @@ final class EnchantingRules {
         if (list.isEmpty()) {
             return null;
         }
-        ItemStack result = stack.clone();
+        final ItemStack result = stack.clone();
+        if (stack.getType() == Material.BOOK) result.setType(Material.ENCHANTED_BOOK);
         final ItemMeta meta = result.getItemMeta();
         if (meta == null) {
             return null;
@@ -282,17 +256,14 @@ final class EnchantingRules {
             if (enchantment == null) {
                 return null;
             }
-            meta.addEnchant(enchantment, e[1], true);
+            if (meta instanceof BookEnchantments book) {
+                book.addStoredEnchant(enchantment, e[1], true);
+            } else {
+                meta.addEnchant(enchantment, e[1], true);
+            }
         }
         if (!result.setItemMeta(meta)) {
             return null;
-        }
-        if (stack.getType() == Material.BOOK) {
-            final ItemStack enchanted = new ItemStack(Material.ENCHANTED_BOOK, 1);
-            if (!enchanted.setItemMeta(meta)) {
-                return null;
-            }
-            result = enchanted;
         }
         final int resultId = ItemRegistryIds.idOf(result.getType());
         if (resultId <= 0) {

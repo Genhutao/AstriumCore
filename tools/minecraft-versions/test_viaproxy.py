@@ -66,6 +66,16 @@ class OfflineProbeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             via.require_distinct_ports(25575, 25576, 25575)
 
+    def test_isolated_proxy_uses_loopback_hosts_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            command = via.local_proxy_command(directory, 'java', 'pin.jar', 25576, 25575)
+            hosts = directory / 'loopback.hosts'
+            self.assertIn(f'-Djdk.net.hosts.file={hosts.resolve()}', command)
+            self.assertEqual(hosts.read_text(), '127.0.0.1 localhost\n')
+            with self.assertRaises(FileExistsError):
+                via.local_proxy_command(directory, 'java', 'pin.jar', 25576, 25575)
+
     def test_stage_commits_only_a_complete_plan(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

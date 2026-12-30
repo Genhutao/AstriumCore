@@ -2,6 +2,8 @@ package com.mcchajian.rt.command.builtin;
 
 import java.util.List;
 
+import com.mcchajian.rt.command.CommandResults;
+
 import org.bukkit.GameMode;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
@@ -58,25 +60,42 @@ public final class GameModeCommand implements BuiltinCommand {
                     + " (expected survival|creative|adventure|spectator)");
         }
         final Player self = CommandSupport.senderPlayer(sender);
-        final Player target;
+        final List<Player> targets;
         if (args.length == 2) {
-            target = CommandSupport.onlinePlayer(sender, args[1]);
-            if (target == null) {
-                return CommandSupport.error(sender, "Player not found: " + args[1]);
+            try {
+                targets = CommandSupport.playerTargets(sender, args[1]);
+            } catch (IllegalArgumentException invalid) {
+                return CommandSupport.error(sender, invalid.getMessage());
             }
+            if (targets.isEmpty()) return CommandSupport.error(sender, "Player not found: " + args[1]);
         } else {
             if (self == null) {
                 return CommandSupport.error(sender,
                         "You must specify a player when running /" + name() + " from the console.");
             }
-            target = self;
+            targets = List.of(self);
         }
-        target.setGameMode(mode);
-        if (target == self) {
-            // vanilla 原文："Set own game mode to Creative mode"（大小写与 "mode" 后缀均对齐）。
+        int accepted = 0;
+        Player first = null;
+        for (Player target : targets) {
+            if (target instanceof com.mcchajian.rt.bukkit.McPlayer live) {
+                if (!live.setCommandGameMode(mode, sender)) continue;
+            } else {
+                target.setGameMode(mode);
+                if (target.getGameMode() != mode) continue;
+            }
+            if (first == null) first = target;
+            ++accepted;
+        }
+        if (accepted == 0) return CommandSupport.error(sender, "Game mode change cancelled");
+        CommandResults.report(accepted);
+        if (accepted > 1) {
+            CommandSupport.send(sender, "Set game mode to " + displayName(mode) + " mode for "
+                    + accepted + " players");
+        } else if (CommandSupport.samePlayer(first, self)) {
             CommandSupport.send(sender, "Set own game mode to " + displayName(mode) + " mode");
         } else {
-            CommandSupport.send(sender, "Set " + target.getName() + "'s game mode to "
+            CommandSupport.send(sender, "Set " + first.getName() + "'s game mode to "
                     + displayName(mode) + " mode");
         }
         return true;
@@ -104,7 +123,7 @@ public final class GameModeCommand implements BuiltinCommand {
             return MODES;
         }
         if (args.length == 2) {
-            return CommandSupport.tabPlayers(sender);
+            return CommandSupport.tabPlayerTargets(sender);
         }
         return List.of();
     }
