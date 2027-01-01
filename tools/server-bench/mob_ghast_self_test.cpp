@@ -23,6 +23,7 @@ struct mc_chunk_store {
     bool loaded = true, wall = false, short_room = false, fluid = false, bricks = false;
     int missing_x = 999;
     bool tunnel = false;
+    int shore = 0;
 };
 
 namespace {
@@ -137,6 +138,72 @@ void spawns(const char* dir) {
     w.tunnel = false;
     spawn(21);
     CHECK(candidates==1 && only(41).health==40);
+}
+
+bool pack_gate(int dimension, int wire, int origin) {
+    CHECK(gate(dimension,wire,origin) && mc_mobs_net_type(wire)==41);
+    const double x=mc_mobs_wire_x(wire), z=mc_mobs_wire_z(wire);
+    const double distance=std::hypot(x-8.5,z-8.5);
+    CHECK(distance >= 14.-std::sqrt(.5) && distance <= 40.+std::sqrt(.5));
+    mc_mob_view current[9]{};
+    const int n=snapshot(1,current,9);
+    CHECK(n <= 8);
+    double potential=0.;
+    for (int i=0;i<n;++i) {
+        const auto& other=current[i];
+        if (other.wire_id==static_cast<unsigned>(wire)) continue;
+        const double dx=std::floor(x)-std::floor(other.x);
+        const double dz=std::floor(z)-std::floor(other.z);
+        CHECK(other.net_type==41 && other.y==65 && (dx!=0. || dz!=0.));
+        potential+=1./std::hypot(dx,dz);
+    }
+    CHECK(potential <= .12);
+    return true;
+}
+
+void packs() {
+    const mc_mob_player observer{99,8.5,65.,8.5};
+    const TargetState observer_state{1.62,false};
+    bool group=false;
+    for (int skip=0;skip<48;++skip) {
+        reset();
+        mob_fixture::warped=true;
+        mc_mobs_set_natural_spawning(1);
+        for (int i=0;i<skip;++i)
+            tick(1,i*20,&worlds[1],&observer,1,6000,&observer_state,gate);
+        // Vetoing the first candidate prevents any pack rerolls.
+        CHECK(candidates==static_cast<unsigned>(skip));
+        admit=41;
+        candidates=0;
+        for (int i=0;i<16;++i) {
+            const unsigned before=candidates;
+            tick(1,(skip+i)*20,&worlds[1],&observer,1,6000,&observer_state,pack_gate);
+            group |= candidates-before>1;
+            CHECK(candidates-before<=4 && candidates<=8);
+        }
+        mc_mob_view views[9]{};
+        CHECK(candidates>1 && snapshot(1,views,9)==static_cast<int>(candidates));
+    }
+    CHECK(group);
+}
+
+void shorelines() {
+    for (const int kind : {1,2}) {
+        reset();
+        auto& w = worlds[1];
+        w.shore = kind;
+        CHECK(summon(1,"enderman",8.5,65.,8.5)>0);
+        const mc_mob_player observer{99,8.5,65.,8.5};
+        mc_mob_view v{};
+        for (int i=1;i<=200;++i) {
+            tick(1,i,&w,&observer,1,6000,nullptr,nullptr);
+            CHECK(snapshot(1,&v,1)==1 && v.net_type==41 && v.y==65);
+            CHECK(std::abs(v.x-8.5)<.201 && std::abs(v.z-8.5)<.201);
+        }
+        w.shore = 0;
+        for (int i=201;i<=231;++i) tick(1,i,&w,&observer,1,6000,nullptr,nullptr);
+        CHECK(snapshot(1,&v,1)==1 && std::hypot(v.x-8.5,v.z-8.5)>1.);
+    }
 }
 
 bool cage_gate(int dimension, int wire, int origin) {
@@ -331,6 +398,10 @@ extern "C" const std::uint16_t* mc_store_section_ptr(const mc_chunk_store* s,int
     return nullptr;
 }
 extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s,int x,int y,int z) {
+    if (s->shore && (x!=8 || z!=8)) {
+        if (s->shore==1) return 0;
+        if (y==65) return 3;
+    }
     if (s->tunnel && y>=67) return 1;
     if (s->short_room && y==70) return 1;
     if (s->fluid && x==10 && y==68 && z==6) return 3;
@@ -358,6 +429,8 @@ int main(int argc, char** argv) {
     wall_cells=floor_cells;
     for (int i=0;i<256;++i) wall_cells[i*16+8]=1;
     spawns(argv[1]);
+    packs();
+    shorelines();
     cages(argv[1]);
     combat(argv[1]);
     drops();

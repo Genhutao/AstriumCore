@@ -318,6 +318,46 @@ def ghast(out, args):
     return dict(initial=row, reloaded=restored, directory=hunt.name)
 
 
+def warped(out, args):
+    # Isolate the biome from the ground material. The same solid netherrack
+    # floor must switch from piglins to endermen after the biome cell changes.
+    hunt = stage(args, 'natural-warped', ADMIN)
+    shutil.copytree(out / 'plugins', hunt / 'plugins')
+    with server(hunt, args, 'warped', ADMIN, **FAST) as (admin, join):
+        command(admin, '/gamemode creative', 'Creative')
+        rule(admin, 'doMobSpawning', False)
+        bot = join(USERS['NETHER'])
+        fp.wait_initial_sync(bot)
+        enter(admin, bot, 'NETHER')
+        state(admin, 'warped')
+        rule(admin, 'doMobSpawning', True)
+        before = await_state(admin, lambda r: r['nether'] >= 12, 'ordinary cavern')
+        rule(admin, 'doMobSpawning', False)
+        check(not before['births'] and not additions(bot), 'unexpected nether enderman', before)
+        command(admin, '/execute in minecraft:the_nether run fillbiome 0 92 0 15 95 15 '
+                'minecraft:warped_forest', 'biome entry/entries set')
+        command(admin, '/execute in minecraft:the_nether if biome 8 95 8 warped_forest', 'Test passed')
+        fill(admin, 'NETHER', '2 97 2 14 97 14', 'bedrock')
+        ceiling = state(admin)
+        rule(admin, 'doMobSpawning', True)
+        low = await_state(admin, lambda r: r['root'] >= ceiling['root'] + 12, 'low ceiling')
+        check(low['nether'] == ceiling['nether'] and not additions(bot), 'no headroom', low)
+        fill(admin, 'NETHER', '2 97 2 14 97 14', 'air')
+        row = await_state(admin, lambda r: r['admitted'] == 1, 'warped forest enderman')
+        rule(admin, 'doMobSpawning', False)
+        wire, = row['births']
+        env, kind, x, y, z = row['births'][wire]
+        check(row['actors'] == {wire: ['NETHER', 'ENDERMAN', 'NATURAL']} and
+              (env, kind, float(y)) == ('NETHER', 'ENDERMAN', 95) and
+              2 < float(x) < 15 and 2 < float(z) < 15, 'warped birth', row)
+        check(bot.wait_packet(lambda p: p[0] == 1 and fp.read_vi(p[1])[0] == wire, 8, 0),
+              'missing warped forest enderman', row)
+        check([(r['id'], r['type']) for r in additions(bot)] == [(wire, 41)] and not additions(admin),
+              'warped actor wire', additions(bot))
+        print('PASS warped biome, three-block clearance and natural Nether enderman', row, flush=True)
+        return row
+
+
 def overworld(out, args):
     # Start in a fresh overworld and admit just one natural enderman. An End
     # visit must not be a prerequisite for obtaining a pearl.
@@ -354,7 +394,7 @@ def main():
     reloaded = reload_world(out, args)
     check_save(out)
     result = dict(protocol=774, initial=first, reloaded=reloaded, normal=normal_range(out, args),
-                  night=overworld(out, args), ghast=ghast(out, args))
+                  night=overworld(out, args), ghast=ghast(out, args), warped=warped(out, args))
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf8')
     print('PASS', out / 'result.json')
 

@@ -637,6 +637,42 @@ int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs
     return wire;
 }
 
+// Java 1.21.11 biome spawn_costs. Warped forests charge endermen 1.0
+// with a 0.12 budget. Charged mobs across a soul-sand valley boundary
+// still count at their own biome's 0.7 charge.
+int warped_id() {
+    static const int id = mc_worldgen_biome_wire_id("minecraft:warped_forest");
+    return id;
+}
+
+bool natural_space(const MobWorld& world, mc_chunk_store* store, const mc_mob_type_def& type,
+                   int x, int y, int z) {
+    using namespace mc::mobs::motion;
+    const auto body = Size(type).body(x + .5, y, z + .5);
+    if (!Obstacles(store,body).empty()) return false;
+    const bool warped = world.dimension == 1 && type.id == 41;
+    double potential = 0;
+    for (int i=0;i<world.count;++i) {
+        const auto& m = world.mobs[i];
+        if (!m.active || !m.def) continue;
+        if (intersects(body,Size(*m.def,m.size_scale()).body(m.x,m.y,m.z))) return false;
+        if (!warped) continue;
+        const int id = m.def->id;
+        if (id != 41 && id != mc::mobs::kGhastType && id != 115 && id != 129) continue;
+        const int bx = static_cast<int>(std::floor(m.x)), by = static_cast<int>(std::floor(m.y));
+        const int bz = static_cast<int>(std::floor(m.z));
+        const int biome = mc_worldgen_biome_at_store(store,bx,by,bz);
+        if (biome < 0) continue;
+        static const int valley = mc_worldgen_biome_wire_id("minecraft:soul_sand_valley");
+        const double charge = biome == valley ? .7 : id == 41 && biome == warped_id() ? 1. : 0.;
+        if (!charge) continue;
+        const double dx = bx - x, dy = by - y, dz = bz - z;
+        const double d2 = dx*dx + dy*dy + dz*dz;
+        if (d2 == 0 || (potential += charge/std::sqrt(d2)) > .12) return false;
+    }
+    return true;
+}
+
 // In a cavern the highest surface is often the roof. Inspect nearby floors
 // in distance order, without loading chunks or accepting fluids as clearance.
 const char* cavern_spawn(MobWorld& world, mc_chunk_store* store, int x, int z, double player_y, int& feet) {
@@ -668,8 +704,7 @@ const char* cavern_spawn(MobWorld& world, mc_chunk_store* store, int x, int z, d
         if (base == "nether_bricks") return "blaze";
         // The live biome cell also covers reloaded worlds and /fillbiome.
         // A 2.9-block enderman must not appear under a low ceiling.
-        static const int warped = mc_worldgen_biome_wire_id("minecraft:warped_forest");
-        if (warped >= 0 && mc_worldgen_biome_at_store(store,x,y,z) == warped) {
+        if (warped_id() >= 0 && mc_worldgen_biome_at_store(store,x,y,z) == warped_id()) {
             if (!air(y+2)) continue;
             return "enderman";
         }
@@ -684,6 +719,74 @@ const char* cavern_spawn(MobWorld& world, mc_chunk_store* store, int x, int z, d
         return "zombified_piglin";
     }
     return nullptr;
+}
+
+// Neutral endermen are not fireproof. Check the leading corners when a
+// wandering step first reaches another column. Entity physics still applies
+// impulses and gravity, even when the chosen walking direction is unsafe.
+bool safe_enderman_column(mc_chunk_store* store, int x, int y, int z) {
+    if (!mc_store_has_chunk(store,x>>4,z>>4)) return false;
+    for (int floor=y;floor>=y-2;--floor) {
+        const auto state = mc_store_get(store,x,floor,z);
+        if (!state) continue;
+        if (state >= mc_reg_state_count()) return false;
+        const char* name = mc_reg_block_name(mc_reg_block_of_state(state));
+        if (!name) return false;
+        const std::string_view key(name);
+        if (key == "lava" || key == "water" || key == "fire" || key == "soul_fire" ||
+                key == "magma_block" || key == "campfire" || key == "soul_campfire") return false;
+        const auto shape = mc::collision::bounds(state,x,floor,z);
+        if (!shape.empty())
+            return shape.surface(x+.49,z+.49,x+.51,z+.51,y+1.) >= y-1.;
+    }
+    return false;
+}
+
+bool safe_enderman_step(mc_chunk_store* store, const Mob& m, double dx, double dz) {
+    const auto cell = [](double value) { return static_cast<int>(std::floor(value)); };
+    // The walker's 0.6-wide box is centred on its feet. Probe only on
+    // transitions, including diagonal motion across a corner.
+    const int x = cell(m.x), z = cell(m.z), y = cell(m.y+1.e-7);
+    for (const double ex : {-.3,.3}) for (const double ez : {-.3,.3}) {
+        const int nx=cell(m.x+ex+dx), nz=cell(m.z+ez+dz);
+        if (nx == x && nz == z) continue;
+        if (nx == cell(m.x+ex) && nz == cell(m.z+ez) &&
+                cell(m.x+dx) == x && cell(m.z+dz) == z) continue;
+        if (!safe_enderman_column(store,nx,y,nz)) return false;
+    }
+    return true;
+}
+
+// A warped-forest group gets four attempts, not four guaranteed births.
+// Keep the vanilla triangular random walk at the first spawn's feet Y;
+// every member must still pass this host's loaded, distance and cap gates.
+int warped_pack(MobWorld& world, mc_chunk_store* store, const mc_mob_player& player, bool fast,
+                int x, int y, int z, const mc_mob_type_def& type, int& nearby,
+                mc::mobs::SpawnGate gate) {
+    int accepted = 1;
+    const auto shift = [&]() {
+        const int a = static_cast<int>(rng_next(world) % 6u);
+        return a - static_cast<int>(rng_next(world) % 6u);
+    };
+    for (int member=1;member<4;++member) {
+        if (nearby >= (fast ? 6 : kHostileCapPerPlayer) || world.count >= kTotalCap ||
+                !g_natural_spawning || !mc::rules::enabled(mc::rules::Id::SpawnMonsters)) break;
+        x += shift();
+        z += shift();
+        const double dx=x+.5-player.x, dz=z+.5-player.z, d2=dx*dx+dz*dz;
+        if (d2 < (fast ? 9. : 196.) || d2 > (fast ? 49. : 1600.) ||
+                !mc_store_has_chunk(store,x>>4,z>>4) ||
+                mc_worldgen_biome_at_store(store,x,y,z) != warped_id()) continue;
+        int feet = 0;
+        const char* next = cavern_spawn(world,store,x,z,y,feet);
+        if (!next || feet != y || std::strcmp(next,"enderman") != 0 ||
+                !natural_space(world,store,type,x,y,z)) continue;
+        const int wire = summon_impl(world,next,x+.5,y,z+.5,true);
+        if (wire <= 0 || authorize_spawn(world,wire,mc::mobs::Origin::natural,gate) <= 0) break;
+        ++nearby;
+        ++accepted;
+    }
+    return accepted;
 }
 
 bool cage_range(const mc::chunkdata::Spawner& row, const mc_mob_player& player) {
@@ -824,27 +927,15 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
             type = cavern_spawn(world, store, x, z, p.y, sy);
             if (!type) continue;
         }
-        // 生成前检查该处没有已占用的 mob（避免叠加）。
         const auto* def = mc_mob_type_find(type);
-        if (!def) continue;
-        const auto body = mc::mobs::motion::Size(*def).body(x + .5, sy, z + .5);
-        if (!mc::mobs::motion::Obstacles(store, body).empty()) continue;
-        bool occupied = false;
-        for (int i = 0; i < world.count; ++i) {
-            const auto& other = world.mobs[i];
-            if (!other.active || !other.def) continue;
-            if (mc::mobs::motion::intersects(body,
-                    mc::mobs::motion::Size(*other.def,other.size_scale()).body(other.x, other.y, other.z))) {
-                occupied = true;
-                break;
-            }
-        }
-        if (occupied) continue;
+        if (!def || !natural_space(world,store,*def,x,sy,z)) continue;
         const int wire = summon_impl(world, type, x + 0.5, sy, z + 0.5, true);
         if (wire > 0) {
             // A plugin veto must not retry eight times for the same player.
             if (authorize_spawn(world,wire,mc::mobs::Origin::natural,gate) <= 0) return 0;
             if (hostile) ++(*hostile_near); else ++(*passive_near);
+            if (world.dimension == 1 && def->id == 41)
+                return warped_pack(world,store,p,fast,x,sy,z,*def,*hostile_near,gate);
             return 1;
         }
     }
@@ -2258,6 +2349,11 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             move_dx = m.wander_dx;
             move_dz = m.wander_dz;
             speed = 0.06;
+            if (dimension == 1 && m.def->id == 41 && m.on_ground &&
+                    !safe_enderman_step(store,m,move_dx*speed,move_dz*speed)) {
+                m.wander_ticks = 0;
+                speed = 0;
+            }
         }
 
         const double old_x = m.x, old_z = m.z;

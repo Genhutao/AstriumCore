@@ -53,7 +53,7 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
                     check(mob.getWidth() == 4. && mob.getHeight() == 4. && mob.getHealth() == 10., "ghast-shape");
                 }
                 check(mob.getType() == EntityType.ZOMBIFIED_PIGLIN || mob.getType() == EntityType.BLAZE ||
-                        mob.getType() == EntityType.GHAST,
+                        mob.getType() == EntityType.GHAST || mob.getType() == EntityType.ENDERMAN,
                         "nether-" + mob.getType());
             }
             case THE_END -> {
@@ -89,6 +89,7 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
                 }
                 case "blaze" -> allowed.add(EntityType.BLAZE);
                 case "ghast" -> allowed.add(EntityType.GHAST);
+                case "warped" -> allowed.add(EntityType.ENDERMAN);
                 case "state" -> {}
                 default -> throw new IllegalArgumentException(args[0]);
             }
