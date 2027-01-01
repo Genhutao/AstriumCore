@@ -17,6 +17,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "blockupdates.h"
@@ -30,6 +31,7 @@
 #include "mob_navigation.h"
 #include "melee_reach.h"
 #include "mob_worlds.h"
+#include "mob_breeding.h"
 #include "projectiles.h"
 #include "mob_index.h"
 #include <limits>
@@ -74,7 +76,10 @@ struct Mob : mc::mobs::State {
     int wander_ticks = 0;
     double wander_dx = 0.0, wander_dz = 0.0;
     std::int32_t target_player = 0;
+    int anger_ticks = 0;
     mc::mobs::navigation::Route route;
+    mc::mobs::breeding::Courtship court;
+    std::uint64_t feed_revision = 0;
     bool hurt_this_tick = false;
     bool glow_added_this_tick = false;
     bool pending_spawn = false;
@@ -89,6 +94,8 @@ struct MobWorld {
     std::uint64_t rng = 0;
     std::vector<mc_mob_attack_event> attacks;
     std::vector<mc::mobs::Record> pending;
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> births;
+    mc::mobs::Breed breeding;
     bool writable = true;
 };
 
@@ -443,6 +450,9 @@ constexpr DropDef kDrops[] = {
     {"spider", 948, 1, 2},         // string
     {"cave_spider", 948, 1, 2},
     {"spider", 1122, 0, 1},        // spider_eye
+    {"blaze", 1116, 0, 1},         // blaze_rod
+    {"zombified_piglin", 1114, 0, 1},
+    {"zombified_piglin", 1118, 0, 1}, // gold_nugget
     {"enderman", 1115, 0, 1},      // ender_pearl
     {"cow", 1110, 1, 3},           // beef
     {"cow", 1017, 0, 2},           // leather
@@ -575,10 +585,11 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
 // Never hold an array reference across plugin dispatch. A nested summon is
 // allowed and a veto can compact the pool before the outer event returns.
 int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs::SpawnGate gate) {
-    if (wire <= 0 || !gate) return wire;
+    if (wire <= 0) return wire;
     auto& candidate = world.mobs[world.count - 1];
-    candidate.pending_spawn = true;
     candidate.origin = origin;
+    if (!gate) return wire;
+    candidate.pending_spawn = true;
     const auto accepted = gate(world.dimension,wire,static_cast<int>(origin));
     if (!mc::mobs::finish_spawn(static_cast<std::uint32_t>(wire),accepted)) {
         set_error(accepted ? "target is no longer loaded" : "cancelled by CreatureSpawnEvent");
@@ -588,19 +599,44 @@ int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs
     return wire;
 }
 
-// 选择一个自然刷怪目标（hostile 以夜晚为主 / passive 白天；fast 模式忽略昼夜）。
-bool pick_natural_type(MobWorld& world, bool night, bool fast, bool* out_hostile) {
-    static const char* const kHostile[] = {"zombie", "skeleton", "creeper", "spider"};
-    static const char* const kPassive[] = {"cow", "pig", "sheep", "chicken"};
-    const bool hostile = fast ? ((rng_next(world) & 1u) != 0u) : night;
-    *out_hostile = hostile;
-    return mc_mob_type_find(hostile ? kHostile[rng_next(world) % 4] : kPassive[rng_next(world) % 4]) != nullptr;
+// In a cavern the highest surface is often the roof. Inspect nearby floors
+// in distance order, without loading chunks or accepting fluids as clearance.
+const char* cavern_spawn(int dimension, mc_chunk_store* store, int x, int z, double player_y, int& feet) {
+    if (!std::isfinite(player_y) || player_y < -88 || player_y > 343) return nullptr;
+    const int center = static_cast<int>(std::floor(player_y));
+    const auto name = [&](int y) -> std::string_view {
+        const auto state = mc_store_get(store, x, y, z);
+        if (state == 0) return "air";
+        if (state >= mc_reg_state_count()) return {};
+        const auto* key = mc_reg_block_name(mc_reg_block_of_state(state));
+        return key ? key : "";
+    };
+    const auto air = [&](int y) {
+        const auto key = name(y);
+        return key == "air" || key == "cave_air" || key == "void_air";
+    };
+    for (int step = 0; step <= 48; ++step) {
+        const int y = center + (step % 2 ? -(step + 1) / 2 : step / 2);
+        if (y < 1 || y > (dimension == 1 ? 125 : 253)) continue;
+        const auto state = mc_store_get(store, x, y - 1, z);
+        if (!state || !air(y) || !air(y + 1) || (dimension == 2 && !air(y + 2))) continue;
+        const auto base = name(y - 1);
+        if (base.empty() || base == "bedrock" || base == "magma_block") continue;
+        const auto shape = mc::collision::bounds(state, x, y - 1, z);
+        if (shape.empty() || shape.surface(x + .49, z + .49, x + .51, z + .51, y + 1.) != y) continue;
+        feet = y;
+        if (dimension == 2) return "enderman";
+        return base == "nether_bricks" ? "blaze" : "zombified_piglin";
+    }
+    return nullptr;
 }
 
 int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_player& p, bool fast, int64_t day_time,
                       int* hostile_near, int* passive_near, mc::mobs::SpawnGate gate) {
     const bool night = (day_time >= 13000 && day_time < 23000);
-    if (!fast && !night && (rng_next(world) % 4u) != 0u) {
+    if (world.dimension != 0 && (!mc::rules::enabled(mc::rules::Id::SpawnMonsters) ||
+        *hostile_near >= (fast ? 6 : kHostileCapPerPlayer))) return 0;
+    if (world.dimension == 0 && !fast && !night && (rng_next(world) % 4u) != 0u) {
         return 0;  // 白天降低尝试频率（避免每 20 tick 必刷）
     }
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -610,21 +646,21 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
         const int z = static_cast<int>(std::floor(p.z + std::sin(angle) * dist));
         if (!mc_store_has_chunk(store, x >> 4, z >> 4)) continue;
         int sy = 0;
-        if (!find_surface(store, x, z, &sy)) continue;
-        bool hostile = false;
-        if (!pick_natural_type(world, night, fast, &hostile)) continue;
-        if (hostile && !mc::rules::enabled(mc::rules::Id::SpawnMonsters)) continue;
-        if (hostile && *hostile_near >= (fast ? 6 : kHostileCapPerPlayer)) return 0;
-        if (!hostile && *passive_near >= (fast ? 4 : kPassiveCapPerPlayer)) return 0;
-        const char* const type = hostile
-            ? ([&world](void) -> const char* {
-                  static const char* const kH[] = {"zombie", "skeleton", "creeper", "spider"};
-                  return kH[rng_next(world) % 4];
-              })()
-            : ([&world](void) -> const char* {
-                  static const char* const kP[] = {"cow", "pig", "sheep", "chicken"};
-                  return kP[rng_next(world) % 4];
-              })();
+        const char* type = nullptr;
+        bool hostile = true;
+        if (world.dimension == 0) {
+            if (!find_surface(store, x, z, &sy)) continue;
+            static const char* const monsters[] = {"zombie", "skeleton", "creeper", "spider"};
+            static const char* const animals[] = {"cow", "pig", "sheep", "chicken"};
+            hostile = fast ? (rng_next(world) & 1u) != 0u : night;
+            if (hostile && !mc::rules::enabled(mc::rules::Id::SpawnMonsters)) continue;
+            if (hostile && *hostile_near >= (fast ? 6 : kHostileCapPerPlayer)) return 0;
+            if (!hostile && *passive_near >= (fast ? 4 : kPassiveCapPerPlayer)) return 0;
+            type = (hostile ? monsters : animals)[rng_next(world) % 4];
+        } else {
+            type = cavern_spawn(world.dimension, store, x, z, p.y, sy);
+            if (!type) continue;
+        }
         // 生成前检查该处没有已占用的 mob（避免叠加）。
         const auto* def = mc_mob_type_find(type);
         if (!def) continue;
@@ -709,7 +745,8 @@ int mc_mobs_init(struct mc_chunk_store* store) {
         const char* v = std::getenv("MCCHAJIAN_MOBS_SPAWN_FAST");
         g_spawn_fast = (v != nullptr && v[0] == '1');
         const char* d = std::getenv("MCCHAJIAN_MOBS_DISABLE");
-        g_natural_spawning = !(d != nullptr && d[0] == '1');
+        // Without an explicit test override keep the gamerule loaded from level.dat.
+        if (d && d[0] == '1') g_natural_spawning = false;
     }
     return 0;
 }
@@ -719,6 +756,8 @@ void mc_mobs_shutdown(void) {
         while (world.count > 0) remove_mob_at(world, world.count - 1);
         world.attacks.clear();
         world.pending.clear();
+        world.births.clear();
+        world.breeding = {};
         world.store = nullptr;
     }
     wire_index.clear();
@@ -777,7 +816,6 @@ void mc_mobs_set_spawn_fast(int enabled) {
 
 void mc_mobs_set_natural_spawning(int enable) {
     g_natural_spawning = enable != 0;
-    g_spawn_fast_env_read = true;  // 显式设置后禁止 init 用 env 覆盖
 }
 
 int mc_mobs_natural_spawning(void) {
@@ -1144,7 +1182,7 @@ int begin_hatch(int dimension, const char* type, double x, double y, double z, f
     child.origin = Origin::egg;
     child.yaw = yaw;
     if (ageable) {
-        child.growth_ticks = 24000;
+        child.growth_ticks = breeding::growth;
         child.hatched = def->id == 26 && (variant == 2 || variant == 3) ? variant : 1;
     }
     return id;
@@ -1154,7 +1192,7 @@ bool finish_spawn(std::uint32_t wire, bool published) {
     const auto found = locate(wire);
     if (!found.world) return false;
     auto& candidate = found.world->mobs[found.index];
-    if (!candidate.pending_spawn) return false;
+    if (!candidate.pending_spawn || found.world->breeding.child == wire) return false;
     if (!published || !loaded(*found.world,candidate.x,candidate.z)) {
         remove_mob_at(*found.world,found.index);
         return false;
@@ -1163,11 +1201,177 @@ bool finish_spawn(std::uint32_t wire, bool published) {
     return true;
 }
 
+namespace {
+Mob* live_animal(MobWorld& world, std::uint32_t wire) {
+    const auto found = locate(wire);
+    if (found.world != &world) return nullptr;
+    auto& animal = world.mobs[found.index];
+    return !animal.pending_spawn && animal.def && animal.health > 0 &&
+           loaded(world, animal.x, animal.z) ? &animal : nullptr;
+}
+
+void stop_courtship(Mob& animal) {
+    animal.court = {};
+    animal.route.cancel();
+}
+
+Mob* find_mate(MobWorld& world, Mob& animal) {
+    if (animal.court.partner) {
+        auto* mate = live_animal(world, animal.court.partner);
+        if (mate && mate->court.partner == animal.wire_id && mate->love_ticks &&
+                mate->def == animal.def && breeding::distance_sq(animal, *mate) <= breeding::search_sq) {
+            return mate;
+        }
+        stop_courtship(animal);
+    }
+    if (animal.court.retry) {
+        --animal.court.retry;
+        return nullptr;
+    }
+    // A failed search is retried at staggered intervals. Idle animals never
+    // scan the population and an established pair uses two wire lookups.
+    animal.court.retry = static_cast<std::uint8_t>(9 + animal.wire_id % 7);
+    double best = breeding::search_sq;
+    Mob* mate = nullptr;
+    for (int i = 0; i < world.count; ++i) {
+        auto& other = world.mobs[i];
+        if (!other.love_ticks || other.def != animal.def || other.court.partner ||
+                &other == &animal || !other.active || other.pending_spawn || other.health <= 0) continue;
+        const auto distance = breeding::distance_sq(animal, other);
+        if (distance > best || (mate && distance == best && mate->wire_id < other.wire_id) ||
+                !loaded(world, other.x, other.z)) continue;
+        best = distance;
+        mate = &other;
+    }
+    if (mate) {
+        stop_courtship(animal);
+        stop_courtship(*mate);
+        animal.court.partner = mate->wire_id;
+        mate->court.partner = animal.wire_id;
+    }
+    return mate;
+}
+
+// Check both actors again after event dispatch. A nested callback may have
+// killed one of them or compacted the pool. Never use a cached row number.
+bool ready(MobWorld& world, const Mob* a, const Mob* b) {
+    if (!a || !b || a == b || a->def != b->def || !a->love_ticks || !b->love_ticks ||
+            a->court.partner != b->wire_id || b->court.partner != a->wire_id ||
+            a->court.elapsed < breeding::approach ||
+            breeding::distance_sq(*a, *b) >= breeding::contact_sq) return false;
+    const auto eye = combat::mob_eye_height(*a->def);
+    return combat::melee_in_reach(world.store, a->x,a->y,a->z, b->x,b->y,b->z,
+                                   breeding::contact_sq, eye, eye);
+}
+} // namespace
+
+bool plan_feed(int dimension, std::uint32_t wire, int item, FeedPlan& plan) {
+    plan = {};
+    if (!valid_dimension(dimension)) return false;
+    const auto* animal = live_animal(worlds[dimension], wire);
+    if (!animal || !breeding::available(*animal) || !breeding::food(animal->def->name, item)) return false;
+    plan = {dimension, item, wire, animal->growth_ticks != 0, animal->feed_revision, animal->age_ticks};
+    return true;
+}
+
+bool commit_feed(const FeedPlan& plan, const std::uint8_t breeder[16], int love_ticks) {
+    FeedPlan check;
+    if (!plan_feed(plan.dimension, plan.wire, plan.item, check) || check != plan) return false;
+    auto& animal = worlds[plan.dimension].mobs[locate(plan.wire).index];
+    if (!breeding::feed(animal, plan.item, breeder, love_ticks)) return false;
+    ++animal.feed_revision;
+    animal.out_of_range_ticks = 0;
+    stop_courtship(animal);
+    return true;
+}
+
+bool breed_cause(int dimension, std::uint32_t wire, std::uint8_t out[16]) {
+    if (!out || !valid_dimension(dimension)) return false;
+    const auto* animal = live_animal(worlds[dimension], wire);
+    if (!animal || !animal->love_ticks || animal->breeder == std::array<std::uint8_t,16>{}) return false;
+    std::copy(animal->breeder.begin(),animal->breeder.end(),out);
+    return true;
+}
+
+bool begin_breed(int dimension, Breed& row) {
+    if (!valid_dimension(dimension)) return false;
+    auto& world = worlds[dimension];
+    if (world.breeding.child || world.births.empty() || world.count >= kMaxMobs ||
+            world.pending.size() >= static_cast<std::size_t>(kMaxMobs - world.count)) return false;
+    while (!world.births.empty()) {
+        const auto parents = world.births.back();
+        world.births.pop_back();
+        const auto* a = live_animal(world, parents.first);
+        const auto* b = live_animal(world, parents.second);
+        if (!ready(world,a,b)) continue;
+        const auto variant = (rng_next(world) & 1u) ? a->hatched : b->hatched;
+        const auto child = begin_hatch(dimension,a->def->name,a->x,a->y,a->z,0,-1,true,variant);
+        if (child <= 0) continue; // Full pool or obstructed position. Leave both parents eligible.
+        world.mobs[world.count - 1].origin = Origin::breeding;
+        row = {dimension, a->love_item, 1 + static_cast<int>(rng_next(world) % 7u),
+               a->wire_id, b->wire_id, static_cast<std::uint32_t>(child), a->breeder, a->x,a->y,a->z};
+        world.breeding = row;
+        return true;
+    }
+    return false;
+}
+
+namespace {
+bool settle_breed(const Breed& row, bool accepted, bool veto) {
+    if (!valid_dimension(row.dimension) || !row.child) return false;
+    auto& world = worlds[row.dimension];
+    const auto& request = world.breeding;
+    if (request.child != row.child || request.first != row.first || request.second != row.second)
+        return false;
+    world.breeding = {};
+    auto* a = live_animal(world, row.first);
+    auto* b = live_animal(world, row.second);
+    const auto found = locate(row.child);
+    if (found.world != &world || !found.mob()->pending_spawn || found.mob()->origin != Origin::breeding)
+        return false;
+    if (!accepted && !veto) {
+        // The caller could not reserve an XP row. Give other pairs a turn
+        // instead of allocating a fresh child ID for this pair every tick.
+        if (a && a->court.partner == row.second) a->court.retry = 9;
+        finish_spawn(row.child,false);
+        return false;
+    }
+    if (!(accepted ? ready(world,a,b) : a && b && a->court.partner == row.second &&
+            b->court.partner == row.first && a->love_ticks && b->love_ticks)) {
+        finish_spawn(row.child,false);
+        return false;
+    }
+    if (accepted) {
+        const auto& child = *found.mob();
+        const motion::Size size(*child.def,child.size_scale());
+        if (!motion::Obstacles(world.store,size.body(child.x,child.y,child.z)).empty()) {
+            finish_spawn(row.child,false);
+            return false;
+        }
+        if (!finish_spawn(row.child,true)) return false;
+    }
+    for (auto* parent : {a,b}) {
+        breeding::settle(*parent,accepted);
+        stop_courtship(*parent);
+    }
+    if (!accepted) finish_spawn(row.child,false);
+    return accepted;
+}
+} // namespace
+
+bool finish_breed(const Breed& row, bool accepted) {
+    return settle_breed(row,accepted,!accepted);
+}
+
+void defer_breed(const Breed& row) {
+    (void)settle_breed(row,false,false);
+}
+
 bool needs_tick(int dimension) {
     if (!valid_dimension(dimension)) return false;
     const auto& world = worlds[dimension];
     return world.count != 0 || !world.pending.empty() || !world.attacks.empty() ||
-        (dimension == 0 && g_natural_spawning);
+        g_natural_spawning;
 }
 
 std::vector<std::int32_t> fallback_drops(const char* name) {
@@ -1209,6 +1413,11 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
     }
     if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) {
         return -1;
+    }
+    if (rc == MC_COMBAT_HIT) m.anger_ticks = 400;
+    if (m.love_ticks) {
+        breeding::reset(m);
+        stop_courtship(m);
     }
     if (impulse >= 0 && rc == MC_COMBAT_HIT) {
         // The pool stores an impulse, not a second independent mob velocity.
@@ -1395,7 +1604,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     }
 
     // 1) 自然刷怪（受上限约束；默认 20 tick 一次；fast 模式每 tick）。
-    if (dimension == 0 && g_natural_spawning && players != nullptr && player_count > 0 && world.count < kTotalCap &&
+    if (g_natural_spawning && players != nullptr && player_count > 0 && world.count < kTotalCap &&
         (g_spawn_fast || (tick_index % 20u) == 0u)) {
         for (int pi = 0; pi < player_count; ++pi) {
             const mc_mob_player& p = players[pi];
@@ -1418,20 +1627,27 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     }
 
     // 2) 逐 mob 推进 AI / 物理 / 近战。
+    world.births.clear();
     navigation::Budget path_budget;
     path_budget.first = world.path_cursor;
     world.path_cursor = path_budget.next;
     for (int i = world.count - 1; i >= 0; --i) {
         Mob& m = world.mobs[i];
-        if (!m.active || !loaded(world, m.x, m.z)) continue;
+        if (!m.active || m.pending_spawn || !loaded(world, m.x, m.z)) continue;
         if (m.age_ticks < (std::numeric_limits<int>::max)()) ++m.age_ticks;
-        if (m.growth_ticks) --m.growth_ticks;
+        breeding::age(m);
+        if (!m.love_ticks && m.court.partner) stop_courtship(m);
         m.hurt_this_tick = false;
         if (m.hurt_ticks > 0) --m.hurt_ticks;
         if (m.attack_cooldown > 0) --m.attack_cooldown;
         if (m.glow_added_this_tick) m.glow_added_this_tick = false;
         else if (m.glow_ticks > 0) --m.glow_ticks;
 
+        // Neutral mobs only acquire players after being hurt. This does not
+        // model group anger, eye contact or a persistent anger target.
+        const bool hostile = m.def && m.def->hostile && (m.anger_ticks > 0 ||
+            (std::strcmp(m.def->name, "zombified_piglin") != 0 && std::strcmp(m.def->name, "enderman") != 0));
+        if (m.anger_ticks > 0) --m.anger_ticks;
         // 目标：最近的在 16 格内的玩家（仅 hostile）。
         std::int32_t target_id = 0;
         double target_dx = 0.0, target_dz = 0.0, target_distance_sq = 1e9, target_y = 0;
@@ -1447,7 +1663,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 // Creative observers keep the world active without diverting
                 // aggro. A mode change also invalidates the former route below.
                 if (targets && !targets[pi].attackable) continue;
-                if (m.def != nullptr && m.def->hostile && d2 <= kAggroRange * kAggroRange &&
+                if (hostile && d2 <= kAggroRange * kAggroRange &&
                     d2 < target_distance_sq) {
                     target_distance_sq = d2;
                     target_id = players[pi].entity_id;
@@ -1463,7 +1679,18 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         const motion::Size size(*m.def,m.size_scale());
 
         double move_dx = 0.0, move_dz = 0.0, speed = 0.0;
-        if (target_id != 0) {
+        Mob* mate = m.love_ticks ? find_mate(world,m) : nullptr;
+        if (mate) {
+            const auto heading = navigation::steer(store, size, m, mate->x, mate->y, mate->z,
+                                                   m.route, path_budget, m.wire_id, i);
+            world.path_cursor = path_budget.next;
+            move_dx = heading.x;
+            move_dz = heading.z;
+            speed = heading.speed;
+            if (m.court.advance(m.wire_id, breeding::distance_sq(m,*mate))) {
+                world.births.emplace_back(m.wire_id,mate->wire_id);
+            }
+        } else if (target_id != 0) {
             // Stop at contact range. Advancing a fixed step through the target's
             // centre made a stationary pair oscillate and emit movement every tick.
             const auto heading = navigation::steer(store, size, m, m.x + target_dx,
@@ -1508,7 +1735,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         const double old_x = m.x, old_z = m.z;
         if (!motion::move(store, size, m, move_dx * speed, move_dz * speed) &&
                 m.on_ground) m.wander_ticks = 0;
-        if (target_id != 0) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
+        if (target_id != 0 || mate) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
         if (speed > 0.0 && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
             m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);
         }
@@ -1519,7 +1746,8 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         }
 
         // 远距消失（64 格内无玩家连续 600 tick）。
-        if (!m.hatched && m.age_ticks > 200 && nearest_any > kDespawnRange * kDespawnRange) {
+        if (!m.hatched && !m.love_ticks && !m.cooldown && m.age_ticks > 200 &&
+                nearest_any > kDespawnRange * kDespawnRange) {
             if (m.out_of_range_ticks <= kDespawnTicks) ++m.out_of_range_ticks;
             if (m.out_of_range_ticks > kDespawnTicks) {
                 log_mob("mob despawn (out of range) wire=%u", m.wire_id);

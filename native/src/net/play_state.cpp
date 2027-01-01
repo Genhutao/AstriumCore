@@ -2319,14 +2319,14 @@ bool parse_play_use_entity(const PacketView& packet, PlayUseEntity& out, std::st
         return false;
     }
     if (mouse == 2) {
-        // INTERACT_AT：3 个 f32 命中点。本运行时不用（只记录未建模），但必须消费。
+        // INTERACT_AT：3 个 f32 命中点。可达性由主线程按实体实际碰撞箱核验。
         if (!reader.advance(12)) {
             why = "use_entity: truncated interact-at position (3*f32)";
             return false;
         }
     }
+    std::int32_t hand = -1;
     if (mouse == 0 || mouse == 2) {
-        std::int32_t hand = 0;
         if (reader.read_varint(hand) != CodecError::none) {
             why = "use_entity: truncated hand";
             return false;
@@ -2347,6 +2347,7 @@ bool parse_play_use_entity(const PacketView& packet, PlayUseEntity& out, std::st
     }
     out.target = target;
     out.mouse = mouse;
+    out.hand = hand;
     out.sneaking = (sneaking != 0U);
     return true;
 }

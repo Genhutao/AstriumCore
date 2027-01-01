@@ -2044,6 +2044,16 @@ public final class Bootstrap {
         return com.mcchajian.rt.entity.MobViews.approveSpawn(dimension,wire,origin);
     }
 
+    public static int networkAnimalLove(int dimension, int wire, int feeder, int ticks) {
+        return com.mcchajian.rt.entity.MobViews.approveLove(dimension, wire, feeder, ticks);
+    }
+
+    public static int networkAnimalBreed(int dimension, int father, int mother, int child,
+                                         long breederMost, long breederLeast, int item, int experience) {
+        return com.mcchajian.rt.entity.MobViews.approveBreed(dimension, father, mother, child,
+                breederMost, breederLeast, item, experience);
+    }
+
     public static boolean networkArrowContact(int arrow, int entity, int x, int y, int z, int face) {
         return com.mcchajian.rt.bukkit.PlayerArrows.contact(arrow, entity, x, y, z, face);
     }

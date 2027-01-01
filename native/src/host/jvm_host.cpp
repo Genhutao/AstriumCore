@@ -4074,6 +4074,20 @@ jlongArray JNICALL mc_jni_mobSnapshot(JNIEnv* env, jclass, jint dimension, jint 
     return mob_snapshot_rows(env,dimension,wanted,false);
 }
 
+jlongArray JNICALL mc_jni_mobBreedCause(JNIEnv* env, jclass, jint dimension, jint wire) {
+    MC_JNI_GUARD_BEGIN
+    std::uint8_t uuid[16]{};
+    if (wire <= 0 || !world_data_for_java(env, "mobBreedCause") ||
+        !mc::mobs::breed_cause(dimension, static_cast<std::uint32_t>(wire), uuid)) return nullptr;
+    jlong halves[2]{};
+    for (int i = 0; i < 16; ++i)
+        halves[i / 8] = static_cast<jlong>((static_cast<std::uint64_t>(halves[i / 8]) << 8) | uuid[i]);
+    auto result = env->NewLongArray(2);
+    if (result) env->SetLongArrayRegion(result, 0, 2, halves);
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_mobBreedCause", nullptr)
+}
+
 jlongArray JNICALL mc_jni_mobSnapshotWithTraits(JNIEnv* env, jclass, jint dimension, jint wanted) {
     return mob_snapshot_rows(env,dimension,wanted,true);
 }
@@ -5234,6 +5248,15 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("mobTrackers"), const_cast<char*>("(II)[I"), to_jni_fn(&mc_jni_mobTrackers)},
             };
             rc = env_->RegisterNatives(local, mobs, static_cast<jint>(std::size(mobs)));
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"mobBreedCause","(II)[J")) {
+                    JNINativeMethod cause = {const_cast<char*>("mobBreedCause"),
+                            const_cast<char*>("(II)[J"),to_jni_fn(&mc_jni_mobBreedCause)};
+                    rc = env_->RegisterNatives(local,&cause,1);
+                } else {
+                    env_->ExceptionClear();
+                }
+            }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
                 if (env_->GetStaticMethodID(local,"mobSnapshotWithTraits","(II)[J")) {
                     JNINativeMethod traits = {const_cast<char*>("mobSnapshotWithTraits"),

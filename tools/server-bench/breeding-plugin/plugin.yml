@@ -1,0 +1,11 @@
+name: BreedingProbe
+version: "1.0"
+main: probe.BreedingProbe
+api-version: "1.21"
+commands:
+  breedprobe:
+    description: Check native animal interaction and breeding in a disposable test world
+    permission: breedprobe.admin
+permissions:
+  breedprobe.admin:
+    default: op

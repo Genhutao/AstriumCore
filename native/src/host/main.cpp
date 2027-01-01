@@ -3030,6 +3030,9 @@ int main(int argc, char** argv) {
         if (have_level) {
             apply_level_gamerules(ld, &world_time, fire_radius);
         }
+        // An isolated probe can start quiet even when the copied level enables
+        // spawning. Commands can still change the rule after login.
+        if (host_env_on("MCCHAJIAN_MOBS_DISABLE")) mc_mobs_set_natural_spawning(0);
     }
 
     // ---- 5. 主循环 ----

@@ -1675,8 +1675,9 @@ bool parse_play_player_action(const PacketView& packet, PlayPlayerAction& out,
 //   VarInt target + VarInt mouse(0=INTERACT 1=ATTACK 2=INTERACT_AT)
 //   + [mouse==2 时 3×f32 命中点] + [mouse==0/2 时 VarInt hand] + bool sneaking
 // 本运行时只对 mouse=1（attack）产生 EntityDamageEvent（见 acceptor 的
-// handle_play_use_entity）；INTERACT/INTERACT_AT 只记录"未建模"计数，绝不伪造事件。
+// handle_play_use_entity）；右键操作保留主手或副手，由主线程核验动物和食物。
 struct PlayUseEntity {
+    std::int32_t hand = -1; // 0 main, 1 offhand, -1 attack
     std::int32_t target = 0;    // 目标网络实体 id
     std::int32_t mouse = 0;     // 0=INTERACT / 1=ATTACK / 2=INTERACT_AT
     bool sneaking = false;      // 客户端本次操作时的潜行状态（末端 bool）

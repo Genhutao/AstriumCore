@@ -1607,6 +1607,36 @@ public final class InventoryBridge {
         }
     }
 
+    // Use the placement packing for a hand snapshot, without a block state.
+    private static long animalFood(int entityId, int hand) {
+        final var inventory = inventoryOf(entityId);
+        if (inventory == null || (hand != 0 && hand != 1)) return 0;
+        synchronized (inventory) {
+            if (inventoryOf(entityId) != inventory) return 0;
+            final int slot = hand == 1 ? InventoryLayout.SLOT_OFFHAND : inventory.getHeldItemSlot();
+            final ItemStack stack = inventory.internalItem(slot);
+            if (stack == null || stack.getClass() != ItemStack.class || stack.isEmpty()
+                    || stack.getAmount() > PLACE_REMAINING_MASK) return 0;
+            final int id = ItemRegistryIds.idOf(stack.getType());
+            if (id <= 0 || id >= PLACE_ITEM_ID_UNKNOWN) return 0;
+            return ((long) id << PLACE_ITEM_ID_SHIFT) | ((long) slot << PLACE_SLOT_SHIFT)
+                    | ((long) stack.getAmount() << PLACE_REMAINING_SHIFT);
+        }
+    }
+
+    private static boolean commitAnimalFood(int entityId, int hand, long expected, boolean creative) {
+        final var inventory = inventoryOf(entityId);
+        if (inventory == null || expected == 0) return false;
+        synchronized (inventory) {
+            if (inventoryOf(entityId) != inventory || animalFood(entityId, hand) != expected
+                    || !applyAnimalFood()) return false;
+            if (!creative) inventory.consumeHandSlot(placeSlot(expected), 1);
+            return true;
+        }
+    }
+
+    private static native boolean applyAnimalFood();
+
     private static native boolean applyManagedPlacement(long token);
 
     /** 取 {@link #placeHeldBlock()} 打包结果里的方块 default state（0 = 无）。 */

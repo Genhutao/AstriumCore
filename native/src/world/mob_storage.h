@@ -19,11 +19,13 @@ struct State {
     int age_ticks = 0, attack_cooldown = 0, out_of_range_ticks = 0;
     bool on_ground = false;
     int glow_ticks = 0;
-    // Egg-born ageable mobs keep their remaining loaded growth ticks. A
-    // hatched chicken additionally remembers its cold/temperate/warm variant.
+    // Newborns (egg or breeding) keep their remaining loaded growth ticks.
+    // Chickens additionally remember their cold/temperate/warm variant.
     std::uint16_t growth_ticks = 0;
     std::uint8_t hatched = 0; // 0 other, 1 standard, 2 cold, 3 warm
     Origin origin = Origin::legacy;
+    // MCMOBS5 stores one active timer and the protocol 774 food ID. The
+    // short-lived pair/route uses session-local entity IDs and is rebuilt.
     std::uint16_t cooldown = 0, love_ticks = 0, love_item = 0;
     std::array<std::uint8_t,16> breeder{};
     double size_scale() const noexcept { return growth_ticks ? .5 : 1.; }

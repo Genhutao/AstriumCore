@@ -136,6 +136,16 @@ public final class CombatMob implements InvocationHandler {
 
     synchronized void invalidateSpawn() { motionTick = Long.MIN_VALUE; }
 
+    private UUID breedCause() {
+        if (!(world instanceof McWorld level) || !sample()) return null;
+        try {
+            long[] uuid = NativeBridge.mobBreedCause(level.dimensionId(), id);
+            return uuid != null && uuid.length == 2 ? new UUID(uuid[0], uuid[1]) : null;
+        } catch (UnsatisfiedLinkError olderHost) {
+            return null;
+        }
+    }
+
     private org.bukkit.entity.Chicken.Variant chickenVariant() {
         if (type != EntityType.CHICKEN) throw new UnsupportedOperationException("No variant for " + type);
         refresh();
@@ -190,6 +200,8 @@ public final class CombatMob implements InvocationHandler {
             case "getAge" -> { refresh(); yield growthTicks == 0 ? cooldown : -growthTicks; }
             case "isAdult" -> { refresh(); yield growthTicks == 0; }
             case "canBreed" -> { refresh(); yield growthTicks == 0 && cooldown == 0; }
+            case "getBreedCause" -> breedCause();
+            case "isBreedItem" -> AnimalFoods.matches(type, args[0]);
             case "isLoveMode" -> { refresh(); yield loveTicks > 0; }
             case "getLoveModeTicks" -> { refresh(); yield loveTicks; }
             case "isBaby" -> { refresh(); yield growthTicks > 0; }

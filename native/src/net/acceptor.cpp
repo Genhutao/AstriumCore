@@ -1378,6 +1378,8 @@ struct InventoryJni {
     jmethodID offhand_state = nullptr;
     jmethodID preview_offhand_placement = nullptr;
     jmethodID commit_checked_placement = nullptr;
+    jmethodID animal_food = nullptr;
+    jmethodID commit_animal_food = nullptr;
     jmethodID preview_managed_placement = nullptr;
     jmethodID commit_managed_placement = nullptr;
     std::uint64_t failures = 0;
@@ -1467,6 +1469,19 @@ std::atomic<bool> managed_placement_queued{false};
 
 bool enqueue_managed_placement(ManagedPlacement request);
 thread_local const ManagedPlacement* applying_managed_placement = nullptr;
+
+struct AnimalFoodCommit {
+    const mc::mobs::FeedPlan& plan;
+    const std::uint8_t* uuid;
+    int ticks;
+};
+thread_local const AnimalFoodCommit* pending_food = nullptr;
+
+jboolean JNICALL apply_animal_food(JNIEnv*, jclass) {
+    const auto* commit = pending_food;
+    pending_food = nullptr;
+    return commit && mc::mobs::commit_feed(commit->plan, commit->uuid, commit->ticks) ? JNI_TRUE : JNI_FALSE;
+}
 
 jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
     const auto* request = applying_managed_placement;
@@ -2106,6 +2121,18 @@ bool inventory_jni_ensure() {
         } else if (env->ExceptionCheck()) {
             env->ExceptionClear();
         }
+    }
+    const auto food = env->GetStaticMethodID(jni.cls, "animalFood", "(II)J");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    const auto consume_food = env->GetStaticMethodID(jni.cls, "commitAnimalFood", "(IIJZ)Z");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (food && consume_food) {
+        JNINativeMethod action{const_cast<char*>("applyAnimalFood"), const_cast<char*>("()Z"),
+                               reinterpret_cast<void*>(&apply_animal_food)};
+        if (env->RegisterNatives(jni.cls, &action, 1) == JNI_OK) {
+            jni.animal_food = food;
+            jni.commit_animal_food = consume_food;
+        } else inventory_jni_note_exception(env, "RegisterNatives(applyAnimalFood)");
     }
     const jmethodID preview = env->GetStaticMethodID(jni.cls, "previewManagedPlacement", "(IIF)J");
     if (env->ExceptionCheck()) env->ExceptionClear();
@@ -7521,7 +7548,11 @@ void entity_tracking_net_tick() {
 // ===========================================================================
 namespace {
 
+void feed_animal(const PlaySlotPtr&, int, int, int);
+void settle_breeding(int dimension);
+
 struct PendingEntityAttack {
+    int hand = -1;
     std::int32_t attacker_entity_id = 0;
     std::int32_t target_entity_id = 0;
 };
@@ -7553,7 +7584,7 @@ std::atomic<bool> g_immediate_respawn{false};
 std::atomic<int> g_max_block_modifications{32768};
 
 /** 连接线程入口：把一次真实攻击排队给 tick 线程（不阻塞、不结算）。 */
-void enqueue_player_attack(std::int32_t attacker_entity_id, std::int32_t target_entity_id) {
+void enqueue_player_attack(std::int32_t attacker_entity_id, std::int32_t target_entity_id, int hand = -1) {
     constexpr std::size_t kMaxPending = 256;
     std::lock_guard<std::mutex> guard(g_combat_attack_mutex);
     if (g_combat_attack_queue.size() >= kMaxPending) {
@@ -7561,10 +7592,11 @@ void enqueue_player_attack(std::int32_t attacker_entity_id, std::int32_t target_
         return;
     }
     PendingEntityAttack request;
+    request.hand = hand;
     request.attacker_entity_id = attacker_entity_id;
     request.target_entity_id = target_entity_id;
     g_combat_attack_queue.push_back(request);
-    g_combat_attack_received.fetch_add(1, std::memory_order_relaxed);
+    if (hand < 0) g_combat_attack_received.fetch_add(1, std::memory_order_relaxed);
 }
 
 /** 非法/被拒绝的排队攻击日志（前 8 条 + 每 100 条；不刷屏）。 */
@@ -7845,6 +7877,10 @@ void combat_net_tick() {
             log_combat_attack_rejected(
                 g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
                 attacker_id, target_id, "attacker unavailable or dead");
+            continue;
+        }
+        if (request.hand >= 0) {
+            feed_animal(attacker, attacker_slot, target_id, request.hand);
             continue;
         }
         float player_damage = kPlayerAttackDamage;
@@ -8300,6 +8336,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     mc::mobs::tick(dimension, static_cast<std::uint64_t>(ticks), store,
                  players.empty() ? nullptr : players.data(),
                  static_cast<int>(players.size()), day_time, targets.data(), approve_creature_spawn);
+    settle_breeding(dimension);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
     static mc_mob_view buffer[mc::mobs::kCapacity];
@@ -9968,6 +10005,8 @@ struct ClientStateJni {
     jmethodID arrow_contact = nullptr;
     jmethodID egg_hatch = nullptr;
     jmethodID hatch_spawn = nullptr;
+    jmethodID animal_love = nullptr;
+    jmethodID animal_breed = nullptr;
     jmethodID creature_spawn = nullptr;
     jmethodID bottle_impact = nullptr;
     jmethodID arrow_damage = nullptr;
@@ -10381,6 +10420,8 @@ bool client_state_actions_ensure(std::string& why) {
     jni.arrow_contact = optional("networkArrowContact", "(IIIIII)Z");
     jni.egg_hatch = optional("networkEggHatch", "(I)[B");
     jni.hatch_spawn = optional("networkHatchSpawn", "(II)Z");
+    jni.animal_love = optional("networkAnimalLove", "(IIII)I");
+    jni.animal_breed = optional("networkAnimalBreed", "(IIIIJJII)I");
     jni.creature_spawn = optional("networkCreatureSpawn", "(III)Z");
     jni.bottle_impact = optional("networkBottleImpact", "(IIIIII)J");
     jni.arrow_damage = optional("networkArrowDamage", "(IIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
@@ -10613,6 +10654,97 @@ struct HostActionCall {
 };
 
 namespace {
+void animal_status(int dimension, int wire, std::uint8_t status) {
+    WriteBuffer frame;
+    append_play_entity_status(frame, wire, status);
+    broadcast_visible_mob(frame, dimension, wire);
+}
+
+void feed_animal(const PlaySlotPtr& slot, int pool, int wire, int hand) {
+    const int id = slot->entity_id;
+    const int dimension = slot->dimension;
+    const auto mode = slot->gamemode.load(std::memory_order_acquire);
+    const auto* store = dimension ? mc_store_dimension_store(dimension) : mc_store_current();
+    const auto valid = [&] {
+        int world = -1;
+        mc_mob_view view{};
+        double x{}, y{}, z{};
+        if (!store || !available_for_combat(slot) || slot->dimension != dimension ||
+            slot->gamemode != mode || combat_has_pending_teleport(id) || host_player_slot(id) != pool ||
+            !(mc_entity_health(pool) > 0) || !mc::mobs::lookup(wire, world, view) || world != dimension ||
+            !sees_mob(slot, dimension, wire) ||
+            !mcchajian::bridge::hot::entity_position(pool, &x, &y, &z)) return false;
+        const auto* type = mc_mobs_type_by_id(view.net_type);
+        const double scale = mc::mobs::size_scale(view);
+        return type && mc::combat::player_melee_in_reach(store, x, y, z,
+            player_eye_height(slot->pose_flags.load(std::memory_order_acquire)),
+            view.x, view.y, view.z, type->width * scale, type->height * scale, mode == 1 ? 25. : 9.);
+    };
+    if (!valid() || !inventory_jni_ensure()) return;
+    auto& inv = inventory_jni();
+    HostActionCall call;
+    auto* env = call.env;
+    if (!env || !inv.animal_food || !inv.commit_animal_food) return;
+    const auto preview = env->CallStaticLongMethod(inv.cls, inv.animal_food, id, hand);
+    if (call.failed("animalFood") || !preview) return;
+    mc::mobs::FeedPlan plan{};
+    if (!mc::mobs::plan_feed(dimension, wire, inventory_place_item_id(preview), plan)) return;
+    int love = 600;
+    if (!plan.baby && call.jni.animal_love) {
+        love = env->CallStaticIntMethod(call.jni.bootstrap_cls, call.jni.animal_love, dimension, wire, id, love);
+        if (call.failed("networkAnimalLove")) love = -1;
+    }
+    if (love >= 0 && valid()) {
+        // Validate the hand again under the inventory monitor. This callback is
+        // synchronous and only lives on the tick thread during that transaction.
+        AnimalFoodCommit commit{plan, slot->uuid, love};
+        pending_food = &commit;
+        const auto accepted = env->CallStaticBooleanMethod(inv.cls, inv.commit_animal_food,
+                id, hand, preview, mode == 1 ? JNI_TRUE : JNI_FALSE);
+        pending_food = nullptr;
+        if (!call.failed("commitAnimalFood") && accepted)
+            animal_status(dimension, wire, plan.baby ? 7 : 18);
+    }
+    (void)inventory_sync_slot_to_player(id, inventory_place_slot(preview), "animal food");
+}
+
+void settle_breeding(int dimension) {
+    mc::mobs::Breed row{};
+    while (mc::mobs::begin_breed(dimension, row)) {
+        mc::experience::RewardTicket reward;
+        const bool drops = mc_mobs_loot_enabled() != 0;
+        if (drops && !reward.reserve(dimension, row.breeder.data(), row.x, row.y, row.z)) {
+            mc::mobs::defer_breed(row);
+            break;
+        }
+        int xp = row.experience;
+        HostActionCall call;
+        if (call.jni.animal_breed) {
+            Reader uuid(row.breeder.data(), row.breeder.size());
+            std::int64_t most{}, least{};
+            if (!call.env || uuid.read_i64(most) != CodecError::none || uuid.read_i64(least) != CodecError::none) {
+                mc::mobs::defer_breed(row);
+                break;
+            }
+            xp = call.env->CallStaticIntMethod(call.jni.bootstrap_cls, call.jni.animal_breed,
+                dimension, static_cast<jint>(row.first), static_cast<jint>(row.second), static_cast<jint>(row.child),
+                static_cast<jlong>(most), static_cast<jlong>(least), row.item, xp);
+            if (call.failed("networkAnimalBreed")) xp = -1;
+        }
+        const bool allowed = xp >= 0 && approve_creature_spawn(dimension, row.child,
+                static_cast<int>(mc::mobs::Origin::breeding));
+        if (!mc::mobs::finish_breed(row, allowed) || !allowed) continue;
+        if (drops && xp > 0) {
+            std::uint8_t source[16]{};
+            mob_views::mob_entity_uuid(row.child, source);
+            if (!reward.commit_mob(xp, source, mc::experience::SpawnReason::breed))
+                log_net("breed XP admission failed: wire=%u reward=%d", row.child, xp);
+        }
+        animal_status(dimension, row.first, 18);
+        animal_status(dimension, row.second, 18);
+    }
+}
+
 struct HitReference {
     JNIEnv* env;
     jobject hit = nullptr;
@@ -14179,18 +14311,11 @@ bool handle_play_block_interaction(std::uint64_t conn_index, PlayRuntime& runtim
 //
 //  为什么这是"伤害事件真实生产者"：vanilla 的攻击结算入口是 Use Entity(mouse=ATTACK)；
 //  只有从这里进来，服务端伤害才是真实玩家动作（而不是探针合成）。本运行时只对
-//  mouse=ATTACK(1) 结算伤害（经 tick 线程 mcdm_combat_attack + EV_ENTITY_DAMAGE）；
-//  INTERACT(0)/INTERACT_AT(2) 对应的 PlayerInteractEntityEvent 尚未建模 —— 明确记日志
-//  并计数，**绝不**伪造一个"已派发"的假事件。
+//  mouse=ATTACK(1) 结算攻击，右键操作排队交由宿主验证手中物品和动物状态。
 //
 //  不信任客户端：结构非法 → 协议错误断开；语义非法（target<=0/自打/未在线/距离过远/
 //  免伤）只拒绝该次攻击并记日志，连接保留（与破块/放置的拒绝策略一致）。
 // ---------------------------------------------------------------------------
-namespace {
-// 未建模的 interact 包计数（只用于限流日志；默认无客户端 interact 时零输出）。
-std::atomic<std::uint64_t> g_entity_interact_ignored{0};
-}  // namespace
-
 bool handle_play_use_entity(std::uint64_t conn_index, const mc::net::PacketView& packet,
                             PlayRuntime& runtime, std::string& why) {
     mc::net::PlayUseEntity action;
@@ -14218,16 +14343,13 @@ bool handle_play_use_entity(std::uint64_t conn_index, const mc::net::PacketView&
                     action.target, action.sneaking ? 1 : 0);
         return true;
     }
-    // INTERACT(0) / INTERACT_AT(2)：PlayerInteractEntityEvent 未建模 —— 明确记录。
-    const std::uint64_t ignored =
-        g_entity_interact_ignored.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (ignored <= 8ULL || ignored % 100ULL == 0ULL) {
-        log_net_hot("play conn=%llu Use Entity(0x%X) mouse=%d target=%d IGNORED: "
-                    "PlayerInteractEntityEvent NOT modeled (honest: no event fabricated) "
-                    "[ignored_total=%llu]",
-                    static_cast<unsigned long long>(conn_index),
-                    static_cast<unsigned>(mc::net::kPlayServerboundUseEntity), action.mouse,
-                    action.target, static_cast<unsigned long long>(ignored));
+    // Through 774 a right click first tests a point on the model (INTERACT_AT)
+    // and then uses INTERACT for the animal itself. 26.x sends a single action
+    // that the adapter maps to INTERACT_AT. Never charge the same click twice.
+    const auto& codec = runtime.slot ? runtime.slot->codec : nullptr;
+    const bool single = codec && codec->compatibility && codec->compatibility->protocol() >= 775;
+    if (action.mouse == (single ? 2 : 0) && attacker > 0 && action.target > 0 && attacker != action.target) {
+        enqueue_player_attack(attacker, action.target, action.hand);
     }
     return true;
 }

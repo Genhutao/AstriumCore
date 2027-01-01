@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <vector>
 #include "mobs.h"
@@ -20,6 +21,34 @@ inline double size_scale(const mc_mob_view& mob) noexcept {
 int begin_hatch(int dimension, const char* type, double x, double y, double z, float yaw,
                 int face, bool ageable, std::uint8_t variant);
 bool finish_spawn(std::uint32_t wire, bool published);
+// Host thread only. The network layer checks the interaction ray, channel,
+// held slot and any plugin decisions before committing the staged change.
+struct FeedPlan {
+    int dimension = -1, item = 0;
+    std::uint32_t wire = 0;
+    bool baby = false;
+    std::uint64_t revision = 0;
+    int age = 0;
+    bool operator==(const FeedPlan&) const = default;
+};
+bool plan_feed(int dimension, std::uint32_t wire, int item, FeedPlan& plan);
+bool commit_feed(const FeedPlan& plan, const std::uint8_t breeder[16], int love_ticks = 600);
+bool breed_cause(int dimension, std::uint32_t wire, std::uint8_t out[16]);
+
+// Drain immediately after tick, before constructing network snapshots. A
+// pending child is queryable only by exact ID during synchronous callbacks.
+// finish_breed(false) implements an event veto. defer_breed is for temporary
+// resource pressure, when no event ran and the parents may retry later.
+struct Breed {
+    int dimension = -1, item = 0, experience = 0;
+    std::uint32_t first = 0, second = 0, child = 0;
+    std::array<std::uint8_t, 16> breeder{};
+    double x = 0, y = 0, z = 0;
+};
+bool begin_breed(int dimension, Breed& row);
+bool finish_breed(const Breed& row, bool accepted);
+void defer_breed(const Breed& row);
+
 // A negative impulse preserves mc_mobs_player_attack's legacy velocity handling.
 int player_hit(mc_bridge* bridge, std::uint32_t wire, int attacker, double damage,
                double ax, double ay, double az, double impulse, int looting, int smelts,

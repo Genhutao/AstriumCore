@@ -84,6 +84,7 @@ public final class ExperienceOrbView implements InvocationHandler {
             case 2 -> ExperienceOrb.SpawnReason.GRINDSTONE;
             case 3 -> ExperienceOrb.SpawnReason.EXP_BOTTLE;
             case 4 -> ExperienceOrb.SpawnReason.FURNACE;
+            case 5 -> ExperienceOrb.SpawnReason.BREED;
             default -> ExperienceOrb.SpawnReason.UNKNOWN;
         };
     }

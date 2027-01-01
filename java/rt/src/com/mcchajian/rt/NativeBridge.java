@@ -792,6 +792,8 @@ public final class NativeBridge {
     public static native long[] mobSnapshot(int dimension, int entityId);
     /** Adds one packed lifecycle word while retaining the original seven-word endpoint. */
     public static native long[] mobSnapshotWithTraits(int dimension, int entityId);
+    /** UUID of the original feeder for an active love period, even after logout. */
+    public static native long[] mobBreedCause(int dimension, int entityId);
     /** Type name, with native width, height and maximum health written to the destination. */
     public static native String mobType(int networkType, float[] dimensions);
     /** IDs of players already tracking this exact wire entity in the requested dimension. */

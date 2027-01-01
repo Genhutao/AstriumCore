@@ -82,6 +82,11 @@ public final class RegistryTags {
 
     private static final Map<String, Table> TABLES = read();
 
+    /** The native feeding rules read the same fixed protocol table, before pack overrides. */
+    public static Set<String> builtinItems(String name) {
+        return TABLES.get("items").defaults.getOrDefault(name, Set.of());
+    }
+
     public static Snapshot current(String registry) {
         Table table = TABLES.get(registry);
         if (table == null) throw new IllegalArgumentException("Unknown tag registry: " + registry);

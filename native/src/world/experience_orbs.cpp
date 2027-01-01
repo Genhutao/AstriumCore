@@ -86,7 +86,7 @@ bool read_orb(net::Reader& buffer, Orb& orb, std::uint8_t version) {
     if (version >= 3) {
         std::uint8_t tag;
         if (buffer.read_u8(tag) != CodecError::none ||
-            tag > static_cast<std::uint8_t>(SpawnReason::furnace)) return false;
+            tag > static_cast<std::uint8_t>(SpawnReason::breed)) return false;
         orb.reason = static_cast<SpawnReason>(tag);
     }
     return orb.dimension >= 0 && orb.dimension <= 2 && orb.value > 0 && orb.count > 0 &&
@@ -302,12 +302,12 @@ void RewardTicket::commit(int amount, SpawnReason reason) {
     held_ = false;
 }
 
-bool RewardTicket::commit_mob(int amount, const std::uint8_t source[16]) {
+bool RewardTicket::commit_mob(int amount, const std::uint8_t source[16], SpawnReason reason) {
     if (!held_ || amount <= 0 || !source) return false;
     std::lock_guard guard(admission);
     --reserved;
     held_ = false;
-    return award_locked(amount, dimension_, source, x_, y_, z_, actor_.data(), SpawnReason::entity_death);
+    return award_locked(amount, dimension_, source, x_, y_, z_, actor_.data(), reason);
 }
 
 bool RewardTicket::commit_bottle(int amount, const std::uint8_t source[16], double x, double y, double z,

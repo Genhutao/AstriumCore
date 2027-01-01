@@ -1,4 +1,5 @@
 #include "mob_storage.h"
+#include "mob_breeding.h"
 
 #include <algorithm>
 #include <bit>
@@ -57,11 +58,12 @@ bool valid(const Record& record) {
         std::isfinite(s.vx) && std::isfinite(s.vy) && std::isfinite(s.vz) &&
         std::isfinite(s.yaw) && std::isfinite(s.pitch) && std::isfinite(s.health) && s.health > 0 &&
         s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
-        s.growth_ticks <= 24000 && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
+        s.growth_ticks <= breeding::growth && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
         (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::breeding &&
-        s.cooldown <= 6000 && s.love_ticks <= 600 &&
+        (s.origin != Origin::breeding || (s.hatched && breeding::food_tag(record.name))) &&
+        s.cooldown <= breeding::cooldown && s.love_ticks <= breeding::love &&
         (!s.growth_ticks || (!s.cooldown && !s.love_ticks)) &&
-        (!s.love_ticks || (!s.cooldown && s.love_item != 0)) &&
+        (!s.love_ticks || (!s.cooldown && breeding::food(record.name,s.love_item))) &&
         (s.love_ticks || (!s.love_item && s.breeder == std::array<std::uint8_t,16>{}));
 }
 

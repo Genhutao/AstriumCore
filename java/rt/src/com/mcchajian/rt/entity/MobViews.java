@@ -4,6 +4,7 @@ import com.mcchajian.rt.Layout;
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.BukkitBridge;
 import com.mcchajian.rt.bukkit.McWorld;
+import com.mcchajian.rt.inventory.InventoryBridge;
 import com.mcchajian.rt.player.PlayerRegistry;
 import com.mcchajian.rt.store.StoreView;
 import java.lang.ref.WeakReference;
@@ -15,9 +16,13 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import org.bukkit.entity.Animals;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
+import org.bukkit.event.entity.EntityBreedEvent;
+import org.bukkit.event.entity.EntityEnterLoveModeEvent;
+import org.bukkit.inventory.ItemStack;
 
 /** Host-thread view of native living mobs. No Java work is scheduled for idle worlds. */
 public final class MobViews {
@@ -138,6 +143,77 @@ public final class MobViews {
             case 4 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.BREEDING;
             default -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
         };
+    }
+
+    private record Animal(CombatMob mob, Animals api) {}
+
+    /** Only an event may resolve the unpublished calf. Normal world queries filter it out. */
+    private static Animal animal(McWorld world, int wire, boolean child) {
+        long[] row = query(world, wire);
+        if (row == null || row.length != STRIDE || (int)(row[0] >>> 32) != wire ||
+                ((row[7] & PENDING) != 0) != child || (child && ((row[7] >>> 19) & 7) != 4)) return null;
+        var type = TYPES.computeIfAbsent((int)(row[1] >>> 32), MobViews::describe);
+        if (!type.living()) return null;
+        CombatMob mob = CombatMob.resolve(world, wire, (int)row[0], type.name, type.maxHealth);
+        if (mob == null) return null;
+        var entity = mob.update(row, 0, NativeBridge.unsafeTicks(), type);
+        return entity instanceof Animals animal ? new Animal(mob, animal) : null;
+    }
+
+    /** Negative means veto. The host revalidates the animal and the held stack before consuming. */
+    public static int approveLove(int dimension, int wire, int feeder, int ticks) {
+        requirePrimary();
+        if (wire <= 0 || feeder <= 0 || ticks <= 0 || spawnDepth >= 32) return -1;
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins == null || EntityEnterLoveModeEvent.getHandlerList().getRegisteredListeners().length == 0)
+            return Math.min(600, ticks);
+        var world = BukkitBridge.world(dimension);
+        var player = PlayerRegistry.get(feeder);
+        if (world == null || player == null || !player.isOnline() || player.getWorld() != world) return -1;
+        var target = animal(world, wire, false);
+        if (target == null) return -1;
+        var event = new EntityEnterLoveModeEvent(target.api, player, ticks);
+        ++spawnDepth;
+        try {
+            plugins.call(event);
+            return event.isCancelled() || event.getTicksInLove() <= 0 ? -1 : Math.min(600, event.getTicksInLove());
+        } finally {
+            --spawnDepth;
+            target.mob.invalidateSpawn();
+        }
+    }
+
+    /** The host issues CreatureSpawnEvent separately, after this event approves the pending child. */
+    public static int approveBreed(int dimension, int father, int mother, int child,
+                                   long breederMost, long breederLeast, int item, int experience) {
+        requirePrimary();
+        if (father <= 0 || mother <= 0 || child <= 0 || father == mother || child == father ||
+                child == mother || experience < 0 || spawnDepth >= 32) return -1;
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins == null || EntityBreedEvent.getHandlerList().getRegisteredListeners().length == 0)
+            return experience;
+        var world = BukkitBridge.world(dimension);
+        if (world == null) return -1;
+        var first = animal(world, father, false);
+        var second = animal(world, mother, false);
+        var offspring = animal(world, child, true);
+        if (first == null || second == null || offspring == null) return -1;
+        var food = InventoryBridge.placementMaterial(item);
+        if (!AnimalFoods.matches(first.api.getType(), food)) return -1;
+        Player breeder = PlayerRegistry.byUuid(new UUID(breederMost, breederLeast));
+        if (breeder != null && !breeder.isOnline()) breeder = null;
+        var event = new EntityBreedEvent(offspring.api, second.api, first.api, breeder,
+                new ItemStack(food, 1), experience);
+        ++spawnDepth;
+        try {
+            plugins.call(event);
+            return event.isCancelled() ? -1 : event.getExperience();
+        } finally {
+            --spawnDepth;
+            first.mob.invalidateSpawn();
+            second.mob.invalidateSpawn();
+            offspring.mob.invalidateSpawn();
+        }
     }
 
     /** The native host releases a rejected slot without ever exposing it to observers. */
