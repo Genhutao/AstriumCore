@@ -287,10 +287,10 @@ void check_end(int p, const std::filesystem::path& directory) {
         }
     }
     // Release registry IDs, independent of the tables under test.
-    constexpr int sounds[]{430,465,508,517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
-    constexpr int gates[]{537,576,600,603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
-    static_assert(std::size(gates) == 778 - 760 + 1 && std::size(sounds) == std::size(gates));
-    const int sound = sounds[p - 760] + 1;
+    constexpr int sounds[]{430,430,465,508,517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
+    constexpr int gates[]{537,537,576,600,603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
+    static_assert(std::size(gates) == 778 - 759 + 1 && std::size(sounds) == std::size(gates));
+    const int sound = sounds[p - 759] + 1;
     const int breath = p <= 765 ? 8 : p <= 772 ? 7 : p <= 775 ? 8 : 15;
     const int emitter = breath + 14;
     for (float power : {1.5f, 6.f}) {
@@ -299,7 +299,7 @@ void check_end(int p, const std::filesystem::path& directory) {
         const int variant = power < 2 ? 1 : 0;
         for (double d : {1., -2., 3.125}) {
             source.append_i64(std::bit_cast<std::int64_t>(d));
-            if (p == 760) target.append_i32(std::bit_cast<std::int32_t>(static_cast<float>(d)));
+            if (p <= 760) target.append_i32(std::bit_cast<std::int32_t>(static_cast<float>(d)));
             else target.append_i64(std::bit_cast<std::int64_t>(d));
         }
         source.append_i32(bits);
@@ -334,7 +334,7 @@ void check_end(int p, const std::filesystem::path& directory) {
             if (p == 777) target.append_u8(1);
         }
         require(convert(client, 0x24, source.raw(), mapped(0x24)) == target.raw(), "explosion layout");
-        if (p == 760) {
+        if (p <= 760) {
             auto outside_float = source.raw();
             outside_float[0] = 0x7e;
             convert(client, 0x24, outside_float, -1);
@@ -385,9 +385,9 @@ void check_end(int p, const std::filesystem::path& directory) {
     const auto cloud = decode_hex("41080340a000000908010a10083f800000ff");
     auto old = decode_hex("41080340a00000");
     const int slot = p <= 765 ? 10 : 9;
-    if (p == 760) old[2] = 2;
-    old = join(old, fields({slot, p == 760 ? 7 : 8, 1, slot+1,
-                            p == 760 ? 15 : 762 <= p && p < 773 ? 17 : 16, breath}));
+    if (p <= 760) old[2] = 2;
+    old = join(old, fields({slot, p <= 760 ? 7 : 8, 1, slot+1,
+                            p <= 760 ? 15 : 762 <= p && p < 773 ? 17 : 16, breath}));
     if (p >= 773) old = join(old, decode_hex("3f800000"));
     old.push_back(255);
     require(convert(client, 0x61, cloud, metadata) == old, "dragon cloud metadata");
@@ -401,10 +401,10 @@ void check_end(int p, const std::filesystem::path& directory) {
     if (p <= 765) convert(client, 0x61, cloud, -1);
     convert(client, 1, entity_spawn(65, 57), mapped(1));
     const Bytes charging{65,16,8,1,255};
-    require(convert(client, 0x61, charging, metadata) == (p == 760 ? Bytes{65,16,7,1,255} : charging), "ghast charging");
+    require(convert(client, 0x61, charging, metadata) == (p <= 760 ? Bytes{65,16,7,1,255} : charging), "ghast charging");
     convert(client, 1, entity_spawn(65, 45), mapped(1));
     auto crystal = decode_hex("41080b010000000000000080090800ff");
-    const auto beam = p == 760 ? decode_hex("41080a010000000000000080090700ff") : crystal;
+    const auto beam = p <= 760 ? decode_hex("41080a010000000000000080090700ff") : crystal;
     require(convert(client, 0x61, crystal, metadata) == beam, "crystal target and bottom");
     WriteBuffer particle;
     particle.append_u8(1);
@@ -438,9 +438,9 @@ void check_end(int p, const std::filesystem::path& directory) {
     auto legacy = decode_hex("0a04000341676500000000000000c80a000a45786974506f7274616c03000158000003d0030001590000003f0300015afffffec30001000d457861637454656c65706f72740100");
     if (p < 764) legacy.insert(legacy.begin() + 1, 2, 0);
     require(convert(client, 6, join(join(location,{22}), gateway), mapped(6)) ==
-            join(join(location, fields({p == 760 ? 20 : p < 768 ? 21 : 22})), p <= 765 ? legacy : gateway), "gateway NBT");
+            join(join(location, fields({p <= 760 ? 20 : p < 768 ? 21 : 22})), p <= 765 ? legacy : gateway), "gateway NBT");
     require(convert(client, 7, join(location, fields({1,0,665})), mapped(7)) ==
-            join(location, fields({1,0,gates[p-760]})), "gateway block event");
+            join(location, fields({1,0,gates[p-759]})), "gateway block event");
     if (p <= 765) {
         gateway[32] = 2;
         convert(client, 6, join(join(location,{22}), gateway), -1);
@@ -482,14 +482,14 @@ void entity_layouts(Client& client, const Tables& tables) {
         return protocol == 773 ? id : tables.client(Registry::clientbound, id);
     };
     const auto metadata = mapped(0x61);
-    const auto pose = static_cast<std::uint8_t>(protocol == 760 ? 18 : protocol == 761 ? 19 :
+    const auto pose = static_cast<std::uint8_t>(protocol <= 760 ? 18 : protocol == 761 ? 19 :
                                                protocol >= 766 && protocol < 773 ? 21 : 20);
     require(convert(client, 0x61, {31,6,20,1,255}, metadata) == Bytes{31,6,pose,1,255},
             "wrong pose serializer");
     convert(client, 1, entity_spawn(37, 26), mapped(1));
     for (std::uint8_t variant : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
         Bytes wire{37,16,8,1};
-        if (protocol == 760) wire[2] = 7;
+        if (protocol <= 760) wire[2] = 7;
         if (protocol >= 770) {
             const auto serializer = static_cast<std::uint8_t>(protocol < 773 ? 28 : protocol == 773 ? 27 : 30);
             wire.insert(wire.end(), {17,serializer,variant});
@@ -577,13 +577,13 @@ void charged_1204(Client& client, int protocol) {
     if (protocol <= 764) { bow[5] = 0xf7; bow[6] = 8; }
     if (protocol == 762) bow[5] = 0xf1;
     if (protocol == 761) bow[5] = 0xd8;
-    if (protocol == 760) bow[5] = 0xb6;
+    if (protocol <= 760) bow[5] = 0xb6;
     if (protocol < 764) bow.insert(bow.begin() + 9, 2, 0);
-    require(convert(client, 0x5e, charged, protocol == 760 ? 0x13 : protocol == 761 ? 0x12 : protocol < 764 ? 0x14 : 0x15) == bow,
+    require(convert(client, 0x5e, charged, protocol <= 760 ? 0x13 : protocol == 761 ? 0x12 : protocol < 764 ? 0x14 : 0x15) == bow,
             "changed legacy crossbow compound");
     auto creative = Bytes{0,36};
     creative.insert(creative.end(), bow.begin() + 4, bow.end());
-    inbound(client, protocol < 764 ? 0x2b : protocol == 764 ? 0x2e : 0x2f, creative, -1);
+    inbound(client, protocol == 759 ? 0x2a : protocol < 764 ? 0x2b : protocol == 764 ? 0x2e : 0x2f, creative, -1);
     convert(client, 0x5e, fields({1,1339,1,0,47,1,1,895,1,0,3}), -1);
     convert(client, 0x5e, fields({1,1339,1,0,47,1,1,1293,0,0}), -1);
     convert(client, 0x5e, fields({1,1339,1,0,47,1,1,895,1,0,22}), -1);
@@ -594,13 +594,13 @@ void charged_1204(Client& client, int protocol) {
 }
 
 void cooldown(Client& client, int protocol, const Tables& tables) {
-    constexpr std::array ids{897,925,948,952,952,990,993,993};
+    constexpr std::array ids{897,897,925,948,952,952,990,993,993};
     const int wire = protocol == 773 ? 0x16 : tables.client(Registry::clientbound, 0x16);
     for (int duration : {0,20,65535}) {
         WriteBuffer group;
         group.append_string("minecraft:ender_pearl");
         group.append_varint(duration);
-        const auto wanted = protocol < 768 ? fields({ids.at(protocol - 760),duration}) : group.raw();
+        const auto wanted = protocol < 768 ? fields({ids.at(protocol - 759),duration}) : group.raw();
         require(convert(client, 0x16, group.raw(), wire) == wanted, "incorrect pearl cooldown");
         if (protocol < 768) {
             group.append_u8(0);
@@ -807,7 +807,7 @@ void old_biomes(const Tables& tables) {
                 // The 1.19.2 dynamic registry follows its own key order,
                 // so both direct and single-value palettes need remapping.
                 constexpr std::array old{26,25,57,37,10,45,55,11,28};
-                const auto value = static_cast<std::uint64_t>(bits == 6 && tables.protocol() == 760
+                const auto value = static_cast<std::uint64_t>(bits == 6 && tables.protocol() <= 760
                     ? old[i % 9] : i % 9 == 8 ? last : i % 9 + skipped);
                 word |= value << (bits * j);
             }
@@ -815,7 +815,7 @@ void old_biomes(const Tables& tables) {
         }
         for (int n = 1; n < 24; ++n) {
             section.append_u8(0);
-            section.append_varint(bits == 6 && tables.protocol() == 760 ? 26 : 0);
+            section.append_varint(bits == 6 && tables.protocol() <= 760 ? 26 : 0);
             if (bits == 6) section.append_varint(0);
         }
         data.append_varint(1);
@@ -999,9 +999,26 @@ void json_1202(Client& client, const Tables& tables) {
             "764 dropped a block update while removing tick defaults");
 }
 
-void before_damage_registry(Client& client, bool previews) {
-    // 1.19.1–1.19.3 LivingEntity.handleEntityEvent and ClientboundAnimatePacket.
-    const int status_id = previews ? 0x1a : 0x19;
+// Values from three independent stock PLAY catalogues. Adjacent 1.19.x
+// releases differ in just a few IDs, but not by a single constant offset.
+struct PacketIds119 {
+    int damage, data, light, section, combat_end, sign, advancements;
+    int book, metadata, time, position, teleport, motion;
+};
+constexpr PacketIds119 ids119(int protocol) {
+    switch (protocol) {
+    case 759: return {0x18,0x3f,0x22,0x3d,0x31,0x2c,0x64, 0x37,0x4d,0x59,0x36,0x63,0x4f};
+    case 760: return {0x1a,0x42,0x24,0x40,0x34,0x2e,0x67, 0x3a,0x50,0x5c,0x39,0x66,0x52};
+    case 761: return {0x19,0x41,0x23,0x3f,0x32,0x2d,0x65, 0x39,0x4e,0x5a,0x38,0x64,0x50};
+    default: return {};
+    }
+}
+
+void before_damage_registry(Client& client, int protocol) {
+    // 1.19–1.19.3 LivingEntity.handleEntityEvent and ClientboundAnimatePacket.
+    const auto wire_ids = ids119(protocol);
+    const int status_id = wire_ids.damage;
+    const bool previews = protocol <= 760;
     for (auto [type, event] : {std::pair{0,2}, {6,36}, {17,57}, {31,37}, {42,44}, {43,33}, {49,2}}) {
         auto wire = fields({500,type,42,51,0});
         const auto expected = Bytes{0,0,1,244,static_cast<std::uint8_t>(event)};
@@ -1053,14 +1070,54 @@ void before_damage_registry(Client& client, bool previews) {
             expected.append_string(std::string("data:image/png;base64,") + encoded);
         }
         expected.append_u8(0);
-        if (previews) expected.append_u8(0);
-        require(convert(client, 0x54, source.raw(), previews ? 0x42 : 0x41) == expected.raw(), "legacy icon");
+        if (protocol == 760) expected.append_u8(0);
+        require(convert(client, 0x54, source.raw(), wire_ids.data) == expected.raw(), "legacy icon");
     }
     convert(client, 0x54, {8,0,1,'x',1,2,77}, -1);
     convert(client, 0x54, {8,0,1,'x',0,0}, -1);
 }
 
-void preview_chat_profile(Client& client) {
+void initial_chat(Client& client) {
+    for (const int overlay : {0,1}) {
+        WriteBuffer expected;
+        expected.append_string("{\"text\":\"U\"}");
+        expected.append_varint(overlay + 1);
+        require(convert(client, 0x77, fields({8,0,1,'U',overlay}), 0x5f) == expected.raw(), "1.19 system channel");
+    }
+    convert(client, 0x77, {8,0,1,'U',2}, -1);
+    for (int channel = 1; channel <= 7; ++channel) {
+        WriteBuffer source, expected;
+        source.append_varint(90);
+        source.raw().insert(source.raw().end(), 16, 5);
+        source.raw().insert(source.raw().end(), {0,0});
+        source.append_string("say \"a\\b\"\n");
+        source.append_i64(1234);
+        source.append_i64(5678);
+        source.raw().insert(source.raw().end(), {0,1,8,0,1,'X',0});
+        source.append_varint(channel);
+        source.raw().insert(source.raw().end(), {8,0,1,'Y',0});
+        if (channel != 1 && channel != 2 && channel != 5) {
+            convert(client, 0x3f, source.raw(), -1);
+            continue;
+        }
+        expected.append_string(R"({"text":"say \"a\\b\"\u000a"})");
+        expected.append_u8(1);
+        expected.append_string(R"({"text":"X"})");
+        expected.append_varint(channel == 1 ? 0 : channel == 2 ? 6 : 3);
+        expected.raw().insert(expected.raw().end(), 16, 5);
+        expected.append_string(R"({"text":"Y"})");
+        expected.append_u8(0);
+        expected.append_i64(1234);
+        expected.append_i64(5678);
+        expected.append_varint(0);
+        require(convert(client, 0x3f, source.raw(), 0x30) == expected.raw(), "1.19 ordered chat fields");
+        for (std::size_t n = 0; n < source.size(); ++n)
+            convert(client, 0x3f, Bytes(source.raw().begin(), source.raw().begin() + n), -1);
+    }
+}
+
+void preview_chat_profile(Client& client, const Format& format) {
+    const bool first = format.protocol == 759;
     // These are deliberately opaque test bytes. An offline login must not
     // treat profile-key material as an account identifier.
     for (auto [key, signature] : {std::pair{1,1}, {512,4096}, {513,1}, {1,4097}, {1,0}, {0,1}}) {
@@ -1073,24 +1130,25 @@ void preview_chat_profile(Client& client) {
             body.append_varint(size);
             body.raw().insert(body.raw().end(), static_cast<std::size_t>(size), 0x73);
         }
-        body.append_u8(0); // optional UUID absent
+        if (!first) body.append_u8(0); // 1.19 has no UUID field
         PacketView login{0, body.data(), body.size()};
         const bool valid = 0 < key && key <= 512 && 0 < signature && signature <= 4096;
-        require(optional_uuid_login(login, scratch, why, true) == valid, "bad profile-key bound");
+        require(optional_uuid_login(login, scratch, why, format) == valid, "bad profile-key bound");
         if (valid) require(scratch.raw() == Bytes{4,'U','s','e','r'}, "profile key reached the login");
         for (std::size_t size = 0; size < body.size(); ++size) {
             PacketView truncated{0, body.data(), size};
-            require(!optional_uuid_login(truncated, scratch, why, true), "truncated profile accepted");
+            require(!optional_uuid_login(truncated, scratch, why, format), "truncated profile accepted");
         }
     }
-    for (int source : {4,5}) {
+    for (int target : {7,8}) {
+        const int source = target - (first ? 4 : 3);
         WriteBuffer message;
         message.append_string("list");
         message.append_i64(1024);
         message.append_i64(2048);
         // Empty signature, preview, last seen list and optional last receipt.
-        const auto plain = join(message.raw(), Bytes(4,0));
-        inbound(client, source, plain, source == 4 ? 7 : 8, join(message.raw(), Bytes(6,0)));
+        const auto plain = join(message.raw(), Bytes(first ? 2 : 4,0));
+        inbound(client, source, plain, target, join(message.raw(), Bytes(6,0)));
         for (std::size_t i = message.size(); i < plain.size(); ++i) {
             auto malformed = plain;
             malformed[i] = 1;
@@ -1098,7 +1156,8 @@ void preview_chat_profile(Client& client) {
         }
     }
     constexpr std::array channels{0,6,2,3,1,4,5};
-    for (int channel = 1; channel <= 7; ++channel) {
+    if (first) initial_chat(client);
+    for (int channel = 1; !first && channel <= 7; ++channel) {
         WriteBuffer source, expected;
         source.append_varint(301); // outbound stream index
         expected.append_u8(0);
@@ -1122,16 +1181,17 @@ void preview_chat_profile(Client& client) {
         convert(client, 0x3f, source.raw(), -1);
     }
     const auto ids = join(Bytes{1}, Bytes(16, 10));
+    const int info = first ? 0x34 : 0x37;
     for (auto [mask, action] : {std::pair{4,1}, {16,2}}) {
         auto value = join(ids, {3});
-        require(convert(client, 0x44, join(fields({mask}), value), 0x37) == join(fields({action}), value),
+        require(convert(client, 0x44, join(fields({mask}), value), info) == join(fields({action}), value),
                 "legacy game mode or latency");
         value.back() = 4;
         if (mask == 4) convert(client, 0x44, join(fields({mask}), value), -1);
     }
-    require(convert(client, 0x43, ids, 0x37) == join({4}, ids), "legacy list removal");
+    require(convert(client, 0x43, ids, info) == join({4}, ids), "legacy list removal");
     auto listed = join(join({29}, ids), {1,'U',0,2,1,3});
-    require(convert(client, 0x44, listed, 0x37) == join(join({0}, ids), {1,'U',0,2,3,0,0}),
+    require(convert(client, 0x44, listed, info) == join(join({0}, ids), {1,'U',0,2,3,0,0}),
             "legacy profile with no display name or key");
     listed[listed.size()-2] = 0;
     convert(client, 0x44, listed, -1);
@@ -1160,12 +1220,15 @@ void preview_chat_profile(Client& client) {
 void pre_config(Client& client, const Tables& tables) {
     const bool earlier = tables.protocol() <= 762;
     const bool initial = tables.protocol() <= 761;
-    const bool previews = tables.protocol() == 760;
+    const bool previews = tables.protocol() <= 760;
+    const bool first = tables.protocol() == 759;
+    const auto ids = ids119(tables.protocol());
+    const int creative = first ? 0x2a : 0x2b;
     const int slot = previews ? 0x13 : initial ? 0x12 : 0x14;
-    if (previews) preview_chat_profile(client);
-    if (initial) before_damage_registry(client, previews);
+    if (previews) preview_chat_profile(client, tables.format());
+    if (initial) before_damage_registry(client, tables.protocol());
     require(!tables.format().configuration() && tables.format().named_nbt() &&
-            tables.join_registry().size() == (previews ? 26831U : initial ? 28019U : earlier ? 32769U : 39164U),
+            tables.join_registry().size() == (first ? 26837U : previews ? 26831U : initial ? 28019U : earlier ? 32769U : 39164U),
             "embedded registry layout");
     WriteBuffer scratch;
     std::string why;
@@ -1176,11 +1239,12 @@ void pre_config(Client& client, const Tables& tables) {
         if (flag >= 0) start.append_u8(static_cast<std::uint8_t>(flag));
         start.raw().insert(start.raw().end(), static_cast<std::size_t>(size), 7);
         PacketView login{0,start.data(),start.size()};
-        const bool accepted = (flag == 0 && size == 0) || (flag == 1 && size == 16);
-        require(optional_uuid_login(login, scratch, why, previews) == accepted, "invalid Login Start profile ID");
+        const bool accepted = first ? flag == -1 && size == 0 :
+                (flag == 0 && size == 0) || (flag == 1 && size == 16);
+        require(optional_uuid_login(login, scratch, why, tables.format()) == accepted, "invalid Login Start profile ID");
         if (accepted) {
             auto expected = start.raw();
-            expected.erase(expected.begin() + 12, expected.begin() + (previews ? 14 : 13));
+            expected.erase(expected.begin() + 12, expected.begin() + (tables.protocol() == 760 ? 14 : 13));
             require(login.length == expected.size() && std::equal(expected.begin(), expected.end(), login.payload),
                     "changed name or UUID");
         }
@@ -1193,9 +1257,9 @@ void pre_config(Client& client, const Tables& tables) {
         tool[6] = damaged[4] = 5;
     }
     require(convert(client, 0x5e, fields({1,933,0,0}), slot) == tool, "pre-CONFIG default Damage");
-    inbound(client, 0x2b, damaged, 0x37, fields({0,36,1,933,1,0,3,7}));
-    inbound(client, 0x2b, decode_hex("0024019a06010a03000644616d6167650000000700"), -1);
-    inbound(client, 0x2b, decode_hex("0024019a06010a000003000644616d61676500000007010001780000"), -1);
+    inbound(client, creative, damaged, 0x37, fields({0,36,1,933,1,0,3,7}));
+    inbound(client, creative, decode_hex("0024019a06010a03000644616d6167650000000700"), -1);
+    inbound(client, creative, decode_hex("0024019a06010a000003000644616d61676500000007010001780000"), -1);
     auto stew = decode_hex("ff00ffff01f808010a0000090007456666656374730a0000000101000845666665637449640a"
                            "03000e4566666563744475726174696f6e0000008c0000");
     if (earlier) stew[5] = previews ? 0xb7 : initial ? 0xd9 : 0xf2;
@@ -1213,13 +1277,13 @@ void pre_config(Client& client, const Tables& tables) {
         inbound(client, 0x2b, fields({0,36,1,bamboo,1,0}), -1);
     }
     if (earlier) {
-        require(convert(client, 0x2f, Bytes(8,0), previews ? 0x24 : initial ? 0x23 : 0x27) == Bytes(9,0), "trustEdges flag missing");
-        require(convert(client, 0x52, Bytes(9,0), previews ? 0x40 : initial ? 0x3f : 0x43) == Bytes(10,0), "section update flag missing");
-        require(convert(client, 0x40, {17}, previews ? 0x34 : initial ? 0x32 : 0x36) == Bytes{17,255,255,255,255}, "legacy combat end");
-        require(convert(client, 0x3a, {0,0,0,0,0,0,0,0,1}, previews ? 0x2e : initial ? 0x2d : 0x31) == Bytes(8,0), "sign front");
+        require(convert(client, 0x2f, Bytes(8,0), initial ? ids.light : 0x27) == Bytes(9,0), "trustEdges flag missing");
+        require(convert(client, 0x52, Bytes(9,0), initial ? ids.section : 0x43) == Bytes(10,0), "section update flag missing");
+        require(convert(client, 0x40, {17}, initial ? ids.combat_end : 0x36) == Bytes{17,255,255,255,255}, "legacy combat end");
+        require(convert(client, 0x3a, {0,0,0,0,0,0,0,0,1}, initial ? ids.sign : 0x31) == Bytes(8,0), "sign front");
         convert(client, 0x3a, Bytes(9,0), -1);
-        inbound(client, 0x2e, Bytes(12,0), 0x3b, {0,0,0,0,0,0,0,0,1,0,0,0,0});
-        inbound(client, 0x2e, {0,0,0,0,0,0,0,0,0,0,0,2,65}, -1);
+        inbound(client, first ? 0x2d : 0x2e, Bytes(12,0), 0x3b, {0,0,0,0,0,0,0,0,1,0,0,0,0});
+        inbound(client, first ? 0x2d : 0x2e, {0,0,0,0,0,0,0,0,0,0,0,2,65}, -1);
     }
     auto spawn = entity_spawn(7, 155);
     spawn[spawn.size()-4] = 16;
@@ -1256,7 +1320,7 @@ void pre_config(Client& client, const Tables& tables) {
     if (earlier) expected.pop_back(); // no per-definition telemetry on 1.19.4
     original.insert(original.end(), groups.begin(), groups.end());
     original.push_back(1);
-    require(convert(client, 0x80, original, previews ? 0x67 : initial ? 0x65 : 0x69) == expected, "criteria projection");
+    require(convert(client, 0x80, original, initial ? ids.advancements : 0x69) == expected, "criteria projection");
     original.resize(12);
     convert(client, 0x80, original, -1);
 }
@@ -1271,12 +1335,13 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     else if (legacy) patch_1204(client, tables);
     const bool classic = tables.protocol() <= 762;
     const bool initial = tables.protocol() <= 761;
-    const bool previews = tables.protocol() == 760;
+    const bool previews = tables.protocol() <= 760;
+    const auto ids = ids119(tables.protocol());
     const int count_states = previews ? 21448 : initial ? 23232 : classic ? 23725 : embedded ? 24135 : json ? 24276 : legacy ? 26644 : 26684;
-    const int book = previews ? 0x3a : initial ? 0x39 : embedded ? 0x3d : legacy ? 0x3f : 0x41;
-    const int meta = previews ? 0x50 : initial ? 0x4e : embedded ? 0x52 : json ? 0x54 : legacy ? 0x56 : 0x58;
+    const int book = initial ? ids.book : embedded ? 0x3d : legacy ? 0x3f : 0x41;
+    const int meta = initial ? ids.metadata : embedded ? 0x52 : json ? 0x54 : legacy ? 0x56 : 0x58;
     const int slot = previews ? 0x13 : initial ? 0x12 : embedded ? 0x14 : 0x15;
-    const int seen_recipe = embedded ? 0x22 : json ? 0x25 : legacy ? 0x26 : 0x29;
+    const int seen_recipe = tables.protocol() == 759 ? 0x21 : embedded ? 0x22 : json ? 0x25 : legacy ? 0x26 : 0x29;
     if (experimental) patch_1206(client, tables);
     const int mapped = classic ? 1031 : legacy ? 1160 : experimental ? 1161 : 1276;
     int missing = 0;
@@ -1301,7 +1366,7 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     auto placed = key.raw();
     placed.insert(placed.begin(), 7);
     placed.push_back(1);
-    inbound(client, tables.protocol() == 761 ? 0x1a : embedded ? 0x1b : json ? 0x1e : legacy ? 0x1f : 0x22,
+    inbound(client, tables.protocol() == 759 || tables.protocol() == 761 ? 0x1a : embedded ? 0x1b : json ? 0x1e : legacy ? 0x1f : 0x22,
             placed, 0x26, fields({7,838,1}));
     key.clear();
     key.append_string("minecraft:nonexistent");
@@ -1320,7 +1385,7 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     Bytes time(17, 0);
     Bytes frozen(16, 0);
     std::fill(frozen.begin() + 8, frozen.end(), std::uint8_t{255});
-    require(convert(client, 0x6f, time, previews ? 0x5c : initial ? 0x5a : embedded ? 0x5e : json ? 0x60 : legacy ? 0x62 : 0x64) == frozen,
+    require(convert(client, 0x6f, time, initial ? ids.time : embedded ? 0x5e : json ? 0x60 : legacy ? 0x62 : 0x64) == frozen,
             "frozen zero");
     WriteBuffer pose;
     pose.append_varint(509);
@@ -1329,7 +1394,7 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     auto old_pose = Bytes(32, 0);
     old_pose.insert(old_pose.end(), {3,253,3});
     if (initial) old_pose.push_back(0);
-    require(convert(client, 0x46, pose.raw(), previews ? 0x39 : initial ? 0x38 : embedded ? 0x3c : legacy ? 0x3e : 0x40) == old_pose,
+    require(convert(client, 0x46, pose.raw(), initial ? ids.position : embedded ? 0x3c : legacy ? 0x3e : 0x40) == old_pose,
             "pre-1.21.2 player pose");
     pose.raw()[26] = 1;
     convert(client, 0x46, pose.raw(), -1);
@@ -1349,11 +1414,11 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     Reader frames(bytes, size);
     PacketView frame;
     require(packet_next(frames, frame) == FrameStatus::ok &&
-            frame.id == (previews ? 0x66 : initial ? 0x64 : embedded ? 0x68 : json ? 0x6b : legacy ? 0x6d : 0x70) && frame.length == 28 &&
+            frame.id == (initial ? ids.teleport : embedded ? 0x68 : json ? 0x6b : legacy ? 0x6d : 0x70) && frame.length == 28 &&
             frame.payload[0] == 7 && frame.payload[25] == 64 && frame.payload[26] == 192 && frame.payload[27] == 1,
             "767 entity teleport");
     require(packet_next(frames, frame) == FrameStatus::ok &&
-            frame.id == (previews ? 0x52 : initial ? 0x50 : embedded ? 0x54 : json ? 0x56 : legacy ? 0x58 : 0x5a) &&
+            frame.id == (initial ? ids.motion : embedded ? 0x54 : json ? 0x56 : legacy ? 0x58 : 0x5a) &&
             Bytes(frame.payload, frame.payload + frame.length) == Bytes{7,31,64,0,0,224,192}, "767 entity velocity");
     require(packet_next(frames, frame) == FrameStatus::ok && frames.empty(), "lost trailing block update");
     const auto projectile = [&](int type) {
@@ -1611,7 +1676,7 @@ int main(int argc, char** argv) {
     try {
         if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--end") {
             const auto first = argc == 4 ? std::stoi(argv[3]) : 764;
-            require(first >= 760 && first <= 773, "unsupported first End profile");
+            require(first >= 759 && first <= 773, "unsupported first End profile");
             for (int p = first; p <= 778; ++p) {
                 if (p != 774) check_end(p, std::filesystem::path(argv[2]) / ("native" + std::to_string(p) + "-tables"));
             }
@@ -1623,7 +1688,7 @@ int main(int argc, char** argv) {
         }
         if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--profile") {
             const int protocol = std::stoi(argv[2]);
-            require(protocol >= 760 && protocol <= 772, "expected an early direct profile");
+            require(protocol >= 759 && protocol <= 772, "expected an early direct profile");
             earlier(protocol, argv[3], argc == 5 ? argv[4] : nullptr);
             return 0;
         }

@@ -28,6 +28,7 @@ TABLES = ('item', 'entity_type', 'sound_event', 'data_component_type', 'custom_s
 FILENAME = 'protocol-773.bin'
 DIGEST = 'accb5feb99b4b87977848dbc4046bc86e127c18c1dd9560c883736b4336840a5'
 PACKET_DIGESTS = {
+    759: '43be6635a7413126bb564b411041e5f6040ab25db85306df1b8ec4e1efb0f813',
     760: 'a29663c6f9be62ea4b335150f080d174016f14a504f918b0d4ac41a689251264',
     761: '0237cf7f000a7b768cdc068d5ee67b474fd98cc248470de13a63c6d86f89f80d',
     762: 'cf6e0c5c42215e9679e9d89efbc258e458c8d734b38bb2d2b4767913f994f3b2',
@@ -44,15 +45,16 @@ PACKET_DIGESTS = {
     773: '27c63f68e35f7a2662fd633b7f50ae7d321824f64d07f4fb2b2b7e1d3c63cbf8',
     774: '53db6f160d5546bf7dd7a2a121ed21cbf56164665d01353789c670b9e974baf3',
 }
-PATCHES = {760: ('1.19.1', '1.19.2'), 761: ('1.19.3',), 762: ('1.19.4',), 763: ('1.20', '1.20.1'), 764: ('1.20.2',),
+PATCHES = {759: ('1.19',), 760: ('1.19.1', '1.19.2'), 761: ('1.19.3',), 762: ('1.19.4',), 763: ('1.20', '1.20.1'), 764: ('1.20.2',),
            765: ('1.20.3', '1.20.4'), 766: ('1.20.5', '1.20.6'),
            767: ('1.21', '1.21.1'), 768: ('1.21.2', '1.21.3'),
            769: ('1.21.4',), 770: ('1.21.5',),
            771: ('1.21.6',), 772: ('1.21.7', '1.21.8'), 773: OLD}
 PER_VERSION = {release: p for p, group in PATCHES.items() for release in group} | {'1.21.11': 774}
-NAMED_RECIPES = {760: (1089, 1031), 761: (1089, 1031), 762: (1089, 1031), 763: (1174, 1160), 764: (1174, 1160),
+NAMED_RECIPES = {759: (1089, 1031), 760: (1089, 1031), 761: (1089, 1031), 762: (1089, 1031), 763: (1174, 1160), 764: (1174, 1160),
                  765: (1174, 1160), 766: (1175, 1161), 767: (1290, 1276)}
 DIGESTS = {
+    759: 'a5d14e4b04cf77580d67ed468d68a16e8a91f03518f3c923ccfa626ef84557d8',
     760: '3f934a847008bfbf1aa0e84064bb2e9ec2c69fb064bbf7407be8c05f5ad4bc58',
     761: 'ae94a191ebed801f737b7a01f5e16b48c1c300041a5a4cd61900b640d8f348e2',
     762: '9f54ee30d3e8a892dfdb9de40fb6e4c1911746e437eabd9bbbfaf098cda66574',
@@ -436,7 +438,35 @@ def stock_source_760(path, work):
     return parent
 
 
+CLASS_759 = {
+    'aay': 'aag', 'abd': 'aal', 'abk': 'aas', 'abt': 'abb', 'ahm': 'agu', 'ahy': 'ahg', 'aib': 'ahj',
+    'alc': 'akk', 'amu': 'amb', 'cax': 'caa', 'cgl': 'cfo', 'cxu': 'cwx', 'tc': 'so', 'td': 'sp',
+    'tx': 'tj', 'uo': 'ty', 'ut': 'ud', 'vf': 'uo', 'vm': 'uv', 'xa': 'wj', 'xf': 'wo', 'xi': 'wr',
+    'xj': 'ws', 'yi': 'xq',
+}
+
+
+def stock_source_759(path, work):
+    """1.19's own login registry includes system and game-info chat types."""
+    parent = stock_source_760(path, work)
+    source = parent.read_text('utf8')
+    changes = {'760': '759'}
+    if path == SOURCE:
+        changes.update({'0x6b': '0x68', '0x6a': '0x67', 'dynamic.size() == 74': 'dynamic.size() == 75'})
+    else:
+        changes.update({'id == 0x53': 'id == 0x50', '.sum() == 74': '.sum() == 75'})
+    for old, new in changes.items():
+        require(old in source, f'missing 1.19 stock operation {old}')
+        source = source.replace(old, new)
+    source = re.sub(r'\b(' + '|'.join(CLASS_759) + r')\b', lambda m: CLASS_759[m[0]], source)
+    parent.write_text(source, encoding='utf8')
+    return parent
+
+
 def stock_source(path, protocol, work, release=None):
+    if protocol == 759:
+        require(release == '1.19', 'wrong 1.19 release')
+        return stock_source_759(path, work)
     if protocol == 760:
         require(release in PATCHES[protocol], 'expected exact 1.19.1/2 release')
         return stock_source_760(path, work)
@@ -702,7 +732,7 @@ def named_recipes(directories, protocol=767):
     names = identical('recipes.txt').decode('ascii').splitlines()
     stream = Payload(packet)
     count, mapped = NAMED_RECIPES[protocol]
-    require(stream.varint() == ({760: 0x6a, 761: 0x69, 762: 0x6d, 763: 0x6d, 764: 0x6f, 765: 0x73}.get(protocol, 0x77)) and
+    require(stream.varint() == ({759: 0x67, 760: 0x6a, 761: 0x69, 762: 0x6d, 763: 0x6d, 764: 0x6f, 765: 0x73}.get(protocol, 0x77)) and
             stream.varint() == len(names) == count and names == sorted(set(names)),
             f'invalid {protocol} recipe catalog')
     require(sha256_file(DISPLAY_CAPTURE) == '2ebf414f6b9c36414a84450bc7df6eeaab76f41099e27789b463abd027722099',
@@ -748,7 +778,7 @@ def assemble_earlier(directories, protocol):
         elif protocol <= 765:
             blobs = [encode_varint(len(blob)) + blob for blob in blobs]
         if name == 'tags':
-            packet = {760: 0x6b, 761: 0x6a, 762: 0x6e, 763: 0x6e, 764: 8, 765: 9}.get(protocol, 13)
+            packet = {759: 0x68, 760: 0x6b, 761: 0x6a, 762: 0x6e, 763: 0x6e, 764: 8, 765: 9}.get(protocol, 13)
             normalized = [canonical_tags(blob, packet) for blob in blobs]
             blobs = [value[0] for value in normalized]
             tag_counts = normalized[0][1]
@@ -774,12 +804,12 @@ def assemble_earlier(directories, protocol):
     source = ROOT / 'tools/codegen/gen-tags/data/registries_774.json'
     backend = {t['key']: t['entries'] for t in json.loads(source.read_text('utf8'))['core_registries']}
     entries = sum(map(len, earlier.values()))
-    expected = {760: (3, 74), 761: (3, 74), 762: (6, 116), 763: (6, 145), 764: (6, 145), 765: (6, 145), 766: (8, 196),
+    expected = {759: (3, 75), 760: (3, 74), 761: (3, 74), 762: (6, 116), 763: (6, 145), 764: (6, 145), 765: (6, 145), 766: (8, 196),
                 767: (11, 313), 768: (12, 323), 769: (12, 325),
                 770: (20, 357), 771: (21, 361), 772: (21, 363)}
     require((len(earlier), entries) == expected[protocol], 'wrong registry count')
     for name, names in earlier.items():
-        if protocol == 760:
+        if protocol <= 760:
             # Pre-1.19.3 RegistryAccess enumerates in bootstrap order.
             # The embedded Login uses dimension keys, not holder IDs.
             # Biomes get their own numeric remap in the table below.
@@ -787,11 +817,16 @@ def assemble_earlier(directories, protocol):
                 require([names.index(k) for k in backend[name]] == [0, 3, 2, 1], 'unexpected dimension order')
                 continue
             if name == 'minecraft:chat_type':
-                require([names.index(k) for k in backend[name]] == [0, 6, 2, 3, 1, 4, 5], 'unexpected chat order')
+                if protocol == 759:
+                    keys = ('chat', 'system', 'game_info', 'say_command', 'msg_command',
+                            'team_msg_command', 'emote_command', 'tellraw_command')
+                    require(names == ['minecraft:' + k for k in keys], 'unexpected 1.19 chat order')
+                else:
+                    require([names.index(k) for k in backend[name]] == [0, 6, 2, 3, 1, 4, 5], 'unexpected chat order')
                 continue
             if name == 'minecraft:worldgen/biome':
                 require(set(names) == set(backend[name]) - {'minecraft:pale_garden', 'minecraft:cherry_grove'},
-                        'unexpected 1.19.1/2 biome keys')
+                        'unexpected 1.19.x biome keys')
                 continue
         if protocol == 762 and name in ('minecraft:trim_material', 'minecraft:trim_pattern'):
             continue
@@ -828,7 +863,7 @@ def assemble_earlier(directories, protocol):
     if protocol <= 766:
         # The raw reports include 1.21 experimental content. This listener
         # enables only vanilla, as confirmed with FeatureElement.isEnabled.
-        counts = {760: (0, 0, 0, 0), 761: (30, 39, 1, 0), 762: (72, 65, 2, 0), 763: (0, 0, 0, 0), 764: (0, 0, 0, 0),
+        counts = {759: (0, 0, 0, 0), 760: (0, 0, 0, 0), 761: (30, 39, 1, 0), 762: (72, 65, 2, 0), 763: (0, 0, 0, 0), 764: (0, 0, 0, 0),
                   765: (57, 55, 2, 0), 766: (72, 57, 5, 3)}[protocol]
         for name, count in zip(('item', 'block', 'entity_type', 'enchantment'), counts):
             keys = [(d / 'registry' / f'disabled-{name}.txt').read_text('ascii').splitlines()
@@ -869,7 +904,7 @@ def assemble_earlier(directories, protocol):
         require(a['minecraft:' + key]['entries'] == b['minecraft:' + key]['entries'],
                 f'unexpected {key} changes')
     result = bytearray(f'ASTR{protocol}\x01', 'ascii')
-    state_count = {760: 21448, 761: 23232, 762: 23725, 763: 24135, 764: 24276, 765: 26644, 766: 26684, 767: 26684, 768: 27318,
+    state_count = {759: 21448, 760: 21448, 761: 23232, 762: 23725, 763: 24135, 764: 24276, 765: 26644, 766: 26684, 767: 26684, 768: 27318,
                    769: 27866, 770: 27914}.get(protocol, 27946)
     details = {}
     for table_name in KEYS:
@@ -898,13 +933,13 @@ def assemble_earlier(directories, protocol):
                 right = [(key, absent(key, props)) for key, props in right]
             if protocol <= 766:
                 disabled[table_name] = {state for state in right if state[0] in disabled['block']}
-                require(len(disabled[table_name]) == {760: 0, 761: 1434, 762: 1927, 763: 0, 764: 0, 765: 2368, 766: 2408}[protocol],
+                require(len(disabled[table_name]) == {759: 0, 760: 0, 761: 1434, 762: 1927, 763: 0, 764: 0, 765: 2368, 766: 2408}[protocol],
                         'wrong disabled state count')
         elif table_name in ('clientbound', 'serverbound'):
             left, right = [static_ids({'entries': p['play'][table_name]}) for p in packets]
             if table_name == 'clientbound':
                 right[right.index('minecraft:horse_screen_open')] = 'minecraft:mount_screen_open'
-                if protocol == 760:
+                if protocol <= 760:
                     right[right.index('minecraft:player_info')] = 'minecraft:player_info_update'
                 if protocol <= 767:
                     right[right.index('minecraft:set_carried_item')] = 'minecraft:set_held_slot'
@@ -986,7 +1021,7 @@ def assemble_earlier(directories, protocol):
             if table_name == 'block_state':
                 expected_block = 'minecraft:trial_spawner' if protocol <= 765 else 'minecraft:creaking_heart'
                 missing = {state for state in right if state[0] == expected_block}
-                require(len(missing) == {760: 0, 761: 0, 762: 0, 763: 0, 764: 0, 765: 6, 766: 0, 767: 0, 768: 9, 769: 12}[protocol],
+                require(len(missing) == {759: 0, 760: 0, 761: 0, 762: 0, 763: 0, 764: 0, 765: 6, 766: 0, 767: 0, 768: 9, 769: 12}[protocol],
                         'unexpected block-state differences')
         if protocol == 762:
             if table_name == 'block_state':
@@ -1002,11 +1037,12 @@ def assemble_earlier(directories, protocol):
             }.get(table_name, ()))
         if protocol <= 761 and table_name == 'sound_event':
             missing.add('minecraft:music.overworld.jungle_and_forest')
-        if protocol == 760:
+        if protocol <= 760:
             if table_name == 'clientbound':
                 missing.remove('minecraft:update_enabled_features')
-                missing.update(('minecraft:chat_preview', 'minecraft:set_display_chat_preview',
-                                'minecraft:custom_sound', 'minecraft:player_chat_header'))
+                missing.update(('minecraft:chat_preview', 'minecraft:set_display_chat_preview', 'minecraft:custom_sound'))
+                if protocol == 760:
+                    missing.add('minecraft:player_chat_header')
             if table_name == 'serverbound':
                 missing.add('minecraft:chat_preview')
             if table_name == 'command_argument_type':

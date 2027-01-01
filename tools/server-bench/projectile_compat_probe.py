@@ -35,6 +35,7 @@ from viaproxy import LOOPBACK, check_java
 # Independent registry IDs from the release reports: arrow, crossbow, pearl,
 # pearl entity, charged_projectiles and intangible_projectile. Through 765 items use NBT.
 IDS = {
+    759: (719, 1078, 897, 94, None, None),
     760: (719, 1078, 897, 94, None, None),
     761: (736, 1112, 925, 95, None, None),
     762: (757, 1137, 948, 28, None, None),
@@ -53,6 +54,7 @@ IDS = {
 
 # The item registry and entity type registry use independent numbers.
 SPECTRAL = {
+    759: (1049, 87),
     760: (1049, 87),
     761: (1083, 88),
     762: (1108, 94),
@@ -68,6 +70,7 @@ SPECTRAL = {
 # Experience bottle item, thrown entity, orb entity. Protocols before
 # 1.21.5 carry the orb value in a dedicated spawn instead of entity data.
 BOTTLE = {
+    759: (983, 95, 27),
     760: (983, 95, 27),
     761: (1016, 96, 28),
     762: (1040, 33, 34),
@@ -84,6 +87,7 @@ BOTTLE = {
 # Snowball item, egg item, snowball, thrown egg, chicken, chicken variant serializer.
 # From 770 onward the two egg colours follow the ordinary egg in the registry.
 HATCH = {
+    759: (817, 832, 86, 93, 12, None),
     760: (817, 832, 86, 93, 12, None),
     761: (845, 860, 87, 94, 13, None),
     762: (868, 883, 92, 24, 15, None),
@@ -512,7 +516,7 @@ class Client:
                 self.wait(lambda: child in self.chicks and child in self.data, 'baby chicken')
                 assert set(self.chicks) - current == {child}
                 variant = bytes((17,serializer,0 if colour == 1 else 2)) if colour else b''
-                baby = bytes((16, 7 if p == 760 else 8, 1))
+                baby = bytes((16, 7 if p <= 760 else 8, 1))
                 assert self.data[child] == baby + variant + b'\xff', (p,self.data[child].hex())
                 if admin:
                     assert self.chicks[child] == births[0][1]

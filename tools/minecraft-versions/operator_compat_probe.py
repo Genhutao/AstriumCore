@@ -23,8 +23,8 @@ SUGGESTIONS = (('/xp q', ['query']), ('/whitelist re', ['reload', 'remove']),
 
 
 def suggestions(protocol):
-    # 1.19.1 and 1.19.2 use a single word plus server completion for game modes.
-    return SUGGESTIONS + (('/gamemode sur', ['survival']),) if protocol == 760 else SUGGESTIONS
+    # 1.19–1.19.2 use a single word plus server completion for game modes.
+    return SUGGESTIONS + (('/gamemode sur', ['survival']),) if protocol <= 760 else SUGGESTIONS
 
 
 def read_tree(data, protocol):
@@ -38,7 +38,7 @@ def read_tree(data, protocol):
         ids = (6, 8, 10, 28, 41, 42, 46, 3)
     elif protocol == 765:
         ids = (6, 8, 10, 28, 40, 41, 45, 3)
-    elif protocol == 760:
+    elif protocol <= 760:
         ids = (6, 8, 10, 27, 5, 42, 33, 3)
     else:
         ids = (6, 8, 10, 27, 39, 40, 44, 3)
@@ -66,14 +66,14 @@ def read_tree(data, protocol):
                 if protocol < 778:
                     string_mode = data.varint()
                     require(string_mode in (0, 1, 2), 'unknown Brigadier string mode')
-                    if protocol == 760 and name == 'gamemode':
+                    if protocol <= 760 and name == 'gamemode':
                         require(string_mode == 0 and flags & 16, 'expected mode word and server suggestions')
             elif typ == entity:
                 require(data.read(1)[0] <= 3, 'invalid entity parser flags')
             elif typ == vec and protocol >= 778:
                 require(data.read(1)[0] == 1, 'missing Vec3 centerCorrect')
             elif typ == key:
-                if protocol == 760:
+                if protocol <= 760:
                     require(name == 'advancement' and flags & 16, 'wrong resource location')
                 else:
                     require(data.string() == 'minecraft:advancement', 'wrong resource registry')
@@ -101,7 +101,7 @@ def read_tree(data, protocol):
             'missing operator-only root commands')
     require(all(arguments[k] for k in ids) and any(arguments[k] for k in strings)
             and providers.count('criterion') == 2, 'missing argument types or custom suggestions')
-    if protocol == 760:
+    if protocol <= 760:
         require(providers.count('gamemode') >= 2 and providers.count('advancement') == 8,
                 'missing legacy argument providers')
     return {'nodes': count, 'roots': len(roots), 'providers': providers,

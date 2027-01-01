@@ -40,6 +40,7 @@ from worldgen_probe import leveldat_seed
 # Gateway block entity and block. Particles: breath, explosion, emitter.
 # Last: raw sound_event ID (the network holder adds one).
 IDS = {
+    759: (22, 21, 1, 18, 33, 46, 20, 537, 8, 23, 22, 430),
     760: (22, 21, 1, 18, 33, 46, 20, 537, 8, 23, 22, 430),
     761: (23, 22, 1, 19, 34, 47, 21, 576, 8, 23, 22, 465),
     762: (27, 26, 1, 22, 41, 57, 21, 600, 8, 23, 22, 508),
@@ -98,7 +99,7 @@ def respawn(data, protocol):
 def explosion(data, protocol):
     """Read a generic host effect via the target release's own wire layout."""
     _, small, large, sound = IDS[protocol][-4:]
-    center = data.unpack('>fff' if protocol == 760 else '>ddd')
+    center = data.unpack('>fff' if protocol <= 760 else '>ddd')
     check(all(map(math.isfinite, center)), 'explosion origin', center)
     radius = count = None
     if protocol < 768:
@@ -185,11 +186,11 @@ def boss_event(data, protocol, known):
 def cloud(data, p):
     # Older clouds retain their independent colour at slot 9.
     slot = 10 if p < 766 else 9
-    check(data.unpack('>BB') == (8, 2 if p == 760 else 3), 'cloud radius header')
+    check(data.unpack('>BB') == (8, 2 if p <= 760 else 3), 'cloud radius header')
     radius, = data.unpack('>f')
-    check(3 <= radius <= 7.001 and data.unpack('>BB') == (slot, 7 if p == 760 else 8), 'cloud size or waiting slot', radius)
+    check(3 <= radius <= 7.001 and data.unpack('>BB') == (slot, 7 if p <= 760 else 8), 'cloud size or waiting slot', radius)
     waiting = data.read(1)[0]
-    check(waiting <= 1 and data.unpack('>BB') == (slot + 1, 15 if p == 760 else 17 if 762 <= p < 773 else 16),
+    check(waiting <= 1 and data.unpack('>BB') == (slot + 1, 15 if p <= 760 else 17 if 762 <= p < 773 else 16),
           'cloud particle header', p)
     check(data.varint() == IDS[p][8], 'cloud particle ID', p)
     if p >= 773:
@@ -245,7 +246,7 @@ class Observer:
                 # absent UUID used by the separate persistence run. The host
                 # must still return the offline UUID for this name.
                 login(self.wire, self.port, self.profile, self.name,
-                      claimed_id=bytes(range(16)) if self.p < 764 else None)
+                      claimed_id=bytes(range(16)) if 760 <= self.p < 764 else None)
                 if self.p >= 764:
                     configure(self.wire, self.profile, known_core=self.profile.release if self.known else None)
                 else:
@@ -431,8 +432,8 @@ class Observer:
             wire = data.varint()
             kind = self.types.get(wire)
             if kind == crystal:
-                check(data.unpack('>BBB') == (8, 10 if p == 760 else 11, 0), 'unexpected crystal beam', wire)
-                check(data.unpack('>BBBB') == (9, 7 if p == 760 else 8, 1, 255), 'crystal base', wire)
+                check(data.unpack('>BBB') == (8, 10 if p <= 760 else 11, 0), 'unexpected crystal beam', wire)
+                check(data.unpack('>BBBB') == (9, 7 if p <= 760 else 8, 1, 255), 'crystal base', wire)
                 data.finish()
                 c['crystal_meta'] += 1
             elif kind == pool:
@@ -442,7 +443,7 @@ class Observer:
                 c['perch' if radius == 5. else 'impact'] += 1
             elif kind == ghast:
                 body = bytes(data.data[data.offset:])
-                serializer = 7 if p == 760 else 8
+                serializer = 7 if p <= 760 else 8
                 if bytes((16, serializer)) in body:
                     check(body[-4:] in (bytes((16, serializer, 0, 255)), bytes((16, serializer, 1, 255))),
                           'ghast charging', body.hex())

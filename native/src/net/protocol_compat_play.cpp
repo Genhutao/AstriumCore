@@ -1010,7 +1010,7 @@ class Payload {
     }
 
     bool legacy_player_info(bool remove) {
-        // 1.19.1/2 uses one action for the whole list. The offline server
+        // 1.19–1.19.2 uses one action for the whole list. The offline server
         // only publishes listed profiles and separate game-mode updates.
         // Never claim a profile key or a custom display name it lacks.
         std::uint8_t mask{};
@@ -1038,17 +1038,55 @@ class Payload {
     }
 
     bool legacy_chat_request() {
-        // A 760 unsigned message and a command both use an empty signature
-        // list, disabled preview, and empty previous/last-received history.
+        // Both old formats use an empty signature list and no preview.
+        // Only 760 includes the previous/last-received history.
         // No signatures or acknowledgements are synthesized on this route.
         std::int32_t n{};
         std::uint8_t preview{}, received{};
         if (!number(n, 1024) || !bytes(static_cast<unsigned>(n)) || !bytes(16) ||
-            !number(n, 0) || in_.read_u8(preview) != ok || preview ||
-            in_.read_varint(n) != ok || n ||
-            in_.read_u8(received) != ok || received || !in_.empty()) return false;
+            !number(n, 0) || in_.read_u8(preview) != ok || preview) return false;
+        if (tables_.protocol() == 760 &&
+            (in_.read_varint(n) != ok || n || in_.read_u8(received) != ok || received)) return false;
+        if (!in_.empty()) return false;
         out_.append_varint(0);      // offset
         for (int i = 0; i < 4; ++i) out_.append_u8(0); // bitmap and checksum
+        return true;
+    }
+
+    bool player_chat_119() {
+        // The very first 1.19 packet begins with a literal Component. Its
+        // sender and timestamp follow the chat type, not the message text.
+        std::int32_t n{}, channel{};
+        std::uint8_t flag{};
+        const std::uint8_t *uuid{}, *time_and_salt{};
+        std::string message;
+        if (in_.read_varint(n) != ok || n < 0 || in_.read_bytes(16, uuid) != ok ||
+            in_.read_varint(n) != ok || n || in_.read_u8(flag) != ok || flag ||
+            in_.read_string(message, 1024) != ok || in_.read_bytes(16, time_and_salt) != ok ||
+            in_.read_varint(n) != ok || n) return false;
+        std::string json = "{\"text\":\"";
+        for (const unsigned char c : message) {
+            if (c < 32) {
+                json += "\\u00";
+                json += "0123456789abcdef"[c >> 4];
+                json += "0123456789abcdef"[c & 15];
+            } else {
+                if (c == '"' || c == '\\') json += '\\';
+                json += static_cast<char>(c);
+            }
+        }
+        json += "\"}";
+        out_.append_string(json);
+        if (!boolean(flag) || (flag && !chat_component()) || in_.read_varint(n) != ok || n ||
+            in_.read_varint(channel) != ok) return false;
+        // The separate incoming and outgoing whisper and team channels
+        // introduced in 1.19.1 cannot be collapsed into a single 759 ID.
+        if (channel != 1 && channel != 2 && channel != 5) return false;
+        out_.append_varint(channel == 1 ? 0 : channel == 2 ? 6 : 3);
+        out_.append(uuid, 16);
+        if (!chat_component() || !boolean(flag) || (flag && !chat_component()) || !in_.empty()) return false;
+        out_.append(time_and_salt, 16);
+        out_.append_varint(0); // empty signature byte array
         return true;
     }
 
@@ -1096,7 +1134,7 @@ class Payload {
     }
 
     bool legacy_server_data() {
-        // 1.19.3 encodes both the description and the data-URL icon as
+        // 1.19–1.19.3 encode both the description and the data-URL icon as
         // optional values. Later clients receive the original PNG bytes.
         out_.append_u8(1);
         std::uint8_t icon{};
@@ -1121,7 +1159,7 @@ class Payload {
             if (!in_.advance(static_cast<std::size_t>(size))) return false;
         }
         if (tables_.format().pre_1_19_3()) out_.append_u8(0); // previews disabled
-        out_.append_u8(0);  // offline preview does not enforce signed chat
+        if (tables_.protocol() >= 760) out_.append_u8(0); // offline, no secure chat requirement
         return in_.empty();
     }
 
@@ -1340,7 +1378,7 @@ class Payload {
             std::int64_t raw{};
             if (in_.read_i64(raw) != ok || !std::isfinite(std::bit_cast<double>(raw))) return false;
             if (tables_.format().pre_1_19_3()) {
-                // The 1.19.1/2 packet stores its centre as three floats.
+                // The 1.19–1.19.2 packet stores its centre as three floats.
                 const auto position = std::bit_cast<double>(raw);
                 if (std::abs(position) > std::numeric_limits<float>::max()) return false;
                 out_.append_i32(std::bit_cast<std::int32_t>(static_cast<float>(position)));
@@ -1826,7 +1864,7 @@ public:
         std::int32_t n{};
         if (tables_.format().pre_1_19_3()) {
             switch (id) {
-            case 0x3f: return legacy_player_chat();
+            case 0x3f: return tables_.protocol() == 759 ? player_chat_119() : legacy_player_chat();
             case 0x43: case 0x44: return legacy_player_info(id == 0x43);
             case 0x72: case 0x73: {
                 // Before holders were introduced, registered sounds used
@@ -1882,7 +1920,12 @@ public:
                 if (!value()) return false;
                 if (tables_.protocol() < 763) out_.append_i32(-1);
                 return chat_component() && in_.empty();
-            case 0x77: return chat_component() && boolean(flag) && in_.empty();
+            case 0x77:
+                if (!chat_component() || in_.read_u8(flag) != ok || flag > 1 || !in_.empty()) return false;
+                // 759 uses a chat_type VarInt (1 system, 2 game_info).
+                if (tables_.protocol() == 759) out_.append_varint(flag ? 2 : 1);
+                else out_.append_u8(flag);
+                return true;
             case 0x78: return chat_component() && chat_component() && in_.empty();
             // Unknown layouts with optional components cannot be passed
             // through as network NBT to a JSON client.

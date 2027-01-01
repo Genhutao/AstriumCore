@@ -28,7 +28,7 @@ final class StockClick {
     private record Snapshot(String header, java.util.Map<Integer, String> changed, String cursor) {}
 
     static boolean matches(int protocol, int id) {
-        return id == (protocol == 761 ? 10 : protocol < 764 ? 11 : protocol <= 765 ? 13 :
+        return id == (protocol == 759 || protocol == 761 ? 10 : protocol < 764 ? 11 : protocol <= 765 ? 13 :
                       protocol <= 767 ? 14 : protocol <= 770 ? 16 :
                       protocol <= 774 ? 17 : 18);
     }

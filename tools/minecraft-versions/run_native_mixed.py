@@ -31,13 +31,13 @@ from verify_native773 import SOURCES, official
 from viaproxy import LOOPBACK, check_java, encode_string, encode_varint
 
 # Protocol IDs from the pinned reports. Gold block changes both item and state.
-PLAYER = {760: 116, 761: 117, 762: 122, 763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148,
+PLAYER = {759: 116, 760: 116, 761: 117, 762: 122, 763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148,
           769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
           774: 155, 775: 155, 776: 156, 777: 159, 778: 161}
-GOLD_ITEM = {760: 70, 761: 72, 762: 75, 763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92,
+GOLD_ITEM = {759: 70, 760: 70, 761: 72, 762: 75, 763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92,
              770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
              775: 92, 776: 126, 777: 128, 778: 140}
-GOLD_STATE = {760: 1681, 761: 2039, 762: 2087, 763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
+GOLD_STATE = {759: 1681, 760: 1681, 761: 2039, 762: 2087, 763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
               770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137,
               775: 2338, 776: 2338, 777: 3830, 778: 3830}
 # golden_dandelion, cinnabar, abandoned_camp_map (26.3 and 26.4).
@@ -51,7 +51,7 @@ def read_posture(protocol, fields):
     # EntityDataSerializers registers one additional type before Pose
     # in 1.20.5 through 1.21.8. Check the observer's wire format.
     require(protocol in PLAYER, f'unsupported posture protocol {protocol}')
-    serializer = {760: 18, 761: 19}.get(protocol, 21 if 766 <= protocol <= 772 else 20)
+    serializer = {759: 18, 760: 18, 761: 19}.get(protocol, 21 if 766 <= protocol <= 772 else 20)
     require(len(fields) == 7 and fields[:2] == b'\0\0' and fields[3] == 6 and
             fields[5] < 128 and fields[-1] == 255, 'invalid player posture metadata')
     require(fields[4] == serializer,
@@ -171,6 +171,20 @@ class Player:
             row['hotbar'] = list(slots[36]) if slots[36] else None
         elif kind == cb['SYSTEM_CHAT']:
             row['messages'].append(system_text(data, p))
+        elif p == 759 and kind == cb['PLAYER_CHAT']:
+            message = json.loads(data.string())
+            require(isinstance(message, dict) and set(message) == {'text'} and isinstance(message['text'], str),
+                    '1.19 message must be a literal component')
+            if boolean(data):
+                json.loads(data.string())
+            require(data.varint() == 0, 'wrong chat channel')
+            uid = str(UUID(bytes=bytes(data.read(16))))
+            sender = json.loads(data.string()).get('text')
+            require(not boolean(data) and self.names.get(uid) == sender, 'chat identity mismatch')
+            timestamp, salt = data.unpack('>qq')
+            require(timestamp == self.room.stamp and salt == 0 and data.varint() == 0, 'wrong unsigned chat footer')
+            data.finish()
+            row['chat'].append([None, uid, message['text']])
         elif kind == cb['PLAYER_CHAT']:
             index = data.varint() if p >= 770 else None
             if p == 760:
@@ -192,7 +206,7 @@ class Player:
             require(not boolean(data) and self.names.get(uid) == sender, 'chat identity mismatch')
             data.finish()
             row['chat'].append([index, uid, text])
-        elif p == 760 and kind == cb['PLAYER_INFO']:
+        elif p <= 760 and kind == cb['PLAYER_INFO']:
             action = data.varint()
             for _ in range(bounded(data, 8, 'players')):
                 identity = str(UUID(bytes=bytes(data.read(16))))
@@ -388,7 +402,7 @@ class Room:
                     p.wait(lambda: [who.uuid, pos] in p.row['updates'], 'peer movement')
             text = 'hello-' + who.name
             who.send('CHAT', encode_string(text) + struct.pack('>qq', self.stamp, 0) +
-                     bytes(4 if who.protocol == 760 else 6 if who.protocol >= 770 else 5))
+                     bytes(2 if who.protocol == 759 else 4 if who.protocol == 760 else 6 if who.protocol >= 770 else 5))
             for p in people:
                 p.wait(lambda: any(m[1:] == [who.uuid, text] for m in p.row['chat']), 'chat delivery')
         for sequence, (who, other, count) in enumerate(((old, new, 3), (new, old, 6)), 1):

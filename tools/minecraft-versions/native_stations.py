@@ -12,7 +12,7 @@ from run_play393_dual import sha256_file
 from viaproxy import encode_varint
 
 # Item IDs from each pinned stock registry. The crafting table follows the chest.
-CHEST = {760: 256, 761: 263, 762: 275, 763: 277, 764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
+CHEST = {759: 256, 760: 256, 761: 263, 762: 275, 763: 277, 764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
          773: 331, 774: 331, 775: 332, 776: 359, 777: 404, 778: 416}
 CHEST_SIZE = 27
 
