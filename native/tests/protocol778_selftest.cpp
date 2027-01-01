@@ -255,12 +255,12 @@ void check_bobber(Client& client, const Tables& tables, int spawn_packet, int me
     // From each pinned release's minecraft:entity_type registry. The
     // owner's runtime ID and the hooked entity's ID are not registry keys.
     constexpr int wire_types[] = {
-        112, 117, 117, 118, 123, 123, 123, 125, 129, 129, 149,
+        112, 112, 117, 117, 118, 123, 123, 123, 125, 129, 129, 149,
         148, 149, 150, 150, 152, 156, 156, 157, 160, 162,
     };
     const int protocol = tables.protocol();
-    require(protocol >= 758 && protocol <= 778, "missing fishing bobber profile");
-    const int type = wire_types[protocol - 758];
+    require(protocol >= 757 && protocol <= 778, "missing fishing bobber profile");
+    const int type = wire_types[protocol - 757];
     require(tables.client(Registry::entity, 156) == type && tables.backend(Registry::entity, type) == 156,
             "fishing bobber entity map");
     auto spawn = [](int kind, int profile) {
@@ -291,6 +291,63 @@ void check_bobber(Client& client, const Tables& tables, int spawn_packet, int me
     }
 }
 
+void check_effects(Client& client, int p, int update, int remove, int block) {
+    const auto translated = [&](int effect) { return fields({513, effect + (p < 764 ? 1 : 0)}); };
+    for (const int level : {0, 127, 128, 255}) {
+        for (const int duration : {-1, 0, 32767, 32768}) {
+            const int ticks = p <= 758 && (duration < 0 || duration > 32767) ? 32767 :
+                              p < 762 && duration < 0 ? 2147483647 : duration;
+            Bytes expected = translated(15);
+            expected = join(expected, p <= 765 ? Bytes{static_cast<std::uint8_t>(level)} : fields({level}));
+            expected = join(expected, fields({ticks, p <= 765 ? 7 : 15}));
+            if (p >= 759 && p <= 765) expected.push_back(0);
+            require(convert(client, 0x82, fields({513, 15, level, duration, 15}), update) == expected,
+                    "effect duration or amplifier changed");
+        }
+    }
+    for (int effect = 32; effect <= 39; ++effect) {
+        const int first = effect == 32 ? 759 : effect == 39 ? 774 : 766;
+        const auto give = fields({513, effect, 2, 300, 14});
+        const auto clear = fields({513, effect});
+        convert(client, 0x82, fields({513, effect, 1, 300}), -1);
+        convert(client, 0x82, join(give, {0}), -1);
+        convert(client, 0x4c, join(clear, {0}), -1);
+        if (p >= first) {
+            auto expected = join(translated(effect), fields({2, 300, p <= 765 ? 6 : 14}));
+            if (p <= 765) expected.push_back(0);
+            require(convert(client, 0x82, give, update) == expected &&
+                    convert(client, 0x4c, clear, remove) == translated(effect), "wrong effect indicator");
+            continue;
+        }
+        // A missing icon may be omitted, but never the rest of the batch
+        // or an actual inventory stack containing the same unknown effect.
+        std::string error;
+        for (const bool adjacent : {false, true}) {
+            WriteBuffer mixed, expected;
+            if (adjacent) {
+                packet_append(mixed, 8, Bytes(9, 0));
+                packet_append(expected, block, Bytes(9, 0));
+            }
+            packet_append(mixed, 0x82, give);
+            packet_append(mixed, 0x4c, clear);
+            if (adjacent) {
+                packet_append(mixed, 8, Bytes(9, 1));
+                packet_append(expected, block, Bytes(9, 1));
+            }
+            const auto* data = mixed.data();
+            auto size = mixed.size();
+            require(client.outgoing(data, size, error) && size == expected.size() &&
+                    std::equal(expected.raw().begin(), expected.raw().end(), data), "effect omission lost a neighbor");
+        }
+        convert(client, 0x5e, fields({1, 1340, 1, 0, 51, 1, effect, 140}), -1);
+    }
+    for (const int level : {-1, 256}) convert(client, 0x82, fields({513, 15, level, 50, 6}), -1);
+    convert(client, 0x82, fields({513, 15, 1, -2, 6}), -1);
+    convert(client, 0x82, fields({513, 15, 1, 50, 16}), -1);
+    convert(client, 0x82, fields({513, 40, 1, 50, 6}), -1);
+    convert(client, 0x4c, fields({513, 40}), -1);
+}
+
 void check_end(int p, const std::filesystem::path& directory) {
     std::string error;
     auto tables = Tables::open(p, directory, error);
@@ -298,6 +355,7 @@ void check_end(int p, const std::filesystem::path& directory) {
     Client client(tables);
     const auto mapped = [&](int id) { return p == 773 ? id : tables->client(Registry::clientbound, id); };
     check_end_light(client, p, mapped(0x2f), mapped(0x50));
+    if (p < 774) check_effects(client, p, mapped(0x82), mapped(0x4c), mapped(8));
     check_bobber(client, *tables, mapped(1), mapped(0x61));
     check_sign(client, p, mapped(0x06), p == 773 ? 7 : tables->client(Registry::block_entity, 7));
     if (p == 778) {
@@ -333,10 +391,10 @@ void check_end(int p, const std::filesystem::path& directory) {
         }
     }
     // Release registry IDs, independent of the tables under test.
-    constexpr int sounds[]{402,430,430,465,508,517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
-    constexpr int gates[]{513,537,537,576,600,603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
-    static_assert(std::size(gates) == 778 - 758 + 1 && std::size(sounds) == std::size(gates));
-    const int sound = sounds[p - 758] + 1;
+    constexpr int sounds[]{402,402,430,430,465,508,517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
+    constexpr int gates[]{513,513,537,537,576,600,603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
+    static_assert(std::size(gates) == 778 - 757 + 1 && std::size(sounds) == std::size(gates));
+    const int sound = sounds[p - 757] + 1;
     const int breath = p <= 765 ? 8 : p <= 772 ? 7 : p <= 775 ? 8 : 15;
     const int emitter = breath + 14;
     for (float power : {1.5f, 6.f}) {
@@ -487,7 +545,7 @@ void check_end(int p, const std::filesystem::path& directory) {
     require(convert(client, 6, join(join(location,{22}), gateway), mapped(6)) ==
             join(join(location, fields({p <= 760 ? 20 : p < 768 ? 21 : 22})), p <= 765 ? legacy : gateway), "gateway NBT");
     require(convert(client, 7, join(location, fields({1,0,665})), mapped(7)) ==
-        join(location, fields({1,0,gates[p-758]})), "gateway block event");
+        join(location, fields({1,0,gates[p-757]})), "gateway block event");
     if (p <= 765) {
         gateway[32] = 2;
         convert(client, 6, join(join(location,{22}), gateway), -1);
@@ -642,13 +700,13 @@ void charged_1204(Client& client, int protocol) {
 }
 
 void cooldown(Client& client, int protocol, const Tables& tables) {
-    constexpr std::array ids{858,897,897,925,948,952,952,990,993,993};
+    constexpr std::array ids{858,858,897,897,925,948,952,952,990,993,993};
     const int wire = protocol == 773 ? 0x16 : tables.client(Registry::clientbound, 0x16);
     for (int duration : {0,20,65535}) {
         WriteBuffer group;
         group.append_string("minecraft:ender_pearl");
         group.append_varint(duration);
-        const auto wanted = protocol < 768 ? fields({ids.at(protocol - 758),duration}) : group.raw();
+        const auto wanted = protocol < 768 ? fields({ids.at(protocol - 757),duration}) : group.raw();
         require(convert(client, 0x16, group.raw(), wire) == wanted, "incorrect pearl cooldown");
         if (protocol < 768) {
             group.append_u8(0);
@@ -1058,7 +1116,7 @@ struct PacketIds119 {
 };
 constexpr PacketIds119 ids119(int protocol) {
     switch (protocol) {
-    case 758: return {0x1b,-1,0x25,0x3f,0x33,0x2f,0x63, 0x39,0x4d,0x59,0x38,0x62,0x4f};
+    case 757: case 758: return {0x1b,-1,0x25,0x3f,0x33,0x2f,0x63, 0x39,0x4d,0x59,0x38,0x62,0x4f};
     case 759: return {0x18,0x3f,0x22,0x3d,0x31,0x2c,0x64, 0x37,0x4d,0x59,0x36,0x63,0x4f};
     case 760: return {0x1a,0x42,0x24,0x40,0x34,0x2e,0x67, 0x3a,0x50,0x5c,0x39,0x66,0x52};
     case 761: return {0x19,0x41,0x23,0x3f,0x32,0x2d,0x65, 0x39,0x4e,0x5a,0x38,0x64,0x50};
@@ -1340,7 +1398,7 @@ void pre_config(Client& client, const Tables& tables) {
     if (previews && !classic) preview_chat_profile(client, tables.format());
     if (initial) before_damage_registry(client, tables.protocol());
     require(!tables.format().configuration() && tables.format().named_nbt() &&
-        tables.join_registry().size() == (classic ? 23595U : first ? 26837U : previews ? 26831U : initial ? 28019U : earlier ? 32769U : 39164U),
+        tables.join_registry().size() == (tables.protocol() == 757 ? 23591U : classic ? 23595U : first ? 26837U : previews ? 26831U : initial ? 28019U : earlier ? 32769U : 39164U),
             "embedded registry layout");
     WriteBuffer scratch;
     std::string why;
@@ -1791,7 +1849,7 @@ int main(int argc, char** argv) {
     try {
         if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--end") {
             const auto first = argc == 4 ? std::stoi(argv[3]) : 764;
-            require(first >= 758 && first <= 773, "unsupported first End profile");
+            require(first >= 757 && first <= 773, "unsupported first End profile");
             for (int p = first; p <= 778; ++p) {
                 if (p != 774) check_end(p, std::filesystem::path(argv[2]) / ("native" + std::to_string(p) + "-tables"));
             }
@@ -1803,7 +1861,7 @@ int main(int argc, char** argv) {
         }
         if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--profile") {
             const int protocol = std::stoi(argv[2]);
-            require(protocol >= 758 && protocol <= 772, "expected an early direct profile");
+            require(protocol >= 757 && protocol <= 772, "expected an early direct profile");
             earlier(protocol, argv[3], argc == 5 ? argv[4] : nullptr);
             return 0;
         }

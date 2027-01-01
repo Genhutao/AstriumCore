@@ -41,6 +41,7 @@ from worldgen_probe import leveldat_seed
 # Gateway block entity and block. Particles: breath, explosion, emitter.
 # Last: raw sound_event ID (the network holder adds one).
 IDS = {
+    757: (20, 19, 0, 16, 30, 43, 20, 513, 8, 23, 22, 402),
     758: (20, 19, 0, 16, 30, 43, 20, 513, 8, 23, 22, 402),
     759: (22, 21, 1, 18, 33, 46, 20, 537, 8, 23, 22, 430),
     760: (22, 21, 1, 18, 33, 46, 20, 537, 8, 23, 22, 430),
@@ -69,6 +70,11 @@ DIMENSIONS = {'minecraft:overworld': (0, 'O'), 'minecraft:the_nether': (3, 'N'),
 NETHER_LEDGE = (11.5, -59., 13.5)
 END_LEDGE = (6.5, -59., 3.5)
 # Named dimension compounds exported by the pinned 1.18.2 server.
+DIMENSION_HASHES_757 = {
+    'O': '07eb26cd9688486e97ae455c776e43ba68e26ee4bfafc5ca011c236e89cf0d56',
+    'N': '870f8ca8745de66125491f0ec46a6667aad9f5d26d4f3f604fc613b02a9636e9',
+    'E': 'c70e618593447d8b7d2203a9e57a93f2f76f3fe0bf71075c3629ab0027802d1c',
+}
 DIMENSION_HASHES = {
     'O': '0f13d68a263a9b1290b4de0dc8e50134e4e5ab5e6b8e0b19557edb1018b6e02b',
     'N': '595e1266b8860c0e5d3f21211f96555d52667a91897dd172be25150c081a01cc',
@@ -86,7 +92,8 @@ def respawn(data, protocol):
     name = data.string()
     check(name in DIMENSIONS, 'unknown dimension', name)
     index, code = DIMENSIONS[name]
-    expected = DIMENSION_HASHES[code] if protocol <= 758 else name if protocol < 766 else index
+    hashes = DIMENSION_HASHES_757 if protocol == 757 else DIMENSION_HASHES
+    expected = hashes[code] if protocol <= 758 else name if protocol < 766 else index
     check(holder == expected, 'dimension registry mismatch', holder, name)
     if protocol < 778:
         data.read(8)  # hashed biome seed

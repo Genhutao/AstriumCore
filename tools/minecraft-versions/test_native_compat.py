@@ -17,16 +17,34 @@ from run_native_mixed import GOLD_ITEM, GOLD_STATE, PLAYER, connection, read_pos
 from run_native_pocket import ITEMS, MUSHROOM_STEW, STEW_IDS, VERSIONS, click, variants, versions_for
 from run_play393_dual import sha256_file
 from run_release_play import net_log
-from viaproxy import encode_string, encode_varint
+from viaproxy import Payload, encode_string, encode_varint
 
 
 class NativeProfiles(unittest.TestCase):
+    def test_legacy_effect_display_fields(self):
+        from effect_compat_probe import check_update
+
+        for p in range(757, 779):
+            with self.subTest(protocol=p):
+                raw = b'\xff' if p < 766 else encode_varint(255)
+                ticks = 32767 if p <= 758 else 80_000
+                flags = b'\x06' if p <= 765 else b'\x0e'
+                trailer = b'\0' if 759 <= p <= 765 else b''
+                correct = raw + encode_varint(ticks) + flags + trailer
+                self.assertEqual(check_update(Payload(correct), p, 'haste')['level'], 255)
+                end = 32767 if p <= 758 else 2147483647 if p < 762 else 0xffffffff
+                infinite = b'\x7f' + encode_varint(end) + flags + trailer
+                self.assertEqual(check_update(Payload(infinite), p, 'night_vision')['duration'], end)
+                for invalid in (correct[:-1], correct + b'\0', raw + encode_varint(ticks) + b'\x07' + trailer,
+                                raw + encode_varint(10) + flags + trailer, b'\x00' + correct[1:]):
+                    self.assertRaises(ValueError, check_update, Payload(invalid), p, 'haste')
+
     def test_mixed_posture_serializer_per_observer(self):
         # Shared flags + Pose, excluding the entity id. These are the
         # distinct metadata layouts captured on the 765 and 766 clients.
         ordinary = bytes.fromhex('00 00 02 06 14 05 ff')
         shifted = bytes.fromhex('00 00 02 06 15 05 ff')
-        expected = {758: bytes.fromhex('00 00 02 06 12 05 ff'),
+        expected = {757: bytes.fromhex('00 00 02 06 12 05 ff'), 758: bytes.fromhex('00 00 02 06 12 05 ff'),
                     759: bytes.fromhex('00 00 02 06 12 05 ff'), 760: bytes.fromhex('00 00 02 06 12 05 ff'),
                     761: bytes.fromhex('00 00 02 06 13 05 ff'),
                     762: ordinary, 763: ordinary, 764: ordinary, 765: ordinary, 766: shifted, 767: shifted,
@@ -82,11 +100,13 @@ class NativeProfiles(unittest.TestCase):
             tags118 = packet(0x67, b'\0')
             old = packet(0x26, world + registry + holder)
             path.write_bytes(gzip.compress(prefix + old + tags118))
-            self.assertEqual(captured_config(path, 758), registry + holder + b'\x02\x67\0')
+            for p in (757, 758):
+                self.assertEqual(captured_config(path, p), registry + holder + b'\x02\x67\0')
             self.assertRaises(ValueError, captured_config, path, 759)
             for missing in (b'', holder[3:], holder[:-1]):
                 path.write_bytes(gzip.compress(prefix + packet(0x26, world + registry + missing) + tags118))
-                self.assertRaises(ValueError, captured_config, path, 758)
+                for p in (757, 758):
+                    self.assertRaises(ValueError, captured_config, path, p)
             for bad in (flags + join + tags, join + tags, join + flags + flags + tags,
                         packet(0x28, world + b'\x0a\0') + flags + tags,
                         join + packet(0x6b, b'\0') + tags):
@@ -127,7 +147,7 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(predicted_stack((1161, 6), 769), b'\6' + encode_varint(1161) + b'\0\0')
         self.assertEqual(predicted_stack((1172, 6), 770), b'\1' + encode_varint(1172) + b'\6\0\0')
         self.assertEqual(predicted_stack((1103, 6), 765), b'\1' + encode_varint(1103) + b'\6\0')
-        for p in (758, 759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 770, 778):
+        for p in (757, 758, 759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 770, 778):
             self.assertEqual(predicted_stack(None, p), b'\0')
             self.assertEqual(click(p, 1, 42, 1, 2, carried=(1, 12), changed=[(36, None)]),
                              b'\0\1\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))

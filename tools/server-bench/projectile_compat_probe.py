@@ -35,6 +35,7 @@ from viaproxy import LOOPBACK, check_java
 # Independent registry IDs from the release reports: arrow, crossbow, pearl,
 # pearl entity, charged_projectiles and intangible_projectile. Through 765 items use NBT.
 IDS = {
+    757: (683, 1033, 858, 90, None, None),
     758: (683, 1033, 858, 90, None, None),
     759: (719, 1078, 897, 94, None, None),
     760: (719, 1078, 897, 94, None, None),
@@ -55,6 +56,7 @@ IDS = {
 
 # The item registry and entity type registry use independent numbers.
 SPECTRAL = {
+    757: (1006, 84),
     758: (1006, 84),
     759: (1049, 87),
     760: (1049, 87),
@@ -72,6 +74,7 @@ SPECTRAL = {
 # Experience bottle item, thrown entity, orb entity. Protocols before
 # 1.21.5 carry the orb value in a dedicated spawn instead of entity data.
 BOTTLE = {
+    757: (940, 91, 25),
     758: (940, 91, 25),
     759: (983, 95, 27),
     760: (983, 95, 27),
@@ -90,6 +93,7 @@ BOTTLE = {
 # Snowball item, egg item, snowball, thrown egg, chicken, chicken variant serializer.
 # From 770 onward the two egg colours follow the ordinary egg in the registry.
 HATCH = {
+    757: (780, 794, 83, 89, 10, None),
     758: (780, 794, 83, 89, 10, None),
     759: (817, 832, 86, 93, 12, None),
     760: (817, 832, 86, 93, 12, None),

@@ -16,7 +16,7 @@ CLASS_758 = {
 }
 
 EXTRACT = """
-            // 1.18.2 transmits full dimension holders, including on respawn.
+            // 1.18.x transmits full dimension types, including on respawn.
             var dimensions = access.d(hb.N);
             for (String name : List.of("overworld", "the_nether", "the_end")) {
                 var tag = dimensions.a(new yt("minecraft", name));
@@ -64,7 +64,63 @@ EXTRACT = """
             Files.write(output.resolve("arguments.txt"), parsers);"""
 
 
-def stock_source(parent, registry):
+# 1.18 and 1.18.1 share a different RegistryAccess and load tags through
+# ServerResources. Keep all common holder, recipe, packet and replay checks
+# above the per-version substitutions.
+CLASS_757 = {
+    'yv': 'yj', 'zc': 'yv', 'afb': 'aen', 'afn': 'aez', 'afq': 'afc', 'buw': 'bue', 'caj': 'bzr',
+    'crb': 'cqj', 'hb': 'gx', 'hc': 'gy', 'ok': 'oc', 'oq': 'oi', 'pd': 'ov', 'px': 'pm', 'py': 'pn',
+    'rc': 'qr', 'rd': 'qs', 'sa': 'rp', 'sp': 'se', 'su': 'sj', 'tl': 'ta', 'rv': 'rk', 'vb': 'uq',
+    've': 'ut', 'vf': 'uu', 'wb': 'vp', 'yt': 'yh', 'axy': 'axh', 'ry': 'rn', 'tp': 'te', 'axo': 'awx',
+    'cry': 'crg', 'fw': 'fu', 'aii': 'ahs',
+}
+
+
+def before_holders(source, registry):
+    """Use each 757 release's original codec for inline dimension types."""
+    edits = {'758': '757'}
+    if registry:
+        first = source.index('try (var resources = new afu(')
+        last = source.index('            // 1.18.x transmits', first)
+        source = source[:first] + """var access = hc.b();
+        try (var game = zc.a(pack.f(), access, dn.a.class.getEnumConstants()[2], 2,
+                Runnable::run, Runnable::run).join()) {
+            yd.a(JsonOps.INSTANCE, game.i(), access);
+            game.j();
+""" + source[last:]
+        edits.update({
+            'registry.m().a()': 'registry.g().a()', 'hb.X': 'hb.aa', 'hb.W': 'hb.Z', 'hb.N': 'hb.Q',
+            'new buw(item, 1).t()': 'new buw(item, 1).s()',
+            'cry.u': 'cry.k', 'dimensions.c(dimensions.a(tag)).orElseThrow()': 'tag',
+            'restored.b()': 'restored != null', 'parsers.size() == 46': 'parsers.size() == 44',
+            'buffer.a(hc.c, access)': 'buffer.a(access.a, access)',
+            'var registries = buffer.a(hc.c).f().b().toList();':
+                'var decoded = buffer.a(access.a);\n'
+                '            var registries = java.util.stream.StreamSupport.stream(hc.a().spliterator(), false)\n'
+                '                .filter(entry -> entry.a()).toList();',
+            'describe(dynamic, entry.b())': 'describe(dynamic, decoded.d(entry.b()))',
+            'new vf(aii.a(access))': 'new vf(game.e().a(access))',
+            'tags.b().size() == 6': 'tags.b().size() == 5',
+            'game.e().b().stream()': 'game.f().b().stream()',
+        })
+    else:
+        edits.update({
+            'hb.aP': 'hb.aR',
+            'section.c(x >> 2, ab >> 2, z >> 2).b()': 'biomes.a(section.c(x >> 2, ab >> 2, z >> 2)) >= 0',
+            'login.g().b().count() == 2 &&': 'login.g().d(hb.Q).d().size() == 4 &&',
+            'login.g().b().mapToInt(entry -> entry.b().e().size()).sum() == 65':
+                'login.g().d(hb.aR).d().size() == 61',
+            'login.h().b() && registries.d(hb.N).a(login.i().a()) != null':
+                'login.h().a(registries.d(hb.Q).a(login.i().a()))',
+            'networkTags.b().size() == 6': 'networkTags.b().size() == 5',
+        })
+    for old, new in edits.items():
+        require(old in source, f'missing 1.18/1.18.1 stock operation {old}')
+        source = source.replace(old, new)
+    return re.sub(r'\b(' + '|'.join(CLASS_757) + r')\b', lambda m: CLASS_757[m[0]], source)
+
+
+def stock_source(parent, registry, protocol=758):
     source = parent.read_text('utf8')
     edits = {'759': '758', '1089': '1058', 'size() == 11': 'size() == 6'}
     if registry:
@@ -111,11 +167,13 @@ def stock_source(parent, registry):
     else:
         helper = Path(__file__).resolve().parents[2] / 'native/tests/protocol758_commands.java'
         source += '\n' + helper.read_text('utf8')
+    if protocol == 757:
+        source = before_holders(source, registry)
     parent.write_text(source, encoding='utf8')
     return parent
 
 
-def extra_tables(directories):
+def extra_tables(directories, protocol):
     """Each holder is a complete, named NBT compound from the Mojang codec."""
     def identical(name):
         rows = [(d / 'registry' / name).read_bytes() for d in directories]
@@ -123,7 +181,8 @@ def extra_tables(directories):
         return rows[0]
 
     parsers = identical('arguments.txt').decode('ascii').splitlines()
-    require(len(parsers) == 46 and parsers == sorted(set(parsers)), 'wrong command argument names')
+    require(len(parsers) == (44 if protocol == 757 else 46) and parsers == sorted(set(parsers)),
+            'wrong command argument names')
     living = identical('living.bin')
     require(len(living) == 113 and set(living) == {0, 1}, 'wrong entity spawn kinds')
     tags = bytearray(living)

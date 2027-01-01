@@ -1158,15 +1158,45 @@ class Payload {
         return chat_component() && boolean(optional) && (!optional || chat_component()) && in_.empty();
     }
 
-    bool classic_effect() {
-        // 765 uses a signed byte amplifier and a trailing optional factor
-        // compound. Sending no factor leaves the stock effect default.
-        std::int32_t level{};
-        if (!value() || !field(Registry::effect) || in_.read_varint(level) != ok ||
-            level < 0 || level > 127) return false;
-        out_.append_u8(static_cast<std::uint8_t>(level));
-        if (!value() || !bytes(1) || !in_.empty()) return false;
-        if (!tables_.format().pre_1_19()) out_.append_u8(0);
+    bool classic_effect(bool remove) {
+        std::int32_t entity{}, effect{}, level{}, duration{};
+        std::uint8_t flags{};
+        if (in_.read_varint(entity) != ok || entity < 0 || in_.read_varint(effect) != ok || effect < 0)
+            return false;
+        if (!remove && (in_.read_varint(level) != ok || level < 0 || level > 255 ||
+                        in_.read_varint(duration) != ok || duration < -1 ||
+                        in_.read_u8(flags) != ok || (flags & 0xf0))) return false;
+        if (!in_.empty()) return false;
+
+        const int version = tables_.protocol();
+        const int mapped = tables_.client(Registry::effect, effect);
+        if (mapped < 0) {
+            // No matching visual indicator: darkness (1.19), trial/raid
+            // omens and four potion effects (1.20.5), nautilus (1.21.11).
+            // Omit only these validated entity notifications, including
+            // their removals. Never use a substitute effect in a stack.
+            return (effect == 32 && version <= 758) ||
+                   (effect >= 33 && effect <= 38 && version <= 765) ||
+                   (effect == 39 && version < 774);
+        }
+        out_.append_varint(entity);
+        const int key = mapped + (version < 764 ? 1 : 0);
+        if (version == 757) out_.append_u8(static_cast<std::uint8_t>(key));
+        else out_.append_varint(key);
+        if (remove) return true;
+
+        // 1.18 capped long displays at 32,767. From 1.19.4 clients
+        // understand -1 as infinite. The server always owns expiry.
+        if (version <= 758 && (duration < 0 || duration > 32767)) duration = 32767;
+        else if (version < 762 && duration < 0) duration = std::numeric_limits<std::int32_t>::max();
+        if (version <= 765) {
+            // Stock writes (amplifier & 255) into one signed byte.
+            out_.append_u8(static_cast<std::uint8_t>(level));
+            flags &= 7; // no blend bit
+        } else out_.append_varint(level);
+        out_.append_varint(duration);
+        out_.append_u8(flags);
+        if (version >= 759 && version <= 765) out_.append_u8(0); // no optional factor compound
         return true;
     }
 
@@ -2101,9 +2131,6 @@ public:
                 break;
             case 0x6f: if (modern_) return clocks(); break;
             case 0x81: return attributes();
-            case 0x82:
-                if (tables_.protocol() <= 765) return classic_effect();
-                break;
             default: break;
             }
         }
@@ -2126,7 +2153,9 @@ public:
         case 0x2e: return level_particles();
         case 0x3d: return value() && recipe_display() && in_.empty();
         case 0x48: return book() && in_.empty();
-        case 0x4c: case 0x82: return value() && field(Registry::effect) && tail();
+        case 0x4c: case 0x82:
+            if (tables_.protocol() < 774) return classic_effect(id == 0x4c);
+            return value() && field(Registry::effect) && tail();
         case 0x5e: return stack() && in_.empty();
         case 0x61: return metadata(tracked) && in_.empty();
         case 0x64: {  // Set Equipment
@@ -2391,7 +2420,9 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             return false;
         }
         omit_end_sky = payload.omit_end_sky();
-        if (frame.id == 0x16 && changed && payload_.empty() && tables_->format().pre_1_21_2()) {
+        if (changed && payload_.empty() &&
+            ((frame.id == 0x16 && tables_->format().pre_1_21_2()) ||
+             ((frame.id == 0x4c || frame.id == 0x82) && protocol() < 774))) {
             if (offset != copied) outgoing_.append(data + copied, offset - copied);
             copied = input.position();
             continue;

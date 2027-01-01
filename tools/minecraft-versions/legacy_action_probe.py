@@ -11,7 +11,7 @@ import time
 from release_chunks import boolean, read_chunk, require
 from release_gameplay import packed_position, place_stone
 from release_wire import RecordedWire, login, read_join, read_position, settings, system_text, teleport_ack
-from run_native773 import TABLES, TARGET, profile_for
+from run_native773 import RELEASE_PROTOCOL, TABLES, TARGET, profile_for
 from run_play393_dual import sha256_file, write_json
 from verify_native773 import official
 from viaproxy import LOOPBACK, check_java, encode_string
@@ -22,7 +22,7 @@ from paper_probe_host import arguments, command, compile_plugin, server, stage
 from placement_receipt_checks import ADMIN, RUNNER, SITE, report, tp
 import functional_probe as fp
 
-# The 1.18.2 reports give the block state IDs, not item IDs.
+# The 1.18.x reports give the block state IDs, not item IDs.
 TABLE = 3413
 CHEST = 2091
 BOX = (25, 90, -41)
@@ -224,8 +224,9 @@ def trials(admin, bot):
 
 def main():
     parser = arguments(__doc__)
-    parser.add_argument('--tables', required=True, type=Path, help='parent of native758-tables')
-    parser.add_argument('--protocol', type=int, choices=(758,), default=758)
+    parser.add_argument('--tables', required=True, type=Path, help='parent of native757-tables or native758-tables')
+    parser.add_argument('--protocol', type=int, choices=(757, 758), default=758)
+    parser.add_argument('--release', choices=('1.18', '1.18.1', '1.18.2'))
     parser.add_argument('--references', type=Path, required=True)
     parser.add_argument('--java', type=Path, required=True)
     args = parser.parse_args()
@@ -234,7 +235,9 @@ def main():
     tables = args.tables / f'native{p}-tables'
     filename, digest = TABLES[p]
     require(sha256_file(tables / filename) == digest, 'unverified protocol data')
-    desc = profile_for(tables, TARGET[p])
+    release = args.release or TARGET[p]
+    require(RELEASE_PROTOCOL[release] == p, 'release mismatch')
+    desc = profile_for(tables, release)
     out = stage(args, 'legacy-actions', ADMIN)
     compile_plugin(out, BENCH / 'placement-receipt-plugin', 'PlacementReceiptProbe')
     capture = out / (RUNNER + '.bin.gz')
@@ -242,6 +245,7 @@ def main():
         fp.wait_initial_sync(admin)
         with ExitStack() as stack:
             result = trials(admin, Builder(stack, admin, desc, capture))
+    result.update(protocol=p, release=release)
     result['wire_sha256'] = sha256_file(capture)
     result['stock'] = official(java, args.references, desc.release, [capture], out, expected=(1, 0, 1))
     write_json(out / 'report.json', result)

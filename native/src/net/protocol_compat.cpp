@@ -15,6 +15,8 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{757, 283605, "c7570b358e8fa569b8e2ed755b50c6ceb1e5333650feafa3b76c3cdfa76fa8f0", "ASTR757\x01",
+        {1101, 113, 1203, 0, 75, 32, 0, 38, 898, 20342, 34, 24, 13, 88, 0, 44, 61, 104, 48}},
     Profile{758, 285475, "942b4f2c9973a2cdcd9ca4335fdedc58819c547775ec744276d54b3a4f8bb4ed", "ASTR758\x01",
         {1101, 113, 1203, 0, 75, 32, 0, 38, 898, 20342, 34, 24, 13, 88, 0, 46, 61, 104, 48}},
     Profile{759, 296545, "a5d14e4b04cf77580d67ed468d68a16e8a91f03518f3c923ccfa626ef84557d8", "ASTR759\x01",

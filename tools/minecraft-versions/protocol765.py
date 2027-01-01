@@ -1,4 +1,4 @@
-"""Bind stock 1.18.2–1.20.4 packet classes to resource names.
+"""Bind stock 1.18–1.20.4 packet classes to resource names.
 
 The original ConnectionProtocol has no key strings. Its dispatch tables
 supply all numbers. Check each pinned server JAR's classes against its
@@ -529,8 +529,23 @@ WIRE_KEYS_762 = {
 }
 
 
+# In both 757 JARs these symbols correspond to the resource names of the
+# sorted 758 classes. The packet numbers themselves are always exported
+# independently from each JAR and the complete dispatch digest is pinned.
+WIRE_CLASSES_757 = """
+    qv qw qx qy qz ra rb rc rd re rf rg rh ri rj rk rl rm rn ro rp rq rr rs rt ru rv rw rx ry rz
+    sa sb sc se sf sg sh sj sk sl sm$a sm$b sm$c sn so sp sq sr ss st su sv sw sx sy sz
+    ta tb tc td te tf tg th ti tj tk tl tm tn to tp tq tr ts tt tu tv tw tx ty tz
+    ua ub uc ud ue uf ug uh ui uj uk ul um un uo up uq ur us ut uu uy uz
+    va vb vc vd ve vf vg vh vi vj vk vl vm vn vo vp$a vp$b vp$c vp$d vq vr vs vt vu vv vw vx vy vz
+    wa wb wc wd we wf wg wh wi wj wk wl wm wn wo wp wq
+""".split()
+WIRE_KEYS_757 = {key: WIRE_KEYS_758[parent]
+                 for key, parent in zip(WIRE_CLASSES_757, sorted(WIRE_KEYS_758), strict=True)}
+
+
 def packet_report(path, protocol=765):
-    symbols = {758: WIRE_KEYS_758, 759: WIRE_KEYS_759, 760: WIRE_KEYS_760, 761: WIRE_KEYS_761, 762: WIRE_KEYS_762, 763: WIRE_KEYS_763,
+    symbols = {757: WIRE_KEYS_757, 758: WIRE_KEYS_758, 759: WIRE_KEYS_759, 760: WIRE_KEYS_760, 761: WIRE_KEYS_761, 762: WIRE_KEYS_762, 763: WIRE_KEYS_763,
                764: WIRE_KEYS_764, 765: WIRE_KEYS}[protocol]
     report = {}
     seen = set()

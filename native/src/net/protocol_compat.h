@@ -50,6 +50,7 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{757, "--compat-757", "1.18.1", "1.18/1.18.1", 2, 65, 0x22},
     Format{758, "--compat-758", "1.18.2", "1.18.2", 2, 65, 0x22},
     Format{759, "--compat-759", "1.19", "1.19", 3, 75, 0x1f},
     Format{760, "--compat-760", "1.19.2", "1.19.1/1.19.2", 3, 74, 0x21},
