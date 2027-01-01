@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include "mob_lifecycle.h"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -21,6 +23,9 @@ struct State {
     // hatched chicken additionally remembers its cold/temperate/warm variant.
     std::uint16_t growth_ticks = 0;
     std::uint8_t hatched = 0; // 0 other, 1 standard, 2 cold, 3 warm
+    Origin origin = Origin::legacy;
+    std::uint16_t cooldown = 0, love_ticks = 0, love_item = 0;
+    std::array<std::uint8_t,16> breeder{};
     double size_scale() const noexcept { return growth_ticks ? .5 : 1.; }
 };
 

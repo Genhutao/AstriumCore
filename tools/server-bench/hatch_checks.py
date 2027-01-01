@@ -106,7 +106,8 @@ ROW = struct.Struct('<i7d2fiiBiiHB')
 
 def storage(path):
     data = bytearray(path.read_bytes())
-    assert data[:8] == b'MCMOBS4\n'
+    traits = data[:8] == b'MCMOBS5\n'
+    assert traits or data[:8] == b'MCMOBS4\n'
     assert zlib.crc32(data[:-4]) == struct.unpack_from('<I', data, len(data)-4)[0]
     dim, count = struct.unpack_from('<iI', data, 8)
     assert dim == 0 and count <= 512
@@ -119,6 +120,10 @@ def storage(path):
         fields = ROW.unpack_from(data,cursor)
         cursor += ROW.size
         rows.append((species,fields,cursor-3))
+        if traits:
+            state = struct.unpack_from('<BHHH16s',data,cursor)
+            assert state == (3 if fields[-1] else 2,0,0,0,bytes(16)), (species,fields,state)
+            cursor += 23
     assert len(data) == cursor+4
     return data, rows
 
@@ -137,6 +142,7 @@ def check_growth(out, args):
     struct.pack_into('<H', data, offset, 120)
     write_checked(path, data[:-4])
     with server(out, args, 'hatching-growth') as (admin, join):
+        expect(admin, '/gamemode creative', 'Creative')
         shot = Throws(admin)
         # Chunks spanning the signed seam can be loaded by the first PLAY
         # batch. The mob pool admits those deferred rows every ten ticks.
@@ -153,7 +159,7 @@ def check_growth(out, args):
         assert b'\x10\x08\x01\x11\x1b\x00\xff' not in meta(late,0,cold)
     _, rows = storage(path)
     assert [v[-2] for _,v,_ in rows if v[-1] == 2] == [0]
-    print('PASS MCMOBS4 variants, age and species across restart, adult dimensions and late-viewer replay')
+    print('PASS egg variants, age and species across restart, adult dimensions and late-viewer replay')
 
 
 def check_limit(out, args):
@@ -167,6 +173,7 @@ def check_limit(out, args):
         write_checked(path,b'MCMOBS4\n'+struct.pack('<iI',0,count)+row*count)
         with server(out, args, 'hatching-pool-'+str(free)) as (admin,join):
             observer = join(VICTIM)
+            expect(admin, '/gamemode survival', 'Survival')
             position(admin, admin, .5, .5)
             position(admin, observer, 12.5, 12.5)
             shot = Throws(admin)
@@ -258,6 +265,10 @@ def check_hatching(out, args):
         expect(admin, '/summon blaze 22.5 -59 2.5', 'Summoned new')
         row = shot.shoot('blaze',victim,'SNOWBALL')
         assert row['damage'] == 'BLAZE/3.0' and row['damages'] == '1', row
+        # Do not leave a survival player within reach of the saved Blaze
+        # during the six-second growth watch on the next host.
+        expect(admin, '/gamemode creative', 'Creative')
+        position(admin,admin,-10.5,.5)
         print('PASS live blaze contact has genuine thrown damage with a three-point base')
 
     check_growth(out,args)

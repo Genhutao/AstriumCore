@@ -182,7 +182,7 @@ def start_backend(args, server, backend, log_path, sessions, *, compatibility=No
                '--hold-seconds', str(hold), '--net-port', str(backend), '--bind-ip', LOOPBACK,
                '--server-properties', str(server / 'server.properties')]
     for protocol, tables in (compatibility or {}).items():
-        require(protocol in range(765, 774) or protocol in range(775, 779), 'unrecognized direct adapter')
+        require(protocol in range(764, 774) or protocol in range(775, 779), 'unrecognized direct adapter')
         command.extend([f'--compat-{protocol}', str(tables.resolve(strict=True))])
     return start_process(command, server, env, log_path, 'Astrium')
 

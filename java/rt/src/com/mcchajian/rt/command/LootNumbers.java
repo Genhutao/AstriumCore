@@ -62,7 +62,7 @@ final class LootNumbers {
     }
 
     /** Uniform integer bounds are inclusive. Looting uses the continuous provider instead. */
-    private double sample(JsonElement input, boolean whole, String field) {
+    double sample(JsonElement input, boolean whole, String field) {
         if (input == null || !input.isJsonObject()) return number(input, field);
         JsonObject provider = input.getAsJsonObject();
         String type = key(provider, "type", "uniform");

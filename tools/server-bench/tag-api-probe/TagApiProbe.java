@@ -22,7 +22,12 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class TagApiProbe extends JavaPlugin {
     private static final NamespacedKey WATCHED = new NamespacedKey("tagcheck", "watched");
     private static final NamespacedKey MIXED = new NamespacedKey("tagcheck", "mixed");
+    private final LootApiChecks loot = new LootApiChecks();
     private Tag<EntityType> held;
+
+    @Override public void onEnable() {
+        getServer().getPluginManager().registerEvents(loot, this);
+    }
     private Set<EntityType> original;
 
     private static void check(boolean condition, String message) {
@@ -121,6 +126,7 @@ public final class TagApiProbe extends JavaPlugin {
         if (args.length != 1) return false;
         try {
             if (args[0].equals("selectors") || args[0].equals("granted")) selectors(sender, args[0].equals("granted"));
+            else if (args[0].startsWith("loot")) loot.run((org.bukkit.entity.Player) sender, args[0]);
             else test(args[0]);
             sender.sendMessage("TAGCHECK PASS " + args[0]);
         } catch (Throwable error) {

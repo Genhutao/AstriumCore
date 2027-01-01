@@ -465,6 +465,19 @@ q140 + java-q93 另跑同服三人测试。1.21.10 和 1.21.11 分别与 26.1.2�
 - [原版回放](../../build/tmp/continuation/versions/native-stations-q183/stock/report.json)对 21 个适配发行版重读 42 次会话、8,805 帧、4,914 个区块、117,936 节、252 份完整菜单。2 次 774 对照会话使用协议脚本重放。10 个点击包经原版重编码后改变了预测槽位映射的迭代顺序。[校验器](../../native/tests/protocol_compat_click.java)要求原始和重编码两份包都经官方编解码器完整读取，校验包头和光标字节，拒绝重复键、额外组件和尾部字节，逐键比较物品栈的完整内容。
 - [运行说明](../../tools/minecraft-versions/README.md#工作台合成与共享箱重登)使用 `--stations`。复核用例覆盖顺序存取和换协议重登。它没有模拟多人同时修改同一槽，不能作容器争用或外网认证的凭据。
 
+## q189 原生 764 和 23 版重登
+
+`--compat-764 <表目录>` 允许 1.20.2 直连普通 774 世界。测试使用 q189、java-q132、离线回环监听器和三个独立的超平坦世界测试场景。默认入口仍只接受 774，适配器拒绝非回环及在线认证模式。下列证据均来自协议程序实际建立的 TCP 连接，原版核对使用本地服务端类库，没有进行图形客户端操作。
+
+[本地生成器](../../tools/minecraft-versions/generate_native773.py)以 1.20.2 和 1.21.11 两个服务端 JAR 为输入，读取[原版包分派类](../../tools/minecraft-versions/protocol765.py)、注册表、标签与配方。1.20.2 的适配表为 343,607 字节，SHA-256 为 `4ee65735a609949cc848d7d399250e271d03648cfdbc9dd8477fc60f77e2931a`。CONFIG 单包包含 6 张动态表、145 项，另有 12 组共 403 个标签、4,896 个条目。核实 24,276 个可逆方块状态及 1,174 条具名配方，其中 1,160 个键与后端对应。
+
+- [文本转换](../../native/src/net/protocol_compat_component.h)将后端 NBT 组件变为旧版 JSON，覆盖文本、翻译参数、按键、附加内容、基础样式、引号和 Unicode 代理对。未知交互事件、重复键、无效编码及超限嵌套均拒绝。旧版不识别正常进服时的 Game Event 13，首轮原版重读暴露了这一差异。修订后只省略精确的默认标记、20 Hz 常规计时和零步进。其他未知事件和非默认计时会拒绝。[包测试](../../native/tests/protocol778_selftest.cpp)还核对同一缓冲区中随后的方块更新未被误删。
+- [12 个启动拒绝场景](../../build/tmp/continuation/versions/native764-q189/guards/report.json)与[三次启动](../../build/tmp/continuation/versions/native764-q189/run/report.json)均通过。10 次 PLAY 包含 6 次 1.20.2 和 4 次 774，对照检查放置、破坏、箱子存取、坐标、心跳和同一 UUID 切换。[原版重读](../../build/tmp/continuation/versions/native764-q189/verify/report.json)核对 1.20.2 的 1,042 帧、702 个区块及 16,848 节。
+- [三端同时在线](../../build/tmp/continuation/versions/native-mixed764-q189/run/report.json)在 1.20.2、1.21.11 和 26.4 间核对聊天身份、移动、下蹲、疾跑、金块同步与断开清理。无映射物品被拒绝后切到 774，再用 1.20.2 重登，验证两项配方界面设置、1,160 个配方和 1,159 个未读高亮。[两端原版重读](../../build/tmp/continuation/versions/native-mixed764-q189/verify/report.json)共 616 帧、351 个区块。
+- 1.20.2 至 26.4 共 23 个发行版，逐一完成[背包木料合成](../../build/tmp/continuation/versions/native-pockets-q189/runs/pocket/report.json)、[可疑炖菜](../../build/tmp/continuation/versions/native-pockets-q189/runs/stew/report.json)、[工作台与共享箱](../../build/tmp/continuation/versions/native-pockets-q189/runs/stations/report.json)。每组都在新世界副本运行，停服后换协议重登。合计 138 次 PLAY，重新读档确认 23 个槽共 276 枚下界之星，全部取回后箱子为空。1.20.2 的工作台菜单为 11，箱子为 2，两个标题均核对 JSON 翻译键。箱子按顺序存取，不据此推断同槽并发行为。
+- 6 次普通 774 会话以协议脚本核对，其余 22 个适配发行版用[对应原版 JAR](../../build/tmp/continuation/versions/native-pockets-q189/stock/report.json)逐一读取三组转录，共 132 次会话、26,480 帧、15,444 个区块、370,656 节和 704 份完整菜单。9 次点击重编码改变了预测槽位映射的迭代次序，经逐键和物品字节比较一致。另用当前脚本重读 q183 的 132 次三组会话、11 次单版读写和 5 次同服记录，均通过。
+- [复跑指引](../../tools/minecraft-versions/README.md#普通可写世界的直连矩阵)用 `--minimum 764` 加入 1.20.2，`--minimum 765` 保留此前 22 版范围。此处复测三组全部发行版以及 764 单版读写和混合会话，未在 q189 上重跑其他 13 个适配器各自的三轮世界场景。
+
 ## 可写世界的多版本玩法
 
 本节固定使用 ViaProxy 3.5.0、q42 普通 774 后端和 java-q24，复用同一清单此前校验过的 106 份本地制品记录。两个测试各使用新的 774 超平坦世界副本。每个标签分配独立的普通玩家、方块坐标和操作数量。只有独立的关服账号有 OP 权限。测试账号以快捷栏包和方块交互包操作，`/list` 用于确认最后的消息已被后端处理。

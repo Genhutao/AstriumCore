@@ -539,6 +539,8 @@ public final class NativeBridge {
 
     /** The dimension is fixed for a snapshot and every subsequent operation on its revision.
      * Pass a null version array for read-only SNBT, or a long[2] for a conditional edit. */
+    /** Supplemental cooking data, fetched once when the recipe registry is built. */
+    public static native byte[] cookingRecipes();
     public static native boolean canCook(int item, int kind);
 
     /** Null on invalid or stale access, empty on unchanged poll, otherwise a complete tile image. */
@@ -788,6 +790,8 @@ public final class NativeBridge {
 
     /** Seven words per loaded mob. A zero entityId selects the dimension's entire active set. */
     public static native long[] mobSnapshot(int dimension, int entityId);
+    /** Adds one packed lifecycle word while retaining the original seven-word endpoint. */
+    public static native long[] mobSnapshotWithTraits(int dimension, int entityId);
     /** Type name, with native width, height and maximum health written to the destination. */
     public static native String mobType(int networkType, float[] dimensions);
     /** IDs of players already tracking this exact wire entity in the requested dimension. */

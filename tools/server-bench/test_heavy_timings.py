@@ -39,6 +39,26 @@ def matches(row):
 
 
 class HeavyTimings(unittest.TestCase):
+    def block_drop(self, *, entity=32, count=3, x=0.5, confirm=True):
+        add = probe.fp.vi(32) + bytes(16) + probe.fp.vi(71) + struct.pack('>ddd', x, -58.54, 0.5)
+        meta = probe.fp.vi(entity) + bytes([8, 7, count]) + probe.fp.vi(1589)
+        clock = Clock([(0.1, air(0 if confirm else 1)), (2.2, (0x01, add, 0)), (3.4, (0x61, meta, 0))])
+        with patch.object(probe, 'time', clock):
+            return probe.wait_block_drop(clock, 0, (0, -59, 0), 1589, 3)
+
+    def test_delayed_block_drop(self):
+        nearby, metadata, ok, ms = self.block_drop()
+        self.assertTrue(ok)
+        self.assertEqual(nearby[0]['id'], metadata[0]['id'])
+        self.assertTrue(3400 <= ms < 3500)
+
+    def test_unrelated_or_incomplete_block_drop(self):
+        for args in ({'entity': 33}, {'count': 1}, {'x': 5.5}, {'confirm': False}):
+            with self.subTest(args=args):
+                _, _, ok, ms = self.block_drop(**args)
+                self.assertFalse(ok)
+                self.assertTrue(12000 <= ms < 12100)
+
     def pickup(self, schedule, require_drop=False):
         clock = Clock(schedule)
         with patch.object(probe, 'time', clock):

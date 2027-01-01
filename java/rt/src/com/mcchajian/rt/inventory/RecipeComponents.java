@@ -9,10 +9,10 @@ import java.util.HashSet;
 
 /** Merge recipe result components over an optional transmute base. Only publish results
  * which can be received by the client and restored to player inventory without loss. */
-final class RecipeComponents {
+public final class RecipeComponents {
     private RecipeComponents() {}
 
-    static byte[] apply(String item, int count, byte[] source, byte[] json) {
+    public static byte[] apply(String item, int count, byte[] source, byte[] json) {
         if (json == null || json.length == 0 || json.length > 262144) return null;
         try {
             var root = new Nbt.CompoundTag();

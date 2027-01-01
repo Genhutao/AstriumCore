@@ -11,6 +11,9 @@ import static com.mcchajian.rt.inventory.Nbt.*;
 
 /** Immutable repository versions. The native side retains unrecognized disk fields. */
 final class TileImage {
+    // One optional metadata mask on the wire, independent dirty keys in Java.
+    static final int SPEED = 128, HISTORY = 256, BREW_LENGTH = 512;
+    static final int COOK_FIELDS = SPEED | HISTORY | BREW_LENGTH;
     static final int PDC = 1, NAME = 2, LOCK = 4, TIMERS = 8, COOLDOWN = 16, BREW = 32, FUEL = 64;
     static final String DATA = "PublicBukkitValues";
     static final int MAX_ENTITY = 16 * 1024 * 1024;
@@ -166,8 +169,8 @@ final class TileImage {
                 out.writeLong(second.identity);
                 out.writeLong(second.slots);
             }
-            out.writeByte(flags);
-            if ((flags & (PDC | NAME | LOCK)) != 0) {
+            out.writeByte((flags & 127) | ((flags & COOK_FIELDS) == 0 ? 0 : 128));
+            if ((flags & (PDC | NAME | LOCK | COOK_FIELDS)) != 0) {
                 byte[] patch = toNamedBytes(data, "");
                 out.writeInt(patch.length);
                 out.write(patch);

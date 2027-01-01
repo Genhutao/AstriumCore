@@ -26,7 +26,7 @@ public interface Registry<T extends Keyed> extends Iterable<T> {
             .filter(type -> type != org.bukkit.entity.EntityType.UNKNOWN).toArray(org.bukkit.entity.EntityType[]::new));
     Registry<org.bukkit.MusicInstrument> INSTRUMENT = null;
     Registry<org.bukkit.inventory.ItemType> ITEM = null;
-    Registry<org.bukkit.loot.LootTables> LOOT_TABLES = null;
+    Registry<org.bukkit.loot.LootTables> LOOT_TABLES = McRegistry.of(null, org.bukkit.loot.LootTables::values);
     Registry<org.bukkit.Material> MATERIAL = McRegistry.of(null, () -> java.util.Arrays.stream(Material.values())
             .filter(material -> !material.isLegacy()).toArray(Material[]::new));
     Registry<org.bukkit.inventory.MenuType> MENU = null;

@@ -4,10 +4,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 import java.util.function.Predicate;
 
 import org.bukkit.Material;
@@ -89,9 +87,25 @@ public interface RecipeChoice extends Predicate<ItemStack>, Cloneable {
     // ==================================================================
 
     /** 按 {@link Material} 集合匹配（上游 {@code RecipeChoice.MaterialChoice}）。 */
-    final class MaterialChoice implements RecipeChoice {
+    class MaterialChoice implements RecipeChoice {
 
-        private final Set<Material> choices;
+        private final List<Material> choices;
+
+        protected MaterialChoice() {
+            choices = List.of();
+        }
+
+        public MaterialChoice(Material material) {
+            this(Collections.singletonList(material));
+        }
+
+        public MaterialChoice(org.bukkit.Tag<Material> tag) {
+            this(Objects.requireNonNull(tag, "tag").getValues());
+        }
+
+        public MaterialChoice(List<Material> choices) {
+            this((Collection<Material>) choices);
+        }
 
         /**
          * @param choices 候选材料（非空、不含 null）
@@ -111,28 +125,33 @@ public interface RecipeChoice extends Predicate<ItemStack>, Cloneable {
             this.choices = copyOf(choices);
         }
 
-        private static Set<Material> copyOf(final Collection<Material> source) {
+        private static List<Material> copyOf(final Collection<Material> source) {
             if (source.isEmpty()) {
                 throw new IllegalArgumentException("MaterialChoice 需要至少一个 Material");
             }
-            final Set<Material> set = new LinkedHashSet<>();
+            final List<Material> list = new ArrayList<>(source.size());
             for (final Material material : source) {
                 if (material == null) {
                     throw new IllegalArgumentException("MaterialChoice 不能含 null Material");
                 }
-                set.add(material);
+                list.add(material);
             }
-            return Collections.unmodifiableSet(set);
+            return Collections.unmodifiableList(list);
         }
 
         /** 候选材料（只读，保持传入顺序）。 */
-        public Set<Material> getChoices() {
+        public List<Material> getChoices() {
             return choices;
         }
 
         @Override
+        public boolean isEmpty() {
+            return choices.isEmpty();
+        }
+
+        @Override
         public ItemStack getItemStack() {
-            return new ItemStack(choices.iterator().next());
+            return new ItemStack(choices.get(0));
         }
 
         @Override
@@ -141,8 +160,24 @@ public interface RecipeChoice extends Predicate<ItemStack>, Cloneable {
         }
 
         @Override
+        public int hashCode() {
+            return choices.hashCode();
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other == this || (other instanceof MaterialChoice that &&
+                    getClass() == that.getClass() && choices.equals(that.choices));
+        }
+
+        @Override
         public MaterialChoice clone() {
-            return new MaterialChoice(choices);
+            try {
+                // The backing list and Material values are immutable.
+                return (MaterialChoice) super.clone();
+            } catch (CloneNotSupportedException impossible) {
+                throw new AssertionError(impossible);
+            }
         }
 
         @Override
@@ -159,6 +194,14 @@ public interface RecipeChoice extends Predicate<ItemStack>, Cloneable {
     final class ExactChoice implements RecipeChoice {
 
         private final List<ItemStack> choices;
+
+        public ExactChoice(ItemStack item) {
+            this(Collections.singletonList(item));
+        }
+
+        public ExactChoice(List<ItemStack> choices) {
+            this((Collection<ItemStack>) choices);
+        }
 
         /**
          * @param choices 候选物品（非空、不含 null/AIR）
@@ -197,7 +240,7 @@ public interface RecipeChoice extends Predicate<ItemStack>, Cloneable {
 
         /** 候选物品（只读副本）。 */
         public List<ItemStack> getChoices() {
-            return choices;
+            return copyOf(choices);
         }
 
         @Override
@@ -216,6 +259,17 @@ public interface RecipeChoice extends Predicate<ItemStack>, Cloneable {
                 }
             }
             return false;
+        }
+
+        @Override
+        public int hashCode() {
+            return choices.hashCode();
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other == this || (other instanceof ExactChoice that &&
+                    getClass() == that.getClass() && choices.equals(that.choices));
         }
 
         @Override

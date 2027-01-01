@@ -201,3 +201,17 @@ endif()
 enable_testing()
 add_test(NAME host_smoke COMMAND mcchajian_host 20
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+# Opt in with --target check_container_cooking. The fixture is read-only.
+set(ASTRIUM_TEST_REGION "${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/world-20261209/region"
+    CACHE PATH "Region containing chunk (0,0) for the native container regression test")
+add_executable(container_cooking_selftest EXCLUDE_FROM_ALL tests/container_cooking_selftest.cpp)
+target_include_directories(container_cooking_selftest PRIVATE src include src/bridge ${JNI_INCLUDE_DIRS})
+target_link_libraries(container_cooking_selftest PRIVATE mcchajian_bridge)
+if(MSVC)
+    target_compile_options(container_cooking_selftest PRIVATE /W4 /WX)
+endif()
+add_custom_target(check_container_cooking
+    COMMAND container_cooking_selftest "${ASTRIUM_TEST_REGION}"
+    DEPENDS container_cooking_selftest
+    VERBATIM)

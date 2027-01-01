@@ -1234,8 +1234,7 @@ public final class McServer implements Server {
         return BukkitTags.all(p0, p1);
     }
     public  org.bukkit.loot.LootTable getLootTable(org.bukkit.NamespacedKey p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.getLootTable（缺战利品表数据）");
+        return com.mcchajian.rt.command.builtin.BukkitLootTable.lookup(p0);
     }
     public  java.util.List<org.bukkit.entity.Entity> selectEntities(org.bukkit.command.CommandSender p0, java.lang.String p1) throws java.lang.IllegalArgumentException {
         return com.mcchajian.rt.command.builtin.CommandSupport.selectEntities(p0, p1);

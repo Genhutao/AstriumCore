@@ -128,6 +128,19 @@
 - 世界数据包和已发现模组中的标签支持嵌套、追加、replace 和可选条目。按资源代次建立快照，重载或切换数据包后，已持有的标签句柄会读取新成员，原先返回的不可修改集合保持原值。单个损坏或循环的图不会阻断无关标签。没有对应 Bukkit 句柄的模组内容不会创建假对象。内置标签取自已展开的成员集合，未记录的内置父子依赖没有二次展开。此处未更改入服时的客户端静态标签帧。
 - `@e[type=#minecraft:arrows]` 与 `@a[ type = ! #example:exclude ]` 使用相同成员图。内置命令允许选择器参数之间出现空格，仍执行权限检查。`/execute if block`、`/fill ... replace`、`/clone ... filtered`、`/execute if items`、`/clear` 以及位置和装备谓词在读取时使用同代的标签成员。方块筛选复用方块索引对应的名称，物品筛选为每个条件仅绑定一次成员集合。旧版原生别名保留后备查询。
 
+### 选择器、进度和实体数据
+
+- `Bukkit.selectEntities` 和 `Server.selectEntities` 返回单独的可修改列表，结果使用真实玩家对象。插件代码以指定发送者为查询原点，按本机 Paper 的插件查询方式解析选择器。直接运行命令仍检查发送者的选择器权限。切换执行者后再次检查有效执行者的权限。
+- `advancements={story/mine_stone=true}` 支持完成状态，`advancements={story/mine_stone={get_stone=false}}` 支持各项条件。查询读取当前服务已有的进度定义和玩家进度，不会授予奖励。未知定义和条件在选择写入目标之前被拒绝。
+- `nbt=` 可重复并使用否定。复用实体只读投影和 SNBT 的带类型子集比较。按筛选条件指定的顶层键读取，普通背包数量和物品 ID 查询不解码组件。显式查询不透明物品的组件时拒绝执行，防止否定条件反选出数据不可读的玩家。单个选择器最多 8,192 个字符、32 层括号，每次筛选共用 262,144 次 NBT 比较额度。
+- 玩家背包和手持物品现在可读取能无损编码的组件。方块容器的 `/data get block` 仍只显示 Slot、id 和 count。验证容器的自定义组件请使用 `/execute if items block`。
+
+### 插件战利品与库存填充
+
+- `Bukkit.getLootTable` 可按键查找内置和活动数据包战利品表。Paper 1.21.11 的 224 个 LootTables 枚举值及其键与项目自带的资源逐项核对。运行 `python tools/codegen/gen-loot/generate_bukkit_loot.py --check` 可复核。枚举键覆盖和表内所有条件、物品变换的求值能力分别统计，未支持的功能仍沿用命令求值器的限制。
+- `LootContext.Builder` 捕获位置副本，支持显式幸运值、被掠夺实体、击杀者和抢夺等级。生成使用调用方提供的 Random，包括随机数量、附魔、损伤和物品散布。抽取次数加上向下取整的幸运值与奖励抽取乘积，条目权重按质量与幸运值调整后向下取整，负值按零处理。超出计算预算时拒绝继续。
+- `populateLoot` 返回独立物品列表。`fillInventory` 在选择空槽前触发可取消的 LootGenerateEvent，允许监听器替换结果或嵌套填充。仅选择未占用的储存槽。事件和随机回调在库存写锁外执行，提交前重查目标槽。玩家装备和副手不参与。内置容器通过既有的整批写入路径更新，第三方 Inventory 使用其 setStorageContents 实现。物品栈多于空槽时仅填满可用槽，未实现自动重填计时或未开箱战利品种子存档。
+
 ### 方块战利品与容器分配
 
 - `/loot give`、`spawn`、`insert`、`replace` 支持 `mine <x> <y> <z> [mainhand|offhand|<物品>]`。例如 `/loot insert 19 145 20 mine 18 145 20 offhand` 取执行维度的方块 ID 和属性，按玩家副手计算战利品，不拆方块、不消耗工具。支持相对和局部坐标，未加载的位置明确失败并保持未加载。
@@ -433,6 +446,9 @@ cl.exe /nologo /std:c++20 /W4 /EHsc /utf-8 /O2 "/Fo:$referenceDir/vertical_check
 `Material` 缓存不可变的命名空间键。`BlockHarvest` 按材料缓存原生工具规则引用，仍按每个物品栈读取附魔，模组物品继续按自身 ID 分析。原始记录见 `build/tmp/continuation/commands/block-material-bench-01.log`。
 
 ## 验证记录
+
+- snapshot187 + java-q133 原样运行 `tools/server-bench/tag_api_probe.py` 双玩家实服 88/88 通过，命令自测 1,446/1,446。检查覆盖插件选择器身份与权限、授予和撤销进度、嵌套背包组件、全部 224 个战利品枚举键、正负幸运值、可重复随机结果、事件取消和嵌套、随机回调抢占槽位、数据包切换，以及木桶、玩家背包、末影箱的独立写入。用 `/execute if items block` 对照木桶原槽的自定义组件与数量，写入前后均一致。
+- snapshot185 + java-q130 叠加只读查询和 NBT 选择器运行 `player_death_probe.py --hatch` 全部场次通过，冻结状态下按 Item.id 区分蓝色蛋、棕色蛋和雪球，含后续重启及容量场景。
 
 - r249 的两条地物失败来自请求回复等待不足。服务器首个地物调用耗时 6,523 ms，两条延迟结果都出现在后一条命令的记录中。command_probe.py 默认等待调整为 10 秒，保留显式超时和原始断言，不重发命令。snapshot179 + java-q127 实测全预置地物与物品溢出在内 2,083/2,083 通过。
 - BukkitTagsSelfTest 通过 15,560 条断言，覆盖 466 个常量和六类全量标签成员、旧别名、非法类型、循环、集合不可修改和代次更新。snapshot179 + java-q129 叠加三个命令类在 tag_api_probe.py 通过 50/50，插件仅依赖 Paper API 编译。两个真实客户端检验命令权限、跨区块复制、带属性替换、清理前数量、拒绝非法写入、禁用和重启用数据包及 /reload。同期 Java 命令自测 1,422/1,422，计分板 85/85。

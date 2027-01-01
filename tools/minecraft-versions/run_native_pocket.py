@@ -19,13 +19,15 @@ from run_release_play import ROOT, check_status, free_ports, stage, start_backen
 from verify_native773 import SOURCES, official
 from viaproxy import check_java
 
-VERSIONS = ('1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1', '1.21.2', '1.21.3', '1.21.4', '1.21.5', '1.21.6',
+VERSIONS = ('1.20.2', '1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1',
+            '1.21.2', '1.21.3', '1.21.4', '1.21.5', '1.21.6',
             '1.21.7', '1.21.8',
             '1.21.9', '1.21.10', '1.21.11',
             '26.1', '26.1.1', '26.1.2', '26.2', '26.3', '26.4')
 # oak_log, oak_planks, birch_planks, stick, oak_button, iron_pickaxe. These
 # are the numeric item IDs in the pinned server reports for each release.
 ITEMS = {
+    764: (110, 23, 25, 807, 662, 794),
     765: (131, 36, 38, 844, 683, 831),
     766: (132, 36, 38, 847, 684, 834),
     767: (132, 36, 38, 848, 684, 835),
@@ -154,6 +156,7 @@ class Pocket:
 # suspicious_stew_effects component. The oxeye daisy gives regeneration
 # (numeric effect 9 on each of these versions) for 140 ticks.
 STEW_IDS = {
+    764: (808, 212, 213, 205, 1144, 'effects'),
     765: (845, 233, 234, 226, 1183, 'effects'),
     766: (848, 234, 235, 227, 1190, 32),
     767: (799, 234, 235, 227, 1193, 32),
@@ -165,7 +168,8 @@ STEW_IDS = {
     775: (893, 248, 249, 241, 1341, 53), 776: (920, 275, 276, 268, 1371, 53),
     777: (1006, 317, 318, 310, 1492, 55), 778: (1029, 329, 330, 322, 1518, 56),
 }
-MUSHROOM_STEW = {765: 846, 766: 849, 767: 849, 768: 871, 769: 880, 770: 889, 771: 906, 772: 906, 773: 947, 774: 947,
+MUSHROOM_STEW = {764: 809, 765: 846, 766: 849, 767: 849, 768: 871, 769: 880,
+                 770: 889, 771: 906, 772: 906, 773: 947, 774: 947,
                  775: 948, 776: 975, 777: 1061, 778: 1084}
 
 

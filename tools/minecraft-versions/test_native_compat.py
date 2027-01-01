@@ -53,7 +53,7 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(predicted_stack((1161, 6), 769), b'\6' + encode_varint(1161) + b'\0\0')
         self.assertEqual(predicted_stack((1172, 6), 770), b'\1' + encode_varint(1172) + b'\6\0\0')
         self.assertEqual(predicted_stack((1103, 6), 765), b'\1' + encode_varint(1103) + b'\6\0')
-        for p in (765, 766, 767, 768, 769, 770, 778):
+        for p in (764, 765, 766, 767, 768, 769, 770, 778):
             self.assertEqual(predicted_stack(None, p), b'\0')
             self.assertEqual(click(p, 1, 42, 1, 2, carried=(1, 12), changed=[(36, None)]),
                              b'\0\1\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))
@@ -130,12 +130,13 @@ class NativeProfiles(unittest.TestCase):
             for version in versions:
                 folder = version / 'registry'
                 folder.mkdir(parents=True)
-                kind = b'\x73' if protocol == 765 else b'\x77'
+                kind = {764: b'\x6f', 765: b'\x73'}.get(protocol, b'\x77')
                 (folder / 'recipes.bin').write_bytes(kind + encode_varint(count))
                 (folder / 'recipes.txt').write_text('minecraft:chain\n' * count, encoding='ascii')
             self.assertRaisesRegex(ValueError, f'invalid {protocol} recipe catalog', named_recipes, versions, protocol)
             (versions[0] / 'registry/recipes.bin').write_bytes(kind + encode_varint(count - 1))
-            self.assertRaisesRegex(ValueError, 'patch release recipes.bin mismatch', named_recipes, versions, protocol)
+            error = 'patch release recipes.bin mismatch' if len(versions) > 1 else f'invalid {protocol} recipe catalog'
+            self.assertRaisesRegex(ValueError, error, named_recipes, versions, protocol)
 
     def test_canonical_tags_preserve_ordered_values(self):
         def encode(pairs):

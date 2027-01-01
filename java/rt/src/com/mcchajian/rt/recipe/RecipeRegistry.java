@@ -124,6 +124,7 @@ public final class RecipeRegistry {
             return State.empty();
         }
 
+        final var cooking = CookingDetails.load();
         final List<Recipe> all = new ArrayList<>();
         final Map<Material, List<Recipe>> byResult = new HashMap<>();
         final Map<String, Recipe> byId = new LinkedHashMap<>();
@@ -165,7 +166,10 @@ public final class RecipeRegistry {
                     ? new ItemStack(resultMaterial, resultCount > 0 ? resultCount : 1)
                     : new ItemStack(Material.AIR);
             final String baseType = baseType(type);
-            final Recipe recipe = buildTyped(table, i, id, type, baseType, result, hasResult);
+            final var details = cooking.get(id);
+            final Recipe recipe = details == null
+                    ? buildTyped(table, i, id, type, baseType, result, hasResult)
+                    : details.build(id, baseType, resultItem, result);
             if (recipe == null) {
                 ++skippedBadShape;
                 if (skippedSamples.size() < 8) {
@@ -225,7 +229,7 @@ public final class RecipeRegistry {
 
     /**
      * 一条 C++ 记录 → Bukkit {@link Recipe}：能用手写真实类的类型用真实类；
-     * 其余官方类型（blasting / smoking / campfire_cooking / smithing_transform /
+     * 没有附加烹饪元数据时，其他类型（如 smithing_transform /
      * smithing_trim / crafting_transmute / crafting_special_* / crafting_decorated_pot
      * 及未来新增类型）用 {@link NativeRecipe}，保留原始 type + 原料，不丢数据、不伪造。
      *

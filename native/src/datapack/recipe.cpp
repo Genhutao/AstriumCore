@@ -704,6 +704,11 @@ bool parse_fields(Scanner& scanner, RecipeFields& fields) {
             if (!parse_ingredient(scanner, fields.single_item, kItemCap, 1,
                     fields.details ? &fields.details->choices[0] : nullptr)) return false;
             fields.has_single = true;
+        } else if (fields.details && scanner.peek_is('"') &&
+                   (std::strcmp(key, "group") == 0 || std::strcmp(key, "category") == 0)) {
+            char value[1024]{};
+            if (!scanner.read_string(value, sizeof(value))) return false;
+            (key[0] == 'g' ? fields.details->group : fields.details->category) = value;
         } else if (std::strcmp(key, "cookingtime") == 0) {
             double ticks;
             if (!scanner.read_number(ticks) || ticks < 1 || ticks > INT16_MAX || std::trunc(ticks) != ticks)

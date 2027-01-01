@@ -25,6 +25,7 @@ public enum McRegistries implements RegistryAccess {
         if (type.equals(org.bukkit.JukeboxSong.class)) return (Registry<T>) Registry.JUKEBOX_SONG;
         if (type.equals(org.bukkit.Fluid.class)) return (Registry<T>) Registry.FLUID;
         if (type.equals(org.bukkit.GameEvent.class)) return (Registry<T>) Registry.GAME_EVENT;
+        if (type.equals(org.bukkit.loot.LootTables.class)) return (Registry<T>) Registry.LOOT_TABLES;
         if (type.equals(org.bukkit.Material.class)) return (Registry<T>) Registry.MATERIAL;
         if (type.equals(org.bukkit.Particle.class)) return (Registry<T>) Registry.PARTICLE_TYPE;
         if (type.equals(org.bukkit.Sound.class)) return (Registry<T>) Registry.SOUND_EVENT;

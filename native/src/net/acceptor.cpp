@@ -1879,14 +1879,32 @@ jboolean JNICALL commit_inventory_click(JNIEnv* env, jclass, jlong token) {
         const auto& chest = request->view->chest;
         try {
             const auto edits = std::span(*request->slot_edits).first(request->slot_edit_count);
+            // Only a committed player extraction collects accumulated furnace
+            // experience. A hopper never spends it. Reserve an orb before any
+            // of the three inventories (player, cursor, block) are published.
+            mc::experience::RewardTicket ticket;
+            int xp = 0;
+            const auto& storage = request->view->storage;
+            const bool claim = storage.has_recipe_history &&
+                std::any_of(edits.begin(), edits.end(), [&](const auto& change) {
+                    return change.slot == 2 && change.after.count < storage.slots[2].count;
+                });
+            if (claim) {
+                const auto player = play_slot_by_entity(request->entity_id);
+                if (!player || player->dimension.load() != mc_store_dimension(request->store)) return JNI_FALSE;
+                const auto location = play_slot_position(player);
+                if (!ticket.reserve(mc_store_dimension(request->store), player->uuid,
+                                    location.x, location.y + 0.3, location.z)) return JNI_FALSE;
+            }
             const auto status = chest.layout.kind != mc::containers::Kind::none
                 ? mc::containers::commit_chest(request->store, chest, edits)
                 : request->view->storage.ticking_menu()
                 ? mc::containers::commit_ticking_menu(request->store, request->position,
-                                                     request->view->storage, edits)
+                                                      storage, edits, claim ? &xp : nullptr)
                 : mc::containers::commit(request->store, request->position,
                                          request->view->storage.revision, edits);
             if (status != mc::containers::Status::ok) return JNI_FALSE;
+            if (xp > 0) ticket.commit(xp, mc::experience::SpawnReason::furnace);
         } catch (const std::exception& e) {
             log_net_hot("container click commit failed: %s", e.what());
             return JNI_FALSE;
@@ -8281,7 +8299,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         world_time != nullptr ? mc_worldtime_day_time(world_time) : -1;
     mc::mobs::tick(dimension, static_cast<std::uint64_t>(ticks), store,
                  players.empty() ? nullptr : players.data(),
-                 static_cast<int>(players.size()), day_time, targets.data());
+                 static_cast<int>(players.size()), day_time, targets.data(), approve_creature_spawn);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
     static mc_mob_view buffer[mc::mobs::kCapacity];
@@ -9950,6 +9968,7 @@ struct ClientStateJni {
     jmethodID arrow_contact = nullptr;
     jmethodID egg_hatch = nullptr;
     jmethodID hatch_spawn = nullptr;
+    jmethodID creature_spawn = nullptr;
     jmethodID bottle_impact = nullptr;
     jmethodID arrow_damage = nullptr;
     jmethodID arrow_pickup = nullptr;
@@ -10362,6 +10381,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.arrow_contact = optional("networkArrowContact", "(IIIIII)Z");
     jni.egg_hatch = optional("networkEggHatch", "(I)[B");
     jni.hatch_spawn = optional("networkHatchSpawn", "(II)Z");
+    jni.creature_spawn = optional("networkCreatureSpawn", "(III)Z");
     jni.bottle_impact = optional("networkBottleImpact", "(IIIIII)J");
     jni.arrow_damage = optional("networkArrowDamage", "(IIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.arrow_pickup = optional("networkArrowPickup", "(II)Z");
@@ -22314,6 +22334,15 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
 }
 }  // namespace
 
+bool approve_creature_spawn(int dimension, int wire, int origin) {
+    HostActionCall call;
+    if (!call.jni.creature_spawn) return true; // older runtimes have no spawn listener
+    if (!call.env) return false;
+    const bool approved = call.env->CallStaticBooleanMethod(call.jni.bootstrap_cls,
+            call.jni.creature_spawn,dimension,wire,origin) == JNI_TRUE;
+    return !call.failed("networkCreatureSpawn") && approved;
+}
+
 extern "C" int mc_play_player_identity(int entity_id, unsigned char* uuid) {
     if (entity_id <= 0) return -1;
     const PlaySlotPtr slot = play_slot_by_entity(entity_id);
@@ -23385,8 +23414,8 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             } else if ((state == ConnectionState::configuration ||
                         state == ConnectionState::configuration_await_finish) &&
                        packet.id == kConfigServerboundClientInformation) {
-                if (offered_protocol >= 765 && offered_protocol <= 767) {
-                    // 1.20.3–1.21.1 predate the particle setting. Parse all
+                if (offered_protocol >= 764 && offered_protocol <= 767) {
+                    // 1.20.2–1.21.1 predate the particle setting. Parse all
                     // other fields with the regular bounded CONFIG reader.
                     std::array<std::uint8_t, 96> settings{};
                     if (packet.length >= settings.size()) {

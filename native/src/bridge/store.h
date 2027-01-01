@@ -235,6 +235,10 @@ void flat_saved(mc_chunk_store* store, int cx, int cz);
 // Synchronous JNI fallback. Returns whether this record reached the store.
 int write_now(mc_chunk_store* store, int x, int y, int z, std::uint32_t state);
 
+// Emit the usual bridge event for a block already committed by the repository.
+void announce_block(mc_chunk_store* store, int x, int y, int z,
+                    std::uint32_t before, std::uint32_t after);
+
 // Called by the container repository while it holds its lifecycle lock.
 // Zero means validation/allocation failed or the expected state changed.
 int compare_exchange(mc_chunk_store* store, int x, int y, int z,

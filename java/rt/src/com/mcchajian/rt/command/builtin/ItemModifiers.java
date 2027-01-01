@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Predicate;
 
@@ -53,12 +54,13 @@ public final class ItemModifiers {
     }
 
     private record NumberValue(double low, double high) {
-        int integer() {
+        int integer() { return integer(null); }
+        int integer(Random rng) {
             int min = (int) Math.floor(low), max = (int) Math.floor(high);
-            return min == max ? min : ThreadLocalRandom.current().nextInt(min, max + 1);
+            return min == max ? min : (rng == null ? ThreadLocalRandom.current() : rng).nextInt(min, max + 1);
         }
-        double decimal() {
-            return low == high ? low : ThreadLocalRandom.current().nextDouble(low, high);
+        double decimal(Random rng) {
+            return low == high ? low : (rng == null ? ThreadLocalRandom.current() : rng).nextDouble(low, high);
         }
     }
 
@@ -186,7 +188,7 @@ public final class ItemModifiers {
                     if (!roll.isEmpty()) setLevels(item, roll, false, true);
                 };
             }
-            default -> patch(key, fn);
+            default -> patch(key, fn, null);
         };
         if (!fn.has("conditions")) return edit;
         Predicate<CommandSender> guard = predicates.conditions(array(fn, "conditions"), true, depth + 1);
@@ -197,20 +199,24 @@ public final class ItemModifiers {
 
     /** LootTables already evaluated the function's conditions in its own context. */
     public static ItemStack applyLootPatch(ItemStack stack, String key, JsonObject fn) {
+        return applyLootPatch(stack, key, fn, null);
+    }
+
+    public static ItemStack applyLootPatch(ItemStack stack, String key, JsonObject fn, Random rng) {
         ItemArgument item = ItemArgument.copy(stack);
-        patch(key, fn).edit(item, null);
+        patch(key, fn, rng).edit(item, null);
         return item.finish();
     }
 
     /** Only component transforms with no sender or external reference may run in a loot table. */
-    private static Transform patch(String key, JsonObject fn) {
+    private static Transform patch(String key, JsonObject fn, Random rng) {
         return switch (key) {
             case "minecraft:set_item" -> {
                 ItemStack replacement = ItemArgument.prototype(string(fn, "item"));
                 yield (item, sender) -> item.type(replacement);
             }
-            case "minecraft:set_damage" -> damage(fn);
-            case "minecraft:set_enchantments" -> enchantments(fn);
+            case "minecraft:set_damage" -> damage(fn, rng);
+            case "minecraft:set_enchantments" -> enchantments(fn, rng);
             case "minecraft:set_components" -> components(fn);
             case "minecraft:set_custom_data" -> customData(fn);
             case "minecraft:set_name" -> name(fn);
@@ -241,20 +247,20 @@ public final class ItemModifiers {
         };
     }
 
-    private static Transform damage(JsonObject fn) {
+    private static Transform damage(JsonObject fn, Random rng) {
         NumberValue fraction = number(fn.get("damage"), "damage");
         boolean add = flag(fn, "add");
         return (item, sender) -> {
             int max = ItemComponentDefaults.maxDamage(item.material());
             if (max <= 0) throw new IllegalArgumentException("Item does not have durability");
             int old = item.components.get("minecraft:damage") instanceof Nbt.IntTag n ? n.value() : 0;
-            double remaining = fraction.decimal() + (add ? 1.0 - (double) old / max : 0);
+            double remaining = fraction.decimal(rng) + (add ? 1.0 - (double) old / max : 0);
             int damage = (int) Math.floor((1.0 - Math.clamp(remaining, 0.0, 1.0)) * max);
             item.components.putInt("minecraft:damage", damage);
         };
     }
 
-    private static Transform enchantments(JsonObject fn) {
+    private static Transform enchantments(JsonObject fn, Random rng) {
         JsonObject entries = object(fn.get("enchantments"), "enchantments");
         if (entries.size() > 64) throw invalid("enchantments");
         Map<String, NumberValue> levels = new LinkedHashMap<>();
@@ -268,7 +274,7 @@ public final class ItemModifiers {
         boolean add = flag(fn, "add");
         return (item, sender) -> {
             Map<String, Integer> rolled = new LinkedHashMap<>();
-            levels.forEach((name, value) -> rolled.put(name, value.integer()));
+            levels.forEach((name, value) -> rolled.put(name, value.integer(rng)));
             setLevels(item, rolled, add, false);
         };
     }

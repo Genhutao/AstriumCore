@@ -1,8 +1,8 @@
-"""Bind stock 1.20.3/4 packet classes to resource names.
+"""Bind stock 1.20.2–1.20.4 packet classes to resource names.
 
 The original ConnectionProtocol has no key strings. Its dispatch tables
-supply all numbers. Class names were checked on both pinned server JARs and
-cross-checked against the 1.20.3 ViaVersion enums for these two releases.
+supply all numbers. Check each pinned server JAR's classes against its
+own symbols and the 1.20.2 and 1.20.3 ViaVersion enums respectively.
 """
 from release_chunks import require
 
@@ -187,19 +187,69 @@ WIRE_KEYS = {
 }
 
 
-def packet_report(path):
+WIRE_KEYS_764 = {
+    'aaa': 'set_equipment', 'aab': 'set_experience', 'aac': 'set_health', 'aad': 'set_objective',
+    'aae': 'set_passengers', 'aaf': 'set_player_team', 'aag': 'set_score', 'aah': 'set_simulation_distance',
+    'aai': 'set_subtitle_text', 'aaj': 'set_time', 'aak': 'set_title_text', 'aal': 'set_titles_animation',
+    'aam': 'sound_entity', 'aan': 'sound', 'aao': 'start_configuration', 'aap': 'stop_sound',
+    'aaq': 'system_chat', 'aar': 'tab_list', 'aas': 'tag_query', 'aat': 'take_item_entity',
+    'aau': 'teleport_entity', 'aav': 'update_advancements', 'aaw': 'update_attributes',
+    'aax': 'update_mob_effect', 'aay': 'update_recipes', 'abf': 'accept_teleportation',
+    'abg': 'block_entity_tag_query', 'abh': 'change_difficulty', 'abi': 'chat_ack', 'abj': 'chat_command',
+    'abk': 'chat', 'abl': 'chat_session_update', 'abm': 'chunk_batch_received', 'abn': 'client_command',
+    'abo': 'command_suggestion', 'abp': 'configuration_acknowledged', 'abq': 'container_button_click',
+    'abr': 'container_click', 'abs': 'container_close', 'abt': 'edit_book', 'abu': 'entity_tag_query',
+    'abv': 'interact', 'abw': 'jigsaw_generate', 'abx': 'lock_difficulty', 'aby$a': 'move_player_pos',
+    'aby$b': 'move_player_pos_rot', 'aby$c': 'move_player_rot', 'aby$d': 'move_player_status_only',
+    'abz': 'move_vehicle', 'aca': 'paddle_boat', 'acb': 'pick_item', 'acc': 'place_recipe',
+    'acd': 'player_abilities', 'ace': 'player_action', 'acf': 'player_command', 'acg': 'player_input',
+    'ach': 'recipe_book_change_settings', 'aci': 'recipe_book_seen_recipe', 'acj': 'rename_item',
+    'ack': 'seen_advancements', 'acl': 'select_trade', 'acm': 'set_beacon', 'acn': 'set_carried_item',
+    'aco': 'set_command_block', 'acp': 'set_command_minecart', 'acq': 'set_creative_mode_slot',
+    'acr': 'set_jigsaw_block', 'acs': 'set_structure_block', 'act': 'sign_update', 'acu': 'swing',
+    'acv': 'teleport_to_entity', 'acw': 'use_item_on', 'acx': 'use_item', 'adx': 'pong_response',
+    'aeb': 'ping_request', 'va': 'bundle_delimiter', 'vh': 'custom_payload', 'vi': 'disconnect',
+    'vj': 'keep_alive', 'vk': 'ping', 'vl': 'resource_pack', 'vm': 'update_tags', 'vo': 'client_information',
+    'vp': 'custom_payload', 'vq': 'keep_alive', 'vr': 'pong', 'vs': 'resource_pack', 'wq': 'finish_configuration',
+    'wr': 'registry_data', 'ws': 'update_enabled_features', 'wu': 'finish_configuration', 'wx': 'add_entity',
+    'wy': 'add_experience_orb', 'wz': 'animate', 'xa': 'award_stats', 'xb': 'block_changed_ack',
+    'xc': 'block_destruction', 'xd': 'block_entity_data', 'xe': 'block_event', 'xf': 'block_update',
+    'xg': 'boss_event', 'xi': 'change_difficulty', 'xj': 'chunk_batch_finished', 'xk': 'chunk_batch_start',
+    'xl': 'chunks_biomes', 'xm': 'clear_titles', 'xn': 'command_suggestions', 'xo': 'commands',
+    'xp': 'container_close', 'xq': 'container_set_content', 'xr': 'container_set_data',
+    'xs': 'container_set_slot', 'xt': 'cooldown', 'xu': 'custom_chat_completions', 'xv': 'damage_event',
+    'xw': 'delete_chat', 'xx': 'disguised_chat', 'xy': 'entity_event', 'xz': 'explode',
+    'ya': 'forget_level_chunk', 'yb': 'game_event', 'yc': 'horse_screen_open', 'yd': 'hurt_animation',
+    'ye': 'initialize_border', 'yg': 'level_chunk_with_light', 'yh': 'level_event', 'yi': 'level_particles',
+    'yj': 'light_update', 'yl': 'login', 'ym': 'map_item_data', 'yn': 'merchant_offers',
+    'yo$a': 'move_entity_pos', 'yo$b': 'move_entity_pos_rot', 'yo$c': 'move_entity_rot', 'yp': 'move_vehicle',
+    'yq': 'open_book', 'yr': 'open_screen', 'ys': 'open_sign_editor', 'yt': 'place_ghost_recipe',
+    'yu': 'player_abilities', 'yv': 'player_chat', 'yw': 'player_combat_end', 'yx': 'player_combat_enter',
+    'yy': 'player_combat_kill', 'yz': 'player_info_remove', 'za': 'player_info_update', 'zb': 'player_look_at',
+    'zc': 'player_position', 'zd': 'recipe', 'ze': 'remove_entities', 'zf': 'remove_mob_effect', 'zg': 'respawn',
+    'zh': 'rotate_head', 'zi': 'section_blocks_update', 'zj': 'select_advancements_tab', 'zk': 'server_data',
+    'zl': 'set_action_bar_text', 'zm': 'set_border_center', 'zn': 'set_border_lerp_size', 'zo': 'set_border_size',
+    'zp': 'set_border_warning_delay', 'zq': 'set_border_warning_distance', 'zr': 'set_camera',
+    'zs': 'set_carried_item', 'zt': 'set_chunk_cache_center', 'zu': 'set_chunk_cache_radius',
+    'zv': 'set_default_spawn_position', 'zw': 'set_display_objective', 'zx': 'set_entity_data',
+    'zy': 'set_entity_link', 'zz': 'set_entity_motion',
+}
+
+
+def packet_report(path, protocol=765):
+    symbols = {764: WIRE_KEYS_764, 765: WIRE_KEYS}[protocol]
     report = {}
     seen = set()
     for line in path.read_text('ascii').splitlines():
         phase, direction, index, symbol = line.split()
         require(phase in ('PLAY', 'CONFIGURATION') and direction in ('CLIENTBOUND', 'SERVERBOUND')
-                and symbol in WIRE_KEYS, 'unrecognized protocol 765 binding')
+                and symbol in symbols, f'unrecognized protocol {protocol} binding')
         items = report.setdefault(phase.lower(), {}).setdefault(direction.lower(), {})
-        name = 'minecraft:' + WIRE_KEYS[symbol]
-        require(int(index) == len(items) and name not in items, 'incomplete or duplicate protocol 765 binding')
+        name = 'minecraft:' + symbols[symbol]
+        require(int(index) == len(items) and name not in items, f'incomplete or duplicate protocol {protocol} binding')
         items[name] = {'protocol_id': int(index)}
         seen.add(symbol)
-    require(seen == WIRE_KEYS.keys(), 'missing protocol 765 class')
+    require(seen == symbols.keys(), f'missing protocol {protocol} class')
     return report
 
 

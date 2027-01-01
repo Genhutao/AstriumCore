@@ -315,7 +315,17 @@ public final class WorldQueryProbe extends JavaPlugin {
     }
 
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        // The command channel can legitimately return "pending" before an
+        // expensive synchronous save finishes. Send the actual result to the
+        // connected player after the checks, independently of command capture.
+        var player = Objects.requireNonNull(Bukkit.getPlayerExact(sender.getName()));
+        getServer().getScheduler().runTask(this, () -> runChecks(player, args));
+        return true;
+    }
+
+    private void runChecks(CommandSender sender, String[] args) {
         try {
+            check(Bukkit.isPrimaryThread(), "world queries must run on the tick thread");
             World world = Objects.requireNonNull(Bukkit.getWorld(args[1]), "world " + args[1]);
             switch (args[0]) {
                 case "flat", "biomes" -> biomes(world, args[0].equals("flat"));
@@ -327,6 +337,5 @@ public final class WorldQueryProbe extends JavaPlugin {
             problem.printStackTrace();
             sender.sendMessage("PROBE ERROR " + problem);
         }
-        return true;
     }
 }

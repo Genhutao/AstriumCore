@@ -22,6 +22,7 @@ struct PendingReward {
     int amount, dimension;
     double x, y, z;
     std::array<std::uint8_t, 16> actor;
+    SpawnReason reason;
 };
 std::mutex admission;
 std::array<PendingReward, kCapacity> pending;
@@ -85,7 +86,7 @@ bool read_orb(net::Reader& buffer, Orb& orb, std::uint8_t version) {
     if (version >= 3) {
         std::uint8_t tag;
         if (buffer.read_u8(tag) != CodecError::none ||
-            tag > static_cast<std::uint8_t>(SpawnReason::exp_bottle)) return false;
+            tag > static_cast<std::uint8_t>(SpawnReason::furnace)) return false;
         orb.reason = static_cast<SpawnReason>(tag);
     }
     return orb.dimension >= 0 && orb.dimension <= 2 && orb.value > 0 && orb.count > 0 &&
@@ -293,11 +294,11 @@ bool RewardTicket::reserve(int dimension, const std::uint8_t actor[16], double x
     return true;
 }
 
-void RewardTicket::commit(int amount) {
+void RewardTicket::commit(int amount, SpawnReason reason) {
     if (!held_ || amount <= 0) return;
     std::lock_guard guard(admission);
     --reserved;
-    pending[queued++] = {amount, dimension_, x_, y_, z_, actor_};
+    pending[queued++] = {amount, dimension_, x_, y_, z_, actor_, reason};
     held_ = false;
 }
 
@@ -334,8 +335,10 @@ void drain_rewards() {
     for (std::size_t i = 0; i < end; ++i) {
         const auto& reward = pending[i];
         --queued;  // Release exactly this ticket. Later tickets retain one row each.
-        (void)award_locked(reward.amount, reward.dimension, reward.actor.data(),
-                           reward.x, reward.y, reward.z, reward.actor.data(), SpawnReason::grindstone);
+        constexpr std::array<std::uint8_t, 16> no_entity{};
+        const auto* source = reward.reason == SpawnReason::furnace ? no_entity.data() : reward.actor.data();
+        (void)award_locked(reward.amount, reward.dimension, source,
+                           reward.x, reward.y, reward.z, reward.actor.data(), reward.reason);
     }
 }
 

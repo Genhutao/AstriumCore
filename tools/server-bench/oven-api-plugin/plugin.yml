@@ -1,0 +1,11 @@
+name: OvenProbe
+version: '1.0'
+main: probe.OvenProbe
+api-version: '1.21.11'
+commands:
+  ovenprobe:
+    description: Verify Paper cooking recipes, persisted processing and experience
+    permission: ovenprobe.admin
+permissions:
+  ovenprobe.admin:
+    default: op

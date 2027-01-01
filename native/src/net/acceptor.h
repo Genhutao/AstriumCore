@@ -212,6 +212,8 @@ int play_save_player_data(int entity_id, int dimension, double x, double y, doub
                           float yaw, float pitch, int mode, int held);
 int play_load_player_data(JNIEnv_* env, int entity_id);
 /** Last accepted movement flag for the online player. Offline slots have no ground contact. */
+// Host-tick callback for a private command or natural spawn candidate.
+bool approve_creature_spawn(int dimension, int wire, int origin);
 bool play_player_on_ground(std::int32_t entity_id);
 std::uint64_t play_send_encoded_packet_dim(int dimension, std::int32_t packet_id,
                                            const std::uint8_t* payload,

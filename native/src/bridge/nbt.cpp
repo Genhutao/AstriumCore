@@ -974,6 +974,18 @@ mc_nbt_tag* clone(const mc_nbt_tag* source) {
     }
 }
 
+bool edit_list(mc_nbt_tag* list, std::size_t index, mc_nbt_tag* child) noexcept {
+    if (!list || list->kind != MC_NBT_LIST || index >= list->children.size()) return false;
+    if (!child) {
+        list->children.erase(list->children.begin() + static_cast<std::ptrdiff_t>(index));
+    } else {
+        if (child->kind != list->elem_kind || !child->name.empty()) return false;
+        list->children[index] = std::move(*child);
+        delete child;
+    }
+    return true;
+}
+
 bool serialize_to(const mc_nbt_tag* root, std::vector<std::uint8_t>& out) {
     out.clear();
     if (root == nullptr) {

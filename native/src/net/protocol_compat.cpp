@@ -15,6 +15,8 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{764, 343607, "4ee65735a609949cc848d7d399250e271d03648cfdbc9dd8477fc60f77e2931a", "ASTR764\x01",
+        {1255, 124, 1485, 0, 75, 33, 44, 39, 1003, 24276, 41, 24, 14, 95, 0, 49, 64, 113, 54}},
     Profile{765, 345937, "7f9eec0857e5ca4cc54a55959f302e454642316f0bc117ac44e6f1e7d7fdc3d0", "ASTR765\x01",
         {1312, 126, 1539, 0, 75, 33, 44, 39, 1058, 26644, 43, 25, 14, 101, 0, 50, 64, 117, 55}},
     Profile{766, 283324, "1967b22800031a42c0c322eca990c5e52f0c4b081d1db6821695db5a4e9a2efa", "ASTR766\x01",
@@ -151,7 +153,8 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         }
     }
     if (!format->known_packs()) {
-        if (!frames(input, result->full_, 5, 1) || !frames(input, result->tags_, 9, 1)) return {};
+        if (!frames(input, result->full_, 5, 1) ||
+            !frames(input, result->tags_, format->json_components() ? 8 : 9, 1)) return {};
     } else if (format->modern()) {
         const std::uint8_t* flags = nullptr;
         const auto count = static_cast<std::size_t>(target[static_cast<unsigned>(Registry::state)]);
@@ -168,7 +171,7 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(length) != ok || length < 1 || static_cast<std::size_t>(length) >= kMaxPacketLength ||
             input.read_bytes(static_cast<std::size_t>(length), start) != ok) return {};
         Reader recipe(start, static_cast<std::size_t>(length));
-        const int expected = version == 765 ? 1174 : version == 766 ? 1175 : 1290;
+        const int expected = version <= 765 ? 1174 : version == 766 ? 1175 : 1290;
         if (recipe.read_varint(count) != ok || count != expected) return {};
         result->recipe_catalog_.assign(start, start + length);
         std::uint16_t pairs{};
@@ -238,7 +241,7 @@ void Tables::append_configuration(WriteBuffer& frames, bool matching_pack) const
         WriteBuffer features;
         features.append_varint(1);
         features.append_string("minecraft:vanilla");
-        packet_append(frames, 8, features.raw());
+        packet_append(frames, format_.json_components() ? 7 : 8, features.raw());
         frames.append(full_.data(), full_.size());
         frames.append(tags_.data(), tags_.size());
         packet_append(frames, 2, nullptr, 0);

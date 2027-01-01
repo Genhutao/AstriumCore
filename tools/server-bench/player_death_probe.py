@@ -35,7 +35,7 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, crossbo
     subprocess.run(['javac', '-encoding', 'UTF-8', '--release', '21', '-proc:none',
                     '-cp', cp, '-d', str(target), str(PLUGIN / 'PlayerDeathProbe.java'),
                     str(PLUGIN / 'VisibilityOwnerProbe.java'), str(PLUGIN / 'SwimProbe.java'),
-                    str(PLUGIN / 'HatchProbe.java'), str(PLUGIN / 'BottleProbe.java'), str(PLUGIN / 'SpectralProbe.java'), str(PLUGIN / 'ArrowProbe.java'), str(PLUGIN / 'CrossbowProbe.java'), str(PLUGIN / 'PearlProbe.java'), str(PLUGIN / 'KnockbackProbe.java'), str(PLUGIN / 'MobApiProbe.java')], check=True)
+                    str(PLUGIN / 'FarmProbe.java'), str(PLUGIN / 'HatchProbe.java'), str(PLUGIN / 'BottleProbe.java'), str(PLUGIN / 'SpectralProbe.java'), str(PLUGIN / 'ArrowProbe.java'), str(PLUGIN / 'CrossbowProbe.java'), str(PLUGIN / 'PearlProbe.java'), str(PLUGIN / 'KnockbackProbe.java'), str(PLUGIN / 'MobApiProbe.java')], check=True)
     tests = out / 'self-test'
     tests.mkdir()
     runtime = os.pathsep.join(map(str, [tests, classes.resolve(), demo.resolve(), cp]))
@@ -63,7 +63,7 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, crossbo
     with zipfile.ZipFile(out / 'plugins/PlayerDeathProbe.jar', 'w') as jar:
         jar.write(PLUGIN / 'plugin.yml', 'plugin.yml')
         for path in target.rglob('*.class'):
-            if path.name not in ('HatchProbe.class', 'BottleProbe.class', 'SpectralProbe.class', 'CrossbowProbe.class', 'PearlProbe.class', 'ArrowProbe.class', 'VisibilityOwnerProbe.class', 'SwimProbe.class', 'KnockbackProbe.class', 'MobApiProbe.class'):
+            if path.name not in ('FarmProbe.class', 'HatchProbe.class', 'BottleProbe.class', 'SpectralProbe.class', 'CrossbowProbe.class', 'PearlProbe.class', 'ArrowProbe.class', 'VisibilityOwnerProbe.class', 'SwimProbe.class', 'KnockbackProbe.class', 'MobApiProbe.class'):
                 jar.write(path, path.relative_to(target))
     (out / 'tools/codegen').mkdir(parents=True)
     # Load the second plugin only in the multi-owner visibility scenario.
@@ -79,6 +79,9 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, crossbo
     with zipfile.ZipFile(out / 'tools/CrossbowProbe.jar', 'w') as jar:
         jar.write(PLUGIN / 'crossbow.yml', 'plugin.yml')
         jar.write(target / 'probe/CrossbowProbe.class', 'probe/CrossbowProbe.class')
+    with zipfile.ZipFile(out / 'tools/FarmProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'farm.yml', 'plugin.yml')
+        jar.write(target / 'probe/FarmProbe.class', 'probe/FarmProbe.class')
     with zipfile.ZipFile(out / 'tools/HatchProbe.jar', 'w') as jar:
         jar.write(PLUGIN / 'hatch.yml', 'plugin.yml')
         jar.write(target / 'probe/HatchProbe.class', 'probe/HatchProbe.class')
@@ -196,6 +199,9 @@ def server(out: Path, args, name, *, compatibility=None, max_players=8):
     env.update(ASTRIUM_LITE='0', MCCHAJIAN_OPS_JSON=str(out / 'ops.json'))
     if compatibility is not None or args.crossbow or args.pearls or args.arrows or args.spectral or args.bottles or getattr(args, "hatching", False) or args.mob_storage or args.mob_worlds or args.mob_api or args.orb_api or args.query_cost or args.mob_views or args.mob_combat or args.knockback or args.hunt or args.mob_death or args.shield or args.consume or args.teleport or args.hands or args.item_views or args.pickup_events or args.item_lifecycle or args.player_views or args.movement or args.flight or args.ability_storage or args.glide or args.landing or args.sleep or args.swim:
         # Avoid a natural spawn between the first join and the gamerule command.
+        env['MCCHAJIAN_MOBS_DISABLE'] = '1'
+    if getattr(args, 'farm', False):
+        env['MCCHAJIAN_MOBS_SPAWN_FAST'] = '1'
         env['MCCHAJIAN_MOBS_DISABLE'] = '1'
     classes = os.pathsep.join(map(str, [args.classes.resolve(), args.demo.resolve()]))
     cmd = [str(args.host.resolve()), '40', '--fast', '--no-probe', '--net-port', str(port),
@@ -1438,20 +1444,25 @@ def check_mob_storage(out, args):
 
     def decode(dimension):
         body = path(dimension).read_bytes()
-        assert body[:8] == b'MCMOBS2\n' and len(body) >= 20, body[:20]
+        traits = body[:8] == b'MCMOBS5\n'
+        assert (traits or body[:8] == b'MCMOBS2\n') and len(body) >= 20, body[:20]
         assert zlib.crc32(body[:-4]) == struct.unpack_from('<I', body, len(body) - 4)[0]
         dim, count = struct.unpack_from('<iI', body, 8)
         assert dim == dimension and count <= 512
         result = []
         off = 16
-        row = struct.Struct('<i7d2fiiBi')
+        row = struct.Struct('<i7d2fiiBi' + ('iHBBHHH16s' if traits else ''))
         for _ in range(count):
             length = struct.unpack_from('<H', body, off)[0]
             off += 2
             name = body[off:off + length].decode('utf8')
             off += length
             fields = row.unpack_from(body, off)
-            result.append((name, *fields))
+            if traits:
+                # Only the controlled /summon targets have a known command origin.
+                assert fields[14:17] == (0,0,0) and fields[17] == (2 if dimension else 0), (name,fields)
+                assert fields[18:] == (0,0,0,bytes(16)), (name, fields)
+            result.append((name, *fields[:14]))
             off += row.size
         assert off == len(body) - 4
         return result
@@ -1543,7 +1554,7 @@ def check_mob_storage(out, args):
         assert [m['type'] for m in mobs(end)] == [types[2]]
     assert all(path(i).read_bytes() == content for i, content in enumerate(broken))
     assert len(decode(2)) == 1
-    print('PASS corrupt v1 and v2 files neither partially activate nor overwrite, healthy End still saves')
+    print('PASS corrupt v1 and checked dimension files neither partially activate nor overwrite, healthy End still saves')
 
 
 def check_mob_api(admin, victim):
@@ -5559,6 +5570,11 @@ def run(out, args):
         shutil.copyfile(out / 'tools/PearlProbe.jar', out / 'plugins/PearlProbe.jar')
         check_pearls(out, args)
         return
+    if args.farm:
+        from farm_checks import check_farm
+        shutil.copyfile(out / 'tools/FarmProbe.jar', out / 'plugins/FarmProbe.jar')
+        check_farm(out, args)
+        return
     if args.hatching:
         from hatch_checks import check_hatching
         shutil.copyfile(out / 'tools/HatchProbe.jar', out / 'plugins/HatchProbe.jar')
@@ -5801,6 +5817,7 @@ if __name__ == '__main__':
     group.add_argument('--crossbow', action='store_true', help='Exercise charge, Multishot, Piercing and restart')
     group.add_argument('--pearls', action='store_true', help='Exercise pearl impacts, cost, transfer and lifecycle')
     group.add_argument('--arrow-grid', action='store_true', help='Test overlapping collectors on a 24-player signed chunk seam')
+    group.add_argument('--farm', action='store_true', help='Natural and command spawns, cancellation and reload')
     group.add_argument('--hatching', action='store_true', help='Snowballs and egg impacts, hatching, variants, growth and restart')
     group.add_argument('--bottles', action='store_true', help='Experience bottle impacts, events, capacity and restart')
     group.add_argument('--spectral', action='store_true', help='Exercise spectral arrows, glowing metadata, events and restart')
@@ -5820,7 +5837,7 @@ if __name__ == '__main__':
     compile_plugin(out, args.classes, args.demo, glide=args.glide or args.all,
                    crossbow=args.crossbow or args.all, all_checks=args.all)
     if args.all:
-        for scenario in ('storage', 'respawn_points', 'beds', 'bed_placement', 'default', 'combat', 'melee', 'shield', 'arrows', 'pearls', 'crossbow', 'spectral', 'bottles', 'hatching', 'consume', 'teleport', 'hands', 'defense', 'hunt',
+        for scenario in ('storage', 'respawn_points', 'beds', 'bed_placement', 'default', 'combat', 'melee', 'shield', 'arrows', 'pearls', 'crossbow', 'spectral', 'bottles', 'hatching', 'farm', 'consume', 'teleport', 'hands', 'defense', 'hunt',
                          'mob_worlds', 'mob_combat', 'knockback', 'mob_api', 'mob_views', 'item_views', 'pickup_events', 'item_lifecycle', 'player_views', 'movement', 'flight', 'ability_storage', 'glide', 'landing', 'sleep', 'swim', 'mob_storage', 'mob_death',
                          'damage_rules', 'food', 'dimensions', 'orb_storage', 'orb_api', 'orb_grid', 'owners'):
             child = out / scenario.replace('_', '-')

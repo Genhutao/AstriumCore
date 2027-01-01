@@ -1285,13 +1285,37 @@ namespace {
 // EV_BLOCK2 reserved bit 63 marks a committed container lifecycle transition.
 constexpr std::uint64_t kCommittedContainerTransition = 1ULL << 63;
 
+mc_event committed_block_event(int x, int y, int z, std::uint32_t before,
+                               std::uint32_t after, bool container_transition) {
+    mc_event event{};
+    if (mc_bridge_block_pos_fits_legacy(x, y, z)) {
+        event.type = MC_EV_BLOCK2;
+        event.a = mc_bridge_pack_block_pos_legacy(x, y, z);
+    } else {
+        event.type = MC_EV_BLOCK2_WIDE;
+        event.a = mc_bridge_pack_block_pos(x, y, z);
+    }
+    event.b = after;
+    event.reserved = static_cast<std::uint64_t>(before) |
+        (container_transition ? kCommittedContainerTransition : 0);
+    return event;
+}
+
+bool has_furnace_timer(mc::containers::Kind kind) {
+    using mc::containers::Kind;
+    return kind == Kind::furnace || kind == Kind::blast_furnace || kind == Kind::smoker;
+}
+
 int apply_store_write(mc_chunk_store* s, int x, int y, int z, std::uint32_t desired,
                       std::uint32_t& old_out, bool& container_transition) {
     if (s == nullptr || desired > 0xFFFFU) return 0;
     const auto after = mc::containers::kind_of_state(desired);
     for (int attempt = 0; attempt < 8; ++attempt) {
         const std::uint32_t old = mc_store_get(s, x, y, z);
-        if (mc::containers::kind_of_state(old) == after) {
+        const auto before = mc::containers::kind_of_state(old);
+        // A plugin can change the lit property without replacing the furnace.
+        // Notify the repository so an idle cached furnace revalidates that bit.
+        if (before == after && (old == desired || !has_furnace_timer(after))) {
             if (mc::store_detail::compare_exchange(s, x, y, z, old, desired)) {
                 old_out = old;
                 container_transition = false;
@@ -1303,7 +1327,7 @@ int apply_store_write(mc_chunk_store* s, int x, int y, int z, std::uint32_t desi
         const auto result = mc::containers::apply_block(s, {x, y, z}, old, desired);
         if (result == mc::containers::Status::ok) {
             old_out = old;
-            container_transition = true;
+            container_transition = before != after;
             return 1;
         }
         if (result != mc::containers::Status::stale || mc_store_get(s, x, y, z) == old) return 0;
@@ -1353,17 +1377,7 @@ static int commit_overlay(mc_chunk_store* s, const store_overlay_record* synchro
         //   · 坐标落在 legacy 6 位窗口（x,z∈[0,63]）→ 仍发 type=3 + 冻结的旧公式
         //     （x|z<<6|(y+64)<<12），既有消费者/门禁（p8b2 依赖 raw a=65/20805/524287）逐位不变；
         //   · 坐标超出窗口（负数或 ≥64）→ 发 type=5 宽坐标（x:26|z:26<<26|(y+64):9<<52）。
-        mc_event& ev = ev_batch[bn++];
-        if (mc_bridge_block_pos_fits_legacy(x, y, z)) {
-            ev.type = MC_EV_BLOCK2;
-            ev.a    = mc_bridge_pack_block_pos_legacy(x, y, z);
-        } else {
-            ev.type = MC_EV_BLOCK2_WIDE;
-            ev.a    = mc_bridge_pack_block_pos(x, y, z);
-        }
-        ev.b        = static_cast<std::uint64_t>(rec.state);
-        ev.reserved = static_cast<std::uint64_t>(old_state) |
-            (container_transition ? kCommittedContainerTransition : 0);
+        ev_batch[bn++] = committed_block_event(x, y, z, old_state, rec.state, container_transition);
         if (bn == sizeof(ev_batch) / sizeof(ev_batch[0])) {
             mcchajian::bridge::detail::push_events(s->bridge, ev_batch, bn);
             bn = 0;
@@ -1378,6 +1392,14 @@ static int commit_overlay(mc_chunk_store* s, const store_overlay_record* synchro
 
 extern "C" int mc_store_commit(mc_chunk_store* s) {
     return commit_overlay(s, nullptr);
+}
+
+void mc::store_detail::announce_block(mc_chunk_store* store, int x, int y, int z,
+                                       std::uint32_t before, std::uint32_t after) {
+    if (!store || !store->bridge) return;
+    auto event = committed_block_event(x, y, z, before, after,
+        mc::containers::kind_of_state(before) != mc::containers::kind_of_state(after));
+    mcchajian::bridge::detail::push_events(store->bridge, &event, 1);
 }
 
 int mc::store_detail::write_now(mc_chunk_store* s, int x, int y, int z, std::uint32_t state) {
@@ -1750,8 +1772,10 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
         (void)mc_world_dirty_mark_block(xi, yi, zi);
         const auto before = mc::containers::kind_of_state(old_state);
         const auto after = mc::containers::kind_of_state(new_state);
-        const bool container_transition = before != after &&
-            mc::containers::block_changed(s, {xi, yi, zi}, before, after) == mc::containers::Status::ok;
+        const bool notify = before != after || (old_state != new_state && has_furnace_timer(after));
+        const bool container_transition = notify &&
+            mc::containers::block_changed(s, {xi, yi, zi}, before, after) == mc::containers::Status::ok &&
+            before != after;
         if (!emit_events) continue;
 
         // 环记录只可能来自 Java 对**已分配段**的直写，
@@ -1768,17 +1792,7 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
 
         // 打包公式与 mc_store_commit 完全一致（P0：legacy 窗口内 type=3 旧公式，
         // 窗口外 type=5 宽坐标）；b = 新 state；reserved = 前值。
-        mc_event& ev = ev_batch[ev_bn++];
-        if (mc_bridge_block_pos_fits_legacy(xi, yi, zi)) {
-            ev.type = MC_EV_BLOCK2;
-            ev.a    = mc_bridge_pack_block_pos_legacy(xi, yi, zi);
-        } else {
-            ev.type = MC_EV_BLOCK2_WIDE;
-            ev.a    = mc_bridge_pack_block_pos(xi, yi, zi);
-        }
-        ev.b        = static_cast<std::uint64_t>(new_state);
-        ev.reserved = static_cast<std::uint64_t>(old_state) |
-            (container_transition ? kCommittedContainerTransition : 0);
+        ev_batch[ev_bn++] = committed_block_event(xi, yi, zi, old_state, new_state, container_transition);
         if (ev_bn == sizeof(ev_batch) / sizeof(ev_batch[0])) {
             push_events(br, ev_batch, ev_bn);
             ev_bn = 0;

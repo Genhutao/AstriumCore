@@ -22,7 +22,7 @@ from verify_legacy_preview import BUILD_STOCK, stock_classpath
 from viaproxy import check_java, loopback_java_hosts
 
 SOURCES = {p: ROOT / f'native/tests/protocol{773 if p <= 773 else 778}_mojang.java' for p in TABLES}
-SOURCES[765] = ROOT / 'native/tests/protocol765_mojang.java'
+SOURCES[764] = SOURCES[765] = ROOT / 'native/tests/protocol765_mojang.java'
 CLICK_SOURCE = ROOT / 'native/tests/protocol_compat_click.java'
 
 
@@ -60,7 +60,7 @@ def official(java, directory, release, traces, out, *, expected=None):
     require(len(matches) == 1, f'missing {release} codec result')
     values = {name: int(number) for name, number in (field.split('=') for field in matches[0].split())}
     fallback = (1, 0, 1) if release in EXTRA_RELEASES.get(protocol, ()) else (3, 3, 2)
-    full, known, moves = expected or {'1.20.4': (6, 0, 2), '1.21.9': (3, 0, 1),
+    full, known, moves = expected or {'1.20.2': (6, 0, 2), '1.20.4': (6, 0, 2), '1.21.9': (3, 0, 1),
                                       '1.21.10': (1, 2, 1)}.get(release, fallback)
     require(values['sessions'] == len(traces) == values['joins'] == full + known and
             values['chunks'] >= 9 * len(traces) and values['movements'] == moves and

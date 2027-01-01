@@ -77,7 +77,7 @@ struct Mob : mc::mobs::State {
     mc::mobs::navigation::Route route;
     bool hurt_this_tick = false;
     bool glow_added_this_tick = false;
-    bool pending_hatch = false;
+    bool pending_spawn = false;
 };
 
 struct MobWorld {
@@ -572,6 +572,22 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
     return static_cast<int>(wire);
 }
 
+// Never hold an array reference across plugin dispatch. A nested summon is
+// allowed and a veto can compact the pool before the outer event returns.
+int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs::SpawnGate gate) {
+    if (wire <= 0 || !gate) return wire;
+    auto& candidate = world.mobs[world.count - 1];
+    candidate.pending_spawn = true;
+    candidate.origin = origin;
+    const auto accepted = gate(world.dimension,wire,static_cast<int>(origin));
+    if (!mc::mobs::finish_spawn(static_cast<std::uint32_t>(wire),accepted)) {
+        set_error(accepted ? "target is no longer loaded" : "cancelled by CreatureSpawnEvent");
+        return -6;
+    }
+    set_error("");
+    return wire;
+}
+
 // 选择一个自然刷怪目标（hostile 以夜晚为主 / passive 白天；fast 模式忽略昼夜）。
 bool pick_natural_type(MobWorld& world, bool night, bool fast, bool* out_hostile) {
     static const char* const kHostile[] = {"zombie", "skeleton", "creeper", "spider"};
@@ -582,7 +598,7 @@ bool pick_natural_type(MobWorld& world, bool night, bool fast, bool* out_hostile
 }
 
 int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_player& p, bool fast, int64_t day_time,
-                      int* hostile_near, int* passive_near) {
+                      int* hostile_near, int* passive_near, mc::mobs::SpawnGate gate) {
     const bool night = (day_time >= 13000 && day_time < 23000);
     if (!fast && !night && (rng_next(world) % 4u) != 0u) {
         return 0;  // 白天降低尝试频率（避免每 20 tick 必刷）
@@ -627,6 +643,8 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
         if (occupied) continue;
         const int wire = summon_impl(world, type, x + 0.5, sy, z + 0.5, true);
         if (wire > 0) {
+            // A plugin veto must not retry eight times for the same player.
+            if (authorize_spawn(world,wire,mc::mobs::Origin::natural,gate) <= 0) return 0;
             if (hostile) ++(*hostile_near); else ++(*passive_near);
             return 1;
         }
@@ -664,7 +682,7 @@ int save_world(const char* root, const MobWorld& world) {
     records.reserve(records.size() + world.count);
     for (int i = 0; i < world.count; ++i) {
         const auto& mob = world.mobs[i];
-        if (mob.pending_hatch) continue;
+        if (mob.pending_spawn) continue;
         if (!mob.active || !mob.def || !mob.def->name) return -1;
         records.push_back({mob.def->name, static_cast<std::int32_t>(mob.def->id), mob});
     }
@@ -1086,14 +1104,15 @@ int mc_mobs_probe_run(struct mc_chunk_store* store) {
 
 namespace mc::mobs {
 
-int summon(int dimension, const char* type, double x, double y, double z) {
+int summon(int dimension, const char* type, double x, double y, double z, SpawnGate gate) {
     if (!valid_dimension(dimension)) {
         set_error("invalid dimension");
         return -3;
     }
     auto& world = worlds[dimension];
     if (!world.store && dimension) world.store = mc_store_dimension_store(dimension);
-    return summon_impl(world, type, x, y, z, false);
+    const auto wire = summon_impl(world,type,x,y,z,false);
+    return authorize_spawn(world,wire,Origin::command,gate);
 }
 
 int begin_hatch(int dimension, const char* type, double x, double y, double z, float yaw,
@@ -1121,7 +1140,8 @@ int begin_hatch(int dimension, const char* type, double x, double y, double z, f
     const auto id = summon_impl(world,type,x,y,z,true);
     if (id <= 0) return 0;
     auto& child = world.mobs[world.count - 1];
-    child.pending_hatch = true;
+    child.pending_spawn = true;
+    child.origin = Origin::egg;
     child.yaw = yaw;
     if (ageable) {
         child.growth_ticks = 24000;
@@ -1130,16 +1150,17 @@ int begin_hatch(int dimension, const char* type, double x, double y, double z, f
     return id;
 }
 
-void finish_hatch(std::uint32_t wire, bool published) {
+bool finish_spawn(std::uint32_t wire, bool published) {
     const auto found = locate(wire);
-    if (!found.world) return;
-    auto& child = found.world->mobs[found.index];
-    if (!child.pending_hatch) return;
-    if (!published || !loaded(*found.world,child.x,child.z)) {
+    if (!found.world) return false;
+    auto& candidate = found.world->mobs[found.index];
+    if (!candidate.pending_spawn) return false;
+    if (!published || !loaded(*found.world,candidate.x,candidate.z)) {
         remove_mob_at(*found.world,found.index);
-        return;
+        return false;
     }
-    child.pending_hatch = false;
+    candidate.pending_spawn = false;
+    return true;
 }
 
 bool needs_tick(int dimension) {
@@ -1169,7 +1190,7 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
     const int idx = found.index;
     Mob& m = world.mobs[idx];
     if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
-    if (!m.def || m.pending_hatch) return 0;
+    if (!m.def || m.pending_spawn) return 0;
     const auto scale = m.size_scale();
     if (arrow) {
         projectiles::Impact wall;
@@ -1226,7 +1247,7 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
 bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     const auto found = locate(wire);
     const auto* mob = found.mob();
-    if (!mob) return false;
+    if (!mob || mob->pending_spawn) return false;
     dimension = found.world->dimension;
     out.wire_id = wire;
     out.net_type = mob->def ? mob->def->id : 0;
@@ -1242,7 +1263,7 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     return true;
 }
 
-void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64_t>& rows) {
+void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64_t>& rows, bool traits) {
     rows.clear();
     if (!valid_dimension(dimension)) return;
     const auto& world = worlds[dimension];
@@ -1254,32 +1275,37 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
     };
     const auto append = [&](const Mob& m) {
         if (!m.active || !m.def || m.pool_slot < 0 || m.health <= 0 || !loaded(world, m.x, m.z) ||
-                (m.pending_hatch && wanted != m.wire_id)) return;
+                (m.pending_spawn && wanted != m.wire_id)) return;
         rows.push_back(pair(m.wire_id, static_cast<std::uint32_t>(m.pool_slot)));
         // Preserve the original low bit. Remaining ticks fit in 31 bits.
         const auto flags = (static_cast<std::uint32_t>(m.glow_ticks) << 1) | (m.on_ground ? 1u : 0u);
         rows.push_back(pair(static_cast<std::uint32_t>(m.def->id), flags));
-        // Network IDs are positive. Reuse a negative target tag for the
-        // ageable hatch data, preserving the seven-word snapshot contract.
-        const auto target = m.hatched || m.pending_hatch ?
-                0x80000000u | (m.pending_hatch ? 0x40000u : 0u) |
-                (static_cast<std::uint32_t>(m.hatched) << 16) | m.growth_ticks :
-                static_cast<std::uint32_t>(m.target_player);
+        // The earlier seven-word bridge carried hatch data in the unused
+        // target-ID field of passive mobs. The extended row also preserves
+        // a hostile target and all lifecycle data without a second JNI call.
+        const auto life = static_cast<std::uint32_t>(m.growth_ticks) |
+                (static_cast<std::uint32_t>(m.hatched) << 16) | (m.pending_spawn ? 0x40000u : 0u);
+        const auto target = !traits && life ? 0x80000000u | life : static_cast<std::uint32_t>(m.target_player);
         rows.push_back(pair(static_cast<std::uint32_t>(m.age_ticks), target));
         rows.push_back(pair(std::bit_cast<std::uint32_t>(m.yaw), std::bit_cast<std::uint32_t>(m.pitch)));
         rows.push_back(std::bit_cast<std::int64_t>(m.vx));
         rows.push_back(std::bit_cast<std::int64_t>(m.vy));
         rows.push_back(std::bit_cast<std::int64_t>(m.vz));
+        if (traits) {
+            const auto status = life | (static_cast<std::uint32_t>(m.origin) << 19) |
+                    (static_cast<std::uint32_t>(m.love_ticks) << 22);
+            rows.push_back(pair(m.cooldown,status));
+        }
     };
     if (wanted) {
         const auto found = locate(wanted);
         if (found.world == &world) {
-            rows.reserve(7);
+            rows.reserve(traits ? 8 : 7);
             append(*found.mob());
         }
         return;
     }
-    rows.reserve(static_cast<std::size_t>(world.count) * 7);
+    rows.reserve(static_cast<std::size_t>(world.count) * (traits ? 8u : 7u));
     for (int i = 0; i < world.count; ++i) append(world.mobs[i]);
 }
 
@@ -1313,7 +1339,7 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
     int n = 0;
     for (int i = 0; i < world.count && n < max; ++i) {
         const Mob& m = world.mobs[i];
-        if (!m.active || m.pending_hatch || !loaded(world, m.x, m.z)) continue;
+        if (!m.active || m.pending_spawn || !loaded(world, m.x, m.z)) continue;
         mc_mob_view& v = out[n++];
         std::memset(&v, 0, sizeof(v));
         v.wire_id = m.wire_id;
@@ -1357,7 +1383,7 @@ int take_attacks(int dimension, mc_mob_attack_event* out, int max) {
 
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const mc_mob_player* players, int player_count, std::int64_t day_time,
-          const TargetState* targets) {
+          const TargetState* targets, SpawnGate gate) {
     if (!valid_dimension(dimension)) return;
     auto& world = worlds[dimension];
     if (store == nullptr) return;
@@ -1383,7 +1409,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 else ++passive_near;
             }
             if (world.count >= kTotalCap) break;
-            if (try_natural_spawn(world, store, p, g_spawn_fast, day_time, &hostile_near, &passive_near) > 0) {
+            if (try_natural_spawn(world, store, p, g_spawn_fast, day_time, &hostile_near, &passive_near, gate) > 0) {
                 log_mob("natural spawn tick=%llu player=%d count=%d",
                         static_cast<unsigned long long>(tick_index), p.entity_id, world.count);
                 if (g_spawn_fast) break;  // fast 模式每 tick 最多 1 只，便于观察

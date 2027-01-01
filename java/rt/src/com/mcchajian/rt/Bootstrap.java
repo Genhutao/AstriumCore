@@ -2037,7 +2037,11 @@ public final class Bootstrap {
     }
 
     public static boolean networkHatchSpawn(int dimension, int wire) {
-        return com.mcchajian.rt.entity.MobViews.approveHatch(dimension,wire);
+        return com.mcchajian.rt.entity.MobViews.approveSpawn(dimension,wire,3);
+    }
+
+    public static boolean networkCreatureSpawn(int dimension, int wire, int origin) {
+        return com.mcchajian.rt.entity.MobViews.approveSpawn(dimension,wire,origin);
     }
 
     public static boolean networkArrowContact(int arrow, int entity, int x, int y, int z, int face) {

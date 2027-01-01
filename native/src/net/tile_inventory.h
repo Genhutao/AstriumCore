@@ -26,7 +26,7 @@ struct EditBuffer {
             request.slot_revisions[i] = static_cast<containers::Revision>(version);
         }
         std::uint8_t fields;
-        if (in.read_u8(fields) != CodecError::none || fields > 127) return false;
+        if (in.read_u8(fields) != CodecError::none) return false;
         patch.fields = fields;
         using Patch = containers::TilePatch;
         if (fields & Patch::metadata) {

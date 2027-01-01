@@ -27,7 +27,10 @@ public final class MobViews {
     // listeners, former world or killer for the life of the server.
     private static final AtomicReferenceArray<WeakReference<CombatMob>> SLOTS =
             new AtomicReferenceArray<>(Layout.ENTITY_POOL_CAPACITY);
-    private static final int STRIDE = 7;
+    private static final int STRIDE = 8, LEGACY = 7;
+    private static final int PENDING = 1 << 18;
+    private static boolean traits = true;
+    private static int spawnDepth;
     private static final HashMap<Integer, Type> TYPES = new HashMap<>();
     private static boolean supported = true;
 
@@ -83,7 +86,26 @@ public final class MobViews {
     private static long[] query(McWorld world, int wire) {
         if (!available(world)) return null;
         try {
-            return NativeBridge.mobSnapshot(world.dimensionId(), wire);
+            if (traits) {
+                try {
+                    return NativeBridge.mobSnapshotWithTraits(world.dimensionId(),wire);
+                } catch (UnsatisfiedLinkError legacy) {
+                    traits = false;
+                }
+            }
+            long[] rows = NativeBridge.mobSnapshot(world.dimensionId(),wire);
+            if (rows == null || rows.length == 0) return rows;
+            if (rows.length % LEGACY != 0) throw new IllegalStateException("Incomplete legacy mob snapshot");
+            long[] expanded = new long[rows.length / LEGACY * STRIDE];
+            for (int i = 0, j = 0; i < rows.length; i += LEGACY, j += STRIDE) {
+                System.arraycopy(rows,i,expanded,j,LEGACY);
+                int tag = (int)rows[i + 2];
+                if ((tag & 0xfff80000) == 0x80000000) {
+                    expanded[j + 7] = (tag & 0x7ffff) | (3 << 19);
+                    expanded[j + 2] &= ~0xffffffffL;
+                }
+            }
+            return expanded;
         } catch (UnsatisfiedLinkError olderHost) {
             supported = false;
             return null;
@@ -97,7 +119,7 @@ public final class MobViews {
         var entities = new ArrayList<LivingEntity>(rows.length / STRIDE);
         long tick = NativeBridge.unsafeTicks();
         for (int i = 0; i < rows.length; i += STRIDE) {
-            if (((int) rows[i + 2] & 0xfffc0000) == 0x80040000) continue; // not yet published
+            if ((rows[i + 7] & PENDING) != 0) continue; // not yet published
             int id = (int) (rows[i] >>> 32), slot = (int) rows[i];
             int networkType = (int) (rows[i + 1] >>> 32);
             var type = TYPES.computeIfAbsent(networkType, MobViews::describe);
@@ -108,26 +130,40 @@ public final class MobViews {
         return entities;
     }
 
+    static org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason origin(int code) {
+        return switch (code) {
+            case 1 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL;
+            case 2 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.COMMAND;
+            case 3 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.EGG;
+            case 4 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.BREEDING;
+            default -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
+        };
+    }
+
     /** The native host releases a rejected slot without ever exposing it to observers. */
-    public static boolean approveHatch(int dimension, int wire) {
+    public static boolean approveSpawn(int dimension, int wire, int reason) {
+        requirePrimary();
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins == null || org.bukkit.event.entity.EntitySpawnEvent.getHandlerList()
+                .getRegisteredListeners().length == 0) return true;
         var world = BukkitBridge.world(dimension);
-        if (world == null || wire <= 0) return false;
+        if (world == null || wire <= 0 || spawnDepth >= 32) return false;
         long[] row = query(world, wire);
         if (row == null || row.length != STRIDE || (int)(row[0] >>> 32) != wire ||
-                ((int)row[2] & 0xfffc0000) != 0x80040000) return false;
+                (row[7] & PENDING) == 0 || ((row[7] >>> 19) & 7) != reason) return false;
         var type = TYPES.computeIfAbsent((int)(row[1] >>> 32), MobViews::describe);
-        if (!type.living()) return false;
+        if (!type.living()) return reason == 2; // preserve non-living /summon entries
         CombatMob mob = CombatMob.resolve(world,wire,(int)row[0],type.name,type.maxHealth);
         if (mob == null) return false;
         var entity = mob.update(row,0,NativeBridge.unsafeTicks(),type);
-        var event = new org.bukkit.event.entity.CreatureSpawnEvent(entity,
-                org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.EGG);
+        var event = new org.bukkit.event.entity.CreatureSpawnEvent(entity,origin(reason));
+        ++spawnDepth;
         try {
-            var plugins = BukkitBridge.pluginManager();
-            if (plugins != null) plugins.call(event);
+            plugins.call(event);
             return !event.isCancelled();
         } finally {
-            mob.invalidateHatch();
+            --spawnDepth;
+            mob.invalidateSpawn();
         }
     }
 

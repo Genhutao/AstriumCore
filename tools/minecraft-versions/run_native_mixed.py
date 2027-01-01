@@ -31,11 +31,12 @@ from verify_native773 import SOURCES, official
 from viaproxy import LOOPBACK, check_java, encode_string, encode_varint
 
 # Protocol IDs from the pinned reports. Gold block changes both item and state.
-PLAYER = {765: 124, 766: 128, 767: 128, 768: 148, 769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
+PLAYER = {764: 122, 765: 124, 766: 128, 767: 128, 768: 148, 769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
           774: 155, 775: 155, 776: 156, 777: 159, 778: 161}
-GOLD_ITEM = {765: 89, 766: 90, 767: 90, 768: 92, 769: 92, 770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
+GOLD_ITEM = {764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92, 770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
              775: 92, 776: 126, 777: 128, 778: 140}
-GOLD_STATE = {765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134, 770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137,
+GOLD_STATE = {764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
+              770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137,
               775: 2338, 776: 2338, 777: 3830, 778: 3830}
 # golden_dandelion, cinnabar, abandoned_camp_map (26.3 and 26.4).
 UNMAPPED_ITEM = {775: 230, 776: 40, 777: 1253, 778: 1277}
@@ -153,9 +154,12 @@ class Player:
             data.read(16)
             require(data.varint() == 0, 'unexpected signed history')
             if boolean(data):
-                literal_component(data)
+                if p < 765:
+                    json.loads(data.string())
+                else:
+                    literal_component(data)
             require(data.varint() == 0 and data.varint() == int(p >= 766), 'wrong chat channel')
-            sender = literal_component(data)
+            sender = json.loads(data.string()).get('text') if p < 765 else literal_component(data)
             require(not boolean(data) and self.names.get(uid) == sender, 'chat identity mismatch')
             data.finish()
             row['chat'].append([index, uid, text])

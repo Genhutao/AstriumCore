@@ -196,6 +196,11 @@ public:
         }
     }
 
+    [[nodiscard]] const Details* details(const mc_recipe_info& info) const {
+        const auto it = details_.find(info.id);
+        return it == details_.end() ? nullptr : &it->second;
+    }
+
     [[nodiscard]] std::string_view result_components(const mc_recipe_info& info) const {
         const auto it = details_.find(info.id);
         return it != details_.end() ? std::string_view(it->second.components) : std::string_view{};

@@ -65,6 +65,8 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "command_blocks.h"
 #include "store.h" // P1-12：mc_store_has_chunk / mc_store_chunk_bounds（光照/群系数据源）
 #include "../net/tile_inventory.h"
+#include "../datapack/crafting_index.h"
+#include <bit>
 #include "../world/furnace_rules.h"
 #include "../bridge/blockentity.h" // round 134：mc_be_data_snbt（/data get block）
 #include "mcchajian/bridge/natives.h"
@@ -2449,6 +2451,55 @@ mc_chunk_store* command_container_store(JNIEnv* env, const char* caller, jint di
     return locate_store(world_data_for_java(env, caller), dim);
 }
 
+// A one-shot companion to the fixed ABI table. No additional bridge call
+// is made when a plugin looks up a recipe or when a furnace advances.
+jbyteArray JNICALL mc_jni_cookingRecipes(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    mc::net::WriteBuffer buffer;
+    const auto text = [&](std::string_view value) {
+        if (value.size() > UINT16_MAX) return false;
+        buffer.append_u16(static_cast<std::uint16_t>(value.size()));
+        if (!value.empty()) buffer.append(reinterpret_cast<const std::uint8_t*>(value.data()), value.size());
+        return true;
+    };
+    const auto& index = mc::recipes::crafting_index();
+    const auto* rows = mc_datapack_recipe_records();
+    const int n = mc_datapack_recipe_count();
+    if (n && !rows) return nullptr;
+    for (int i = 0; i < n; ++i) {
+        const auto& row = rows[i];
+        std::string_view type(row.info.type);
+        if (type.starts_with("minecraft:")) type.remove_prefix(10);
+        if ((type != "smelting" && type != "blasting" && type != "smoking" &&
+             type != "campfire_cooking") || row.info.ingredient_count != 1) continue;
+        const auto* details = index.details(row.info);
+        const int fallback = type == "campfire_cooking" ? 600 : type == "smelting" ? 200 : 100;
+        if (!text(row.info.id)) return nullptr;
+        buffer.append_i32(details && details->cooking_time ? details->cooking_time : fallback);
+        buffer.append_i32(std::bit_cast<std::int32_t>(details ? details->experience : 0.0f));
+        if (!text(details ? std::string_view(details->group) : std::string_view{}) ||
+            !text(details ? std::string_view(details->category) : std::string_view{})) return nullptr;
+        if (details && !details->choices[0].empty()) {
+            const auto& options = details->choices[0];
+            if (options.size() > UINT16_MAX) return nullptr;
+            buffer.append_u16(static_cast<std::uint16_t>(options.size()));
+            for (const auto& option : options) if (!text(option)) return nullptr;
+        } else {
+            buffer.append_u16(1);
+            if (!text(row.ingredients[0])) return nullptr;
+        }
+        const auto json = index.result_components(row.info);
+        buffer.append_i32(static_cast<std::int32_t>(json.size()));
+        if (!json.empty()) buffer.append(reinterpret_cast<const std::uint8_t*>(json.data()), json.size());
+        if (buffer.size() > 64U * 1024U * 1024U) return nullptr;
+    }
+    const auto size = static_cast<jsize>(buffer.size());
+    auto result = env->NewByteArray(size);
+    if (result && size) env->SetByteArrayRegion(result, 0, size, reinterpret_cast<const jbyte*>(buffer.data()));
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_cookingRecipes", nullptr)
+}
+
 jboolean JNICALL mc_jni_canCook(JNIEnv* env, jclass, jint item, jint kind) {
     MC_JNI_GUARD_BEGIN
     return furnace_item_is_smeltable_id(item, kind) ? JNI_TRUE : JNI_FALSE;
@@ -3112,6 +3163,7 @@ jlong JNICALL mc_jni_worldLightVerify(JNIEnv* env, jclass) {
 int JNICALL mc_jni_worldSummon(JNIEnv* env, jclass, jstring type, jdouble x, jdouble y,
                                jdouble z) {
     MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"worldSummon")) return -4;
     if (type == nullptr) {
         return -3;
     }
@@ -3119,8 +3171,7 @@ int JNICALL mc_jni_worldSummon(JNIEnv* env, jclass, jstring type, jdouble x, jdo
     if (utf == nullptr) {
         return -3;
     }
-    const int wire = mc_mobs_summon(utf, static_cast<double>(x), static_cast<double>(y),
-                                    static_cast<double>(z));
+    const int wire = mc::mobs::summon(0,utf,x,y,z,mc::net::approve_creature_spawn);
     env->ReleaseStringUTFChars(type, utf);
     return wire;
     MC_JNI_GUARD_END(env, "mc_jni_worldSummon", -1)
@@ -3129,10 +3180,11 @@ int JNICALL mc_jni_worldSummon(JNIEnv* env, jclass, jstring type, jdouble x, jdo
 int JNICALL mc_jni_worldSummonInDimension(JNIEnv* env, jclass, jstring type,
                                          jdouble x, jdouble y, jdouble z, jint dimension) {
     MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"worldSummonInDimension")) return -4;
     if (!type || dimension < 0 || dimension > 2) return -3;
     const char* utf = env->GetStringUTFChars(type, nullptr);
     if (!utf) return -3;
-    const int wire = mc::mobs::summon(dimension, utf, x, y, z);
+    const int wire = mc::mobs::summon(dimension,utf,x,y,z,mc::net::approve_creature_spawn);
     env->ReleaseStringUTFChars(type, utf);
     return wire;
     MC_JNI_GUARD_END(env, "mc_jni_worldSummonInDimension", -1)
@@ -4006,16 +4058,24 @@ jintArray JNICALL mc_jni_orbTrackers(JNIEnv* env, jclass, jint dimension, jint e
     MC_JNI_GUARD_END(env, "mc_jni_orbTrackers", nullptr)
 }
 
-jlongArray JNICALL mc_jni_mobSnapshot(JNIEnv* env, jclass, jint dimension, jint wanted) {
+static jlongArray mob_snapshot_rows(JNIEnv* env, jint dimension, jint wanted, bool traits) {
     MC_JNI_GUARD_BEGIN
     if (wanted < 0 || !world_data_for_java(env, "mobSnapshot")) return nullptr;
     std::vector<std::int64_t> rows;
-    mc::mobs::plugin_snapshot(dimension, static_cast<std::uint32_t>(wanted), rows);
+    mc::mobs::plugin_snapshot(dimension, static_cast<std::uint32_t>(wanted), rows, traits);
     const auto count = static_cast<jsize>(rows.size());
     auto result = env->NewLongArray(count);
     if (result && count) env->SetLongArrayRegion(result, 0, count, rows.data());
     return result;
     MC_JNI_GUARD_END(env, "mc_jni_mobSnapshot", nullptr)
+}
+
+jlongArray JNICALL mc_jni_mobSnapshot(JNIEnv* env, jclass, jint dimension, jint wanted) {
+    return mob_snapshot_rows(env,dimension,wanted,false);
+}
+
+jlongArray JNICALL mc_jni_mobSnapshotWithTraits(JNIEnv* env, jclass, jint dimension, jint wanted) {
+    return mob_snapshot_rows(env,dimension,wanted,true);
 }
 
 jstring JNICALL mc_jni_mobType(JNIEnv* env, jclass, jint type, jfloatArray dimensions) {
@@ -5079,6 +5139,15 @@ bool JvmHost::bind_bridge(std::string& error) {
         }
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "cookingRecipes", "()[B")) {
+            JNINativeMethod method{const_cast<char*>("cookingRecipes"), const_cast<char*>("()[B"),
+                                   to_jni_fn(&mc_jni_cookingRecipes)};
+            rc = env_->RegisterNatives(local, &method, 1);
+        } else {
+            env_->ExceptionClear(); // Runtime predates the companion table.
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
         if (env_->GetStaticMethodID(local, "worldTileInventory", "(IIIIZJJ[B)[B")) {
             JNINativeMethod tiles[] = {
                 {const_cast<char*>("canCook"), const_cast<char*>("(II)Z"), to_jni_fn(&mc_jni_canCook)},
@@ -5165,6 +5234,15 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("mobTrackers"), const_cast<char*>("(II)[I"), to_jni_fn(&mc_jni_mobTrackers)},
             };
             rc = env_->RegisterNatives(local, mobs, static_cast<jint>(std::size(mobs)));
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"mobSnapshotWithTraits","(II)[J")) {
+                    JNINativeMethod traits = {const_cast<char*>("mobSnapshotWithTraits"),
+                            const_cast<char*>("(II)[J"),to_jni_fn(&mc_jni_mobSnapshotWithTraits)};
+                    rc = env_->RegisterNatives(local,&traits,1);
+                } else {
+                    env_->ExceptionClear(); // Seven-word snapshot only.
+                }
+            }
         } else {
             env_->ExceptionClear(); // Older runtime with damage-event handles only.
         }

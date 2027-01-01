@@ -31,6 +31,9 @@ public abstract class ContainerState extends McBlockState implements Container {
     private CompoundTag lock;
     private int dirty;
     final int[] numbers = new int[7];
+    double speed = 1.0;
+    int brewLength = 400;
+    CompoundTag history;
 
     public static BlockState capture(McWorld world, int x, int y, int z, int state, boolean snapshot) {
         var kind = TileImage.type(BukkitBridge.materialOfState(state));
@@ -100,6 +103,11 @@ public abstract class ContainerState extends McBlockState implements Container {
         numbers[4] = number(root, "TransferCooldown", 0);
         numbers[5] = number(root, "BrewTime", 0);
         numbers[6] = number(root, "Fuel", 0);
+        if (root.get("Paper.CookSpeedMultiplier") instanceof DoubleTag value &&
+                value.value() >= 0 && value.value() <= 200) speed = value.value();
+        if (root.get("RecipesUsed") instanceof CompoundTag used) history = copyCompound(used);
+        int duration = number(root, "Astrium.RecipeBrewTime", 400);
+        if (duration > 0 && duration <= Short.MAX_VALUE) brewLength = duration;
     }
 
     private void attach(CompoundTag root) {
@@ -143,10 +151,18 @@ public abstract class ContainerState extends McBlockState implements Container {
         if ((dirty & PDC) != 0 && !pdc.isEmpty()) patch.put(DATA, pdc);
         if ((dirty & NAME) != 0 && name != null) patch.put("CustomName", text(name));
         if ((dirty & LOCK) != 0 && lock != null) patch.put("lock", lock);
+        if ((dirty & SPEED) != 0) patch.put("Paper.CookSpeedMultiplier", new DoubleTag(speed));
+        if ((dirty & HISTORY) != 0) patch.put("RecipesUsed", history == null ? new CompoundTag() : history);
+        if ((dirty & BREW_LENGTH) != 0) patch.putInt("Astrium.RecipeBrewTime", brewLength);
         var written = image.apply(stored == null ? null : stored.slots, dirty, patch, numbers);
         if (written == null) return false;
         dirty = 0;
         image = written;
+        if (type == InventoryType.FURNACE || type == InventoryType.SMOKER || type == InventoryType.BLAST_FURNACE) {
+            var root = written.first.nbt();
+            numbers[2] = number(root, "cooking_time_spent", 0);
+            numbers[3] = number(root, "cooking_total_time", numbers[3]);
+        }
         return true;
     }
 
@@ -177,11 +193,14 @@ public abstract class ContainerState extends McBlockState implements Container {
         copy.name = name;
         copy.lock = lock == null ? null : copyCompound(lock);
         copy.attach(data.snapshot());
+        copy.speed = speed;
+        copy.history = history == null ? null : copyCompound(history);
+        copy.brewLength = brewLength;
         copy.dirty = dirty;
         if (dest != image) copy.dirty |= PDC | NAME | LOCK | switch (type) {
-            case FURNACE, BLAST_FURNACE, SMOKER -> TIMERS;
+            case FURNACE, BLAST_FURNACE, SMOKER -> TIMERS | SPEED | HISTORY;
             case HOPPER -> COOLDOWN;
-            case BREWING -> BREW | FUEL;
+            case BREWING -> BREW | FUEL | BREW_LENGTH;
             default -> 0;
         };
         System.arraycopy(numbers, 0, copy.numbers, 0, numbers.length);
@@ -327,7 +346,7 @@ public abstract class ContainerState extends McBlockState implements Container {
         @Override public void setCookTime(short ticks) { timer(2, ticks); }
         @Override public void setCookTimeTotal(int ticks) { timer(3, ticks); }
         private CompoundTag recipes() {
-            return root().get("RecipesUsed") instanceof CompoundTag tag ? tag : new CompoundTag();
+            return history == null ? new CompoundTag() : history;
         }
         @Override public int getRecipeUsedCount(NamespacedKey key) { return number(recipes(), key.toString(), 0); }
         @Override public boolean hasRecipeUsedCount(NamespacedKey key) { return recipes().get(key.toString()) != null; }
@@ -338,17 +357,52 @@ public abstract class ContainerState extends McBlockState implements Container {
                 if (RecipeRegistry.getRecipeById(key) instanceof CookingRecipe<?> recipe)
                     result.put(recipe, number(data, key, 0));
             }
-            return result;
+            return Collections.unmodifiableMap(result);
+        }
+        private static void setCount(CompoundTag counts, CookingRecipe<?> recipe, int count) {
+            if (recipe == null || recipe.getKey() == null ||
+                    !(RecipeRegistry.getRecipe(recipe.getKey()) instanceof CookingRecipe<?>))
+                throw new IllegalArgumentException("Expected a registered cooking recipe");
+            String key = recipe.getKey().toString();
+            if (count > 0) counts.putInt(key, count);
+            else counts.entries().remove(key);
         }
         @Override public void setRecipeUsedCount(CookingRecipe<?> recipe, int count) {
-            throw unavailable("furnace recipe history");
+            var next = copyCompound(recipes());
+            setCount(next, recipe, count);
+            history = next;
+            changed(HISTORY);
         }
         @Override public void setRecipesUsed(Map<CookingRecipe<?>, Integer> list) {
-            throw unavailable("furnace recipe history");
+            var next = new CompoundTag();
+            Objects.requireNonNull(list).forEach((recipe, count) -> setCount(next, recipe, count));
+            history = next;
+            changed(HISTORY);
         }
-        @Override public double getCookSpeedMultiplier() { return 1.0; }
+        @Override public double getCookSpeedMultiplier() { return speed; }
         @Override public void setCookSpeedMultiplier(double value) {
-            if (value != 1.0) throw unavailable("variable furnace speed");
+            if (!(value >= 0 && value <= 200)) throw new IllegalArgumentException("Invalid cooking speed");
+            speed = value;
+            ItemStack input = getSnapshotInventory().getSmelting();
+            int duration = 200;
+            if (!StorageInventory.empty(input)) {
+                var recipes = RecipeRegistry.iterator();
+                while (recipes.hasNext()) {
+                    if (!(recipes.next() instanceof CookingRecipe<?> recipe)) continue;
+                    if (!(switch (type) {
+                        case FURNACE -> recipe instanceof FurnaceRecipe;
+                        case SMOKER -> recipe instanceof SmokingRecipe;
+                        case BLAST_FURNACE -> recipe instanceof BlastingRecipe;
+                        default -> false;
+                    })) continue;
+                    RecipeChoice choice = recipe.getInputChoice();
+                    if ((choice instanceof RecipeChoice.MaterialChoice || choice instanceof RecipeChoice.ExactChoice)
+                            && choice.test(input)) duration = recipe.getCookingTime();
+                }
+            }
+            numbers[3] = speed == 0 ? Short.MAX_VALUE :
+                    Math.clamp((long) Math.ceil(duration / speed), 1, Short.MAX_VALUE);
+            changed(SPEED);
         }
     }
     private static final class Smoke extends Oven implements Smoker { Smoke(Source src) { super(src); } }
@@ -360,7 +414,7 @@ public abstract class ContainerState extends McBlockState implements Container {
             return (BrewerInventory) super.getSnapshotInventory();
         }
         @Override public int getBrewingTime() { return numbers[5]; }
-        @Override public int getRecipeBrewTime() { return 400; }
+        @Override public int getRecipeBrewTime() { return brewLength; }
         @Override public int getFuelLevel() { return numbers[6]; }
         @Override public void setBrewingTime(int ticks) {
             if (ticks < 0 || ticks > Short.MAX_VALUE) throw new IllegalArgumentException("Invalid brewing time");
@@ -368,8 +422,9 @@ public abstract class ContainerState extends McBlockState implements Container {
             changed(BREW);
         }
         @Override public void setRecipeBrewTime(int ticks) {
-            if (ticks <= 0) throw new IllegalArgumentException("Invalid recipe duration");
-            if (ticks != 400) throw unavailable("variable brewing time");
+            if (ticks <= 0 || ticks > Short.MAX_VALUE) throw new IllegalArgumentException("Invalid recipe duration");
+            brewLength = ticks;
+            changed(BREW_LENGTH);
         }
         @Override public void setFuelLevel(int fuel) {
             if (fuel < 0 || fuel > Byte.MAX_VALUE) throw new IllegalArgumentException("Invalid brewing fuel");

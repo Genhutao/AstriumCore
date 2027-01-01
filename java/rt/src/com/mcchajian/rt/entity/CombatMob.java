@@ -33,7 +33,8 @@ public final class CombatMob implements InvocationHandler {
     private final LivingEntity api;
     private long motionTick = Long.MIN_VALUE;
     private int age, targetId, glowTicks, growthTicks, hatchVariant;
-    private boolean pendingHatch;
+    private int spawnOrigin, cooldown, loveTicks;
+    private boolean pendingSpawn;
     private float yaw, pitch;
     private boolean onGround;
     private double width, height, eyeHeight, vx, vy, vz;
@@ -112,14 +113,14 @@ public final class CombatMob implements InvocationHandler {
         onGround = (row[i + 1] & 1) != 0;
         glowTicks = (int)row[i + 1] >>> 1;
         age = (int) (row[i + 2] >>> 32);
-        // Real player IDs are positive. An ageable spawn carries a tagged
-        // negative value instead of a target, keeping the row width stable.
-        int target = (int) row[i + 2];
-        boolean hatch = (target & 0xfff80000) == 0x80000000;
-        pendingHatch = hatch && (target & 0x40000) != 0;
-        hatchVariant = hatch ? (target >>> 16) & 3 : 0;
-        growthTicks = hatch ? target & 0xffff : 0;
-        targetId = hatch ? 0 : target;
+        targetId = (int)row[i + 2];
+        long traits = row[i + 7];
+        pendingSpawn = (traits & 0x40000) != 0;
+        hatchVariant = (int)(traits >>> 16) & 3;
+        spawnOrigin = (int)(traits >>> 19) & 7;
+        growthTicks = (int)traits & 0xffff;
+        cooldown = (int)(traits >>> 32);
+        loveTicks = ((int)traits) >>> 22;
         double scale = growthTicks == 0 ? 1 : .5;
         width = spec.width() * scale;
         height = spec.height() * scale;
@@ -133,7 +134,7 @@ public final class CombatMob implements InvocationHandler {
         return api;
     }
 
-    synchronized void invalidateHatch() { motionTick = Long.MIN_VALUE; }
+    synchronized void invalidateSpawn() { motionTick = Long.MIN_VALUE; }
 
     private org.bukkit.entity.Chicken.Variant chickenVariant() {
         if (type != EntityType.CHICKEN) throw new UnsupportedOperationException("No variant for " + type);
@@ -185,18 +186,16 @@ public final class CombatMob implements InvocationHandler {
             case "getName" -> name;
             case "getWorld" -> world;
             case "getServer" -> org.bukkit.Bukkit.getServer();
-            case "isValid", "isInWorld" -> refresh() && !pendingHatch;
-            case "getAge" -> { refresh(); yield -growthTicks; }
-            case "isAdult", "canBreed" -> { refresh(); yield growthTicks == 0; }
+            case "isValid", "isInWorld" -> refresh() && !pendingSpawn;
+            case "getAge" -> { refresh(); yield growthTicks == 0 ? cooldown : -growthTicks; }
+            case "isAdult" -> { refresh(); yield growthTicks == 0; }
+            case "canBreed" -> { refresh(); yield growthTicks == 0 && cooldown == 0; }
+            case "isLoveMode" -> { refresh(); yield loveTicks > 0; }
+            case "getLoveModeTicks" -> { refresh(); yield loveTicks; }
             case "isBaby" -> { refresh(); yield growthTicks > 0; }
             case "getAgeLock", "isChickenJockey" -> false;
             case "getVariant" -> chickenVariant();
-            case "getEntitySpawnReason" -> {
-                refresh();
-                yield hatchVariant != 0 || pendingHatch
-                        ? org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.EGG
-                        : org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
-            }
+            case "getEntitySpawnReason" -> { refresh(); yield MobViews.origin(spawnOrigin); }
             case "getWidth" -> { refresh(); yield width; }
             case "getHeight" -> { refresh(); yield height; }
             case "getBoundingBox" -> bounds();

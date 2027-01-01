@@ -1,0 +1,12 @@
+name: FarmProbe
+version: '1.0.0'
+main: probe.FarmProbe
+api-version: '1.21'
+commands:
+  farmprobe:
+    description: Exercise mob lifecycle and breeding
+    usage: /farmprobe state
+    permission: farmprobe.admin
+permissions:
+  farmprobe.admin:
+    default: op

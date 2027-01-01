@@ -184,7 +184,7 @@ void hatch(Arrow& a, int face, MobTargets& mobs) {
         const bool accepted = env->CallStaticBooleanMethod(call.jni.bootstrap_cls,
                 call.jni.hatch_spawn,a.dimension,wire) == JNI_TRUE;
         const bool failed = call.failed("networkHatchSpawn");
-        mc::mobs::finish_hatch(static_cast<std::uint32_t>(wire),accepted && !failed && !a.removed);
+        mc::mobs::finish_spawn(static_cast<std::uint32_t>(wire),accepted && !failed && !a.removed);
         if (failed || a.removed) break;
     }
 }

@@ -1,5 +1,6 @@
 #include "protocol_compat.h"
 #include "protocol_compat_765.h"
+#include "protocol_compat_component.h"
 
 #include <algorithm>
 #include <array>
@@ -136,6 +137,10 @@ class Payload {
         if (in_.read_u8(type) != ok || !tag(type, 0)) return false;
         out_.append(p, in_.position() - start);
         return true;
+    }
+
+    bool chat_component() {
+        return tables_.format().json_components() ? json764::write(in_, out_) : nbt();
     }
 
     // Before 1.21.5 several components carried an individual tooltip flag.
@@ -367,8 +372,8 @@ class Payload {
                 break;
             case 3: if (!bytes(4)) return false; break;
             case 4: if (!text()) return false; break;
-            case 5: if (!nbt()) return false; break;
-            case 6: if (!boolean(present) || (present && !nbt())) return false; break;
+            case 5: if (!chat_component()) return false; break;
+            case 6: if (!boolean(present) || (present && !chat_component())) return false; break;
             case 7: if (!stack()) return false; break;
             case 9: if (!bytes(12)) return false; break;
             case 10: if (!bytes(8)) return false; break;
@@ -629,7 +634,8 @@ class Payload {
             std::int64_t coordinates{};
             if (flag) {
                 std::int32_t flags{};
-                if (!nbt() || !nbt() || !stack(0, true) || !value() || in_.read_i32(flags) != ok) return false;
+                if (!chat_component() || !chat_component() || !stack(0, true) ||
+                    !value() || in_.read_i32(flags) != ok) return false;
                 out_.append_i32(flags);
                 if (((flags & 1) && !text()) || in_.read_i64(coordinates) != ok) return false;
                 if (!tables_.format().since_26_3()) out_.append_i64(coordinates);
@@ -744,10 +750,10 @@ class Payload {
         std::uint8_t optional{};
         if (in_.read_varint(index) != ok || index < 0 || !bytes(16) || !number(index, 0) ||
             !boolean(optional) || optional || !text() || !bytes(16) || !number(index, 0) ||
-            !boolean(optional) || (optional && !nbt()) || !number(index, 0) ||
+            !boolean(optional) || (optional && !chat_component()) || !number(index, 0) ||
             in_.read_varint(channel) != ok || channel < 1 || channel > 7) return false;
         out_.append_varint(channel - 1);
-        return nbt() && boolean(optional) && (!optional || nbt()) && in_.empty();
+        return chat_component() && boolean(optional) && (!optional || chat_component()) && in_.empty();
     }
 
     bool classic_effect() {
@@ -1218,7 +1224,8 @@ public:
             case 0x11: return window() && in_.empty();
             case 0x13: return window() && bytes(4) && in_.empty();
             case 0x3d: return false;  // no named ghost recipe without an unambiguous resource key
-            case 0x44: return !in_.empty() && !(*in_.current() & 0xc0U) && tail();
+            case 0x44: return !in_.empty() &&
+                !(*in_.current() & (tables_.format().json_components() ? 0xe0U : 0xc0U)) && tail();
             case 0x46: return classic_position();
             case 0x49: return named_remove();
             case 0x4a: return named_settings();
@@ -1232,6 +1239,21 @@ public:
                 out_.append(catalog.data(), catalog.size());
                 return true;
             }
+            default: break;
+            }
+        }
+        if (tables_.format().json_components()) {
+            std::uint8_t flag{};
+            switch (id) {
+            case 0x20: case 0x55: case 0x6e: case 0x70:
+                return chat_component() && in_.empty();
+            case 0x39: return value() && field(Registry::menu) && chat_component() && in_.empty();
+            case 0x42: return value() && chat_component() && in_.empty();
+            case 0x77: return chat_component() && boolean(flag) && in_.empty();
+            case 0x78: return chat_component() && chat_component() && in_.empty();
+            // Unknown layouts with optional components cannot be passed
+            // through as network NBT to a JSON client.
+            case 0x09: case 0x21: case 0x31: case 0x68: case 0x6b: case 0x6c: return false;
             default: break;
             }
         }
@@ -1262,7 +1284,7 @@ public:
                     // Before 1.20.5 the secure-chat bit was part of Server
                     // Data. Compatibility sessions are offline loopback only.
                     std::uint8_t icon{};
-                    if (!nbt() || !boolean(icon) ||
+                    if (!chat_component() || !boolean(icon) ||
                         (icon && (!number(n, 1048576) || !bytes(static_cast<std::size_t>(n)))) ||
                         !in_.empty()) return false;
                     out_.append_u8(0);
@@ -1466,6 +1488,30 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             if (frame.id == 0x49 || frame.id == 0x4a) type = 0x48;
         }
         const int id = tables_->format().full_tables() ? tables_->client(Registry::clientbound, type) : type;
+        if (tables_->format().json_components()) {
+            // 1.20.2 has no ticking-state or ticking-step packet. Its
+            // built-in simulation matches only the normal 20 Hz defaults.
+            // It also starts receiving chunks without Game Event 13.
+            constexpr std::uint8_t normal[] = {0x41, 0xa0, 0, 0, 0};
+            constexpr std::uint8_t start[] = {13, 0, 0, 0, 0};
+            const bool waiting = frame.id == 0x26 && frame.length == sizeof(start) &&
+                                 std::equal(start, start + sizeof(start), frame.payload);
+            if (frame.id == 0x26 && !waiting && (frame.length != 5 || frame.payload[0] > 12)) {
+                why = "unsupported 764 game event";
+                return false;
+            }
+            if (waiting || frame.id == 0x7d || frame.id == 0x7e) {
+                if (!waiting && !(frame.id == 0x7d ?
+                    frame.length == sizeof(normal) && std::equal(normal, normal + sizeof(normal), frame.payload) :
+                    frame.length == 1 && frame.payload[0] == 0)) {
+                    why = "non-default tick state cannot be represented on protocol 764";
+                    return false;
+                }
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                copied = input.position();
+                continue;
+            }
+        }
         if (id < 0 || !payload.rewrite(frame.id, changed, -1, tracked) ||
             (changed && payload_.size() + varint_size(id) > kMaxPacketLength)) {
             why = "unsupported 774 clientbound PLAY packet or value for " + std::to_string(protocol()) +

@@ -1480,6 +1480,38 @@ def decode_inventory_sync(packets, max_slots: int = 64):
     return out
 
 
+def wait_block_drop(bot, start, pos, item, count, timeout=12.0):
+    """Match a nearby item spawn to its own metadata after a specific block break."""
+    began = time.monotonic()
+    nearby, metadata = {}, []
+    air = False
+    x, y, z = pos
+    while True:
+        packets = bot.packets[start:]
+        start += len(packets)
+        for packet in packets:
+            pid, body = packet[:2]
+            if pid == 0x08:
+                for update in decode_block_updates([packet]):
+                    if update['pos'] == [x, y, z]:
+                        air = update['state'] == 0
+            elif pid == PID_PLAY_ADD_ENTITY:
+                entity = parse_add_entity(body)
+                if entity and entity['type'] == 71 and all(
+                        abs(entity[axis] - (block + 0.5)) <= 1.25
+                        for axis, block in zip('xyz', pos)):
+                    nearby[entity['id']] = entity
+            elif pid == 0x61:
+                entry = parse_item_entity_data(body)
+                if entry and entry['id'] in nearby:
+                    metadata.append(entry)
+        elapsed = time.monotonic() - began
+        found = air and any(m['item_id'] == item and m['count'] == count for m in metadata)
+        if found or elapsed >= timeout:
+            return list(nearby.values()), metadata, found, round(elapsed * 1000, 1)
+        time.sleep(0.04)
+
+
 def wait_hand_pickup(bot, start, pos, expected, *, require_drop=False, timeout=12.0):
     """Observe one dig through its asynchronous confirmation and inventory sync.
 
@@ -4728,7 +4760,6 @@ def run_slug(slug: str, args) -> dict:
             time.sleep(0.35)
             st_rb = len(bot.packets)
             bot.player_action(0, 3, -57, 0, 1, 301)
-            r_rb = None
             for _ in range(20):
                 time.sleep(0.25)
                 bot.player_action(2, 3, -57, 0, 1, 302)
@@ -4736,19 +4767,8 @@ def run_slug(slug: str, args) -> dict:
                 if any(u['pos'] == [3, -57, 0] and u['state'] == 0
                        for u in decode_block_updates(bot.packets[st_rb:])):
                     break
-            time.sleep(1.2)
-            rb_adds = []
-            rb_meta = []
-            for pkt in bot.packets[st_rb:]:
-                if pkt[0] == 0x01:
-                    ae = parse_add_entity(pkt[1])
-                    if ae and ae['type'] == 71 and abs(ae['x'] - 3.5) <= 3.0 \
-                            and abs(ae['z'] - 0.5) <= 3.0:
-                        rb_adds.append(ae)
-                if pkt[0] == 0x61:
-                    md = parse_item_entity_data(pkt[1])
-                    if md:
-                        rb_meta.append(md)
+            rb_adds, rb_meta, rb_ok, rb_ms = wait_block_drop(
+                bot, st_rb, (3, -57, 0), rock_id, 3)
             r_rb_air = run_cmd(bot, '/execute if block 3 -57 0 minecraft:air run say r42-rb-air',
                                'r42-rb-air', timeout=5.0)
             # --- match_tool shears: charred_grass -> charred_grass ---
@@ -4779,19 +4799,8 @@ def run_slug(slug: str, args) -> dict:
                 if any(u['pos'] == [4, -57, 0] and u['state'] == 0
                        for u in decode_block_updates(bot.packets[st_gb:])):
                     break
-            time.sleep(1.2)
-            gb_adds = []
-            gb_meta = []
-            for pkt in bot.packets[st_gb:]:
-                if pkt[0] == 0x01:
-                    ae = parse_add_entity(pkt[1])
-                    if ae and ae['type'] == 71 and abs(ae['x'] - 4.5) <= 3.0 \
-                            and abs(ae['z'] - 0.5) <= 3.0:
-                        gb_adds.append(ae)
-                if pkt[0] == 0x61:
-                    md = parse_item_entity_data(pkt[1])
-                    if md:
-                        gb_meta.append(md)
+            gb_adds, gb_meta, gb_ok, gb_ms = wait_block_drop(
+                bot, st_gb, (4, -57, 0), grass_id, 1)
             r_gb_air = run_cmd(bot, '/execute if block 4 -57 0 minecraft:air run say r42-gb-air',
                                'r42-gb-air', timeout=5.0)
             run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
@@ -4802,6 +4811,7 @@ def run_slug(slug: str, args) -> dict:
                 'if_rock3': r_if3['reply'][:120], 'if_rock1_exact': r_if1['reply'][:120],
                 'if_rock_any': r_ifany['reply'][:120], 'if_rock6w': r_ifw['reply'][:120],
                 'break_rock3_adds': rb_adds[:5], 'break_rock3_meta': rb_meta[:6],
+                'rock3_wait_ms': rb_ms, 'grass_wait_ms': gb_ms,
                 'break_rock3_air': r_rb_air['reply'][:120],
                 'set_grass_reply': r_cg['reply'][:140], 'shears_give': r_sh['reply'][:120],
                 'shears_slot': sh_slot,
@@ -4825,10 +4835,9 @@ def run_slug(slug: str, args) -> dict:
                 'exact_match_rock6w': 'r42-rock6w' in r_ifw['reply'],
                 'rock3_broken': 'r42-rb-air' in r_rb_air['reply'],
                 'rock3_drop_item_rock': any(m['item_id'] == rock_id for m in rb_meta),
-                'rock3_drop_count3': any(m['item_id'] == rock_id and m['count'] == 3
-                                         for m in rb_meta),
+                'rock3_drop_count3': rb_ok,
                 'grass_broken': 'r42-gb-air' in r_gb_air['reply'],
-                'shears_drop_grass': any(m['item_id'] == grass_id for m in gb_meta),
+                'shears_drop_grass': gb_ok,
                 # round 47: shadow block subclasses use real vanilla StateDefinition schema
                 'stair_high_state_set': 'Changed the block at 5, -57, 0' in r_st['reply'],
                 'stair_high_state_exact': 'r47-stair-exact' in r_st_ok['reply'],

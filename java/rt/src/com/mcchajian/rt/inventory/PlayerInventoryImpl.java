@@ -349,6 +349,22 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         for (final ItemStack item : prepared) stackCommitted(item);
     }
 
+    /** Only generated, independently owned copies can enter this package-local publication path. */
+    synchronized void publishLoot(int[] indices, ItemStack[] additions) {
+        if (indices.length != additions.length) throw new IllegalArgumentException("Loot slot count mismatch");
+        long used = 0;
+        for (int i = 0; i < indices.length; ++i) {
+            int slot = indices[i];
+            if (slot < 0 || slot >= InventoryLayout.STORAGE_SIZE || (used & (1L << slot)) != 0
+                    || commandItem(slot) != null || isEmpty(additions[i])) {
+                throw new IllegalStateException("Player inventory changed while filling loot");
+            }
+            used |= 1L << slot;
+        }
+        for (int i = 0; i < indices.length; ++i) replaceInternalItem(indices[i], additions[i]);
+        for (ItemStack item : additions) stackCommitted(item);
+    }
+
     /** Read without exporting stack aliases or marking a saved slot unverified.
      * Dye and other components do not change the leather armor material. */
     public synchronized boolean hasFreezeProtection() {

@@ -64,7 +64,7 @@ int mc_container_get_slot_nbt(struct mc_chunk_store* store, int x, int y, int z,
                               int* payload_len_out);
 
 // 酿造台读取辅助（探针/宿主）：仅当坐标是 brewing_stand BE 时成功。
-//   mc_brewing_state: 写 BrewTime（0..400）与 Fuel（剩余酿造次数）；返回 0/-1。
+//   mc_brewing_state: 写 BrewTime（默认配方 0..400，可由插件调整）与 Fuel（剩余酿造次数）；返回 0/-1。
 //   mc_brewing_potion: 读 slot 的 potion 状态（如 "minecraft:healing"；非药水返回 -1）。
 int mc_brewing_state(struct mc_chunk_store* store, int x, int y, int z, int* brew_time_out,
                      int* fuel_out);
@@ -200,11 +200,13 @@ struct Snapshot {
     std::array<Stack, kMaxSlots> slots;
     FurnaceTimers timers;
     double cook_speed = 1.0;
+    int brew_length = 400;
+    bool has_recipe_history = false;
     // 容器扩展（task-190）：
     int transfer_cooldown = 0;  // hopper: NBT TransferCooldown（服务端 tick 冷却）
     bool triggered = false;     // dispenser/dropper: NBT Triggered 兼容镜像（状态以方块状态为准）
     // 容器第二轮（task-193）：brewing_stand 计时（NBT BrewTime / Fuel）。
-    int brew_time = 0;          // 剩余酿造 tick（400gt/次；0 = 未在酿造）
+    int brew_time = 0;          // 剩余酿造 tick（默认 400gt/次，0 = 未在酿造）
     int brew_fuel = 0;          // 剩余可酿造次数（烈焰粉每次充能 20）
     // Null on ordinary storage. Slot/timer changes share this immutable
     // document. An open listener changing a name or lock replaces it.
@@ -252,8 +254,6 @@ struct ContainerTickChange {
     Position position{};
     Kind kind = Kind::none;
     Revision revision = 0;
-    int slot_count = 0;
-    std::array<Stack, kMaxSlots> slots;
     bool slots_changed = false;
     bool state_changed = false;
     std::uint32_t block_state = 0;
@@ -278,7 +278,8 @@ struct SlotEdit { int slot; Stack after; };
 struct TilePatch {
     static constexpr int persistent_data = 1, custom_name = 2, lock = 4;
     static constexpr int furnace_timers = 8, cooldown = 16, brewing_time = 32, fuel = 64;
-    static constexpr int metadata = persistent_data | custom_name | lock;
+    static constexpr int cooking = 128;
+    static constexpr int metadata = persistent_data | custom_name | lock | cooking;
     int fields = 0;
     std::vector<std::uint8_t> values;
     FurnaceTimers timers{};
@@ -323,6 +324,8 @@ struct Edit {
     const int* brew_time = nullptr;
     const int* brew_fuel = nullptr;
     const TilePatch* tile = nullptr;
+    const char* finished_recipe = nullptr;
+    int* earned_xp = nullptr;
 };
 
 // Read a matching authoritative block. Retain the returned revision for commit. Revisions are allocated by the repository and expire
@@ -378,7 +381,7 @@ bool preview_chest_action(const mc_chunk_store* store, Position position, std::u
 Revision block_generation(const mc_chunk_store* store, Position position);
 Revision menu_generation(const mc_chunk_store* store, Position position, MenuProgress* progress = nullptr);
 Status commit_ticking_menu(const mc_chunk_store* store, Position position, const Snapshot& seen,
-                          std::span<const SlotEdit> slots);
+                           std::span<const SlotEdit> slots, int* earned_xp = nullptr);
 
 // Call after a positive event decision. Checks and publishes the block and its matching
 // container generation under one repository lock. A supplied zero generation requires an

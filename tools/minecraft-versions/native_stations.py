@@ -12,7 +12,7 @@ from run_play393_dual import sha256_file
 from viaproxy import encode_varint
 
 # Item IDs from each pinned stock registry. The crafting table follows the chest.
-CHEST = {765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
+CHEST = {764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
          773: 331, 774: 331, 775: 332, 776: 359, 777: 404, 778: 416}
 TABLE, STORE = CHESTS[1], CHESTS[0]
 
@@ -96,7 +96,7 @@ class Stations:
             require(phase in ('table', 'open') and self.menu is None and self.waiting, 'unexpected screen')
             self.menu = bounded(data, 127, 'menu ID')
             menu_type = data.varint()
-            expect = (13 if self.p == 778 else 12) if phase == 'table' else 2
+            expect = {764: 11, 778: 13}.get(self.p, 12) if phase == 'table' else 2
             require(self.menu > 0 and menu_type == expect, f'wrong screen {phase} {menu_type}')
             key = 'container.crafting' if phase == 'table' else 'container.chest'
             if self.p >= 765:

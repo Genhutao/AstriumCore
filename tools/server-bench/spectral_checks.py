@@ -162,8 +162,12 @@ def check_spectral(out, args):
         shot.until(lambda r: r['last'] == 'block')
         shot.read(arrow=f'{wire}/{key}/1007/true/ALLOWED')
     mob_data = (out / 'world/mobs.dat').read_bytes()
-    assert mob_data[:8] == b'MCMOBS3\n' and zlib.crc32(mob_data[:-4]) == int.from_bytes(mob_data[-4:], 'little')
-    remaining = int.from_bytes(mob_data[-8:-4], 'little')
+    assert mob_data[:8] in (b'MCMOBS3\n', b'MCMOBS5\n') and zlib.crc32(mob_data[:-4]) == int.from_bytes(mob_data[-4:], 'little')
+    end = len(mob_data)-4
+    if mob_data[:8] == b'MCMOBS5\n':
+        end -= 26
+        assert struct.unpack_from('<HBBHHH16s',mob_data,end) == (0,0,2,0,0,0,bytes(16))
+    remaining = int.from_bytes(mob_data[end-4:end], 'little')
     assert 0 < remaining <= 1200
     path = out / 'world/projectiles.dat'
     saved = path.read_bytes()

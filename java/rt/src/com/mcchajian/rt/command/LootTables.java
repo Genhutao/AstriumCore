@@ -141,14 +141,14 @@ public final class LootTables {
         }
     }
 
-    private record CommandContext(ToolInfo tool, Predicate<JsonObject> location) {}
+    private record CommandContext(ToolInfo tool, Predicate<JsonObject> location, float luck) {}
     private static final ThreadLocal<CommandContext> COMMAND_CONTEXT = new ThreadLocal<>();
 
     /** Command loot has zero luck, a location and optional tool, and can carry components. */
     public static List<ItemStack> commandRoll(ToolInfo tool, Predicate<JsonObject> location,
                                                Supplier<List<ItemStack>> roll) {
         var prior = COMMAND_CONTEXT.get();
-        COMMAND_CONTEXT.set(new CommandContext(tool, location));
+        COMMAND_CONTEXT.set(new CommandContext(tool, location, 0));
         try {
             return roll.get();
         } finally {
@@ -241,6 +241,37 @@ public final class LootTables {
 
     private static final ThreadLocal<BlockContext> BLOCK_CONTEXT =
             new ThreadLocal<BlockContext>();
+
+    /** Seeded Bukkit rolls use the same evaluator and work bounds as command loot.
+     * A custom Random may re-enter the evaluator, so scope all three contexts. */
+    public static List<ItemStack> apiRoll(String id, java.util.Random rng, float luck,
+                                          Predicate<JsonObject> location, String entity, boolean playerKill,
+                                          int looting, boolean onFire, boolean smeltsLoot) {
+        if (!Float.isFinite(luck)) throw new IllegalArgumentException("Loot luck must be finite");
+        var prior = COMMAND_CONTEXT.get();
+        var oldEntity = ENTITY_CONTEXT.get();
+        var oldBlock = BLOCK_CONTEXT.get();
+        COMMAND_CONTEXT.set(new CommandContext(null, location, luck));
+        BLOCK_CONTEXT.remove();
+        if (entity == null && !playerKill && looting <= 0) ENTITY_CONTEXT.remove();
+        else ENTITY_CONTEXT.set(new EntityContext(entity == null ? "" : entity, playerKill,
+                Math.max(0, looting), onFire, smeltsLoot));
+        try {
+            var out = new ArrayList<ItemStack>();
+            var work = new Evaluation(CommandFunctions.resourceGeneration(), null);
+            if (!evaluateTable(id, rng, out, work, 0, null)) {
+                throw new IllegalArgumentException("Unknown loot table: " + id);
+            }
+            return out;
+        } finally {
+            if (oldBlock == null) BLOCK_CONTEXT.remove();
+            else BLOCK_CONTEXT.set(oldBlock);
+            if (oldEntity == null) ENTITY_CONTEXT.remove();
+            else ENTITY_CONTEXT.set(oldEntity);
+            if (prior == null) COMMAND_CONTEXT.remove();
+            else COMMAND_CONTEXT.set(prior);
+        }
+    }
 
     private static ToolInfo currentTool() {
         final BlockContext ctx = BLOCK_CONTEXT.get();
@@ -484,14 +515,22 @@ public final class LootTables {
             return;
         }
         final Functions functions = Functions.of(pool, tableId, numbers, inherited);
-        final int rolls = numbers.integer(pool.get("rolls"), 1, "rolls");
+        int rolls = numbers.integer(pool.get("rolls"), 1, "rolls");
+        final var context = COMMAND_CONTEXT.get();
         if (rolls < 0) throw new IllegalArgumentException("Loot table " + tableId + ": negative rolls");
         final JsonElement bonus = pool.get("bonus_rolls");
         if (bonus != null && !bonus.isJsonNull()) {
-            final double b = number(bonus, tableId, "bonus_rolls");
-            if (b != 0.0d && COMMAND_CONTEXT.get() == null) {
+            double b = numbers.sample(bonus, false, "bonus_rolls");
+            if (b != 0.0d && context == null) {
                 throw new IllegalArgumentException("Loot table " + tableId
                         + ": bonus_rolls=" + b + " is not supported (luck/bonus context absent)");
+            }
+            if (context != null && context.luck != 0) {
+                double adjusted = rolls + Math.floor(b * context.luck);
+                if (!Double.isFinite(adjusted) || adjusted > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("Loot table " + tableId + ": bonus rolls out of range");
+                }
+                rolls = (int) Math.max(0, adjusted);
             }
         }
         final JsonArray entries = array(pool, "entries", tableId);
@@ -510,8 +549,8 @@ public final class LootTables {
             final JsonObject entry = el.getAsJsonObject();
             final JsonElement quality = entry.get("quality");
             conditional |= entry.has("conditions");
-            if (quality != null && !quality.isJsonNull() && number(quality, tableId, "quality") != 0.0d
-                    && COMMAND_CONTEXT.get() == null) {
+            double q = quality == null || quality.isJsonNull() ? 0 : number(quality, tableId, "quality");
+            if (q != 0.0d && context == null) {
                 throw new IllegalArgumentException("Loot table " + tableId
                         + ": non-zero entry quality is not supported");
             }
@@ -522,6 +561,13 @@ public final class LootTables {
             }
             if (w < 0) {
                 throw new IllegalArgumentException("Loot table " + tableId + ": negative weight");
+            }
+            if (q != 0 && context != null && context.luck != 0) {
+                double adjusted = Math.floor(w + q * context.luck);
+                if (!Double.isFinite(adjusted) || adjusted > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("Loot table " + tableId + ": adjusted weight out of range");
+                }
+                w = (int) Math.max(0, adjusted);
             }
             weights[i] = w;
             totalWeight += w;
@@ -719,7 +765,7 @@ public final class LootTables {
                     //（copy_components / copy_state 的组件与方块状态数据不随物品携带，见审计边界）。
                 } else if (fnName != null && COMMAND_CONTEXT.get() != null) {
                     try {
-                        base = ItemModifiers.applyLootPatch(base, fnName, fn);
+                        base = ItemModifiers.applyLootPatch(base, fnName, fn, rng);
                     } catch (IllegalArgumentException rejected) {
                         throw new IllegalArgumentException("Loot table " + tableId + ": " + rejected.getMessage());
                     }

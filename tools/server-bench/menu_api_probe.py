@@ -12,7 +12,20 @@ USER = craft.OWNER
 
 
 def probe(bot, action, expect=None):
-    return command(bot, '/menuprobe ' + action, 'MENU ' + (expect or action.split()[0] + ' ok'))
+    start = len(bot.packets)
+    response = command(bot, '/menuprobe ' + action, 'MENU ' + (expect or action.split()[0] + ' ok'))
+    if action == 'reset':
+        # updateInventory() is delivered by the tick thread. Its full snapshot
+        # can follow the command reply. Consume that snapshot before a stale
+        # click requests the state ID for the next interaction.
+        def reset_contents(packet):
+            if packet[0] != 0x12:
+                return False
+            window, _, slots, _ = content(packet[1])
+            return (window == 0 and len(slots) == 46 and
+                    slots[36:38] == [stack('OAK_LOG', 7), stack('DIAMOND', 5)])
+        check(bot.wait_packet(reset_contents, 12, start), 'missing reset inventory', bot.error)
+    return response
 
 
 def seen(bot, calls, report):

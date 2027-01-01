@@ -23,6 +23,15 @@ def fixture(world):
         path.write_text(json.dumps({'replace': replace, 'values': values}), encoding='utf8')
         return path
 
+    loot = pack / 'data' / 'tagcheck' / 'loot_table'
+    loot.mkdir(parents=True)
+    (loot / 'simple.json').write_text(json.dumps({'pools': [{'rolls': 1, 'bonus_rolls': 2, 'entries': [
+        {'type': 'minecraft:item', 'name': 'minecraft:apple', 'weight': 1, 'quality': -2},
+        {'type': 'minecraft:item', 'name': 'minecraft:diamond', 'weight': 0, 'quality': 1}]}]}), encoding='utf8')
+    (loot / 'seeded.json').write_text(json.dumps({'pools': [{'rolls': 5, 'entries': [
+        {'type': 'minecraft:item', 'name': 'minecraft:carrot', 'functions': [
+            {'function': 'minecraft:set_count', 'count': {'type': 'minecraft:uniform', 'min': 2, 'max': 12}}]}]}]}),
+        encoding='utf8')
     write('block', 'oak_logs', ['birch_log'], namespace='minecraft', replace=True)
     write('block', 'mixed', ['#minecraft:oak_logs', 'spruce_log'])
     write('item', 'mixed', ['#minecraft:coals', 'diamond'])
@@ -82,7 +91,10 @@ def run(p, args):
             expect('items.count', '/clear @s #tagcheck:mixed 0', 'Found 5 matching item(s)')
             expect('items.cycle', '/clear @s #tagcheck:cycle', 'Cyclic item tag')
             expect('items.unchanged', '/execute if items entity @s container.* #tagcheck:mixed', 'Test passed, count: 5')
+            expect('loot.api', '/tagcheck loot', 'TAGCHECK PASS loot', 60)
+            expect('loot.fill', '/tagcheck loot-fill', 'TAGCHECK PASS loot-fill')
             expect('pack.disable', '/datapack disable tagcheck', 'Disabled data pack tagcheck')
+            expect('loot.disabled', '/tagcheck loot-off', 'TAGCHECK PASS loot-off')
             expect('api.disabled', '/tagcheck disabled', 'TAGCHECK PASS disabled')
             expect('entity.disabled', '/execute if entity @a[type=#tagcheck:watched]', 'Unknown entity type tag')
             expect('blocks.restored', '/execute if block 15 161 7 #oak_logs', 'Test passed, count: 1')
@@ -91,6 +103,7 @@ def run(p, args):
                    'Test passed, count: 1')
             expect('pack.enable', '/datapack enable tagcheck first', 'Enabled data pack tagcheck')
             expect('api.enabled', '/tagcheck enabled', 'TAGCHECK PASS enabled')
+            expect('loot.enabled', '/tagcheck loot-on', 'TAGCHECK PASS loot-on')
             expect('entity.enabled', '/execute if entity @a[type=#tagcheck:watched]', 'Test passed, count: 2')
             expect('blocks.enabled', '/execute if block 16 161 7 #tagcheck:mixed', 'Test passed, count: 1')
             expect('items.enabled', '/execute if items entity @s container.* #tagcheck:mixed', 'Test passed, count: 5')
@@ -136,6 +149,19 @@ def run(p, args):
                    'minecraft:story/mine_stone get_stone', 'Revoked criterion get_stone for minecraft:story/mine_stone')
             expect('progress.revoked', '/execute unless entity @a[advancements={story/mine_stone=true}]',
                    'Test passed, count: 1')
+            expect('loot.barrel', '/setblock 14 161 11 barrel', 'Changed the block')
+            expect('loot.marker', '/item replace block 14 161 11 container.0 with emerald[custom_data={flag:7}]',
+                   'Replaced')
+            expect('loot.original', '/execute if items block 14 161 11 container.0 emerald[custom_data~{flag:7}]',
+                   'Test passed, count: 1')
+            expect('loot.live', '/tagcheck loot-live', 'TAGCHECK PASS loot-live')
+            expect('loot.contents', '/execute if items block 14 161 11 container.* diamond', 'Test passed, count: 5')
+            expect('loot.untouched', '/execute if items block 14 161 11 container.0 emerald[custom_data~{flag:7}]',
+                   'Test passed, count: 1')
+            expect('loot.ender', '/execute if items entity @s enderchest.* diamond', 'Test passed, count: 5')
+            expect('loot.player', '/execute if items entity @s container.* diamond', 'Test passed, count: 7')
+            expect('loot.held', '/data get entity @s SelectedItem.components."minecraft:custom_data".v',
+                   'following entity data: 5')
             actors.write_text(json.dumps({'values': ['#minecraft:arrows']}), encoding='utf8')
             expect('reload', '/reload', 'Reload complete.')
             expect('api.changed', '/tagcheck changed', 'TAGCHECK PASS changed')
@@ -160,7 +186,8 @@ def main():
     if out.exists() and any(out.iterdir()):
         parser.error('Provide an empty --out directory')
     out.mkdir(exist_ok=True, parents=True)
-    args.plugins = compile_plugin(out, str(out / 'classes'), root, 'tag-api-probe', 'TagApiProbe')
+    args.plugins = compile_plugin(out, str(out / 'classes'), root, 'tag-api-probe', 'TagApiProbe',
+                                  extra_sources=('LootApiChecks.java',))
     p = Probe(out, 0)
     try:
         run(p, args)
