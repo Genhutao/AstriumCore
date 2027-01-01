@@ -24,6 +24,7 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
+    constexpr bool pre_1_19_3() const noexcept { return protocol < 761; }
     constexpr bool pre_1_19_4() const noexcept { return protocol < 762; }
     constexpr bool legacy_light_flags() const noexcept { return protocol < 763; }
     constexpr bool portal_cooldown() const noexcept { return protocol >= 763; }
@@ -48,6 +49,7 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{760, "--compat-760", "1.19.2", "1.19.1/1.19.2", 3, 74, 0x21},
     Format{761, "--compat-761", "1.19.3", "1.19.3", 3, 74, 0x20},
     Format{762, "--compat-762", "1.19.4", "1.19.4", 6, 116, 0x24},
     Format{763, "--compat-763", "1.20.1", "1.20/1.20.1", 6, 145, 0x24},
@@ -133,7 +135,8 @@ private:
 
 // Through 1.20.1, Login Start carried a presence bit before its optional
 // UUID. Validate the boundary before passing it to the shared name parser.
-bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& error);
+bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& error,
+                         bool profile_key = false);
 
 class Client {
 public:

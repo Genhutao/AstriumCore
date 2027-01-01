@@ -25137,7 +25137,7 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                 PacketView login = packet;
                 WriteBuffer login_scratch;
                 if ((adapter && !adapter->format().configuration() &&
-                     !protocol_compat::optional_uuid_login(login, login_scratch, error)) ||
+                     !protocol_compat::optional_uuid_login(login, login_scratch, error, adapter->format().pre_1_19_3())) ||
                     !login_start_parse(login, info, error)) {
                     log_net("login start parse failed: %s", error.c_str());
                     append_login_disconnect(out, "Login Start 格式错误：" + error);

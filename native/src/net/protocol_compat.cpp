@@ -15,6 +15,8 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{760, 296539, "3f934a847008bfbf1aa0e84064bb2e9ec2c69fb064bbf7407be8c05f5ad4bc58", "ASTR760\x01",
+        {1152, 118, 1321, 0, 75, 33, 0, 39, 933, 21448, 36, 24, 13, 93, 0, 48, 63, 108, 51}},
     Profile{761, 299716, "ae94a191ebed801f737b7a01f5e16b48c1c300041a5a4cd61900b640d8f348e2", "ASTR761\x01",
         {1186, 119, 1392, 0, 75, 33, 0, 39, 972, 23232, 38, 24, 13, 93, 0, 48, 63, 107, 51}},
     Profile{762, 307788, "9f54ee30d3e8a892dfdb9de40fb6e4c1911746e437eabd9bbbfaf098cda66574", "ASTR762\x01",
@@ -164,7 +166,8 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(size_nbt) != ok || size_nbt < 4 || size_nbt > 1048576 ||
             input.read_bytes(static_cast<unsigned>(size_nbt), data) != ok ||
             data[0] != 10 || data[1] || data[2] || data[size_nbt - 1] ||
-            !frames(input, result->tags_, format->pre_1_19_4() ? 0x6a : 0x6e, 1)) return {};
+            !frames(input, result->tags_, format->pre_1_19_3() ? 0x6b : format->pre_1_19_4() ? 0x6a : 0x6e, 1))
+            return {};
         result->full_.assign(data, data + size_nbt);
     } else if (!format->known_packs()) {
         if (!frames(input, result->full_, 5, 1) ||
@@ -271,19 +274,38 @@ void Tables::append_configuration(WriteBuffer& frames, bool matching_pack) const
 
 void Tables::append_join_features(WriteBuffer& frames) const {
     if (format_.configuration()) return;
-    WriteBuffer features;
-    features.append_varint(1);
-    features.append_string("minecraft:vanilla");
-    packet_append(frames, format_.pre_1_19_4() ? 0x67 : 0x6b, features.raw());
+    if (!format_.pre_1_19_3()) {
+        WriteBuffer features;
+        features.append_varint(1);
+        features.append_string("minecraft:vanilla");
+        packet_append(frames, format_.pre_1_19_4() ? 0x67 : 0x6b, features.raw());
+    }
     frames.append(tags_.data(), tags_.size());
 }
 
-bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& error) {
+bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& error, bool profile_key) {
     Reader input(login.payload, login.length);
     std::string name;
     std::uint8_t present{};
-    if (login.id != 0 || input.read_string(name, 64) != ok || input.read_u8(present) != ok ||
-        present > 1 || input.remaining() != (present ? 16U : 0U)) {
+    if (login.id != 0 || input.read_string(name, 64) != ok) {
+        error = "malformed legacy login";
+        return false;
+    }
+    if (profile_key) {
+        // 1.19.1/2 places optional profile-key data before the UUID. This
+        // offline-only adapter consumes it without trusting it as identity.
+        const auto blob = [&](std::int32_t maximum) {
+            std::int32_t length{};
+            return input.read_varint(length) == ok && length > 0 && length <= maximum &&
+                   input.advance(static_cast<std::size_t>(length));
+        };
+        if (input.read_u8(present) != ok || present > 1 ||
+            (present && (!input.advance(8) || !blob(512) || !blob(4096)))) {
+            error = "malformed legacy profile key";
+            return false;
+        }
+    }
+    if (input.read_u8(present) != ok || present > 1 || input.remaining() != (present ? 16U : 0U)) {
         error = "malformed optional profile ID";
         return false;
     }

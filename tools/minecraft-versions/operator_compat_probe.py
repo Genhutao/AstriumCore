@@ -22,6 +22,11 @@ SUGGESTIONS = (('/xp q', ['query']), ('/whitelist re', ['reload', 'remove']),
                ('/gamerule advance_time t', ['true']))
 
 
+def suggestions(protocol):
+    # 1.19.1 and 1.19.2 use a single word plus server completion for game modes.
+    return SUGGESTIONS + (('/gamemode sur', ['survival']),) if protocol == 760 else SUGGESTIONS
+
+
 def read_tree(data, protocol):
     # Independent of the translation tables. Values come from each vanilla
     # server's command_argument_type report and the active parser classes.
@@ -33,6 +38,8 @@ def read_tree(data, protocol):
         ids = (6, 8, 10, 28, 41, 42, 46, 3)
     elif protocol == 765:
         ids = (6, 8, 10, 28, 40, 41, 45, 3)
+    elif protocol == 760:
+        ids = (6, 8, 10, 27, 5, 42, 33, 3)
     else:
         ids = (6, 8, 10, 27, 39, 40, 44, 3)
     entity, block, vec, rotation, mode, time, key, integer = ids
@@ -57,13 +64,19 @@ def read_tree(data, protocol):
             arguments[typ] += 1
             if typ in strings:
                 if protocol < 778:
-                    require(data.varint() in (0, 1, 2), 'unknown Brigadier string mode')
+                    string_mode = data.varint()
+                    require(string_mode in (0, 1, 2), 'unknown Brigadier string mode')
+                    if protocol == 760 and name == 'gamemode':
+                        require(string_mode == 0 and flags & 16, 'expected mode word and server suggestions')
             elif typ == entity:
                 require(data.read(1)[0] <= 3, 'invalid entity parser flags')
             elif typ == vec and protocol >= 778:
                 require(data.read(1)[0] == 1, 'missing Vec3 centerCorrect')
             elif typ == key:
-                require(data.string() == 'minecraft:advancement', 'wrong resource registry')
+                if protocol == 760:
+                    require(name == 'advancement' and flags & 16, 'wrong resource location')
+                else:
+                    require(data.string() == 'minecraft:advancement', 'wrong resource registry')
             elif typ == time:
                 if protocol >= 778:
                     require(data.read(1)[0] == 1, 'wrong time MinMaxBounds flags')
@@ -88,6 +101,9 @@ def read_tree(data, protocol):
             'missing operator-only root commands')
     require(all(arguments[k] for k in ids) and any(arguments[k] for k in strings)
             and providers.count('criterion') == 2, 'missing argument types or custom suggestions')
+    if protocol == 760:
+        require(providers.count('gamemode') >= 2 and providers.count('advancement') == 8,
+                'missing legacy argument providers')
     return {'nodes': count, 'roots': len(roots), 'providers': providers,
             'arguments': {str(k): value for k, value in arguments.items()}}
 
@@ -107,7 +123,7 @@ class Operator:
         if not self.pending:
             return
         if kind == cb['COMMAND_SUGGESTIONS']:
-            text, expected = SUGGESTIONS[self.request - 1]
+            text, expected = suggestions(p)[self.request - 1]
             start = text.rindex(' ') + 1
             got = tuple(data.varint() for _ in range(4))
             require(got == (self.request, start, len(text) - start, len(expected)),
@@ -135,8 +151,9 @@ class Operator:
             return
         require(row['position'][:3] == [8.5, 5., 8.5] and chunk['sample_state'] == 0,
                 'wrong starting point or non-empty test block')
-        if self.request < len(SUGGESTIONS):
-            text = SUGGESTIONS[self.request][0]
+        probes = suggestions(self.desc.protocol)
+        if self.request < len(probes):
+            text = probes[self.request][0]
             self.request += 1
             wire.send(self.desc.sb['COMMAND_SUGGESTION'], encode_varint(self.request) + encode_string(text))
         elif self.writes < 2:
@@ -165,7 +182,7 @@ def recheck(args, report):
                 'invalid trace identity')
         same = replay(trace, desc, row, game=Operator(desc))
         require(all(row.get(k) == value for k, value in same.items()) and same.get('states') == [1, 0]
-                and len(same['suggestions']) == len(SUGGESTIONS), 'live and replay disagree')
+                and len(same['suggestions']) == len(suggestions(p)), 'live and replay disagree')
 
 
 def run(args):

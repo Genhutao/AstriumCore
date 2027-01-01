@@ -12,9 +12,9 @@ from run_play393_dual import sha256_file
 from viaproxy import encode_varint
 
 # Item IDs from each pinned stock registry. The crafting table follows the chest.
-CHEST = {761: 263, 762: 275, 763: 277, 764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
+CHEST = {760: 256, 761: 263, 762: 275, 763: 277, 764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
          773: 331, 774: 331, 775: 332, 776: 359, 777: 404, 778: 416}
-TABLE, STORE = CHESTS[1], CHESTS[0]
+CHEST_SIZE = 27
 
 
 def saved_region(folder, players, readback):
@@ -34,10 +34,11 @@ def saved_stations(path, owner, readback):
 
 
 def chest_contents(protocol, owner, players, readback, after):
-    require(0 <= owner < players <= 27, 'at most 27 accounts can share the chest')
+    require(0 <= owner < players <= (len(CHESTS) - 1) * CHEST_SIZE, 'missing a shared chest or workbench')
+    base = owner // CHEST_SIZE * CHEST_SIZE
     first = owner + int(after)
-    occupied = range(first, players) if readback else range(first)
-    return {slot: (STARS[protocol], slot + 1) for slot in occupied}
+    occupied = range(first, min(base + CHEST_SIZE, players)) if readback else range(base, first)
+    return {index - base: (STARS[protocol], index + 1) for index in occupied}
 
 
 def click(protocol, window, state, slot, button=0, mode=0, *, carried=None, changed=()):
@@ -51,11 +52,13 @@ def click(protocol, window, state, slot, button=0, mode=0, *, carried=None, chan
 
 class Stations:
     """An independent prediction for every occupied slot, including the shared chest."""
-    target = STORE
 
     def __init__(self, profile, readback, owner, players, items):
         self.profile, self.readback, self.owner, self.players = profile, readback, owner, players
         self.p = profile.protocol
+        # Keep the historical table position for archives with one shared chest.
+        self.table = CHESTS[(players + CHEST_SIZE - 1) // CHEST_SIZE]
+        self.target, self.slot = CHESTS[owner // CHEST_SIZE], owner % CHEST_SIZE
         self.stage = 'login'
         self.waiting, self.awaiting_list = True, False
         self.sequence = 0
@@ -84,7 +87,7 @@ class Stations:
             return
         cb, phase = self.profile.cb, self.stage
         if kind == cb['BLOCK_UPDATE'] and phase in ('place-table', 'place-chest'):
-            location = TABLE if phase == 'place-table' else STORE
+            location = self.table if phase == 'place-table' else self.target
             if data.read(8) != packed_position(self.p, location):
                 return
             state = bounded(data, 0x7fffffff, 'block state')
@@ -156,24 +159,24 @@ class Stations:
             wire.send(sb['CONTAINER_CLOSE'], encode_varint(self.menu))
             self.menu = self.state = None
 
+        first = not self.readback and self.slot == 0
         if phase == 'login':
-            first = not self.readback and self.owner == 0
             require(row['join']['game_mode'] == 1 and bool(chunk['sample_state']) != first,
                     'unexpected shared chest or game mode')
-            if first:
+            if first and self.owner == 0:
                 create(36, CHEST[self.p] + 1, 1)
-                use('place-table', TABLE, True)
+                use('place-table', self.table, True)
                 return
-        if phase == 'place-table':
+        if phase == 'place-table' or (phase == 'login' and first):
             create(36, CHEST[self.p], 1)
-            use('place-chest', STORE, True)
+            use('place-chest', self.target, True)
         elif phase in ('login', 'place-chest'):
             if self.readback:
-                use('open', STORE)
+                use('open', self.target)
             else:
                 create(36, *self.logs)
                 create(37, *self.star)
-                use('table', TABLE)
+                use('table', self.table)
         elif phase == 'table':
             action('preview', 37, mode=1)
         elif phase == 'preview':
@@ -186,10 +189,10 @@ class Stations:
             action('put', 37, changed=[(37, self.planks)])
         elif phase == 'put':
             close()
-            use('open', STORE)
+            use('open', self.target)
         elif phase == 'open':
             after = self.slots['swap']
-            action('swap', self.owner, button=1, mode=2, changed=[(i, after.get(i)) for i in (self.owner, 55)])
+            action('swap', self.slot, button=1, mode=2, changed=[(i, after.get(i)) for i in (self.slot, 55)])
         elif phase == 'swap':
             close()
             wire.send(*list_command(self.profile, timestamp))

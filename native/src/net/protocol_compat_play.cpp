@@ -522,6 +522,8 @@ class Payload {
             if (tables_.format().pre_1_19_4()) {
                 if (serializer == 14 || serializer == 15) return false;
                 if (serializer == 19 || serializer == 20) --wire_type;
+                // 1.19.1/2 registers no LONG after the integer serializer.
+                if (tables_.format().pre_1_19_3() && serializer > 2) --wire_type;
             } else if (tables_.protocol() < 773 && (serializer == 16 ||
                        ((serializer == 19 || serializer == 20) && tables_.protocol() >= 766))) {
                 ++wire_type;
@@ -1007,6 +1009,67 @@ class Payload {
         return bytes(1) && in_.empty();
     }
 
+    bool legacy_player_info(bool remove) {
+        // 1.19.1/2 uses one action for the whole list. The offline server
+        // only publishes listed profiles and separate game-mode updates.
+        // Never claim a profile key or a custom display name it lacks.
+        std::uint8_t mask{};
+        if (!remove && in_.read_u8(mask) != ok) return false;
+        const int action = remove ? 4 : mask == 0x1d ? 0 : mask == 4 ? 1 : mask == 0x10 ? 2 : -1;
+        if (action < 0) return false;
+        out_.append_varint(action);
+        std::int32_t count{}, n{};
+        if (!number(count, 4096)) return false;
+        for (int i = 0; i < count; ++i) {
+            if (!bytes(16)) return false;
+            if (remove) continue;
+            if (action == 1 || action == 2) {
+                if (!number(n) || (action == 1 && n > 3)) return false;
+                continue;
+            }
+            std::uint8_t listed{};
+            if (!number(n, 16) || !n || !bytes(static_cast<unsigned>(n)) ||
+                !number(n, 0) || !number(n, 3) || in_.read_u8(listed) != ok || listed != 1 ||
+                !number(n)) return false;
+            out_.append_u8(0);
+            out_.append_u8(0);
+        }
+        return in_.empty();
+    }
+
+    bool legacy_chat_request() {
+        // A 760 unsigned message and a command both use an empty signature
+        // list, disabled preview, and empty previous/last-received history.
+        // No signatures or acknowledgements are synthesized on this route.
+        std::int32_t n{};
+        std::uint8_t preview{}, received{};
+        if (!number(n, 1024) || !bytes(static_cast<unsigned>(n)) || !bytes(16) ||
+            !number(n, 0) || in_.read_u8(preview) != ok || preview ||
+            in_.read_varint(n) != ok || n ||
+            in_.read_u8(received) != ok || received || !in_.empty()) return false;
+        out_.append_varint(0);      // offset
+        for (int i = 0; i < 4; ++i) out_.append_u8(0); // bitmap and checksum
+        return true;
+    }
+
+    bool legacy_player_chat() {
+        std::int32_t index{}, channel{};
+        std::uint8_t flag{};
+        out_.append_u8(0);  // no previous signature
+        if (in_.read_varint(index) != ok || index < 0 || !bytes(16) ||
+            in_.read_varint(index) != ok || index || in_.read_u8(flag) != ok || flag) return false;
+        out_.append_varint(0); // unsigned signature byte array
+        if (!text()) return false;
+        out_.append_u8(0);     // plain content, no signed preview
+        if (!bytes(16) || !number(index, 0) || !boolean(flag) || (flag && !chat_component()) ||
+            !number(index, 0) || in_.read_varint(channel) != ok || channel < 1 || channel > 7)
+            return false;
+        // Verified by stock_source_760's bootstrap-order chat_type table.
+        constexpr std::array channels{0,6,2,3,1,4,5};
+        out_.append_varint(channels[static_cast<unsigned>(channel - 1)]);
+        return chat_component() && boolean(flag) && (!flag || chat_component()) && in_.empty();
+    }
+
     bool classic_chat() {
         // On the offline listener the 774 chat packet has no signature or
         // history. 765 uses a direct chat type ID, not the holder's ID+1.
@@ -1057,6 +1120,7 @@ class Payload {
             out_.append_string(encoded);
             if (!in_.advance(static_cast<std::size_t>(size))) return false;
         }
+        if (tables_.format().pre_1_19_3()) out_.append_u8(0); // previews disabled
         out_.append_u8(0);  // offline preview does not enforce signed chat
         return in_.empty();
     }
@@ -1275,7 +1339,12 @@ class Payload {
         for (int i = 0; i < 3; ++i) {
             std::int64_t raw{};
             if (in_.read_i64(raw) != ok || !std::isfinite(std::bit_cast<double>(raw))) return false;
-            out_.append_i64(raw);
+            if (tables_.format().pre_1_19_3()) {
+                // The 1.19.1/2 packet stores its centre as three floats.
+                const auto position = std::bit_cast<double>(raw);
+                if (std::abs(position) > std::numeric_limits<float>::max()) return false;
+                out_.append_i32(std::bit_cast<std::int32_t>(static_cast<float>(position)));
+            } else out_.append_i64(raw);
         }
         std::int32_t radius{}, blocks{}, particle{}, sound{}, debris{};
         std::uint8_t push{};
@@ -1372,9 +1441,25 @@ class Payload {
                bytes(3) && field(Registry::state) && in_.empty();
     }
 
-    bool argument() {
+    bool argument(bool& ask_server) {
         std::int32_t parser{};
         if (in_.read_varint(parser) != ok || parser < 0) return false;
+        if (tables_.format().pre_1_19_3() && (parser == 42 || parser == 47)) {
+            // 1.19.1/2 knows neither GameModeArgument nor ResourceKeyArgument.
+            // Read mode as one word and advancement as a namespaced identifier.
+            // Validation and completion for both remain on the server.
+            const int mapped = tables_.client(Registry::argument, parser == 42 ? 5 : 36);
+            if (mapped < 0) return false;
+            out_.append_varint(mapped);
+            if (parser == 42) {
+                out_.append_varint(0);  // SINGLE_WORD
+            } else {
+                std::string key;
+                if (in_.read_string(key, 128) != ok || key != "minecraft:advancement") return false;
+            }
+            ask_server = true;
+            return true;
+        }
         if (parser == 5 && tables_.protocol() == 778) {
             // Brigadier's string mode is represented by separate registered
             // argument types in 26.4: word, quoted string and greedy string.
@@ -1414,7 +1499,7 @@ class Payload {
             return true;
         }
         if (parser == 43) {
-            // 1.19.3 has a singleton TimeArgument with an implicit zero
+            // 1.19.1–1.19.3 have a singleton TimeArgument with an implicit zero
             // minimum. Reject any request that would change its bounds.
             if (tables_.format().pre_1_19_4()) {
                 std::int32_t minimum{};
@@ -1434,6 +1519,8 @@ class Payload {
         if (!number(count, 131072)) return false;
         for (int i = 0; i < count; ++i) {
             std::uint8_t flags{};
+            const auto offset = out_.size();
+            bool ask_server = false;
             std::int32_t children{};
             if (!byte(flags) || !number(children, count)) return false;
             for (int j = 0; j < children; ++j) if (!value()) return false;
@@ -1441,7 +1528,7 @@ class Payload {
             switch (flags & 3U) {
             case 0: break;
             case 1: if (!text()) return false; break;
-            case 2: if (!text() || !argument()) return false; break;
+            case 2: if (!text() || !argument(ask_server)) return false; break;
             default: return false;
             }
             if (flags & 16U) {
@@ -1454,6 +1541,9 @@ class Payload {
                         return false;
                     out_.append_varint(0);
                 } else if (!text()) return false;
+            } else if (ask_server) {
+                out_.raw()[offset] |= 16U;
+                out_.append_string("minecraft:ask_server");
             }
         }
         return value() && in_.empty();
@@ -1723,6 +1813,7 @@ public:
             if (id == 0x37) return bytes(2) && stack() && in_.empty();
             if (id == 0x11) return click() && in_.empty();
             if (tables_.protocol() < 770 && (id == 0x08 || id == 0x07)) {
+                if (tables_.format().pre_1_19_3()) return legacy_chat_request();
                 // The old last-seen list ends with its 20-bit bitmap. The
                 // offline 774 decoder also expects an optional checksum.
                 if (!tail()) return false;
@@ -1733,6 +1824,22 @@ public:
             return id >= 0 && id <= 0x41;
         }
         std::int32_t n{};
+        if (tables_.format().pre_1_19_3()) {
+            switch (id) {
+            case 0x3f: return legacy_player_chat();
+            case 0x43: case 0x44: return legacy_player_info(id == 0x43);
+            case 0x72: case 0x73: {
+                // Before holders were introduced, registered sounds used
+                // a zero-based ID. Custom sounds had their own packet.
+                if (in_.read_varint(n) != ok || n < 1) return false;
+                const int sound = tables_.client(Registry::sound, n - 1);
+                if (sound < 0) return false;
+                out_.append_varint(sound);
+                return tail();
+            }
+            default: break;
+            }
+        }
         if (tables_.format().pre_1_21_2()) {
             switch (id) {
             case 0x11: return window() && in_.empty();
@@ -2000,6 +2107,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             }
         }
         if (tables_->format().pre_1_19_4()) {
+            if (tables_->format().pre_1_19_3() && frame.id == 0x43) type = 0x44;
             if (frame.id == 0x19) type = 0x22;  // Entity Event
             if (frame.id == 0x29) type = 0x02;  // Animate
             if (frame.id == 0) {
