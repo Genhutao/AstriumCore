@@ -400,3 +400,6 @@ def return_home(r, checkpoint):
         check(r.pocket.total('DRAGON_EGG') == 1, 'egg missing after leaving the End')
         result('carried the dragon egg back to the original furnace')
     result('opened the original furnace at spawn and confirmed its inventory was preserved')
+    if 'cache' in checkpoint.data:
+        from survival_cache import reopen
+        reopen(r, checkpoint.data['cache'])

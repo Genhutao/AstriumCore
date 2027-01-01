@@ -10,6 +10,11 @@ import functional_probe as fp
 from mob_probe import parse_add_entity, parse_remove, parse_sync_position
 
 
+NETHER_FLOORS = {'netherrack', 'warped_nylium', 'crimson_nylium', 'blackstone', 'basalt',
+                 'soul_soil', 'gravel', 'nether_quartz_ore', 'nether_gold_ore', 'nether_bricks',
+                 'obsidian'}
+
+
 def require(ok, *context):
     if not ok:
         raise AssertionError(context)
@@ -232,8 +237,7 @@ class Encounter:
 def path_to(r, goal, reach, *, garden=False, climb=0):
     """Route over received terrain only. Never request an unseen column."""
     start = tuple(map(math.floor, r.pos))
-    floors = {'netherrack', 'warped_nylium', 'crimson_nylium', 'blackstone', 'basalt',
-              'soul_soil', 'gravel', 'nether_quartz_ore', 'nether_gold_ore', 'nether_bricks'}
+    floors = NETHER_FLOORS.copy()
     air = ('air', 'cave_air', 'void_air')
     if garden:
         # The two wart beds beside the spawner are walkable. Drops can
@@ -293,6 +297,40 @@ def path_to(r, goal, reach, *, garden=False, climb=0):
     return None
 
 
+def next_on_trail(route, trail):
+    """Rejoin our walked route after a blast, without stepping over a missing floor."""
+    from survival_route_probe import AIR
+    from survival_stronghold import drop_to
+    require(len(trail) > 1 and trail[-1] == tuple(map(math.floor, route.pos)), 'invalid return path')
+
+    def supported(cell):
+        x, y, z = cell
+        return (route.block((x, y - 1, z)) in NETHER_FLOORS and
+                all(route.block((x, h, z)) in AIR for h in (y, y + 1)))
+
+    x, y, z = trail[-1]
+    if route.block((x, y - 1, z)) in AIR:
+        base = next((h for h in range(y - 2, y - 6, -1) if route.block((x, h, z)) not in AIR), None)
+        require(base is not None and supported((x, base + 1, z)), 'unsafe fall in the Nether', route.pos)
+        drop_to(route, base + 1)
+        trail[-1] = (x, base + 1, z)
+    elif supported(trail[-2]):
+        return trail[-2]
+    # Prefer a short detour. When the blast severed an entire ledge, try
+    # the original portal approach before giving up on the visible terrain.
+    for index in (*range(len(trail) - 2, max(0, len(trail) - 12), -1), 0):
+        candidate = trail[index]
+        if not supported(candidate):
+            continue
+        x, y, z = candidate
+        path = path_to(route, (x + .5, y, z + .5), .01)
+        if path:
+            trail[index:] = [*reversed(path), trail[-1]]
+            print('DETOUR in the Nether', route.pos, 'to', candidate, 'steps', len(path), flush=True)
+            return trail[-2]
+    raise AssertionError(('no safe return around the damaged trail', route.pos, trail[-2]))
+
+
 def pearls(route, amount=1):
     """Follow a visible, naturally spawned enderman on foot and retrieve a real drop."""
     encounter = Encounter(route)
@@ -345,6 +383,12 @@ def pearls(route, amount=1):
             cover()
             guard.release()
             route.bot.send(0x1f, struct.pack('>ffB', 0., 62., 1))
+        if len(trail) > 1 and cell == trail[-2]:
+            cell = next_on_trail(route, trail)
+        elif route.block((cell[0], cell[1] - 1, cell[2])) not in NETHER_FLOORS:
+            # An explosion during cover() can invalidate a freshly planned
+            # step too. Let the caller request a new path from this cell.
+            return False
         route.step(*cell, guarded=guard.face if guard and guard.active else False)
         if cell in trail:
             # Wandering targets lead the scout in loops. Keep only the
@@ -352,6 +396,7 @@ def pearls(route, amount=1):
             del trail[trail.index(cell) + 1:]
         else:
             trail.append(cell)
+        return True
 
     def destination(uid):
         mob = encounter.actors[uid]
@@ -475,7 +520,8 @@ def pearls(route, amount=1):
                 steps = path_to(route, destination(loot), 1.1)
                 if steps:
                     for cell in steps:
-                        walk(cell)
+                        if not walk(cell):
+                            break
             time.sleep(.65)
             encounter.scan()
             if amount > 1:
@@ -505,16 +551,16 @@ def pearls(route, amount=1):
     print('PASS collected', route.nether_loot['ENDER_PEARL'], 'natural enderman drop(s) at', route.pos, flush=True)
     end = trail[0]
     direct = path_to(route, (end[0] + .5, end[1], end[2] + .5), .01)
-    back = direct if direct is not None else trail[-2::-1]
+    if direct is not None:
+        trail[:] = [*reversed(direct), trail[-1]]
     # The collecting deadline covers the hunt. A remote last kill can leave
     # another 150+ steps to the portal, including jumps and projectile cover.
-    encounter.deadline = time.monotonic() + 25 + len(back) * .65
-    for cell in back:
-        if guard:
-            cover()
-            guard.release()
-            route.bot.send(0x1f, struct.pack('>ffB', 0., 62., 1))
-        route.step(*cell)
+    encounter.deadline = time.monotonic() + 25 + (len(trail) - 1) * .65
+    if guard:
+        guard.release()
+    while len(trail) > 1:
+        walk(trail[-2])
+        encounter.scan()
     if guard:
         guard.remove()
     require(route.pos == (end[0] + .5, end[1], end[2] + .5), 'missed return path', route.pos, end)

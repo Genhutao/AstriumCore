@@ -16,10 +16,12 @@ from unittest.mock import patch
 
 from functional_probe import vi
 from survival_end import remaining_orbs
-from survival_hunt import Encounter, fortress_path, path_to
+from survival_armor import expedition
+from survival_cache import check_deposit, manifest
+from survival_hunt import Encounter, fortress_path, next_on_trail, path_to
 from survival_route_probe import EMPTY, PLAYER, SEED, SPAWN, Route
-from survival_stronghold import (NATURAL_EYES, Attempt, check_history, descend, drop_to, eat, next_stage,
-                                 received_cobble, required_frames, verify_attempt)
+from survival_stronghold import (NATURAL_EYES, Attempt, check_history, descend, drop_to, eat,
+                                 inventory_index, next_stage, received_cobble, required_frames, verify_attempt)
 from survival_supplies import defend_path, repair_footing
 from survival_trophy import excavation
 from survival_wing import Guard, avoid_flank
@@ -32,6 +34,7 @@ class RouteTest(unittest.TestCase):
         self.r.bot = SimpleNamespace(packets=[], send=lambda p, b: self.sent.append((p, b)),
                                      error=None, pos=None)
         self.r.pos = (.5, 67., .5)
+        self.r.on_ground = True
         self.r.chunks = {(0, 0): None}
         self.r.sword_hits = self.r.hot = self.r.entity_start = self.r.dimension = 0
         self.r.pocket = SimpleNamespace(refresh=lambda: None, slots={36: (1, 73, {3: 1})})
@@ -45,6 +48,46 @@ class RouteTest(unittest.TestCase):
             self.assertTrue(all(math.dist(a, b) == 1 for a, b in zip(path, path[1:])))
             self.r.pos = (wing + .5, 65., 8.5)
             self.assertEqual(fortress_path(self.r), path)
+
+    def test_walk_around_a_damaged_return_step(self):
+        r = self.r
+        r.dimension = 1
+        trail = [(2, 67, 0), (1, 67, 0), (0, 67, 0)]
+        r.block = lambda p: ('lava' if p == (1, 66, 0) else 'basalt') if p[1] == 66 else 'air'
+        self.assertEqual(next_on_trail(r, trail), (0, 67, 1))
+        self.assertEqual(trail, [(2, 67, 0), (2, 67, 1), (1, 67, 1), (0, 67, 1), (0, 67, 0)])
+        self.assertEqual(r.pos, (.5, 67., .5))
+        r.block = lambda p: 'lava' if p[1] == 66 else 'air'
+        with self.assertRaises(AssertionError):
+            next_on_trail(r, trail)
+
+    def test_armor_route_and_slot_mapping(self):
+        data = dict(travel=[('supplies', ())], items={})
+        checkpoint = SimpleNamespace(stage='reserve', data=data)
+        self.assertEqual(next_stage(checkpoint), ('eye', None))
+        self.assertEqual(next_stage(checkpoint, armor=True), ('iron', None))
+        checkpoint.stage = 'iron'
+        self.assertEqual(next_stage(checkpoint), ('armor', None))
+        checkpoint.stage = 'armor'
+        self.assertEqual(next_stage(checkpoint), ('eye', None))
+        last = (40, 61, -19)
+        for current in expedition():
+            self.assertEqual(abs(current[0]-last[0])+abs(current[2]-last[2]), 1)
+            self.assertLessEqual(abs(current[1]-last[1]), 1)
+            last = current
+        self.assertEqual(last, (40, 61, -19))
+        for current in expedition(stock=True):
+            self.assertEqual(abs(current[0]-last[0])+abs(current[2]-last[2]), 1)
+            self.assertLessEqual(abs(current[1]-last[1]), 1)
+            last = current
+        self.assertEqual(last, (40, 61, -19))
+        self.assertEqual(inventory_index(102, 'IRON_CHESTPLATE', 1), 6)
+        self.assertEqual(inventory_index(101, 'IRON_LEGGINGS', 1), 7)
+        self.assertEqual(inventory_index(0, 'STONE_PICKAXE', 1), 36)
+        for args in ((102, 'IRON_LEGGINGS', 1), (101, 'IRON_LEGGINGS', 2),
+                     (5, 'IRON_CHESTPLATE', 1), (100, 'COBBLESTONE', 1)):
+            with self.assertRaises(AssertionError):
+                inventory_index(*args)
 
     def test_reward_tracker_retires_only_the_visible_orb(self):
         initial = struct.pack('>ddd', 0., 88., 0.)
@@ -85,6 +128,59 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(next_stage(checkpoint, take_egg=True), ('egg', None))
         checkpoint.stage = 'egg'
         self.assertEqual(next_stage(checkpoint), ('home', None))
+
+    def test_resupply_uses_remaining_shield_life(self):
+        data = dict(travel=[('supplies', ()), ('farm', ())],
+                    items=dict(ENDER_EYE=5, BLAZE_POWDER=3, CARROT=4),
+                    gear=[{'id': 'minecraft:shield', 'components': {'minecraft:damage': n}}
+                          for n in (330, 316)])
+        checkpoint = SimpleNamespace(stage='foray', data=data)
+        self.assertEqual(next_stage(checkpoint), ('stock', None))
+        data['gear'] += [{'id': 'minecraft:shield'}] * 3
+        self.assertEqual(next_stage(checkpoint), ('gather', 7))
+        data['gear'].clear()
+        data['travel'].append(('stock', ()))
+        checkpoint.stage = 'stock'
+        self.assertEqual(next_stage(checkpoint), ('shields', None))
+        checkpoint.stage = 'shields'
+        self.assertEqual(next_stage(checkpoint), ('gather', 7))
+
+    def test_store_surplus_before_inventory_fills(self):
+        data = dict(travel=[('supplies', ()), ('farm', ())],
+                    items=dict(ENDER_EYE=7, BLAZE_POWDER=2, CARROT=4))
+        inventory = [{'Slot': i} for i in range(28)] + [{'Slot': 102}, {'Slot': 101}]
+        checkpoint = SimpleNamespace(stage='gather', data=data, player={'Inventory': inventory})
+        self.assertEqual(next_stage(checkpoint), ('gather', 9))
+        inventory.append({'Slot': 28})
+        self.assertEqual(next_stage(checkpoint), ('cache', None))
+        inventory.pop()
+        data['items']['ENDER_EYE'] = 10
+        self.assertEqual(next_stage(checkpoint), ('cache', None))
+        data['travel'].append(('cache', ()))
+        checkpoint.stage = 'cache'
+        self.assertEqual(next_stage(checkpoint), ('shaft', None))
+
+    def test_storage_matches_each_slot_and_worn_tool(self):
+        banks = [dict(Slot=2, id='minecraft:wooden_pickaxe', count=1, components={'minecraft:damage': 14}),
+                 dict(Slot=1, id='minecraft:gold_nugget', count=5),
+                 dict(Slot=0, id='minecraft:quartz', count=1)]
+        entries = manifest(banks)
+        self.assertEqual(entries, [[0, 'QUARTZ', 1, 0], [1, 'GOLD_NUGGET', 5, 0], [2, 'WOODEN_PICKAXE', 1, 14]])
+        before = dict(travel=[('farm', ())], mined=dict(oak_log=16),
+                      items=dict(QUARTZ=1, GOLD_NUGGET=5, WOODEN_PICKAXE=1, OAK_PLANKS=6),
+                      damage=dict(WOODEN_PICKAXE=14))
+        after = dict(cache=entries, items=dict(OAK_PLANKS=22), mined=dict(oak_log=22))
+        check_deposit(before, after)
+        for bad in (dict(Slot=2), dict(Slot=27), dict(count=0), dict(count=65),
+                    dict(components={'minecraft:damage': 14}), dict(id='minecraft:nether_star')):
+            with self.assertRaises(AssertionError):
+                manifest(banks[:-1] + [dict(banks[-1], **bad)])
+        for bad in (dict(items=dict(OAK_PLANKS=22, QUARTZ=1)), dict(cache=entries[:-1]),
+                    dict(cache=[[0, 'QUARTZ', 2, 0], *entries[1:]]),
+                    dict(cache=entries[:-1] + [[2, 'WOODEN_PICKAXE', 1, 0]]),
+                    dict(mined=dict(oak_log=21)), dict(items=dict(OAK_PLANKS=23))):
+            with self.assertRaises(AssertionError):
+                check_deposit(before, dict(after, **bad))
 
     def test_trophy_uses_a_clear_shaft_and_keeps_off_the_exit(self):
         self.r.dimension = 2
@@ -209,6 +305,21 @@ class RouteTest(unittest.TestCase):
         wear += 8
         clock.return_value += .04
         self.assertFalse(fight.counter_opening(37, guard))
+
+    def test_nearby_blazes_take_priority_over_distant_observers(self):
+        fight = Encounter(self.r)
+        guard = SimpleNamespace(r=self.r, encounter=fight, species=14, target=None,
+                                other_threats=(), active=True, yaw=180.)
+        fight.actors[1] = dict(type=14, x=.5, y=67., z=1.5)
+        fight.actors[2] = dict(type=14, x=2., y=67., z=.5)
+        fight.actors[3] = dict(type=14, x=-7., y=67., z=-4.5)
+        Guard.face(guard, .5, .5)
+        self.assertAlmostEqual(guard.yaw, -45.)
+        self.r.on_ground = False
+        fight.actors[4] = dict(type=118, x=.5, y=68., z=-2.)
+        Guard.face(guard, .5, .5)
+        self.assertAlmostEqual(abs(guard.yaw), 180.)
+        self.assertEqual(self.sent[-1][1][-1], 0)
 
     @patch('survival_wing.time.monotonic')
     def test_return_to_portal_keeps_shield_available_for_late_volleys(self, clock):

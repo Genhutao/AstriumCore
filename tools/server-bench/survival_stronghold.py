@@ -25,6 +25,8 @@ SHAFT = (22, 90, -43)
 TABLE = (23, 90, -43)
 FRAME = (23, -35, -42)
 IN_END = ('end', 'island', 'crystal', 'perch', 'dragon', 'egg')
+PRE_PORTAL = ('reserve', 'iron', 'armor')
+ARMOR_SLOTS = {102: 'IRON_CHESTPLATE', 101: 'IRON_LEGGINGS'}
 NATURAL_EYES = {(24, -35, -42), (26, -35, -40)}
 
 
@@ -39,7 +41,17 @@ def required_frames():
 
 def gear(inventory):
     return [row for row in inventory if row['id'].endswith(
-        ('_sword', '_pickaxe', ':shield', ':flint_and_steel'))]
+        ('_sword', '_pickaxe', ':shield', ':flint_and_steel', ':iron_chestplate', ':iron_leggings'))]
+
+
+def inventory_index(slot, key, count):
+    """Translate a survival NBT slot and reject misplaced or stacked armor."""
+    if slot in ARMOR_SLOTS:
+        check(key == ARMOR_SLOTS[slot] and count == 1, 'wrong armor slot', key, slot, count)
+        return 108 - slot
+    check(0 <= slot < 36 and count > 0 and key not in ARMOR_SLOTS.values(),
+          'unexpected item or unequipped armor', slot, key, count)
+    return slot + 36 if slot < 9 else slot
 
 
 def hashes(root):
@@ -66,7 +78,8 @@ class Attempt:
         with self.path.open('x', encoding='utf8') as stream:
             stream.write(json.dumps(dict(self.run, event='start', source=args.resume.name if args.resume else None,
                                          journey=args.journey, via_crystal=args.via_crystal,
-                                         take_egg=getattr(args, 'take_egg', False))) + '\n')
+                                         take_egg=getattr(args, 'take_egg', False),
+                                         armor=getattr(args, 'armor', False))) + '\n')
         print('Attempt log', self.path, flush=True)
 
     def report(self, event, **details):
@@ -134,6 +147,50 @@ def check_history(root, current):
         check(frames == placed[:expected], 'unexpected portal frame history', stage, frames)
         trophies = sum(tag == 'egg' for tag, _ in travel)
         prior_stage = previous.get('stage') if previous else None
+        if stage == 'cache':
+            from survival_cache import check_deposit
+            check_deposit(previous, row)
+        else:
+            check(row.get('cache') == (previous or {}).get('cache'), 'storage changed outside the cache stage')
+        check(sum(tag == 'cache' for tag, _ in travel) == int('cache' in row),
+              'missing or repeated chest visit')
+        if stage == 'iron':
+            check(prior_stage == 'reserve', 'iron mine must follow reserve')
+            broken = Counter(previous['mined'])
+            broken.update(stone=115, iron_ore=15, coal_ore=2)
+            check(Counter(row['mined']) == broken and row['damage'].get('STONE_PICKAXE') == 46,
+                  'armor mine or replacement pick mismatch')
+            items = Counter(previous['items'])
+            items.update(COBBLESTONE=112, STICK=-2, RAW_IRON=15, COAL=2)
+            check(all(row['items'].get(key) == items[key] for key in
+                      ('COBBLESTONE', 'STICK', 'RAW_IRON', 'COAL', 'STONE_PICKAXE')),
+                  'armor mine inventory mismatch')
+        if stage == 'armor':
+            check(prior_stage == 'iron' and row['items'].get('IRON_INGOT') == 1
+                  and not row['items'].get('RAW_IRON') and not row['items'].get('COAL')
+                  and all(row['items'].get(key) == 1 for key in ARMOR_SLOTS.values()),
+                  'missing armor or incorrect furnace balance')
+        if stage == 'stock':
+            check(previous and any(tag == 'farm' for tag, _ in last_travel) and
+                  not any(tag == 'stock' for tag, _ in last_travel), 'missing farm or reused mine')
+            for name, amount in (('stone', 81), ('iron_ore', 6), ('coal_ore', 1), ('oak_log', 9)):
+                check(row['mined'].get(name) == previous['mined'].get(name, 0) + amount,
+                      'incorrect shield stock harvest', name)
+            check(row['items'].get('RAW_IRON') == 6 and row['items'].get('COAL') == 1
+                  and row['items'].get('OAK_PLANKS', 0) >= 36
+                  and row['damage']['STONE_PICKAXE'] == previous['damage']['STONE_PICKAXE'] + 88 - 131,
+                  'incorrect shield ore or pick wear')
+        if stage == 'shields':
+            check(prior_stage == 'stock' and not row['items'].get('RAW_IRON') and not row['items'].get('COAL')
+                  and previous['items']['OAK_PLANKS'] == row['items'].get('OAK_PLANKS', 0) + 36
+                  and sum(part['id'] == 'minecraft:shield' and
+                          not part.get('components', {}).get('minecraft:damage') for part in row['gear']) >= 6,
+                  'incorrect stock furnace balance or missing new shields')
+        armored = sum(tag == 'armor' for tag, _ in travel)
+        check(armored == sum(tag == 'armor' for tag, _ in last_travel) + int(stage == 'armor')
+              and armored <= 1, 'armor was not crafted at the recorded stage')
+        check(all(row['items'].get(key, 0) == armored for key in ARMOR_SLOTS.values()),
+              'unexpected armor change', stage)
         check(stage != 'egg' or prior_stage == 'dragon', 'egg requires a preceding dragon kill')
         expected_eggs = int(stage == 'egg' or stage == 'home' and prior_stage == 'egg')
         check(trophies == row['items'].get('DRAGON_EGG', 0) == expected_eggs,
@@ -167,6 +224,9 @@ def verify(root, *, quiet=False):
     recorded = json.loads((root / 'sha256.json').read_text(encoding='utf8'))
     check(recorded and recorded == hashes(root / 'world'), 'save hash mismatch', root)
     legs = check_history(root, data)
+    if 'cache' in data:
+        from survival_cache import read_disk
+        read_disk(root, data['cache'])
     player = profile(root, PLAYER)
     stage = data.get('stage')
     dimension = ('minecraft:the_end' if stage in IN_END else
@@ -177,7 +237,8 @@ def verify(root, *, quiet=False):
     counts, damage, seen = Counter(), {}, set()
     for stack in player['Inventory']:
         slot, name = stack['Slot'], stack['id'].removeprefix('minecraft:').upper()
-        check(0 <= slot < 36 and slot not in seen and stack['count'] > 0, 'invalid inventory slot', stack)
+        inventory_index(slot, name, stack['count'])
+        check(slot not in seen, 'duplicate inventory slot', stack)
         seen.add(slot)
         counts[name] += stack['count']
         wear = stack.get('components', {}).get('minecraft:damage', 0)
@@ -266,6 +327,8 @@ def verify_attempt(path):
                       'premature completion', leg)
                 if first.get('take_egg'):
                     check(data['items'].get('DRAGON_EGG') == 1, 'missing requested dragon egg')
+                if first.get('armor'):
+                    check(any(tag == 'armor' for tag, _ in data['travel']), 'missing requested iron armor')
             else:
                 check(event.get('reason'), 'failure without a reason')
             status = kind
@@ -285,8 +348,7 @@ def saved_inventory(route, data):
     damage = {}
     for row in data['Inventory']:
         idx, key, count = row['Slot'], row['id'].removeprefix('minecraft:').upper(), row['count']
-        check(0 <= idx < 36 and count > 0, 'extraneous item', row)
-        idx += 36 if idx < 9 else 0
+        idx = inventory_index(idx, key, count)
         check(idx not in keys, 'duplicate slot', row)
         keys[idx] = key
         counts[key] += count
@@ -305,6 +367,9 @@ class Checkpoint:
         self.root = root.resolve()
         self.data = data = json.loads((self.root / 'results.json').read_text(encoding='utf8'))
         check_history(self.root, data)
+        if 'cache' in data:
+            from survival_cache import read_disk
+            read_disk(self.root, data['cache'])
         self.player = profile(self.root, PLAYER)
         self.stage = data.get('stage', 'eye')
         at_end = self.stage in IN_END
@@ -313,12 +378,13 @@ class Checkpoint:
             check(len(frames) == len(set(frames)) == 10 and
                   ['minecraft:the_end', [100.5, 50., .5]] in data['travel'],
                   'missing ten unique frame insertions and End crossing')
-        if self.stage == 'reserve':
+        if self.stage in PRE_PORTAL:
             items = data['items']
             check(data['saved_pos'] == [39.5, 67., -13.5] and 'ENDER_EYE' not in items and
                   items['IRON_INGOT'] == 1 and items['SHIELD'] == 5 and items['STONE_SWORD'] == 3 and
                   data['blaze_kills'] == data['enderman_kills'] == 0 and
-                  data['travel'][-1][0] == 'supplies', 'missing pre-portal supplies', self.root)
+                  data['travel'][-1][0] == ('supplies' if self.stage == 'reserve' else self.stage),
+                  'missing pre-portal supplies', self.root)
         else:
             check(data['blaze_kills'] >= 1 and data['enderman_kills'] >= 1 and
                   (at_end or data['items'].get('ENDER_EYE', 0) > 0),
@@ -332,8 +398,8 @@ class Checkpoint:
         if (self.root / 'sha256.json').exists():
             recorded = json.loads((self.root / 'sha256.json').read_text(encoding='utf8'))
             check(recorded == self.before, 'source save has changed')
-        check(self.stage in ('reserve', 'eye', 'village', 'shaft', 'room', 'foray', 'wing', 'equipped', 'gather',
-                            'supplies', 'mine', 'farm', 'harvest', *IN_END),
+        check(self.stage in (*PRE_PORTAL, 'eye', 'village', 'shaft', 'room', 'foray', 'wing', 'equipped', 'gather',
+                            'supplies', 'mine', 'farm', 'harvest', 'stock', 'shields', 'cache', *IN_END),
               'unsupported starting stage', self.stage)
 
     def restore(self, r):
@@ -348,7 +414,7 @@ class Checkpoint:
                       if pid == 0x67), self.player.get('SelectedItemSlot', 0))
         check(0 <= r.hot <= 8, 'invalid selected hotbar slot', r.hot)
         r.sword_hits = r.pocket.slots[r.pocket.slot('STONE_SWORD')][2].get(3, 0)
-        if self.stage == 'reserve':
+        if self.stage in PRE_PORTAL:
             r.sword_hits = damage.get('STONE_SWORD', 0)
             r.shield_uses.extend((0, row.get('components', {}).get('minecraft:damage', 0))
                                  for row in self.player['Inventory'] if row['id'] == 'minecraft:shield')
@@ -847,6 +913,13 @@ def finish(r, checkpoint, out, stage, elapsed, attempt):
     if hasattr(r, 'battle'):
         summary['battle'] = r.battle
         summary['xp_before_dragon'] = checkpoint.player['XpTotal']
+    if stage == 'cache':
+        from survival_cache import check_deposit
+        summary['cache'] = r.cache
+        check_deposit(checkpoint.data, summary)
+    if 'cache' in summary:
+        from survival_cache import read_disk
+        read_disk(out, summary['cache'])
     if stage in ('egg', 'home'):
         check((player['XpLevel'], player['XpTotal']) == r.end_xp, 'XP after save', player)
         summary['xp_level'], summary['xp_total'] = r.end_xp
@@ -870,13 +943,20 @@ def bundle(out):
     result(f'checkpoint bundle verified at {archive}')
 
 
-def next_stage(checkpoint, via_crystal=False, take_egg=False):
+def next_stage(checkpoint, via_crystal=False, take_egg=False, armor=False):
     """Choose a leg from verified inventory. No assumed drops or block edits."""
     stage = checkpoint.stage
     items = checkpoint.data['items']
     visited = {place for place, _ in checkpoint.data['travel']}
-    if stage == 'reserve':
+    if stage == 'reserve' and armor:
+        return 'iron', None
+    if stage == 'iron':
+        return 'armor', None
+    if stage == 'stock':
+        return 'shields', None
+    if stage in ('reserve', 'armor'):
         return 'eye', None
+    check(not armor or 'armor' in visited, 'choose --armor at the reserve before entering the Nether')
     if stage == 'island' and not via_crystal:
         return 'perch', None
     if stage == 'dragon' and not take_egg:
@@ -886,6 +966,10 @@ def next_stage(checkpoint, via_crystal=False, take_egg=False):
     eyes = items['ENDER_EYE']
     if stage == 'wing':
         return 'foray', None
+    if ('cache' not in visited and 'farm' in visited and stage in ('gather', 'foray', 'shields')
+            and (eyes >= 10 or sum(0 <= row['Slot'] < 36 for row in
+                                   getattr(checkpoint, 'player', {}).get('Inventory', ())) >= 29)):
+        return 'cache', None
     if stage in ('shaft', 'room') or eyes >= 10:
         check(eyes >= 10, 'shaft or room checkpoint lacks enough eyes for the End', eyes)
         return {'shaft': 'room', 'room': 'end'}.get(stage, 'shaft'), None
@@ -898,6 +982,11 @@ def next_stage(checkpoint, via_crystal=False, take_egg=False):
     food = 3 * items.get('CARROT', 0) + 5 * (items.get('BREAD', 0) + items.get('BAKED_POTATO', 0))
     if 'farm' in visited and 'harvest' not in visited and food < 12:
         return 'harvest', None
+    if 'farm' in visited and 'stock' not in visited and 'gear' in checkpoint.data:
+        durability = sum(336 - row.get('components', {}).get('minecraft:damage', 0)
+                         for row in checkpoint.data['gear'] if row['id'] == 'minecraft:shield')
+        if durability < (10 - eyes) * 150:
+            return 'stock', None
     powder = items.get('BLAZE_POWDER', 0) + 2 * items.get('BLAZE_ROD', 0)
     batch = min(2, 10 - eyes)
     if powder < batch:
@@ -910,7 +999,7 @@ def journey(args, registry, source):
     leg = copy(args)
     for index in range(1, 33):
         checkpoint = Checkpoint(source)
-        leg.stage, leg.eyes = next_stage(checkpoint, args.via_crystal, args.take_egg)
+        leg.stage, leg.eyes = next_stage(checkpoint, args.via_crystal, args.take_egg, args.armor)
         print('JOURNEY', index, leg.stage, 'eyes', checkpoint.data['items'].get('ENDER_EYE', 0),
               'target', leg.eyes or '-', flush=True)
         source = continue_route(leg, registry, source, checkpoint=checkpoint)
@@ -921,12 +1010,22 @@ def journey(args, registry, source):
 
 def continue_route(args, registry, parent, *, checkpoint=None):
     checkpoint = checkpoint or Checkpoint(parent)
-    stages = ('reserve', 'eye', 'village', 'equipped', 'mine', 'supplies', 'farm', 'harvest', 'wing', 'foray', 'gather',
+    stages = (*PRE_PORTAL, 'eye', 'village', 'equipped', 'mine', 'supplies', 'farm', 'harvest',
+              'stock', 'shields', 'wing', 'foray', 'gather', 'cache',
               'shaft', 'room', 'frame', *IN_END, 'home')
-    check((checkpoint.stage == 'reserve') == (args.stage == 'eye'), 'reserve must be followed by eye')
+    if checkpoint.stage in PRE_PORTAL or args.stage in ('iron', 'armor', 'eye'):
+        allowed = {'reserve': ('iron', 'eye'), 'iron': ('armor',), 'armor': ('eye',)}
+        check(args.stage in allowed.get(checkpoint.stage, ()), 'invalid pre-portal sequence', checkpoint.stage, args.stage)
     if args.stage == 'harvest':
         visited = {tag for tag, _ in checkpoint.data['travel']}
         check('farm' in visited and 'harvest' not in visited, 'harvest needs the first farm trip and an unused field')
+    if args.stage == 'stock':
+        visited = {tag for tag, _ in checkpoint.data['travel']}
+        check('farm' in visited and 'stock' not in visited, 'stock needs an unused side branch after the farm')
+    if args.stage == 'cache':
+        visited = {tag for tag, _ in checkpoint.data['travel']}
+        check('farm' in visited and 'cache' not in visited, 'cache requires a first visit after the farm')
+    check((checkpoint.stage == 'stock') == (args.stage == 'shields'), 'stock must be followed by shields')
     check(args.stage != 'home' or checkpoint.stage in ('dragon', 'egg'), 'home requires a defeated dragon save')
     if args.stage in IN_END[1:]:
         previous = IN_END[IN_END.index(args.stage) - 1]
@@ -935,8 +1034,9 @@ def continue_route(args, registry, parent, *, checkpoint=None):
     check(args.stage != 'end' or checkpoint.data['items'].get('ENDER_EYE', 0) >= 10,
           'need all ten collected eyes to reach the End')
     check(checkpoint.stage != 'wing' or args.stage == 'foray', 'leave the Nether via --stage foray')
-    repeat = checkpoint.stage in ('foray', 'gather') and args.stage in ('wing', 'foray', 'gather', 'mine',
-                                                                       'supplies', 'farm', 'harvest')
+    repeat = ((checkpoint.stage in ('foray', 'gather', 'cache') and args.stage in (
+              'wing', 'foray', 'gather', 'mine', 'supplies', 'farm', 'harvest', 'stock'))
+              or (checkpoint.stage == 'shields' and args.stage == 'harvest'))
     check(repeat or stages.index(args.stage) > stages.index(checkpoint.stage),
           'checkpoint already at or past requested stage', checkpoint.stage, args.stage)
     out = Path(tempfile.mkdtemp(prefix='survival-' + args.stage + '-', dir=args.out.resolve()))
@@ -945,6 +1045,24 @@ def continue_route(args, registry, parent, *, checkpoint=None):
     started = time.monotonic()
     with world(args, out, checkpoint.root) as bot:
         r = Route(bot, registry, blaze=args.stage == 'eye', pearls=args.stage == 'eye', resume=checkpoint)
+        if args.stage == 'iron':
+            from survival_armor import extract
+            extract(r)
+        if args.stage == 'armor':
+            from survival_armor import smith
+            smith(r)
+        if args.stage == 'stock':
+            from survival_armor import restock
+            restock(r)
+        if args.stage == 'shields':
+            from survival_armor import shields
+            shields(r)
+        if args.stage == 'cache':
+            from survival_cache import deposit
+            deposit(r)
+        elif checkpoint.stage == 'cache':
+            from survival_cache import reopen
+            reopen(r, checkpoint.data['cache'])
         if args.stage == 'eye':
             r.gravel()
             r.portal()

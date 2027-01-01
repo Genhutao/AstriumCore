@@ -106,6 +106,7 @@ class Guard:
         # Keep all visible threats in the forward half-plane when possible.
         # When surrounded, face the closest projectile (or nearest attacker).
         threats = []
+        close_blazes = []
         incoming = {}
         for uid, mob in self.encounter.actors.items():
             projectile = mob['type'] in (6, 52, 118)
@@ -124,11 +125,20 @@ class Guard:
             dx, dz = mob['x'] - x, mob['z'] - z
             dist = math.hypot(dx, dz)
             if .01 < dist < 20:
-                threats.append((dist if projectile else dist + 8,
-                                math.atan2(-dx, dz)))
+                facing = math.atan2(-dx, dz)
+                threats.append((dist if projectile else dist + 8, facing))
+                if (mob['type'] == 14 and dist < 2.5
+                        and abs(mob['y'] - self.r.pos[1]) < 2):
+                    close_blazes.append((dist, facing))
         yaw = 180.
         if threats:
             closest, centre = min(threats)
+            if closest >= 5 and close_blazes:
+                # Prioritise the adjacent attackers. A third blaze on the far
+                # side of the room should not split a blockable front into an
+                # apparent encirclement before its first shot is in flight.
+                threats = close_blazes
+                closest, centre = min(threats)
             # A projectile about to arrive can be several metres to the
             # side of its shooter. Face the imminent shot head-on instead
             # of splitting the angle with a distant enemy behind us.
@@ -138,7 +148,10 @@ class Guard:
                 centre += .5 * (min(arc) + max(arc))
             yaw = math.degrees(centre)
         if not self.active or self.yaw is None or abs(yaw - self.yaw) > 3:
-            self.r.bot.send(0x1f, struct.pack('>ffB', yaw, 45. if self.species == 41 else 0., 1))
+            # This rotation precedes the next position. Preserve the previous
+            # feet state while tracking a projectile in mid-jump.
+            self.r.bot.send(0x1f, struct.pack('>ffB', yaw, 45. if self.species == 41 else 0.,
+                                             self.r.on_ground))
             self.yaw = yaw
 
     def raise_shield(self):
@@ -160,14 +173,18 @@ class Guard:
             self.active = False
             time.sleep(.05)
 
-    def retreat(self, x, y, z):
-        """Retreat at normal walking speed, blocking any volley down the bridge."""
-        fight = self.encounter
-        fight.scan()
+    def clear(self, x, y, z):
+        """Free the active hand to extinguish a fire before entering its cell."""
         if any(self.r.block((x, h, z)) in ('fire', 'soul_fire') for h in (y, y + 1)):
             self.release()
             for h in (y, y + 1):
                 self.r.clear_fire(x, h, z)
+
+    def retreat(self, x, y, z):
+        """Retreat at normal walking speed, blocking any volley down the bridge."""
+        fight = self.encounter
+        fight.scan()
+        self.clear(x, y, z)
         now = time.monotonic()
         if (fight.incoming(20.)[1] is not None or fight.nearest(118)[0] <= 18
                 or fight.nearest(14)[0] < 4. or now < fight.last_volley + .9
@@ -213,7 +230,7 @@ def avoid_flank(r, actors):
         spread = math.tau - max(b - a for a, b in zip(bearings, bearings[1:]))
         return 2 * sum(d < 2.05 for d in distances) + spread
 
-    x, y, z = map(math.floor, r.pos)
+    x, y, z = math.floor(r.pos[0]), math.ceil(r.pos[1]), math.floor(r.pos[2])
     current = risk(r.pos[0], r.pos[2])
     if current < 4.1:  # a single close opponent, or two in a tight arc
         return None
@@ -241,7 +258,8 @@ def raid(r, encounter, path):
     shield.raise_shield()
     time.sleep(.32)
     for cell in ((wing, 66, 8 + direction), (wing, 67, 8 + 2 * direction)):
-        shield.face(r.pos[0], r.pos[2])
+        shield.clear(*cell)
+        shield.raise_shield()
         r.step(*cell, guarded=shield.face)
         path.append(cell)
     start = len(path)
@@ -275,11 +293,7 @@ def raid(r, encounter, path):
 
     def walk(cell):
         encounter.scan()
-        x, y, z = cell
-        for height in (y, y + 1):
-            if r.block((x, height, z)) in ('fire', 'soul_fire'):
-                shield.release()
-                r.clear_fire(x, height, z)
+        shield.clear(*cell)
         if imminent(time.monotonic(), 2.) or encounter.nearest(14)[0] < 3.7:
             shield.raise_shield()
             r.step(*cell, guarded=shield.face)
@@ -385,6 +399,16 @@ def raid(r, encounter, path):
                 print('GUARD waiting', r.pos, 'wear', shield.damage(), 'distance', dist, loot_range,
                       'drop', distance(loot) if loot else None, flush=True)
             time.sleep(.1)
+    # After a chase, do not retrace loops through the spawner while carrying
+    # the rod. Recheck walkable blocks and both layers of clearance, retaining
+    # the original route if the new path would cross the slow wart beds.
+    if len(path) > start:
+        x, y, z = path[start - 1]
+        direct = path_to(r, (x + .5, y, z + .5), .01, garden=True)
+        if direct is not None and len(direct) < len(path) - start and all(
+                r.block((x, h - 1, z)) == 'nether_bricks' for x, h, z in direct):
+            path[start:] = [*reversed(direct[:-1]), path[-1]] if direct else []
+            print('GUARD direct exit from wing', r.pos, 'steps', len(direct), flush=True)
     # Keep blocking until we are well around the corner. Removing the shield
     # at the upper step still exposes us to the last incoming volley.
     start -= 9

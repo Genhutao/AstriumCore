@@ -37,6 +37,7 @@ SEED = 2357701890557313181
 SPAWN = (38, 67, -14)
 TABLE = (39, 67, -15)
 OVEN = (38, 67, -14)
+CACHE = (38, 67, -13)
 FARM_OVEN = (11, 89, -13)
 AIR = ('air', 'cave_air', 'void_air')
 UNSUPPORTED = AIR + ('short_grass', 'water')
@@ -153,7 +154,7 @@ class Menu:
             self.window, off = fp.read_vi(body)
             check(self.window and fp.read_vi(body, off)[0] == kind, 'wrong menu', body)
         self.kind = kind
-        self.storage = {None: 9, 12: 10, 14: 3}[kind]
+        self.storage = {None: 9, 2: 27, 12: 10, 14: 3}[kind]
         self.hotbar = self.storage + 27
         self.offset = start
         self.sync(start)
@@ -198,7 +199,7 @@ class Menu:
                     check(len(slots) == 46, 'inventory layout', len(slots))
                     self.state, self.slots, self.cursor = state, slots, cursor
                 else:
-                    check(len(slots) in (39, 46), 'unexpected open menu', window, len(slots))
+                    check(len(slots) in (39, 46, 63), 'unexpected open menu', window, len(slots))
                     self.slots[9:45] = slots[-36:]
             elif pid in (0x14, 0x6a):
                 idx, off = fp.read_vi(body)
@@ -261,6 +262,7 @@ class Route:
         self.registry = registry
         self.difficulty = normal_difficulty(bot)
         self.pos = bot.pos
+        self.on_ground = True
         self.seq = 0
         self.hot = 0
         self.dimension = 0
@@ -313,7 +315,7 @@ class Route:
             if isinstance(self.chunks[column], bytes):
                 self.chunks[column] = terrain.parse_chunk_payload(
                     self.chunks[column], section_count=16 if self.dimension else 24,
-                    known_entities=None if self.dimension else {OVEN: 0, FARM_OVEN: 0})
+                    known_entities=None if self.dimension else {OVEN: 0, FARM_OVEN: 0, CACHE: 1})
             section = (y + (0 if self.dimension else 64)) >> 4
             state = terrain.section_state(self.chunks[column], section, y & 15, z & 15, x & 15)
         return state
@@ -400,7 +402,8 @@ class Route:
 
     def open(self, pos):
         self.select()
-        return Menu(self.bot, self.interact(pos), 12 if self.block(pos) == 'crafting_table' else 14)
+        kind = {'crafting_table': 12, 'furnace': 14, 'chest': 2}[self.block(pos)]
+        return Menu(self.bot, self.interact(pos), kind)
 
     def clear_fire(self, x, y, z):
         # A missed small fireball can ignite the bridge behind the player.
@@ -467,6 +470,7 @@ class Route:
             if guarded:
                 guarded(a + t * dx, c + t * dz)
             self.bot.send(0x1d, struct.pack('>dddB', a + t * dx, b + h, c + t * dz, ground))
+            self.on_ground = ground
             time.sleep(.05)
             if entering_end and any(pid == 0x50 for pid, _, _ in self.bot.packets[start:]):
                 # Stop sending movement in the old coordinate system immediately.
@@ -652,6 +656,14 @@ class Route:
                 # Ten logs, 31 stone, four ore. Spend three planks as fuel
                 # and make four shields, four sticks and two stone swords.
                 expected.update(COBBLESTONE=27, OAK_PLANKS=11, STICK=2, STONE_SWORD=2)
+            if any(place == 'armor' for place, _ in self.stops):
+                # Mined 115 stone, used three for the pick which succeeded
+                # the broken original. Armor NBT and wire slots are checked
+                # individually before totals, including their wear.
+                expected.update(COBBLESTONE=112, STICK=-2, IRON_CHESTPLATE=1, IRON_LEGGINGS=1)
+                for piece in ('IRON_CHESTPLATE', 'IRON_LEGGINGS'):
+                    if damage.get(piece):
+                        wear[piece] = damage[piece]
             shields = Counter({0: 5 if supplied else 1})
             for before, after in self.shield_uses:
                 check(shields[before] > 0, 'unaccounted shield', before, after, shields)
@@ -1015,8 +1027,10 @@ def main():
                         help='Add a survival pillar climb and crystal detonation to --journey.')
     parser.add_argument('--take-egg', action='store_true',
                         help='Collect the first dragon egg with a real torch before returning in --journey.')
-    parser.add_argument('--stage', choices=('reserve', 'eye', 'village', 'equipped', 'mine', 'supplies',
-                                            'wing', 'foray', 'gather',
+    parser.add_argument('--armor', action='store_true',
+                        help='Mine and smelt fifteen more ore for iron armor before the Nether in --journey.')
+    parser.add_argument('--stage', choices=('reserve', 'iron', 'armor', 'eye', 'village', 'equipped', 'mine', 'supplies',
+                                            'wing', 'foray', 'gather', 'stock', 'shields', 'cache',
                                             'farm', 'harvest', 'shaft', 'room', 'frame', 'end', 'island', 'crystal', 'perch',
                                             'dragon', 'egg', 'home'),
                         help='Prepare extra gear, hunt, or continue through the stronghold and End.')
@@ -1033,7 +1047,7 @@ def main():
     args = parser.parse_args()
     if args.verify or args.verify_attempt:
         if any((args.verify and args.verify_attempt, args.resume, args.stage, args.bundle, args.journey,
-                args.eyes, args.via_crystal, args.take_egg, args.materials, args.blaze, args.pearls, args.eye,
+                args.eyes, args.via_crystal, args.take_egg, args.armor, args.materials, args.blaze, args.pearls, args.eye,
                 args.fortress, args.input_first)):
             parser.error('choose one read-only check without any stages')
         from survival_stronghold import verify, verify_attempt
@@ -1047,10 +1061,16 @@ def main():
         parser.error('--via-crystal applies to --journey')
     if args.take_egg and not args.journey:
         parser.error('--take-egg applies to --journey')
+    if args.armor and not args.journey:
+        parser.error('--armor applies to --journey')
     if args.eyes and args.stage != 'gather':
         parser.error('--eyes applies to --stage gather')
     if args.stage == 'reserve' and args.resume:
         parser.error('--stage reserve starts in a fresh world')
+    if args.stage in ('iron', 'armor') and not args.resume:
+        parser.error('iron and armor require --resume from the preceding supplies stage')
+    if args.stage in ('stock', 'shields') and not args.resume:
+        parser.error('stock and shields require an existing post-farm checkpoint')
     if args.stage == 'eye' and not args.resume:
         parser.error('--stage eye continues a reserve checkpoint. Use --eye to start fresh.')
     if args.stage == 'end' and not args.resume:
@@ -1076,7 +1096,8 @@ def run(args):
     if args.journey:
         # Load the whole client before joining. A long run can outlive a local
         # edit, which must not silently switch a later leg to another revision.
-        for module in ('survival_end', 'survival_spike', 'survival_supplies', 'survival_wing'):
+        for module in ('survival_end', 'survival_spike', 'survival_supplies', 'survival_wing',
+                       'survival_armor', 'survival_cache'):
             import_module(module)
         if args.take_egg:
             import_module('survival_trophy')

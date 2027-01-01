@@ -89,8 +89,13 @@ def clear_worksite(r, minimum=1.2):
     # and wait for the server's hurt and removal packets before opening a menu.
     from survival_wing import Guard
     fight = Encounter(r)
-    guard = Guard(r, fight, species=115)
+    guard = Guard(r, fight, species=115) if r.pocket.total('SHIELD') else None
+    if guard is None:
+        r.select('STONE_SWORD')
     ready = time.monotonic() + minimum
+    # A fifteen-ore run takes 150 seconds before the output can be checked.
+    # Keep the original hunt timeout for short jobs and bound late arrivals.
+    fight.deadline = max(fight.deadline, ready + 20.)
     while time.monotonic() < ready:
         fight.scan()
         settle(r)
@@ -104,7 +109,7 @@ def clear_worksite(r, minimum=1.2):
             targets = [fight.nearest(kind, screened) for kind in (150, 115, 32, 124)]
             distance, uid = min(targets, key=lambda x: x[0])
         now = time.monotonic()
-        if distance <= 18:
+        if guard and distance <= 18:
             guard.species = fight.actors[uid]['type']
             guard.target = uid
             guard.raise_shield()
@@ -113,27 +118,32 @@ def clear_worksite(r, minimum=1.2):
             if actor['type'] == 32 or now < actor.get('hurt_until', 0):
                 time.sleep(.04)
                 continue
-            guard.release()
+            if guard:
+                guard.release()
             if fight.swing(uid, .65 if actor['type'] == 124 else 1.25):
                 result(f"defended the workbench against hostile type {actor['type']}")
             ready = max(ready, now + 1.6)
         time.sleep(.04)
-    guard.remove()
+    if guard:
+        guard.remove()
 
 
-def cook(r, pos, raw, cooked, amount):
-    fuel = (amount * 2 + 2) // 3
+def cook(r, pos, raw, cooked, amount, *, coal=False):
+    fuel = (amount + 7) // 8 if coal else (amount * 2 + 2) // 3
+    fuel_kind = 'COAL' if coal else 'OAK_PLANKS'
     before = r.pocket.total(cooked)
     clear_worksite(r)
     oven = r.open(pos)
     check(oven.slots[:3] == [EMPTY] * 3 and oven.total(raw) == amount, 'expected full input', oven.slots)
-    source = oven.slot('OAK_PLANKS')
-    planks = oven.total('OAK_PLANKS')
+    source = oven.slot(fuel_kind)
+    stock = oven.total(fuel_kind)
+    check(oven.slots[source][0] >= fuel, 'insufficient fuel stack', fuel_kind, fuel)
     oven.click(source)
     for _ in range(fuel):
         oven.click(1, button=1)
-    oven.click(source)
-    check(oven.slots[1][:2] == (fuel, item('OAK_PLANKS')) and oven.total('OAK_PLANKS') == planks - fuel,
+    if oven.cursor != EMPTY:
+        oven.click(source)
+    check(oven.slots[1][:2] == (fuel, item(fuel_kind)) and oven.total(fuel_kind) == stock - fuel,
           'fuel split', oven.slots)
     oven.click(oven.slot(raw), mode=1)
     check(oven.slots[0][:2] == (amount, item(raw)), 'batch not deposited', oven.slots)
@@ -155,7 +165,7 @@ def cook(r, pos, raw, cooked, amount):
           'furnace batch transfer', oven.slots)
     oven.close()
     r.wait_for(cooked, before + amount)
-    r.wait_for('OAK_PLANKS', planks - fuel)
+    r.wait_for(fuel_kind, stock - fuel)
 
 
 def forge(r):
