@@ -160,9 +160,17 @@ def manual(admin, bot, wire):
     case('creative-charge', 'IL', tool=False, ok=True)
     case('creative-tool', 'IL', ok=True)
     tp(admin, bot, FAR, ADMIN)
+    # Manual and automatic ignition can otherwise fall in the same mob tick.
+    # Let the last manual ignition reach both clients, then require a real
+    # cooling transition before starting the automatic approach.
+    poll(admin, lambda row: row['lit'] == 'true' and int(row['fuse']) >= 2)
     paper(admin, 'mode reset')
-    paper(admin, 'defuse')
-    paper(admin, 'fuse 0')
+    marks = [(peer, len(peer.packets)) for peer in (admin, bot)]
+    paper(admin, 'defuse', lit=False)
+    for peer, mark in marks:
+        check(wait_until(lambda: flags(peer, mark, wire, 16, -1) and flags(peer, mark, wire, 18, 0), 3),
+              'missing manual defuse', peer.name, meta(peer, mark, wire))
+    poll(admin, lambda row: row['fuse'] == '0')
     command(admin, '/gamemode survival ' + TARGET, 'Survival')
     return report
 
@@ -174,7 +182,8 @@ def ai(admin, bot, wire):
     mark, stable = len(bot.packets), len(admin.packets)
     tp(admin, bot, NEAR, ADMIN)
     before = poll(admin, lambda row: int(row['fuse']) >= 10)
-    check(before['lit'] == 'false' and flags(bot, mark, wire, 16, 1), 'automatic swell', before, meta(bot, mark, wire))
+    check(before['lit'] == 'false' and wait_until(lambda: flags(bot, mark, wire, 16, 1), 3),
+          'automatic swell', before, meta(bot, mark, wire))
     tp(admin, bot, FAR, ADMIN)
     poll(admin, lambda row: row['fuse'] == '0')
     # A teleport can replace the moving client's entire entity view. A stationary witness
