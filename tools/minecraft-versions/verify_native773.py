@@ -23,10 +23,11 @@ from viaproxy import check_java, loopback_java_hosts
 
 SOURCES = {p: ROOT / f'native/tests/protocol{773 if p <= 773 else 778}_mojang.java' for p in TABLES}
 SOURCES[764] = SOURCES[765] = ROOT / 'native/tests/protocol765_mojang.java'
+SOURCES[774] = SOURCES[773]  # 1.21.11 control, using its own published class names
 CLICK_SOURCE = ROOT / 'native/tests/protocol_compat_click.java'
 
 
-def official(java, directory, release, traces, out, *, expected=None):
+def official(java, directory, release, traces, out, *, expected=None, terrain=None):
     protocol = RELEASE_PROTOCOL[release]
     jar = (directory / release / 'server.jar').resolve(strict=True)
     with jar.open('rb') as stream:
@@ -52,6 +53,12 @@ def official(java, directory, release, traces, out, *, expected=None):
                    '-Djava.awt.headless=true', loopback_java_hosts(work), '--class-path', classpath,
                    str(driver), release,
                    *(str(trace) for trace in traces)]
+        if terrain is not None:
+            # One character per chunk, obtained from the separately checked
+            # respawn sequence. A trip can revisit the same dimension.
+            require(len(traces) == 1 and isinstance(terrain, str) and 0 < len(terrain) <= 4096
+                    and set(terrain) <= set('ONE'), 'invalid terrain sequence')
+            command.insert(1, '-Dastrium.terrain=' + terrain)
         with log.open('xb') as stream:
             result = subprocess.run(command, cwd=work, timeout=240, stdout=stream, stderr=subprocess.STDOUT)
         require(result.returncode == 0, f'{release} stock roundtrip failed, see {log}')
@@ -67,7 +74,12 @@ def official(java, directory, release, traces, out, *, expected=None):
             values['full'] == full and values['known'] == known and
             values['inventories'] >= len(traces) and values['recipes'] > 0,
             'incomplete stock results')
-    require(values['sections'] == 24 * values['chunks'], 'incomplete stock terrain decoding')
+    if terrain is None:
+        require(values['sections'] == 24 * values['chunks'], 'incomplete stock terrain decoding')
+    else:
+        require(values['chunks'] == len(terrain) and
+                values['sections'] == 16 * len(terrain) + 8 * terrain.count('O'),
+                'incomplete multi-dimension stock terrain decoding')
     require(0 <= values['reordered'] <= values['semantic'], 'invalid reorder count')
     return dict(values, jar_sha1=digest, log_sha256=sha256_file(log), driver_sha256=driver_sha256)
 

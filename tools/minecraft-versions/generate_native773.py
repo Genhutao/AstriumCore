@@ -61,6 +61,16 @@ DIGESTS = {
 KEYS = (*TABLES, 'block', 'block_state', 'block_entity_type', 'menu', 'attribute', 'particle_type',
         'slot_display', 'command_argument_type', 'worldgen/biome', 'clientbound', 'serverbound')
 UNAVAILABLE = 0xffff
+# The 1.21.11 control uses the same replay algorithm against its own
+# bundled classes. This alias map is never used to generate adapter data.
+CLASS_774 = {
+    'ac': 'w', 'aj': 'ac', 'aei': 'aer', 'elw': 'eqr', 'eme': 'eqz',
+    'up': 'uz', 'uv': 'vf', 'vd': 'vn', 'vp': 'vz', 'wn': 'wx', 'xa': 'xk', 'xd': 'xn', 'xg': 'xq', 'xo': 'xy',
+    'aao': 'aay', 'abj': 'abt', 'abx': 'ach', 'aca': 'ack', 'acf': 'acp', 'acr': 'adb', 'ahq': 'aia',
+    'ahr': 'aib', 'akb': 'akl', 'akl': 'akv', 'ame': 'amp', 'ami': 'amt', 'aml': 'amv', 'ams': 'anc',
+    'anh': 'anr', 'azw': 'bag', 'bad': 'ban', 'bas': 'bbc', 'bdk': 'beg', 'bdl': 'beh',
+    'dso': 'dxm', 'jr': 'jk', 'jx': 'jq', 'jy': 'jr', 'kb': 'ju',
+}
 # Official 1.21.1 -> 1.20.6 symbols used by the named recipe driver.
 CLASS_766 = {
     'ab': 'aa', 'ag': 'af', 'ail': 'aiz', 'aiv': 'ajj', 'awx': 'axi', 'awv': 'axg', 'akt': 'alh',
@@ -179,6 +189,12 @@ def stock_source_764(path, work):
 
 
 def stock_source(path, protocol, work, release=None):
+    if protocol == 774 and path.name == 'protocol773_mojang.java':
+        require(release == '1.21.11', 'expected exact native control release')
+        source = re.sub(r'\b(?:' + '|'.join(CLASS_774) + r')\b', lambda m: CLASS_774[m[0]], path.read_text('utf8'))
+        target = work / path.name
+        target.write_text(source, encoding='utf8')
+        return target
     if protocol == 764:
         require(release in PATCHES[protocol], "expected 1.20.2")
         return stock_source_764(path, work)

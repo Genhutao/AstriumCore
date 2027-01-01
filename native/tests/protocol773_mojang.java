@@ -33,12 +33,13 @@ final class Protocol773Mojang {
     }
 
     // ChunkData itself is just an opaque byte array in the packet codec.
-    // Read the 24 overworld sections with the version's real palette
+    // Read the 24 Overworld or 16 End sections with the version's real palette
     // reader, including the biome holders built from this connection.
     private void terrain(aei packet) {
         var data = packet.f().a();
         try {
-            for (int index = 0; index < 24; ++index) {
+            int height = StockTerrain.height(chunks);
+            for (int index = 0; index < height; ++index) {
                 int count = data.getUnsignedShort(data.readerIndex());
                 var section = newSection.get();
                 section.a(data);
@@ -193,6 +194,10 @@ final class Protocol773Mojang {
                     reordered++;
                 } else if (phase == 3 && client && id == ids.chunk) {
                     compareChunks(wire, encoded);
+                } else if (phase == 3 && client && id == (ac.c() < 770 ? 0x07 : 0x06)) {
+                    check(xo.a(wire) == id && xo.a(encoded) == id && wire.readLong() == encoded.readLong() &&
+                          xo.a(wire) == xo.a(encoded) && Objects.equals(wn.i(wire), wn.i(encoded)) &&
+                          !wire.isReadable() && !encoded.isReadable(), "changed block entity update");
                 } else if (phase == 3 && client && id == ids.recipes && ac.c() >= 768) {
                     check(recipeProperties(wire).equals(recipeProperties(encoded)), "changed recipe properties");
                     check(ByteBufUtil.equals(wire, encoded), "changed stonecutter recipes");
@@ -223,9 +228,9 @@ final class Protocol773Mojang {
 
     private jy configure(List<aca> registry, abj tags, jy.b builtins, bas resources) {
         int registries = switch (ac.c()) {
-            case 766 -> 8; case 767 -> 11; case 768, 769 -> 12; case 770 -> 20; default -> 21;
+            case 766 -> 8; case 767 -> 11; case 768, 769 -> 12; case 770 -> 20; case 774 -> 23; default -> 21;
         };
-        int tagTables = ac.c() == 770 ? 12 : 13;
+        int tagTables = ac.c() == 774 ? 14 : ac.c() == 770 ? 12 : 13;
         check(registry.size() == registries && tags != null && tags.b().size() == tagTables,
               "missing CONFIG registries or tags");
         Map<ami<? extends jx<?>>, ame.c> input = new LinkedHashMap<>();
@@ -302,7 +307,8 @@ final class Protocol773Mojang {
                                 if (id == (ac.c() < 770 ? 0x13 : 0x12)) inventories++;
                             } else {
                                 roundTrip(serverbound, id, body, phase, false);
-                                if (id == (ac.c() <= 767 ? 0x1b : ac.c() <= 770 ? 0x1d : 0x1e)) movements++;
+                                int pos = ac.c() <= 767 ? 0x1a : ac.c() <= 770 ? 0x1c : 0x1d;
+                                if (id == pos || id == pos + 1) movements++;  // Pos or PosRot
                             }
                         }
                         default -> throw new AssertionError("invalid phase");
@@ -329,6 +335,7 @@ final class Protocol773Mojang {
             case 771 -> new Wire(1415, 361, 0x27, 0x2b, 0x43, 0x72, 0x7b, 0x7e);
             case 772 -> new Wire(1416, 363, 0x27, 0x2b, 0x43, 0x72, 0x7b, 0x7e);
             case 773 -> new Wire(1488, 363, 0x2c, 0x30, 0x48, 0x77, 0x80, 0x83);
+            case 774 -> new Wire(1505, 371, 0x2c, 0x30, 0x48, 0x77, 0x80, 0x83);
             default -> throw new AssertionError("unknown protocol " + ac.c());
         };
         check(Runtime.version().feature() == 21 && ac.b().c().equals(args[0]),

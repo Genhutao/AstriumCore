@@ -3,6 +3,8 @@
 // ============================================================================
 #pragma once
 
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,10 +17,17 @@ struct ModTagSnapshot {
     bool replace = false;
 };
 
-// 全部运行时模组标签（按 registry key、tag id 排序）。
-void registry_runtime_tag_snapshot(std::vector<ModTagSnapshot>& out);
+// One client must resolve its tags against the exact registry list it was
+// sent. A reset or an add can run while the configuration is being built.
+// Entries keep registration order within each registry, keys are sorted.
+struct RuntimeRegistries {
+    std::map<std::string, std::vector<std::string>, std::less<>> entries;
+    std::vector<ModTagSnapshot> tags;
+};
+using RegistrySnapshot = std::shared_ptr<const RuntimeRegistries>;
+RegistrySnapshot registry_runtime_snapshot();
 
-// 某注册表的运行时条目（按登记顺序）。
-void registry_runtime_entry_snapshot(const char* registry_id, std::vector<std::string>& out);
+class WriteBuffer;
+bool tags_runtime_append_snapshot(WriteBuffer& out, bool client_has_core, const RegistrySnapshot& snapshot);
 
 }  // namespace mc::net

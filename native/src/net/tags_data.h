@@ -4,7 +4,7 @@
 //  **本文件由生成器自动生成，禁止手工修改。**
 //  生成器：tools/codegen/gen-tags/gen_tags.py
 //  输入  ：tools/codegen/gen-tags/data/registries_774.json（注册表 id 空间权威表）
-//          build/tmp/mcclient/install/versions/1.21.11/1.21.11.jar（原版 core datapack 的 602 个 tag JSON）
+//          Minecraft 1.21.11 client.jar（原版 core datapack 的 602 个 tag JSON）
 //  重新生成：
 //    python tools/codegen/gen-tags/gen_tags.py
 //
@@ -26,8 +26,8 @@
 //  包里有两类注册表（1.21.11 的 RegistrySynchronization.networkSafeRegistries =
 //  STATIC 层 registries + 动态（networked）注册表；空 payload 的注册表不发）：
 //    1) 动态注册表：由 S→C Registry Data 下发，entry id = 我方发送的 entry 顺序；
-//       本项目 core 路径 8 个带 tag（biome/damage_type/banner_pattern/enchantment/
-//       instrument/dialog/timeline/painting_variant），minimal 路径 2 个（biome/damage_type）。
+//       774 的两种已知包应答均需 8 个动态标签表（biome/damage_type/banner_pattern/
+//       enchantment/instrument/dialog/timeline/painting_variant）。
 //    2) 静态注册表：客户端内置（不走 Registry Data），entry id = vanilla 内置注册表 id。
 //       本项目覆盖 6 个带 tag 的静态注册表：
 //       block / item / entity_type / fluid / game_event / point_of_interest_type。
@@ -39,15 +39,13 @@
 //  动态注册表的 id 由 Registry Data 的发送顺序决定。为了让「Registry Data 的 entry id」
 //  与「Update Tags 的 entry id」永远一致，两张表由同一次生成、同一个 JSON 权威表产出
 //  （tools/codegen/gen-tags/data/registries_774.json）：
-//    core    动态注册表 id 空间：23 个注册表 / 371 个 entry（客户端声明 minecraft:core 时发 Registry Data）
-//    minimal 动态注册表 id 空间：3 个注册表 / 69 个 entry（客户端无 core 包时的最小 NBT 集）
+//    core    动态注册表 id 空间：23 个注册表 / 371 个 entry（客户端选择 core 包时发送 ID，否则携带完整 NBT）
 //  静态注册表 id 空间来自 vanilla 1.21.11 真实数据（生成期校验 0 缺失）：
 //    block / item：reference/mcdata/blocks.json、items.json（与真实服务端 BuiltInRegistries 逐条一致）
 //    entity_type / fluid / game_event / point_of_interest_type：
 //      data/static_registries_774.json（data/DumpStaticRegistries.java 在真实服务端 Bootstrap 导出）
 //  Update Tags 覆盖（含 static）：
 //    core    ：14 个注册表（8 dynamic + 6 static）/ 602 tag / 7264 entry id
-//    minimal ：8 个注册表（2 dynamic + 6 static）/ 559 tag / 6651 entry id
 //  注意：biome 的线缆顺序 = vanilla 字典序（badlands … wooded_badlands，plains = 40），
 //  与 native/src/net/chunk_packet.cpp 的 kBiomePlains = 40 严格一致（改一侧必须同步另一侧）。
 //
@@ -55,8 +53,6 @@
 //  ------
 //  生成期统计（见 TagsGeneratedStats）：
 //    core    ：required 缺失 0 次 / optional 缺失 0 次 / 未定义嵌套 tag 0 次
-//    minimal ：required 缺失 152 次 / optional 缺失 0 次 / 未定义嵌套 tag 0 次
-//  （minimal 的缺失只来自 damage_type 的 1 个 entry id 空间，预期且安全）
 //  缺失项一律 **跳过**，不编造 id。
 // ============================================================================
 #pragma once
@@ -66,27 +62,11 @@
 
 namespace mc::net {
 
-// 最小注册表集里每个 entry 需要写哪种最小 NBT（字段见 config_state.cpp 的
-// write_dimension_type_nbt / write_biome_nbt / write_damage_type_nbt）。
-enum class GeneratedNbtKind : std::uint8_t {
-    none = 0,  // core 路径：Registry Data 只发 Identifier（Has Data=0，客户端 core pack 补数据）
-    dimension_overworld = 1,
-    dimension_nether = 2,
-    dimension_end = 3,
-    biome_the_void = 4,
-    biome_plains = 5,
-    biome_the_nether = 6,
-    biome_the_end = 7,
-    damage_type_generic = 8,
-    biome = 9,        // 通用群系最小 NBT（minimal 65 群系表里除精确变体外的其余 62 个）
-};
-
 // 一个网络注册表的 id 空间（entries 的顺序 == Registry Data 线缆顺序 == tag id 下标）。
 struct GeneratedRegistry {
     const char* key;                       // 注册表 key（Identifier）
     const char* const* entries;            // entry identifier（线缆顺序）
     std::size_t entry_count;
-    const GeneratedNbtKind* nbt_kinds;     // nullptr = ID-only（core 路径）
 };
 
 // 生成期统计（运行期日志 / 自测用）。
@@ -107,15 +87,9 @@ const GeneratedRegistry* tags_generated_core_registries() noexcept;
 std::size_t tags_generated_core_registry_entry_count() noexcept;
 const TagsGeneratedStats& tags_generated_core_stats() noexcept;
 
-// ---- minimal 路径（客户端无 core 包，最小 NBT 注册表集）----
-std::size_t tags_generated_minimal_registry_count() noexcept;
-const GeneratedRegistry* tags_generated_minimal_registries() noexcept;
-std::size_t tags_generated_minimal_registry_entry_count() noexcept;
-const TagsGeneratedStats& tags_generated_minimal_stats() noexcept;
-
 // 完整 Update Tags 包帧（VarInt 包长 + VarInt 包 ID 0x0D + body）。
 // 返回值指向只读静态字节块；size 写完整帧字节数。运行期一次 append 即可发出。
-const std::uint8_t* tags_generated_update_tags_frame(bool client_has_core,
-                                                     std::size_t& size) noexcept;
+// Known Packs 只决定注册表值是否携带 NBT，不能改变标签引用的 ID 空间。
+const std::uint8_t* tags_generated_update_tags_frame(std::size_t& size) noexcept;
 
 }  // namespace mc::net

@@ -85,7 +85,8 @@ final class Protocol778Mojang {
         var sectionsData = (ClientboundLevelChunkPacketData) chunk.getClass().getMethod(method).invoke(chunk);
         var data = sectionsData.getReadBuffer();
         try {
-            for (int index = 0; index < 24; ++index) {
+            int height = StockTerrain.height(chunks);
+            for (int index = 0; index < height; ++index) {
                 var section = new LevelChunkSection(palettes);
                 int begin = data.readerIndex();
                 int blocks = data.getUnsignedShort(begin);
@@ -262,6 +263,11 @@ final class Protocol778Mojang {
                     reordered++;
                 } else if (packet instanceof ClientboundLevelChunkWithLightPacket) {
                     compareChunks(wire, encoded);
+                } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket) {
+                    check(VarInt.read(wire) == id && VarInt.read(encoded) == id &&
+                          wire.readLong() == encoded.readLong() && VarInt.read(wire) == VarInt.read(encoded) &&
+                          Objects.equals(FriendlyByteBuf.readNbt(wire), FriendlyByteBuf.readNbt(encoded)) &&
+                          !wire.isReadable() && !encoded.isReadable(), "changed block entity update");
                 } else if (packet instanceof ClientboundUpdateRecipesPacket) {
                     check(recipeProperties(wire, id).equals(recipeProperties(encoded, id)), "changed recipe properties");
                     check(ByteBufUtil.equals(wire, encoded), "changed stonecutter recipes");

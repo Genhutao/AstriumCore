@@ -21,19 +21,13 @@
 // ============================================================================
 #include "config_state.h"
 
+#include "registry_runtime.h"
 #include "tags_data.h"
 
 #include <string>
 #include <utility>
 
 namespace mc::net {
-extern "C" {
-std::uint32_t mc_reg_runtime_registry_count(const char* registry_id);
-const char*   mc_reg_runtime_registry_entry(const char* registry_id, std::uint32_t index);
-std::uint32_t mc_reg_runtime_extra_registry_count(void);
-const char*   mc_reg_runtime_extra_registry_key(std::uint32_t index);
-}
-
 namespace {
 
 #include "registry_774_data.inc"
@@ -54,21 +48,20 @@ void append_registry_data_frame(WriteBuffer& out, const char* registry_id,
 // 运行时条目（模组在 Java 注册表里登记的动态内容）必须在**同一帧内**追加：每个注册表在
 // config 阶段只发一帧，同注册表发第二帧会让客户端覆盖前一帧。原版条目排在前，保持线缆
 // 顺序不变（chunk_packet.cpp 的 kBiomePlains 等依赖这个顺序）；运行时条目排在后面。
-void append_entries_without_data(WriteBuffer& payload, const GeneratedRegistry& registry) {
-    const std::uint32_t runtime_count = mc_reg_runtime_registry_count(registry.key);
-    payload.append_varint(static_cast<std::int32_t>(registry.entry_count + runtime_count));
-    for (std::size_t i = 0; i < registry.entry_count; ++i) {
-        payload.append_string(registry.entries[i]);
-        payload.append_u8(0);  // Has Data = false：客户端用 core pack 的数据补齐
-    }
-    for (std::uint32_t i = 0; i < runtime_count; ++i) {
-        const char* entry = mc_reg_runtime_registry_entry(registry.key, i);
-        if (entry == nullptr) {
-            continue;  // 并发 reset 等异常：跳过而不是写空 id（空 id 会让客户端解析失败）
-        }
-        payload.append_string(entry);
-        payload.append_u8(0);
-    }
+void append_id_only(WriteBuffer& payload, const char* name) {
+    payload.append_string(name);
+    payload.append_u8(0);  // Has Data = false
+}
+
+void append_entries_without_data(WriteBuffer& payload, const GeneratedRegistry& registry,
+                                 const RuntimeRegistries& runtime) {
+    const auto it = runtime.entries.find(registry.key);
+    const std::size_t extra = it == runtime.entries.end() ? 0 : it->second.size();
+    payload.append_varint(static_cast<std::int32_t>(registry.entry_count + extra));
+    for (std::size_t i = 0; i < registry.entry_count; ++i)
+        append_id_only(payload, registry.entries[i]);
+    if (it != runtime.entries.end())
+        for (const auto& entry : it->second) append_id_only(payload, entry.c_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -82,35 +75,42 @@ void append_entries_without_data(WriteBuffer& payload, const GeneratedRegistry& 
 //  biome 的线缆顺序 = vanilla 字典序（plains = 40），与 chunk_packet.cpp 的
 //  kBiomePlains 一致（改一侧必须同步另一侧）。
 // ---------------------------------------------------------------------------
-void append_known_pack_registry_data(WriteBuffer& out) {
+void append_known_pack_registry_data(WriteBuffer& out, const RuntimeRegistries& runtime) {
     const GeneratedRegistry* registries = tags_generated_core_registries();
     const std::size_t registry_count = tags_generated_core_registry_count();
     for (std::size_t i = 0; i < registry_count; ++i) {
         WriteBuffer payload;
-        append_entries_without_data(payload, registries[i]);
+        append_entries_without_data(payload, registries[i], runtime);
         append_registry_data_frame(out, registries[i].key, payload);
     }
     // 第 32 轮：模组自定义同步动态注册表（不在 23 个原版注册表内，如 fish 变体）追加帧。
     // 每个注册表一帧、entry 只发 ID（core 路径；真实模组客户端已通过模组声明该注册表）。
-    const std::uint32_t extra = mc_reg_runtime_extra_registry_count();
-    for (std::uint32_t i = 0; i < extra; ++i) {
-        const char* key = mc_reg_runtime_extra_registry_key(i);
-        if (key == nullptr) {
-            continue;
-        }
-        const std::uint32_t count = mc_reg_runtime_registry_count(key);
-        WriteBuffer payload;
-        payload.append_varint(static_cast<std::int32_t>(count));
-        for (std::uint32_t j = 0; j < count; ++j) {
-            const char* entry = mc_reg_runtime_registry_entry(key, j);
-            if (entry == nullptr) {
-                continue;
+    for (const auto& [key, entries] : runtime.entries) {
+        bool extra = true;
+        for (std::size_t i = 0; i < registry_count; ++i) {
+            if (key == registries[i].key) {
+                extra = false;
+                break;
             }
-            payload.append_string(entry);
-            payload.append_u8(0);  // Has Data = false（ID-only）
         }
-        append_registry_data_frame(out, key, payload);
+        if (!extra) continue;
+        WriteBuffer payload;
+        payload.append_varint(static_cast<std::int32_t>(entries.size()));
+        for (const auto& entry : entries) append_id_only(payload, entry.c_str());
+        append_registry_data_frame(out, key.c_str(), payload);
     }
+}
+
+void append_registry_data(WriteBuffer& out, bool has_core, const RuntimeRegistries& runtime) {
+    if (has_core) append_known_pack_registry_data(out, runtime);
+    else out.append(kFullRegistryData774, sizeof(kFullRegistryData774));
+}
+
+void append_tags(WriteBuffer& out, bool has_core, const RegistrySnapshot& snapshot) {
+    if (tags_runtime_append_snapshot(out, has_core, snapshot)) return;
+    std::size_t frame_size = 0;
+    const auto* frame = tags_generated_update_tags_frame(frame_size);
+    out.append(frame, frame_size);
 }
 
 }  // namespace
@@ -182,22 +182,17 @@ void append_config_select_known_packs(WriteBuffer& out) {
 }
 
 void append_config_registry_data(WriteBuffer& out, bool client_has_core) {
-    if (client_has_core) {
-        append_known_pack_registry_data(out);
-    } else {
-        out.append(kFullRegistryData774, sizeof(kFullRegistryData774));
-    }
+    append_registry_data(out, client_has_core, *registry_runtime_snapshot());
 }
 
 void append_config_update_tags(WriteBuffer& out, bool client_has_core) {
-    // 第 32 轮：有模组标签/动态注册表条目时由 tags_runtime 构建合并帧（缓存一次）；
-    // 否则走原版预序列化帧（一次 memcpy，字节不变）。
-    if (tags_runtime_append_update_tags(out, client_has_core)) {
-        return;
-    }
-    std::size_t frame_size = 0;
-    const std::uint8_t* frame = tags_generated_update_tags_frame(client_has_core, frame_size);
-    out.append(frame, frame_size);
+    append_tags(out, client_has_core, registry_runtime_snapshot());
+}
+
+void append_config_registries_and_tags(WriteBuffer& out, bool client_has_core) {
+    const auto snapshot = registry_runtime_snapshot();
+    append_registry_data(out, client_has_core, *snapshot);
+    append_tags(out, client_has_core, snapshot);
 }
 
 void append_config_finish(WriteBuffer& out) {

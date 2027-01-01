@@ -1,4 +1,5 @@
 // Pass the pinned directory produced by generate_native778.py.
+// --end <table-parent> checks every direct adapter's End effects.
 // Optional: the complete 774 recipe-book payload and a new output file
 // for the separate 26.4 stock codec check.
 #include "protocol_compat.h"
@@ -85,6 +86,235 @@ Bytes entity_spawn(int entity, int kind) {
     spawn.append_varint(kind);
     spawn.raw().insert(spawn.raw().end(), 29, 0);  // xyz, zero velocity, pitch/yaw/head, data
     return spawn.raw();
+}
+
+void check_path_batch(Client& client, const Tables& tables) {
+    // One tagged PositionPath, one independently encoded LpVec3, and an
+    // untouched following packet. Velocity zero still clears prior motion.
+    const auto path = tables.client(Registry::clientbound, 0x23);
+    const auto velocity = tables.client(Registry::clientbound, 0x63);
+    for (bool moving : {false, true}) {
+        WriteBuffer pose, batch;
+        pose.append_varint(135);
+        for (double value : {1., -2., 3.}) pose.append_i64(std::bit_cast<std::int64_t>(value));
+        for (double value : {1., 0., -1.})
+            pose.append_i64(std::bit_cast<std::int64_t>(moving ? value : 0.));
+        pose.append_i32(std::bit_cast<std::int32_t>(90.f));
+        pose.append_i32(std::bit_cast<std::int32_t>(-45.f));
+        pose.append_u8(1);
+        packet_append(batch, 0x23, pose.raw());
+        packet_append(batch, 0x08, Bytes(9, 0));
+        const auto original = batch.raw();
+        auto size = batch.size();
+        const auto* bytes = batch.data();
+        std::string why;
+        require(client.outgoing(bytes, size, why) && original == batch.raw(), "absolute position path");
+        Reader frames(bytes, size);
+        PacketView view;
+        auto expected = decode_hex("8701003ff0000000000000c000000000000000400800000000000042b40000c2340000");
+        if (tables.protocol() == 778) expected.insert(expected.end(), {0x42, 0xb4, 0, 0});
+        expected.push_back(1);
+        require(packet_next(frames, view) == FrameStatus::ok && view.id == path &&
+                Bytes(view.payload, view.payload + view.length) == expected, "linear or head rotation");
+        const auto motion = moving ? decode_hex("8701f1ff0000ffff") : decode_hex("870100");
+        require(packet_next(frames, view) == FrameStatus::ok && view.id == velocity &&
+                Bytes(view.payload, view.payload + view.length) == motion, "misordered or wrong motion");
+        require(packet_next(frames, view) == FrameStatus::ok && frames.empty() &&
+                view.id == tables.client(Registry::clientbound, 0x08), "lost packet after motion");
+        pose.raw().back() = 2;
+        convert(client, 0x23, pose.raw(), -1);
+        pose.raw().back() = 0;
+        pose.raw()[2] = 0x7f;
+        pose.raw()[3] = 0xf0;
+        convert(client, 0x23, pose.raw(), -1);
+    }
+}
+
+void check_end(int p, const std::filesystem::path& directory) {
+    std::string error;
+    auto tables = Tables::open(p, directory, error);
+    if (!tables) throw std::runtime_error(error);
+    Client client(tables);
+    const auto mapped = [&](int id) { return p == 773 ? id : tables->client(Registry::clientbound, id); };
+    const auto join = [](Bytes a, const Bytes& b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    // Release registry IDs, independent of the tables under test.
+    constexpr int sounds[]{517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
+    constexpr int gates[]{603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
+    const int sound = sounds[p - 764] + 1;
+    const int breath = p <= 765 ? 8 : p <= 772 ? 7 : p <= 775 ? 8 : 15;
+    const int emitter = breath + 14;
+    for (float power : {1.5f, 6.f}) {
+        WriteBuffer source, target;
+        const auto bits = std::bit_cast<std::int32_t>(power);
+        const int variant = power < 2 ? 1 : 0;
+        for (double d : {1., -2., 3.}) source.append_i64(std::bit_cast<std::int64_t>(d));
+        target.append(source.data(), source.size());
+        source.append_i32(bits);
+        source.append_i32(0);
+        source.append_u8(0);
+        source.append_varint(22 + variant);
+        source.append_varint(669);
+        source.append_varint(0);
+        if (p < 768) {
+            target.append_i32(bits);
+            target.append_varint(0);
+            for (int i = 0; i < 3; ++i) target.append_i32(0);
+            if (p != 764) {
+                target.append_varint(0);
+                target.append_varint(emitter + 1);
+                target.append_varint(emitter);
+                if (p == 765) {
+                    target.append_string("minecraft:entity.generic.explode");
+                    target.append_u8(0);
+                } else target.append_varint(sound);
+            }
+        } else {
+            if (p >= 773) {
+                target.append_i32(bits);
+                target.append_i32(0);
+            }
+            target.append_u8(p == 778 ? 1 : 0);
+            target.append_varint(emitter + variant);
+            if (p == 778) target.append_u8(1);
+            target.append_varint(sound);
+            if (p >= 773) target.append_varint(0);
+            if (p == 777) target.append_u8(1);
+        }
+        require(convert(client, 0x24, source.raw(), mapped(0x24)) == target.raw(), "explosion layout");
+        for (int count : {-1, 1, 217, 65535, 65536, 65537}) {
+            auto changed = source.raw();
+            for (unsigned i = 0; i < 4; ++i)
+                changed[28 + i] = static_cast<std::uint8_t>(static_cast<unsigned>(count) >> (24 - 8 * i));
+            if (count < 0 || count > 65536) {
+                convert(client, 0x24, changed, -1);
+                continue;
+            }
+            auto expected = target.raw();
+            if (p >= 773)
+                for (unsigned i = 0; i < 4; ++i) expected[28 + i] = changed[28 + i];
+            require(convert(client, 0x24, changed, mapped(0x24)) == expected, "explosion block count");
+        }
+        for (std::size_t i = 0; i < source.size(); ++i) {
+            auto short_frame = source.raw();
+            short_frame.resize(i);
+            convert(client, 0x24, short_frame, -1);
+        }
+        for (unsigned offset : {24U, 32U, 33U, 34U, 36U}) {
+            auto bad = source.raw();
+            bad[offset] = offset == 24 ? 0xff : 5;
+            if (offset == 24) bad[offset + 1] = 0xc0;  // negative NaN
+            convert(client, 0x24, bad, -1);
+        }
+    }
+    auto title = decode_hex("0a0800097472616e736c617465001d656e746974792e6d696e6563726166742e656e6465725f647261676f6e00");
+    Bytes add(17, 0);
+    add.front() = 1;
+    const auto bar = join(join(add, title), decode_hex("3f800000000006"));
+    if (p == 764) {
+        WriteBuffer json;
+        json.append_string(R"({"translate":"entity.minecraft.ender_dragon"})");
+        title = json.raw();
+    }
+    require(convert(client, 9, bar, mapped(9)) == join(join(add, title), decode_hex("3f800000000006")),
+            "boss title or flags");
+    if (p == 764) {
+        auto cut = bar;
+        cut.pop_back();
+        convert(client, 9, cut, -1);
+    }
+    const auto metadata = mapped(0x61);
+    convert(client, 1, entity_spawn(65, 3), mapped(1));
+    const auto cloud = decode_hex("41080340a000000908010a10083f800000ff");
+    auto old = decode_hex("41080340a00000");
+    const int slot = p <= 765 ? 10 : 9;
+    old = join(old, fields({slot, 8, 1, slot+1, p < 773 ? 17 : 16, breath}));
+    if (p >= 773) old = join(old, decode_hex("3f800000"));
+    old.push_back(255);
+    require(convert(client, 0x61, cloud, metadata) == old, "dragon cloud metadata");
+    auto wrong = cloud;
+    wrong[12] = 22;
+    convert(client, 0x61, wrong, -1);
+    wrong = cloud;
+    wrong[13] = 0x7f;
+    convert(client, 0x61, wrong, -1);
+    convert(client, 0x4b, {1,65}, mapped(0x4b));
+    if (p <= 765) convert(client, 0x61, cloud, -1);
+    convert(client, 1, entity_spawn(65, 57), mapped(1));
+    const Bytes charging{65,16,8,1,255};
+    require(convert(client, 0x61, charging, metadata) == charging, "ghast charging");
+    convert(client, 1, entity_spawn(65, 45), mapped(1));
+    auto crystal = decode_hex("41080b010000000000000080090800ff");
+    require(convert(client, 0x61, crystal, metadata) == crystal, "crystal target and bottom");
+    WriteBuffer particle;
+    particle.append_u8(1);
+    particle.append_u8(0);
+    particle.raw().resize(38, 0);
+    particle.append_i32(std::bit_cast<std::int32_t>(.25f));
+    particle.append_i32(128);
+    particle.append_varint(8);
+    particle.append_i32(std::bit_cast<std::int32_t>(1.25f));
+    WriteBuffer effect;
+    if (p >= 777 || p <= 765) effect.append_varint(breath);
+    if (p >= 777) effect.append_i32(std::bit_cast<std::int32_t>(1.25f));
+    effect.append_u8(1);
+    if (p >= 769) effect.append_u8(0);
+    effect.raw().resize(effect.size() + 36, 0);
+    for (int i = 0; i < (p >= 777 ? 3 : 1); ++i)
+        effect.append_i32(std::bit_cast<std::int32_t>(.25f));
+    if (p >= 777) {
+        effect.append_varint(128);
+        effect.append_varint(0);
+    } else {
+        effect.append_i32(128);
+        if (p >= 766) effect.append_varint(breath);
+        if (p >= 773) effect.append_i32(std::bit_cast<std::int32_t>(1.25f));
+    }
+    require(convert(client, 0x2e, particle.raw(), mapped(0x2e)) == effect.raw(), "level particle shape");
+    particle.raw().pop_back();
+    convert(client, 0x2e, particle.raw(), -1);
+    const auto location = decode_hex("000016fffffe204b");
+    auto gateway = decode_hex("0a04000341676500000000000000c80b000b657869745f706f7274616c00000003000003d00000003ffffffec301000d457861637454656c65706f72740100");
+    const auto legacy = decode_hex("0a04000341676500000000000000c80a000a45786974506f7274616c03000158000003d0030001590000003f0300015afffffec30001000d457861637454656c65706f72740100");
+    require(convert(client, 6, join(join(location,{22}), gateway), mapped(6)) ==
+            join(join(location, fields({p < 768 ? 21 : 22})), p <= 765 ? legacy : gateway), "gateway NBT");
+    require(convert(client, 7, join(location, fields({1,0,665})), mapped(7)) ==
+            join(location, fields({1,0,gates[p-764]})), "gateway block event");
+    if (p <= 765) {
+        gateway[32] = 2;
+        convert(client, 6, join(join(location,{22}), gateway), -1);
+    }
+    auto sound_packet = decode_hex("ee090700000034fffffe34000000273f8000003f800000f0f18f3aa948c596");
+    if (p == 764) {
+        // The exact player-teleport cue did not exist before 1.20.3.
+        // A silent pearl arrival must not swallow the adjoining packets.
+        WriteBuffer mixed, expected;
+        packet_append(mixed, 0x08, Bytes(9, 0));
+        packet_append(mixed, 0x73, sound_packet);
+        packet_append(mixed, 0x08, Bytes(9, 0));
+        for (int n = 0; n < 2; ++n) packet_append(expected, mapped(8), Bytes(9, 0));
+        const auto* data = mixed.data();
+        auto length = mixed.size();
+        require(client.outgoing(data, length, error) && Bytes(data, data + length) == expected.raw(),
+                "lost packet beside pearl arrival");
+        sound_packet[2] = 6;
+        convert(client, 0x73, sound_packet, -1);
+        sound_packet[2] = 7;
+        sound_packet[15] = 0;
+        convert(client, 0x73, sound_packet, -1);
+        sound_packet[15] = 0x3f;
+        sound_packet.pop_back();
+        convert(client, 0x73, sound_packet, -1);
+    } else {
+        auto expected = fields({tables->client(Registry::sound, 1261) + 1});
+        expected.insert(expected.end(), sound_packet.begin() + 2, sound_packet.end());
+        require(convert(client, 0x73, sound_packet, mapped(0x73)) == expected,
+                "lost modern pearl arrival");
+    }
+    if (p >= 777) check_path_batch(client, *tables);
+    std::cout << p << " End arena, effects, updates and rejection guards OK\n";
 }
 
 void entity_layouts(Client& client, const Tables& tables) {
@@ -868,6 +1098,12 @@ void test(const char* path, const char* recipes, const char* output) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--end") {
+            for (int p = 764; p <= 778; ++p) {
+                if (p != 774) check_end(p, std::filesystem::path(argv[2]) / ("native" + std::to_string(p) + "-tables"));
+            }
+            return 0;
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--charged") {
             charged(std::stoi(argv[2]), argv[3]);
             return 0;

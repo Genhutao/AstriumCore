@@ -151,6 +151,9 @@ void append_config_registry_data(WriteBuffer& out, bool client_has_core);
 // 具体注册表/tag/entry id 数量与字节数见 tags_data.h 或 config_update_tags_stats。
 void append_config_update_tags(WriteBuffer& out, bool client_has_core);
 
+// Pin a single runtime snapshot for both packet types during login.
+void append_config_registries_and_tags(WriteBuffer& out, bool client_has_core);
+
 // Update Tags 生成期统计（日志/自测用；缺失 entry 是「跳过并统计」而不是伪造）。
 struct ConfigUpdateTagsStats {
     std::size_t registry_count = 0;

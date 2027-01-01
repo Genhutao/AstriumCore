@@ -46,6 +46,7 @@ std::mutex g_mutex;
 std::unordered_map<std::string, std::vector<std::string>> g_entries;
 // registry_id -> tag_id -> tag
 std::map<std::string, std::map<std::string, RuntimeTag>> g_tags;
+mc::net::RegistrySnapshot g_snapshot;
 
 bool is_core_dynamic_registry(const char* registry_id) {
     if (registry_id == nullptr) return false;
@@ -80,6 +81,7 @@ int mc_reg_runtime_registry_add(const char* registry_id, const char* entry_id) {
         }
     }
     list.emplace_back(entry_id);
+    g_snapshot.reset();
     return 1;
 }
 
@@ -117,6 +119,7 @@ void mc_reg_runtime_registry_reset(void) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_entries.clear();
     g_tags.clear();
+    g_snapshot.reset();
 }
 
 // 运行时模组标签登记（第 32 轮）：成功返回 1；参数非法返回 0。同一 (registry, tag) 重复登记
@@ -141,6 +144,7 @@ int mc_reg_runtime_tag_add(const char* registry_id, const char* tag_id,
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     g_tags[registry_id][tag_id] = std::move(tag);
+    g_snapshot.reset();
     return 1;
 }
 
@@ -179,9 +183,11 @@ const char* mc_reg_runtime_extra_registry_key(uint32_t index) {
 
 namespace mc::net {
 
-void registry_runtime_tag_snapshot(std::vector<ModTagSnapshot>& out) {
-    out.clear();
+RegistrySnapshot registry_runtime_snapshot() {
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_snapshot) return g_snapshot;
+    auto view = std::make_shared<RuntimeRegistries>();
+    view->entries.insert(g_entries.begin(), g_entries.end());
     for (const auto& reg : g_tags) {
         for (const auto& kv : reg.second) {
             ModTagSnapshot s;
@@ -189,17 +195,11 @@ void registry_runtime_tag_snapshot(std::vector<ModTagSnapshot>& out) {
             s.tag_id = kv.second.tag_id;
             s.entries = kv.second.entries;
             s.replace = kv.second.replace;
-            out.push_back(std::move(s));
+            view->tags.push_back(std::move(s));
         }
     }
-}
-
-void registry_runtime_entry_snapshot(const char* registry_id, std::vector<std::string>& out) {
-    out.clear();
-    if (registry_id == nullptr) return;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const auto it = g_entries.find(registry_id);
-    if (it != g_entries.end()) out = it->second;
+    g_snapshot = std::move(view);
+    return g_snapshot;
 }
 
 }  // namespace mc::net

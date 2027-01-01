@@ -43,7 +43,7 @@ networked（动态）注册表**；`TagNetworkSerialization.serializeTagsToNetwo
 
 | 类别 | 注册表 | entry id 空间 |
 | --- | --- | --- |
-| 动态（Registry Data 下发） | core 路径：biome / damage_type / banner_pattern / enchantment / instrument / dialog / timeline / painting_variant（8 个带 tag）；minimal 路径：biome / damage_type | 我方 Registry Data 的 entry 发送顺序（本仓库生成，见下） |
+| 动态（Registry Data 下发） | 两种应答均为 biome / damage_type / banner_pattern / enchantment / instrument / dialog / timeline / painting_variant（8 个带 tag） | 我方 Registry Data 的 entry 发送顺序（本仓库生成，见下） |
 | STATIC（客户端内置，不经 Registry Data） | block / item / entity_type / fluid / game_event / point_of_interest_type | vanilla 内置注册表 id |
 
 **静态注册表必须发**：客户端解析 enchantment 等动态注册表数据时会用 `TagKey` 查
@@ -54,7 +54,7 @@ item/block/entity_type 的 tag，缺了会报
 
 | 文件 | 内容 | 来源 |
 | --- | --- | --- |
-| `data/registries_774.json` | 动态注册表 id 空间（23 个 Registry Data 注册表 + 3 个 minimal 注册表）。entry 顺序即线缆顺序：biome 已恢复 **vanilla 字典序**（badlands … wooded_badlands，plains = 40），与 `chunk_packet.cpp` 的 `kBiomePlains = 40` 一致 | 原 `config_state.cpp` 手写表（Paper 1.21.11 Registry Data 抓包），2026-12-10 迁入本文件；此后是唯一权威 |
+| `data/registries_774.json` | 动态注册表 id 空间（core_registries 中的 23 个 Registry Data 注册表）。entry 顺序即线缆顺序：biome 已恢复 **vanilla 字典序**（badlands … wooded_badlands，plains = 40），与 `chunk_packet.cpp` 的 `kBiomePlains = 40` 一致 | 原 `config_state.cpp` 手写表（Paper 1.21.11 Registry Data 抓包），2026-12-10 迁入本文件；此后是唯一权威 |
 | `data/static_registries_774.json` | entity_type / fluid / game_event / point_of_interest_type 的 vanilla id 顺序 | `data/DumpStaticRegistries.java` 在真实 1.21.11 服务端 `Bootstrap` 后导出 `BuiltInRegistries` |
 | `reference/mcdata/blocks.json` / `items.json` | block / item 的 vanilla id 顺序 | 仓库既有权威数据（与本次真实服务端导出逐条一致，1166 / 1505 条） |
 | `build/tmp/mcclient/install/versions/1.21.11/1.21.11.jar` | 原版 core datapack 的 tag JSON（`data/minecraft/tags/**/*.json`，625 个；本协议用到 602 个 tag） | Mojang 官方客户端（`python build/tmp/mcclient/install_client.py` 安装） |
@@ -102,12 +102,11 @@ Update Tags 的**内容**（注册表集合、每个注册表的 tag 集合、�
 ## 不伪造
 
 tag 的 `values` 支持 `"id"`、`"#nested/tag"`、`{"id": ..., "required": false}` 三种形态；
-嵌套 tag 递归展开为 entry id 并去重。某个 entry 在目标注册表 id 空间不存在时
-**跳过并统计**（`skip_required` / `skip_optional`），未定义的嵌套 tag 也跳过并统计，
-绝不编造 id。当前 1.21.11 数据：core 路径 0 跳过、静态 0 跳过；minimal 路径 152 次
-（minimal 的 damage_type id 空间只有 1 个 `minecraft:generic`，33 个伤害类型 tag
-大多指向不存在的 damage_type entry —— 这是预期且安全的，minimal 路径只给无 core 包的
-测试客户端用；biome 的 65 个群系已在 minimal 表里全量给出，不再有群系 tag 跳过）。
+嵌套 tag 递归展开为 entry id 并去重。缺少必需条目或未定义嵌套标签会终止生成，可选引用缺失则跳过并计数。
+1.21.11 的动态和静态表均无缺失。未选择 `minecraft:core:1.21.11` 的客户端需要完整的 371 份
+Registry Data NBT，选择内置包后可以省略这些 NBT。两种情况均发送完整的 602 个标签。
+可用 `python native/tests/registry_774_verify.py --mojang --server <1.21.11-server.jar>` 检验
+官方网络加载器、两条原生配置流和所有标签的成员。
 
 ## 性能设计（第一版就最优）
 

@@ -1,4 +1,26 @@
-// Shared by the pinned 765–778 stock replay drivers. An ItemStack or
+// The packet does not carry the dimension height. Check exactly the
+// sequence from the independently parsed join and respawn frames.
+final class StockTerrain {
+    private static final String FRAMES = System.getProperty("astrium.terrain", "");
+
+    static int height(int chunk) {
+        if (FRAMES.isEmpty()) return 24;
+        return switch (FRAMES.charAt(chunk)) {
+            case 'O' -> 24;
+            case 'N', 'E' -> 16;
+            default -> throw new AssertionError("invalid dimension");
+        };
+    }
+
+    static int sections(int chunks) {
+        if (!FRAMES.isEmpty() && FRAMES.length() != chunks) throw new AssertionError("wrong chunk count");
+        int total = 0;
+        for (int i = 0; i < chunks; i++) total += height(i);
+        return total;
+    }
+}
+
+// Shared by the pinned 764–778 stock replay drivers. An ItemStack or
 // HashedStack is accepted here only in its plain, component-free form.
 // The two complete packets already passed decode -> encode -> decode using
 // the original release. Allow only reordering of changed-slot map entries.
@@ -7,7 +29,7 @@ final class StockClick {
 
     static boolean matches(int protocol, int id) {
         return id == (protocol <= 765 ? 13 : protocol <= 767 ? 14 : protocol <= 770 ? 16 :
-                      protocol <= 773 ? 17 : 18);
+                      protocol <= 774 ? 17 : 18);
     }
 
     private static int number(ByteBuf data) {

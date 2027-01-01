@@ -129,7 +129,10 @@ def generated_source(frames):
 
 def native_selftest(cxx):
     sources = [TESTS / 'registry_774_selftest.cpp']
-    sources += [NET / name for name in ('config_state.cpp', 'tags_data.cpp', 'buffer.cpp', 'packet.cpp', 'varint.cpp')]
+    sources += [NET / name for name in ('config_state.cpp', 'tags_data.cpp', 'registry_runtime.cpp',
+                                        'tags_runtime.cpp', 'registry_names.gen.cpp',
+                                        'buffer.cpp', 'packet.cpp', 'varint.cpp')]
+    sources.append(ROOT / 'native/gen/furnace_data.gen.cpp')
     exe = OUTPUT / ('registry_774_selftest.exe' if os.name == 'nt' else 'registry_774_selftest')
     if Path(cxx).stem.lower() in {'cl', 'clang-cl'}:
         run(cxx, '/nologo', '/std:c++20', '/utf-8', '/W4', '/WX', '/O2', '/EHsc',

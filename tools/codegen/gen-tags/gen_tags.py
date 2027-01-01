@@ -41,12 +41,11 @@
 #
 #  数据来源
 #  --------
-#  1) data/registries_774.json —— 网络注册表 id 空间权威表（core 23 个注册表 /
-#     minimal 3 个注册表）。Registry Data 与 Update Tags 的 entry id 都由这里
-#     的顺序唯一决定，二者不可能失配（本生成器同时产出两边的表）。
+#  1) data/registries_774.json 的 core_registries 表决定 23 个动态注册表的线缆顺序。
+#     两种已知包应答共用这份顺序，只有 Registry Data 中的 NBT 是否省略不同。
 #  2) 客户端 jar（默认 build/tmp/mcclient/install/versions/1.21.11/1.21.11.jar）
 #     内的原版 core datapack：data/minecraft/tags/<registry>/**/*.json（625 个文件，
-#     其中本协议网络同步注册表相关 144 个 tag）。tag 的 values 支持三种形态：
+#     其中本协议网络同步注册表相关 602 个 tag）。tag 的 values 支持三种形态：
 #       "minecraft:x"                         直接引用 entry
 #       "#minecraft:y"                        嵌套 tag 引用（递归展开为 entry id）
 #       {"id": "...", "required": false}      可选引用（缺失时跳过，不伪造）
@@ -76,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from pathlib import Path
 import json
 import os
 import sys
@@ -95,9 +95,6 @@ DEFAULT_STATIC_REGISTRIES = os.path.join(
 )
 DEFAULT_BLOCKS = os.path.join("reference", "mcdata", "blocks.json")
 DEFAULT_ITEMS = os.path.join("reference", "mcdata", "items.json")
-# 群系定义（由 gen_biomes.py 从客户端 jar 导出）：minimal 注册表要为**每个**群系
-# 预序列化 Network NBT（气候 + effects），且线缆 entry 顺序必须与 core 完全一致。
-DEFAULT_BIOMES = os.path.join("reference", "mcdata", "biomes.json")
 DEFAULT_CLIENT_JAR = os.path.join(
     "build", "tmp", "mcclient", "install", "versions", "1.21.11", "1.21.11.jar"
 )
@@ -114,23 +111,6 @@ STATIC_REGISTRY_ORDER = (
     "minecraft:game_event",
     "minecraft:point_of_interest_type",
 )
-
-# 最小注册表 NBT 变体（与 tags_data.h 的 GeneratedNbtKind 对应，顺序即枚举值）。
-NBT_KINDS = [
-    "none",
-    "dimension_overworld",
-    "dimension_nether",
-    "dimension_end",
-    "biome_the_void",
-    "biome_plains",
-    "biome_the_nether",
-    "biome_the_end",
-    "damage_type_generic",
-    # 通用群系（65 群系权威表里除 3 个精确变体外的其余 62 个）：只写最小必填字段，
-    # 温度/降水用中性默认值；用于无 core 包的 minimal 路径。
-    "biome",
-]
-
 
 # ---------------------------------------------------------------------------
 #  基础编码（与 net/varint.h 的 VarInt 语义一致：无符号、7 位一组、小端续位）
@@ -199,7 +179,7 @@ class FrameDecoder:
 class Registry:
     key: str                      # 网络注册表 key（Identifier，如 minecraft:worldgen/biome）
     entries: list[str]            # 线缆顺序的 entry identifier（core：已应用 wire_prefix）
-    nbt_kinds: list[str] = field(default_factory=list)  # 仅 minimal：每 entry 的 NBT 变体
+
 
     def id_space(self) -> dict[str, int]:
         return {entry: index for index, entry in enumerate(self.entries)}
@@ -237,7 +217,7 @@ class SkipStats:
 # ---------------------------------------------------------------------------
 #  注册表 id 空间加载
 # ---------------------------------------------------------------------------
-def load_registries(path: str) -> tuple[list[Registry], list[Registry], dict]:
+def load_registries(path: str) -> list[Registry]:
     with open(path, "r", encoding="utf-8") as handle:
         doc = json.load(handle)
 
@@ -260,28 +240,10 @@ def load_registries(path: str) -> tuple[list[Registry], list[Registry], dict]:
             raise SystemExit(f"{key}: wire_prefix 处理后 entry 数不一致")
         return Registry(key=key, entries=wire)
 
-    def make_minimal(raw: dict) -> Registry:
-        key = raw["key"]
-        entries: list[str] = []
-        kinds: list[str] = []
-        for item in raw["entries"]:
-            if not isinstance(item, dict) or "id" not in item or "nbt" not in item:
-                raise SystemExit(f"{key}: minimal entry 必须是 {{id, nbt}}（实际 {item!r}）")
-            if item["nbt"] not in NBT_KINDS:
-                raise SystemExit(f"{key}: 未知 NBT 变体 {item['nbt']!r}")
-            entries.append(item["id"])
-            kinds.append(item["nbt"])
-        if len(set(entries)) != len(entries):
-            raise SystemExit(f"{key}: minimal entry 重复")
-        return Registry(key=key, entries=entries, nbt_kinds=kinds)
-
     core = [make_core(raw) for raw in doc["core_registries"]]
-    minimal = [make_minimal(raw) for raw in doc["minimal_registries"]]
-    for registry_list, label in ((core, "core_registries"), (minimal, "minimal_registries")):
-        keys = [registry.key for registry in registry_list]
-        if len(set(keys)) != len(keys):
-            raise SystemExit(f"{path}: {label} 注册表 key 重复")
-    return core, minimal, doc
+    if len({registry.key for registry in core}) != len(core):
+        raise SystemExit(f"{path}: core_registries 注册表 key 重复")
+    return core
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +476,7 @@ def render_byte_array(name: str, data: bytes, per_line: int = 16) -> list[str]:
     return lines
 
 
-def render_header(meta: dict, core: list[Registry], minimal: list[Registry], stats: dict) -> str:
+def render_header(meta: dict, core: list[Registry], stats: dict) -> str:
     return f"""// ============================================================================
 //  native/src/net/tags_data.h —— 网络注册表 id 空间 + Update Tags(0x0D) 预序列化帧
 //
@@ -543,8 +505,8 @@ def render_header(meta: dict, core: list[Registry], minimal: list[Registry], sta
 //  包里有两类注册表（1.21.11 的 RegistrySynchronization.networkSafeRegistries =
 //  STATIC 层 registries + 动态（networked）注册表；空 payload 的注册表不发）：
 //    1) 动态注册表：由 S→C Registry Data 下发，entry id = 我方发送的 entry 顺序；
-//       本项目 core 路径 8 个带 tag（biome/damage_type/banner_pattern/enchantment/
-//       instrument/dialog/timeline/painting_variant），minimal 路径 2 个（biome/damage_type）。
+//       774 的两种已知包应答均需 8 个动态标签表（biome/damage_type/banner_pattern/
+//       enchantment/instrument/dialog/timeline/painting_variant）。
 //    2) 静态注册表：客户端内置（不走 Registry Data），entry id = vanilla 内置注册表 id。
 //       本项目覆盖 {stats['core']['static_registry_count']} 个带 tag 的静态注册表：
 //       block / item / entity_type / fluid / game_event / point_of_interest_type。
@@ -556,15 +518,13 @@ def render_header(meta: dict, core: list[Registry], minimal: list[Registry], sta
 //  动态注册表的 id 由 Registry Data 的发送顺序决定。为了让「Registry Data 的 entry id」
 //  与「Update Tags 的 entry id」永远一致，两张表由同一次生成、同一个 JSON 权威表产出
 //  （tools/codegen/gen-tags/data/registries_774.json）：
-//    core    动态注册表 id 空间：{len(core)} 个注册表 / {sum(len(r.entries) for r in core)} 个 entry（客户端声明 minecraft:core 时发 Registry Data）
-//    minimal 动态注册表 id 空间：{len(minimal)} 个注册表 / {sum(len(r.entries) for r in minimal)} 个 entry（客户端无 core 包时的最小 NBT 集）
+//    core    动态注册表 id 空间：{len(core)} 个注册表 / {sum(len(r.entries) for r in core)} 个 entry（客户端选择 core 包时发送 ID，否则携带完整 NBT）
 //  静态注册表 id 空间来自 vanilla 1.21.11 真实数据（生成期校验 0 缺失）：
 //    block / item：reference/mcdata/blocks.json、items.json（与真实服务端 BuiltInRegistries 逐条一致）
 //    entity_type / fluid / game_event / point_of_interest_type：
 //      data/static_registries_774.json（data/DumpStaticRegistries.java 在真实服务端 Bootstrap 导出）
 //  Update Tags 覆盖（含 static）：
 //    core    ：{stats['core']['registry_count']} 个注册表（{stats['core']['dynamic_registry_count']} dynamic + {stats['core']['static_registry_count']} static）/ {stats['core']['tag_count']} tag / {stats['core']['entry_ref_count']} entry id
-//    minimal ：{stats['minimal']['registry_count']} 个注册表（{stats['minimal']['dynamic_registry_count']} dynamic + {stats['minimal']['static_registry_count']} static）/ {stats['minimal']['tag_count']} tag / {stats['minimal']['entry_ref_count']} entry id
 //  注意：biome 的线缆顺序 = vanilla 字典序（badlands … wooded_badlands，plains = 40），
 //  与 native/src/net/chunk_packet.cpp 的 kBiomePlains = 40 严格一致（改一侧必须同步另一侧）。
 //
@@ -572,8 +532,6 @@ def render_header(meta: dict, core: list[Registry], minimal: list[Registry], sta
 //  ------
 //  生成期统计（见 TagsGeneratedStats）：
 //    core    ：required 缺失 {stats['core']['skip_required']} 次 / optional 缺失 {stats['core']['skip_optional']} 次 / 未定义嵌套 tag {stats['core']['skip_missing_nested']} 次
-//    minimal ：required 缺失 {stats['minimal']['skip_required']} 次 / optional 缺失 {stats['minimal']['skip_optional']} 次 / 未定义嵌套 tag {stats['minimal']['skip_missing_nested']} 次
-//  （minimal 的缺失只来自 damage_type 的 1 个 entry id 空间，预期且安全）
 //  缺失项一律 **跳过**，不编造 id。
 // ============================================================================
 #pragma once
@@ -583,27 +541,11 @@ def render_header(meta: dict, core: list[Registry], minimal: list[Registry], sta
 
 namespace mc::net {{
 
-// 最小注册表集里每个 entry 需要写哪种最小 NBT（字段见 config_state.cpp 的
-// write_dimension_type_nbt / write_biome_nbt / write_damage_type_nbt）。
-enum class GeneratedNbtKind : std::uint8_t {{
-    none = 0,  // core 路径：Registry Data 只发 Identifier（Has Data=0，客户端 core pack 补数据）
-    dimension_overworld = 1,
-    dimension_nether = 2,
-    dimension_end = 3,
-    biome_the_void = 4,
-    biome_plains = 5,
-    biome_the_nether = 6,
-    biome_the_end = 7,
-    damage_type_generic = 8,
-    biome = 9,        // 通用群系最小 NBT（minimal 65 群系表里除精确变体外的其余 62 个）
-}};
-
 // 一个网络注册表的 id 空间（entries 的顺序 == Registry Data 线缆顺序 == tag id 下标）。
 struct GeneratedRegistry {{
     const char* key;                       // 注册表 key（Identifier）
     const char* const* entries;            // entry identifier（线缆顺序）
     std::size_t entry_count;
-    const GeneratedNbtKind* nbt_kinds;     // nullptr = ID-only（core 路径）
 }};
 
 // 生成期统计（运行期日志 / 自测用）。
@@ -624,24 +566,16 @@ const GeneratedRegistry* tags_generated_core_registries() noexcept;
 std::size_t tags_generated_core_registry_entry_count() noexcept;
 const TagsGeneratedStats& tags_generated_core_stats() noexcept;
 
-// ---- minimal 路径（客户端无 core 包，最小 NBT 注册表集）----
-std::size_t tags_generated_minimal_registry_count() noexcept;
-const GeneratedRegistry* tags_generated_minimal_registries() noexcept;
-std::size_t tags_generated_minimal_registry_entry_count() noexcept;
-const TagsGeneratedStats& tags_generated_minimal_stats() noexcept;
-
 // 完整 Update Tags 包帧（VarInt 包长 + VarInt 包 ID 0x0D + body）。
 // 返回值指向只读静态字节块；size 写完整帧字节数。运行期一次 append 即可发出。
-const std::uint8_t* tags_generated_update_tags_frame(bool client_has_core,
-                                                     std::size_t& size) noexcept;
+// Known Packs 只决定注册表值是否携带 NBT，不能改变标签引用的 ID 空间。
+const std::uint8_t* tags_generated_update_tags_frame(std::size_t& size) noexcept;
 
 }}  // namespace mc::net
 """
 
 
-def render_cpp(meta: dict, core: list[Registry], minimal: list[Registry],
-               core_tags: list[TagData], minimal_tags: list[TagData],
-               stats: dict) -> str:
+def render_cpp(meta: dict, core: list[Registry], stats: dict) -> str:
     lines: list[str] = []
     lines.append("// ============================================================================")
     lines.append("//  native/src/net/tags_data.cpp —— 由 tools/codegen/gen-tags/gen_tags.py 生成")
@@ -656,10 +590,6 @@ def render_cpp(meta: dict, core: list[Registry], minimal: list[Registry],
                  f"({stats['core']['dynamic_registry_count']} dynamic + {stats['core']['static_registry_count']} static) / "
                  f"{stats['core']['tag_count']} tag / {stats['core']['entry_ref_count']} entry id / "
                  f"body {stats['core']['body_bytes']} B / frame {stats['core']['frame_bytes']} B")
-    lines.append(f"//            minimal {stats['minimal']['registry_count']} 注册表 "
-                 f"({stats['minimal']['dynamic_registry_count']} dynamic + {stats['minimal']['static_registry_count']} static) / "
-                 f"{stats['minimal']['tag_count']} tag / {stats['minimal']['entry_ref_count']} entry id / "
-                 f"body {stats['minimal']['body_bytes']} B / frame {stats['minimal']['frame_bytes']} B")
     lines.append("// ============================================================================")
     lines.append('#include "tags_data.h"')
     lines.append("")
@@ -677,7 +607,7 @@ def render_cpp(meta: dict, core: list[Registry], minimal: list[Registry],
         lines.append("")
     lines.append("const GeneratedRegistry kCoreRegistries[] = {")
     for index, registry in enumerate(core):
-        lines.append(f"    {{{cpp_string(registry.key)}, kCoreEntries{index}, {len(registry.entries)}, nullptr}},")
+        lines.append(f"    {{{cpp_string(registry.key)}, kCoreEntries{index}, {len(registry.entries)}}},")
     lines.append("};")
     lines.append(f"constexpr std::size_t kCoreRegistryCount = {len(core)};")
     lines.append(f"constexpr std::size_t kCoreRegistryEntryCount = {sum(len(r.entries) for r in core)};")
@@ -686,45 +616,13 @@ def render_cpp(meta: dict, core: list[Registry], minimal: list[Registry],
     lines.append('              "core 注册表表大小不一致");')
     lines.append("")
 
-    # ---- minimal：entry 数组 + NBT 变体数组 ----
-    for index, registry in enumerate(minimal):
-        lines.append(f"// {registry.key}（minimal，{len(registry.entries)} entries）")
-        lines.append(f"const char* const kMinimalEntries{index}[] = {{")
-        for entry in registry.entries:
-            lines.append(f"    {cpp_string(entry)},")
-        lines.append("};")
-        lines.append(f"const GeneratedNbtKind kMinimalKinds{index}[] = {{")
-        for kind in registry.nbt_kinds:
-            lines.append(f"    GeneratedNbtKind::{kind},")
-        lines.append("};")
-        lines.append("")
-    lines.append("const GeneratedRegistry kMinimalRegistries[] = {")
-    for index, registry in enumerate(minimal):
-        lines.append(
-            f"    {{{cpp_string(registry.key)}, kMinimalEntries{index}, {len(registry.entries)}, "
-            f"kMinimalKinds{index}}},"
-        )
-    lines.append("};")
-    lines.append(f"constexpr std::size_t kMinimalRegistryCount = {len(minimal)};")
-    lines.append(f"constexpr std::size_t kMinimalRegistryEntryCount = {sum(len(r.entries) for r in minimal)};")
-    lines.append("")
-    lines.append("static_assert(kMinimalRegistryCount == sizeof(kMinimalRegistries) / sizeof(kMinimalRegistries[0]),")
-    lines.append('              "minimal 注册表表大小不一致");')
-    lines.append("")
-
     # ---- 预序列化帧 ----
     core_frame = stats["core"]["frame"]
-    minimal_frame = stats["minimal"]["frame"]
     lines.extend(render_byte_array("kUpdateTagsCoreFrame", core_frame))
     lines.append(f"constexpr std::size_t kUpdateTagsCoreFrameSize = {len(core_frame)};")
     lines.append("")
-    lines.extend(render_byte_array("kUpdateTagsMinimalFrame", minimal_frame))
-    lines.append(f"constexpr std::size_t kUpdateTagsMinimalFrameSize = {len(minimal_frame)};")
-    lines.append("")
     lines.append("static_assert(sizeof(kUpdateTagsCoreFrame) == kUpdateTagsCoreFrameSize,")
     lines.append('              "Update Tags core 帧大小不一致");')
-    lines.append("static_assert(sizeof(kUpdateTagsMinimalFrame) == kUpdateTagsMinimalFrameSize,")
-    lines.append('              "Update Tags minimal 帧大小不一致");')
     lines.append("")
 
     def render_stats(label: str, values: dict) -> list[str]:
@@ -743,8 +641,6 @@ def render_cpp(meta: dict, core: list[Registry], minimal: list[Registry],
 
     lines.extend(render_stats("Core", stats["core"]))
     lines.append("")
-    lines.extend(render_stats("Minimal", stats["minimal"]))
-    lines.append("")
     lines.append("}  // namespace")
     lines.append("")
     lines.append("std::size_t tags_generated_core_registry_count() noexcept { return kCoreRegistryCount; }")
@@ -755,24 +651,9 @@ def render_cpp(meta: dict, core: list[Registry], minimal: list[Registry],
     lines.append("")
     lines.append("const TagsGeneratedStats& tags_generated_core_stats() noexcept { return kCoreStats; }")
     lines.append("")
-    lines.append("std::size_t tags_generated_minimal_registry_count() noexcept { return kMinimalRegistryCount; }")
-    lines.append("")
-    lines.append("const GeneratedRegistry* tags_generated_minimal_registries() noexcept { return kMinimalRegistries; }")
-    lines.append("")
-    lines.append("std::size_t tags_generated_minimal_registry_entry_count() noexcept {")
-    lines.append("    return kMinimalRegistryEntryCount;")
-    lines.append("}")
-    lines.append("")
-    lines.append("const TagsGeneratedStats& tags_generated_minimal_stats() noexcept { return kMinimalStats; }")
-    lines.append("")
-    lines.append("const std::uint8_t* tags_generated_update_tags_frame(bool client_has_core,")
-    lines.append("                                                     std::size_t& size) noexcept {")
-    lines.append("    if (client_has_core) {")
-    lines.append("        size = kUpdateTagsCoreFrameSize;")
-    lines.append("        return kUpdateTagsCoreFrame;")
-    lines.append("    }")
-    lines.append("    size = kUpdateTagsMinimalFrameSize;")
-    lines.append("    return kUpdateTagsMinimalFrame;")
+    lines.append("const std::uint8_t* tags_generated_update_tags_frame(std::size_t& size) noexcept {")
+    lines.append("    size = kUpdateTagsCoreFrameSize;")
+    lines.append("    return kUpdateTagsCoreFrame;")
     lines.append("}")
     lines.append("")
     lines.append("}  // namespace mc::net")
@@ -829,7 +710,7 @@ def main(argv: list[str]) -> int:
         if not os.path.isfile(path):
             raise SystemExit(f"缺少{label}：{path}\n（客户端 jar 可用 python build/tmp/mcclient/install_client.py 安装）")
 
-    core, minimal, _doc = load_registries(registries_path)
+    core = load_registries(registries_path)
     static = load_static_registries(static_registries_path, blocks_path, items_path)
 
     with zipfile.ZipFile(client_jar_path) as jar:
@@ -840,30 +721,21 @@ def main(argv: list[str]) -> int:
             raise SystemExit(f"{client_jar_path}: 找不到 {TAG_DIR_PREFIX}**/*.json")
 
         core_skip = SkipStats()
-        minimal_skip = SkipStats()
         static_skip = SkipStats()
-        # 动态注册表（Registry Data 下发的 23 个）里带 tag 的：core / minimal 两套 id 空间。
+        # 动态注册表（Registry Data 下发的 23 个）里带 tag 的，共用一个 id 空间。
         core_dynamic_tags = [
             data for registry in core if (data := collect_tags(jar, registry, jar_tag_files, core_skip))
         ]
-        minimal_dynamic_tags = [
-            data for registry in minimal if (data := collect_tags(jar, registry, jar_tag_files, minimal_skip))
-        ]
-        # STATIC 层注册表（客户端内置）：两套 payload 都要带（vanilla 始终下发）。
+        # STATIC 层注册表由客户端内置。
         static_tags = [
             data for registry in static if (data := collect_tags(jar, registry, jar_tag_files, static_skip))
         ]
 
         core_tags = core_dynamic_tags + static_tags
-        minimal_tags = minimal_dynamic_tags + static_tags
 
         core_body = encode_update_tags_body(core_tags)
         core_frame = encode_packet_frame(core_body)
         round_trip_check(core_frame, core_tags)
-
-        minimal_body = encode_update_tags_body(minimal_tags)
-        minimal_frame = encode_packet_frame(minimal_body)
-        round_trip_check(minimal_frame, minimal_tags)
 
     # 数据摘要只统计「本协议 Update Tags 覆盖的注册表」目录（动态 + 静态）。
     used_dirs = tuple(
@@ -906,33 +778,30 @@ def main(argv: list[str]) -> int:
     stats = {
         "core": stat_block(core_tags, core_dynamic_tags,
                            sum(len(registry.entries) for registry in core), (core_skip, static_skip)),
-        "minimal": stat_block(minimal_tags, minimal_dynamic_tags,
-                              sum(len(registry.entries) for registry in minimal),
-                              (minimal_skip, static_skip)),
     }
     # 自校验：json 里记录的 body/frame 与前面 encode 的结果一致（同一编码函数的两次调用）。
-    if stats["core"]["frame"] != core_frame or stats["minimal"]["frame"] != minimal_frame:
+    if stats["core"]["frame"] != core_frame:
         raise SystemExit("内部错误：统计块与主编码结果不一致")
 
     meta = {
-        "jar_display": os.path.relpath(client_jar_path, repo_root).replace("\\", "/"),
+        "jar_display": "Minecraft 1.21.11 client.jar",
         "jar_sha256": jar_sha,
         "jar_tag_file_count": len(jar_tag_files_used),
         "jar_tag_sha256": tag_digest.hexdigest(),
-        "registries_sha256": sha256_file(registries_path),
+        "registries_sha256": hashlib.sha256(Path(registries_path).read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
         "static_registries_sha256": sha256_file(static_registries_path),
     }
 
-    header_text = render_header(meta, core, minimal, stats)
-    cpp_text = render_cpp(meta, core, minimal, core_tags, minimal_tags, stats)
+    header_text = render_header(meta, core, stats)
+    cpp_text = render_cpp(meta, core, stats)
 
     # ---- 控制台报告 ----
     print("[gen-tags] 输入")
     print(f"  registries        = {os.path.relpath(registries_path, repo_root)}  "
-          f"({len(core)} dynamic core / {len(minimal)} dynamic minimal)")
+          f"({len(core)} dynamic)")
     print(f"  static registries = {os.path.relpath(static_registries_path, repo_root)}  "
           f"({len(static)} 个内置注册表，block/item 取自 reference/mcdata)")
-    print(f"  client jar        = {meta['jar_display']}")
+    print(f"  client jar        = {client_jar_path}")
     print(f"                      {len(jar_tag_files)} 个 tag JSON，其中被本协议 Update Tags 使用 "
           f"{len(jar_tag_files_used)} 个")
     print("[gen-tags] dynamic（Registry Data 下发，entry id = 我方线缆 id 空间）")
@@ -941,15 +810,14 @@ def main(argv: list[str]) -> int:
     print("[gen-tags] static（客户端内置，entry id = vanilla 内置注册表 id）")
     for data in static_tags:
         print(f"  {data.registry.key:32s} tags={len(data.tags):3d} ids={data.entry_ref_count:5d}")
-    for label, stats_key in (("core", "core"), ("minimal", "minimal")):
-        value = stats[stats_key]
-        print(f"[gen-tags] {label} payload：{value['registry_count']} 注册表 "
-              f"({value['dynamic_registry_count']} dynamic + {value['static_registry_count']} static) / "
-              f"{value['tag_count']} tag ({value['dynamic_tag_count']}+{value['static_tag_count']}) / "
-              f"{value['entry_ref_count']} entry id "
-              f"({value['dynamic_entry_ref_count']}+{value['static_entry_ref_count']}) / "
-              f"body {value['body_bytes']} B / frame {value['frame_bytes']} B")
-    for label, skip in (("core", core_skip), ("minimal", minimal_skip), ("static", static_skip)):
+    value = stats["core"]
+    print(f"[gen-tags] shared payload：{value['registry_count']} 注册表 "
+          f"({value['dynamic_registry_count']} dynamic + {value['static_registry_count']} static) / "
+          f"{value['tag_count']} tag ({value['dynamic_tag_count']}+{value['static_tag_count']}) / "
+          f"{value['entry_ref_count']} entry id "
+          f"({value['dynamic_entry_ref_count']}+{value['static_entry_ref_count']}) / "
+          f"body {value['body_bytes']} B / frame {value['frame_bytes']} B")
+    for label, skip in (("core", core_skip), ("static", static_skip)):
         print(f"[gen-tags] {label} 跳过统计：required 缺失 {skip.required_missing_count} / "
               f"optional 缺失 {skip.optional_missing_count} / 未定义嵌套 tag {skip.missing_nested_count}")
         for entry, count in sorted(skip.required_missing.items()):
@@ -960,6 +828,8 @@ def main(argv: list[str]) -> int:
             print(f"    [skip:nested]   {tag_id} x{count}")
     print(f"[gen-tags] tag 摘要 sha256={tag_digest.hexdigest()[:16]}…")
 
+    if value["skip_required"] or value["skip_missing_nested"]:
+        raise SystemExit("1.21.11 标签表存在无法绑定的必需条目或嵌套标签")
     # ---- 写出 / 校验 ----
     if args.check:
         ok = True

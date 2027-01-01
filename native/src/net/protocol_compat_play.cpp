@@ -1,6 +1,7 @@
 #include "protocol_compat.h"
 #include "protocol_compat_765.h"
 #include "protocol_compat_component.h"
+#include "lp_vec3.h"
 
 #include <algorithm>
 #include <array>
@@ -141,6 +142,66 @@ class Payload {
 
     bool chat_component() {
         return tables_.format().json_components() ? json764::write(in_, out_) : nbt();
+    }
+
+    bool classic_boss_event() {
+        std::int32_t op{}, color{}, style{};
+        std::uint8_t flags{};
+        if (!bytes(16) || !number(op, 5)) return false;
+        if ((op == 0 || op == 3) && !chat_component()) return false;
+        if ((op == 0 || op == 2) && !bytes(4)) return false;
+        if ((op == 0 || op == 4) && (!number(color, 6) || !number(style, 4))) return false;
+        if ((op == 0 || op == 5) && (!byte(flags) || flags > 7)) return false;
+        return in_.empty();
+    }
+
+    // 1.20.2/4 read an ExitPortal compound. Starting in 1.20.5 the
+    // BlockPos codec stores an exit_portal int array. Preserve all other
+    // fields, including the animation age, and never mutate the chunk.
+    bool classic_gateway() {
+        std::uint8_t kind{};
+        if (!byte(kind) || kind != 10) return false;
+        bool exit_seen = false;
+        while (tags_left_) {
+            const auto* begin = in_.current();
+            const auto pos = in_.position();
+            if (in_.read_u8(kind) != ok) return false;
+            if (!kind) {
+                out_.append_u8(0);
+                return true;
+            }
+            std::uint16_t n{};
+            if (in_.read_u16(n) != ok || n > in_.remaining()) return false;
+            const std::string_view key(reinterpret_cast<const char*>(in_.current()), n);
+            if (!in_.advance(n) || key == "ExitPortal") return false;
+            if (key != "exit_portal") {
+                if (!tag(kind, 1)) return false;
+                out_.append(begin, in_.position() - pos);
+                continue;
+            }
+            std::int32_t count{};
+            if (exit_seen || kind != 11 || in_.read_i32(count) != ok || count != 3) return false;
+            exit_seen = true;
+            --tags_left_;
+            constexpr std::uint8_t header[]{10, 0, 10, 'E','x','i','t','P','o','r','t','a','l'};
+            out_.append(header, sizeof(header));
+            for (std::uint8_t axis = 'X'; axis <= 'Z'; ++axis) {
+                out_.append_u8(3);
+                out_.append_u16(1);
+                out_.append_u8(axis);
+                if (!bytes(4)) return false;
+            }
+            out_.append_u8(0);
+        }
+        return false;
+    }
+
+    bool block_entity() {
+        int kind{};
+        if (!field(Registry::block_entity, 0, &kind) || in_.empty()) return false;
+        if (!*in_.current()) return bytes(1);
+        if (kind == 22 && tables_.protocol() <= 765) return classic_gateway();
+        return nbt();
     }
 
     // Before 1.21.5 several components carried an individual tooltip flag.
@@ -298,6 +359,57 @@ class Payload {
         return hashed();
     }
 
+    // DragonBreathParticleOption first carries a power float in 1.21.9.
+    // Both a level particle and an AreaEffectCloud use the same codec.
+    bool breath_power() {
+        std::int32_t raw{};
+        if (in_.read_i32(raw) != ok || !std::isfinite(std::bit_cast<float>(raw))) return false;
+        if (tables_.protocol() >= 773) out_.append_i32(raw);
+        return true;
+    }
+
+    bool particle_options(int particle, bool allow_raw) {
+        if (particle == 8) return breath_power() && in_.empty();
+        if (particle == 22 || particle == 23 || particle == 58) return in_.empty();
+        if (full_tables_ && (particle == 1 || particle == 2 || particle == 29 ||
+                             particle == 109 || particle == 113))
+            return field(Registry::state) && in_.empty();
+        if (particle == 47) return stack() && in_.empty();
+        return allow_raw ? tail() : in_.empty();
+    }
+
+    bool level_particles() {
+        const auto* header = in_.current();
+        if (!in_.advance(46) || header[0] > 1 || header[1] > 1) return false;
+        const auto protocol = tables_.protocol();
+        int particle{};
+        if (protocol >= 777) {
+            // 26.3+ moves the complete option to the front, expands a
+            // scalar maximum speed to xyz and uses a VarInt count. The
+            // stock scalar constructor selects RandomizationType.DEFAULT.
+            if (!field(Registry::particle, 0, &particle) || !particle_options(particle, true)) return false;
+            Reader tail_fields(header + 38, 8);
+            std::int32_t speed{}, count{};
+            if (tail_fields.read_i32(speed) != ok || !std::isfinite(std::bit_cast<float>(speed)) ||
+                tail_fields.read_i32(count) != ok || count < 0) return false;
+            out_.append(header, 38);
+            for (int i = 0; i < 3; ++i) out_.append_i32(speed);
+            out_.append_varint(count);
+            out_.append_varint(0);
+            return true;
+        }
+        if (protocol <= 765) {
+            // 1.20.2/4 place only the particle type ahead of the flags.
+            if (!field(Registry::particle, 0, &particle)) return false;
+        }
+        out_.append_u8(header[0]);
+        if (protocol >= 769) out_.append_u8(header[1]);  // alwaysShow
+        out_.append(header + 2, 44);
+        if (protocol > 765 &&
+            !(full_tables_ ? field(Registry::particle, 0, &particle) : number(particle, 114))) return false;
+        return particle_options(particle, protocol > 765);
+    }
+
     bool metadata(int tracked) {
         if (!value()) return false;
         for (int i = 0; i <= 255; ++i) {
@@ -356,11 +468,18 @@ class Payload {
                     --index;
                 }
             }
+            if (tracked == 3 && index >= 8) {
+                // 1.20.2/4 retain a separate cloud colour at slot 9.
+                if (index == 9 && serializer == 8) index = 10;
+                else if (index == 10 && serializer == 16) index = 11;
+                else if (index != 8 || serializer != 3) return false;
+            }
             out_.append_u8(index);
             // 1.20.5–1.21.8 have both the compound-tag and particle-list
             // serializers between block state and optional integer / pose.
-            const bool shifted = (serializer == 19 || serializer == 20) &&
-                                 tables_.protocol() >= 766 && tables_.protocol() < 773;
+            // 1.20.2/4 lack the particle list but still have the tag.
+            const bool shifted = tables_.protocol() < 773 && (serializer == 16 ||
+                ((serializer == 19 || serializer == 20) && tables_.protocol() >= 766));
             out_.append_varint(serializer + (shifted ? 1 : 0));
             switch (serializer) {
             case 0: case 8: if (!bytes(1)) return false; break;
@@ -379,6 +498,13 @@ class Payload {
             case 10: if (!bytes(8)) return false; break;
             case 11: if (!boolean(present) || (present && !bytes(8))) return false; break;
             case 13: if (!boolean(present) || (present && !bytes(16))) return false; break;
+            case 16: {
+                int particle{};
+                if (tables_.protocol() <= 765 && tracked != 3) return false;
+                if (!(full_tables_ ? field(Registry::particle, 0, &particle) : number(particle)) ||
+                    particle != 8 || !breath_power()) return false;
+                break;
+            }
             default: return false;
             }
         }
@@ -875,8 +1001,7 @@ class Payload {
         std::int32_t count{};
         if (!tables_.append_chunk_sections(in_, out_) || !number(count, 65536)) return false;
         for (int i = 0; i < count; ++i) {
-            if (!bytes(3) || !field(Registry::block_entity) || in_.empty()) return false;
-            if (!(*in_.current() ? nbt() : bytes(1))) return false;
+            if (!bytes(3) || !block_entity()) return false;
         }
         return lighting();
     }
@@ -915,6 +1040,78 @@ class Payload {
             out_.append_varlong((static_cast<std::int64_t>(id) << 12) | (packed & 4095));
         }
         return in_.empty();
+    }
+
+    // This host sends the generic explosion effect, with no weighted
+    // debris or implicit block edits. Never invent relative block offsets
+    // from a count, or interpret another particle's arguments as a sound.
+    bool explosion() {
+        const int version = tables_.protocol();
+        for (int i = 0; i < 3; ++i) {
+            std::int64_t raw{};
+            if (in_.read_i64(raw) != ok || !std::isfinite(std::bit_cast<double>(raw))) return false;
+            out_.append_i64(raw);
+        }
+        std::int32_t radius{}, blocks{}, particle{}, sound{}, debris{};
+        std::uint8_t push{};
+        if (in_.read_i32(radius) != ok || !std::isfinite(std::bit_cast<float>(radius)) ||
+            std::bit_cast<float>(radius) < 0 || in_.read_i32(blocks) != ok || blocks < 0 || blocks > 65536 ||
+            in_.read_u8(push) != ok || push > 1 || (version == 778 && push)) return false;
+        std::array<std::int64_t, 3> velocity{};
+        if (push) {
+            for (auto& raw : velocity) {
+                if (in_.read_i64(raw) != ok || !std::isfinite(std::bit_cast<double>(raw))) return false;
+            }
+        }
+        if (in_.read_varint(particle) != ok || (particle != 22 && particle != 23) ||
+            in_.read_varint(sound) != ok || sound != 669 ||
+            in_.read_varint(debris) != ok || debris != 0 || !in_.empty()) return false;
+        if (version < 768) {
+            // Through 1.21.1 the block list precedes three float impulses.
+            // Actual block deltas travel separately. A 774 count gives no
+            // coordinates, so retain an empty list and KEEP on this wire.
+            out_.append_i32(radius);
+            out_.append_varint(0);
+            for (const auto raw : velocity) {
+                const double impulse = std::bit_cast<double>(raw);
+                if (std::abs(impulse) > std::numeric_limits<float>::max()) return false;
+                out_.append_i32(std::bit_cast<std::int32_t>(static_cast<float>(impulse)));
+            }
+            if (version == 764) return true;
+            const int small = tables_.client(Registry::particle, 23);
+            const int large = tables_.client(Registry::particle, 22);
+            if (small < 0 || large < 0) return false;
+            out_.append_varint(0);  // KEEP
+            out_.append_varint(small);
+            out_.append_varint(large);
+            if (version == 765) {
+                out_.append_string("minecraft:entity.generic.explode");
+                out_.append_u8(0);  // direct SoundEvent without a fixed range
+                return true;
+            }
+        } else {
+            // 1.21.2–1.21.8 omit radius, block count and weighted debris.
+            if (version >= 773) {
+                out_.append_i32(radius);
+                out_.append_i32(blocks);
+            }
+            if (version == 778) {
+                out_.append_u8(1);  // optional explosion particle, no impulse field
+            } else {
+                out_.append_u8(push);
+                if (push) for (const auto raw : velocity) out_.append_i64(raw);
+            }
+            const int effect = full_tables_ ? tables_.client(Registry::particle, particle) : particle;
+            if (effect < 0) return false;
+            out_.append_varint(effect);
+            if (version == 778) out_.append_u8(1);  // optional sound
+        }
+        const int mapped = tables_.client(Registry::sound, sound - 1);
+        if (mapped < 0) return false;
+        out_.append_varint(mapped + 1);
+        if (version >= 773) out_.append_varint(0);
+        if (version == 777) out_.append_u8(1);  // playSound
+        return true;
     }
 
     bool level_event() {
@@ -1083,32 +1280,49 @@ public:
         out_.clear();
     }
 
-    // EntityPositionSync was introduced after 767. Send the corresponding
-    // absolute teleport and the velocity packet in the same ordered batch.
-    bool classic_entity_pose(bool has_flags, WriteBuffer& frames) {
-        const auto position_id = tables_.client(Registry::clientbound, 0x7b);
+    // Old absolute teleports and 26.3+ PositionPath both require a separate
+    // velocity frame. Keep it adjacent, including a zero when motion stops.
+    bool split_entity_pose(bool has_flags, WriteBuffer& frames) {
+        const bool path = tables_.format().since_26_3();
+        const auto position_id = tables_.client(Registry::clientbound, path ? 0x23 : 0x7b);
         const auto motion_id = tables_.client(Registry::clientbound, 0x63);
         std::int32_t entity{}, flags{};
-        if (position_id < 0 || motion_id < 0 || !number(entity) || !bytes(24)) return false;
+        if (position_id < 0 || motion_id < 0 || !number(entity)) return false;
+        if (path) out_.append_varint(0);  // PositionPath.Type.LINEAR
+        for (int i = 0; i < 3; ++i) {
+            std::int64_t raw{};
+            if (in_.read_i64(raw) != ok || !std::isfinite(std::bit_cast<double>(raw))) return false;
+            out_.append_i64(raw);
+        }
         std::array<double, 3> speed{};
         for (auto& axis : speed) {
             std::int64_t bits{};
             if (in_.read_i64(bits) != ok || !std::isfinite(axis = std::bit_cast<double>(bits))) return false;
         }
+        std::int32_t yaw{};
         for (int i = 0; i < 2; ++i) {
             std::int32_t bits{};
             if (in_.read_i32(bits) != ok) return false;
             const auto angle = std::bit_cast<float>(bits);
             if (!std::isfinite(angle)) return false;
+            if (path) {
+                if (!i) yaw = bits;
+                out_.append_i32(bits);
+                continue;
+            }
             const double turns = std::fmod(static_cast<double>(angle), 360.0) * (256.0 / 360.0);
             out_.append_u8(static_cast<std::uint8_t>(static_cast<int>(std::floor(turns))));
         }
+        // 26.4 adds yHeadRot. The old absolute pose has no independent
+        // head field. A subsequent head-rotation packet can still refine it.
+        if (tables_.protocol() == 778) out_.append_i32(yaw);
         std::uint8_t ground{};
         if ((has_flags && (in_.read_i32(flags) != ok || flags)) || !boolean(ground) || !in_.empty()) return false;
         packet_append(frames, position_id, out_.raw());
         out_.clear();
         out_.append_varint(entity);
-        if (!fixed_velocity(speed)) return false;
+        if (path) write_lp_vec3(out_, speed[0], speed[1], speed[2]);
+        else if (!fixed_velocity(speed)) return false;
         packet_append(frames, motion_id, out_.raw());
         return true;
     }
@@ -1253,13 +1467,14 @@ public:
             case 0x78: return chat_component() && chat_component() && in_.empty();
             // Unknown layouts with optional components cannot be passed
             // through as network NBT to a JSON client.
-            case 0x09: case 0x21: case 0x31: case 0x68: case 0x6b: case 0x6c: return false;
+            case 0x09: return classic_boss_event();
+            case 0x21: case 0x31: case 0x68: case 0x6b: case 0x6c: return false;
             default: break;
             }
         }
         if (full_tables_) {
             switch (id) {
-            case 0x06: return bytes(8) && field(Registry::block_entity) && tail();
+            case 0x06: return bytes(8) && block_entity() && in_.empty();
             case 0x07: return bytes(10) && field(Registry::block) && in_.empty();
             case 0x08: return bytes(8) && field(Registry::state) && in_.empty();
             case 0x0d: return tables_.append_biomes(in_, out_);
@@ -1317,28 +1532,8 @@ public:
             return in_.empty();
         case 0x14: return window() && value() && bytes(2) && stack() && in_.empty();
         case 0x19: return value() && field(Registry::damage) && tail();
-        case 0x2e:  // LevelParticles: ITEM and block-state options carry registry references
-            if (tables_.protocol() <= 765) {
-                // 765 places the particle type before overrideLimiter.
-                const auto* header = in_.current();
-                if (!in_.advance(46) || header[0] > 1 || header[1] > 1 ||
-                    !field(Registry::particle, 0, &n)) return false;
-                out_.append_u8(header[0]);
-                out_.append(header + 2, 44);
-                if (n == 1 || n == 2 || n == 29 || n == 109 || n == 113)
-                    return field(Registry::state) && in_.empty();
-                return n == 47 ? stack() && in_.empty() : in_.empty();
-            } else if (tables_.protocol() < 769) {
-                // The old packet has only overrideLimiter, not alwaysShow.
-                std::uint8_t force{}, always{};
-                if (!boolean(force) || in_.read_u8(always) != ok || always > 1 || !bytes(44)) return false;
-            } else if (!bytes(46)) return false;
-            if (full_tables_) {
-                if (!field(Registry::particle, 0, &n)) return false;
-                if (n == 1 || n == 2 || n == 29 || n == 109 || n == 113)
-                    return field(Registry::state) && in_.empty();
-            } else if (!number(n, 114)) return false;
-            return n == 47 ? stack() && in_.empty() : tail();
+        case 0x24: return explosion();
+        case 0x2e: return level_particles();
         case 0x3d: return value() && recipe_display() && in_.empty();
         case 0x48: return book() && in_.empty();
         case 0x4c: case 0x82: return value() && field(Registry::effect) && tail();
@@ -1359,7 +1554,7 @@ public:
         case 0x83: return recipes() && in_.empty();
         // These payloads can embed items, sounds or changed registry
         // types. A typed codec is required before exposing them to 773.
-        case 0x24: case 0x28: case 0x32: case 0x84: return false;
+        case 0x28: case 0x32: case 0x84: return false;
         default:
             // The pinned packet tables have matching IDs. All 29,671
             // state IDs and all biome and block-entity IDs are identical.
@@ -1417,7 +1612,7 @@ bool Client::classic_entity(const PacketView& frame, int& tracked) {
     case 0x01:
         if (input.read_varint(entity) != ok || !input.advance(16) || input.read_varint(type) != ok) return false;
         classic_entities_.erase(entity);
-        if (type == 26 || type == 39 || type == 49 ||
+        if (type == 26 || type == 39 || type == 49 || (type == 3 && protocol() <= 765) ||
             (tables_->format().pre_1_21_2() && (type == 6 || type == 123 || type == 135))) {
             if (classic_entities_.size() >= 16384) return false;
             classic_entities_.emplace(entity, type);
@@ -1474,21 +1669,39 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
                 continue;
             }
         }
-        if (tables_->format().pre_1_21_2()) {
-            if (frame.id == 0x23 || frame.id == 0x7b) {
-                if (offset != copied) outgoing_.append(data + copied, offset - copied);
-                if (!payload.classic_entity_pose(frame.id == 0x7b, outgoing_)) {
-                    why = "invalid or relative entity synchronization for " + std::to_string(protocol());
-                    return false;
-                }
-                copied = input.position();
-                continue;
+        if ((tables_->format().pre_1_21_2() && (frame.id == 0x23 || frame.id == 0x7b)) ||
+            (tables_->format().since_26_3() && frame.id == 0x23)) {
+            if (offset != copied) outgoing_.append(data + copied, offset - copied);
+            if (!payload.split_entity_pose(frame.id == 0x7b, outgoing_)) {
+                why = "invalid or relative entity synchronization for " + std::to_string(protocol());
+                return false;
             }
+            copied = input.position();
+            continue;
+        }
+        if (tables_->format().pre_1_21_2()) {
             if (frame.id == 0x5e || frame.id == 0x6a) type = 0x14;
             if (frame.id == 0x49 || frame.id == 0x4a) type = 0x48;
         }
         const int id = tables_->format().full_tables() ? tables_->client(Registry::clientbound, type) : type;
         if (tables_->format().json_components()) {
+            // A thrown pearl was silent on arrival in 1.20.2. Only the
+            // 1.20.3+ positional player teleport sound at unit volume and
+            // pitch has no 764 counterpart. Keep the teleport and damage;
+            // an unknown holder or malformed payload still fails below.
+            if (frame.id == 0x73 && frame.length == 31) {
+                Reader sound(frame.payload, frame.length);
+                std::int32_t event{}, category{}, volume{}, pitch{};
+                constexpr auto one = std::bit_cast<std::int32_t>(1.f);
+                if (sound.read_varint(event) == ok && event == 1261 + 1 &&
+                    sound.read_varint(category) == ok && category == 7 && sound.advance(12) &&
+                    sound.read_i32(volume) == ok && volume == one &&
+                    sound.read_i32(pitch) == ok && pitch == one && sound.remaining() == 8) {
+                    if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                    copied = input.position();
+                    continue;
+                }
+            }
             // 1.20.2 has no ticking-state or ticking-step packet. Its
             // built-in simulation matches only the normal 20 Hz defaults.
             // It also starts receiving chunks without Game Event 13.

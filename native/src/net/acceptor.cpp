@@ -23601,8 +23601,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 if (adapter) {
                     adapter->append_configuration(out, false);
                 } else {
-                    append_config_registry_data(out, false);
-                    append_config_update_tags(out, false);
+                    append_config_registries_and_tags(out, false);
                 }
                 append_config_finish(out);
                 if (!send_codec_frame(client, codec.get(), out.data(), out.size())) {
@@ -25134,10 +25133,7 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                     return true;
                 }
                 const bool has_core = config_known_packs_has_core(packs);
-                append_config_registry_data(out, has_core);
-                // 真实客户端在 Finish Configuration 时校验 tag 绑定：Registry Data
-                // 之后、Finish Configuration 之前必须发 Update Tags(0x0D)。
-                append_config_update_tags(out, has_core);
+                append_config_registries_and_tags(out, has_core);
                 append_config_finish(out);
                 state = ConnectionState::configuration_await_finish;
                 const ConfigUpdateTagsStats tags = config_update_tags_stats(has_core);

@@ -6,7 +6,7 @@
 //  与原版/模组数据一致的 tag 绑定。
 //
 //  做法（不伪造）：
-//    1) 解析 tags_data 的预序列化原版帧（core / minimal）：得到 vanilla 注册表顺序、每个
+//    1) 解析 tags_data 的预序列化原版帧（两种 Known Packs 应答共用）：得到 vanilla 注册表顺序、每个
 //       registry 的 tag -> entry id 列表（嵌套 tag 在生成期已展开为 id）。
 //    2) 对每个涉及模组 tag 的注册表建立 name -> id 表：
 //         · 23 个原版同步动态注册表：生成表条目（id 0..N-1）+ 运行时条目（N..，含数据包
@@ -40,9 +40,6 @@
 namespace mc::net {
 extern "C" {
 const char* furnace_item_name_by_id(int item_id);
-int furnace_item_id_by_name(const char* item);
-uint32_t mc_reg_runtime_registry_count(const char* registry_id);
-const char* mc_reg_runtime_registry_entry(const char* registry_id, uint32_t index);
 }
 }  // namespace mc::net
 
@@ -152,42 +149,32 @@ const mc::net::GeneratedRegistry* find_core_dynamic(const std::string& key) {
 /** 为某个 registry 构建 name -> wire id 表；不在网络注册表空间时返回 false。 */
 bool build_name_index(const std::string& key,
                       std::unordered_map<std::string, int>& out,
-                      std::vector<std::string>* out_order) {
+                      const mc::net::RuntimeRegistries* runtime) {
     out.clear();
-    if (out_order != nullptr) out_order->clear();
 
     auto add = [&](const char* name, int id) {
         if (name == nullptr || name[0] == '\0') return;
         const std::string full = normalize_id(name);
         out.emplace(full, id);
-        if (out_order != nullptr) out_order->push_back(full);
     };
 
-    // 1) 原版同步动态注册表：生成表（vanilla 线缆 id 0..N-1）+ 运行时条目（N..）。
-    if (const auto* core = find_core_dynamic(key)) {
-        for (std::size_t i = 0; i < core->entry_count; ++i) {
+    // The full-NBT path contains vanilla dynamic entries only. The
+    // ID-only path appends the runtime entries in registration order.
+    const auto* core = find_core_dynamic(key);
+    if (core) {
+        for (std::size_t i = 0; i < core->entry_count; ++i)
             add(core->entries[i], static_cast<int>(i));
-        }
-        std::vector<std::string> runtime;
-        mc::net::registry_runtime_entry_snapshot(key.c_str(), runtime);
-        for (std::size_t i = 0; i < runtime.size(); ++i) {
-            add(runtime[i].c_str(),
-                static_cast<int>(core->entry_count + i));
-        }
-        return true;
     }
-
-    // 2) 模组自定义同步动态注册表：全部为运行时条目（id = 登记顺序）。
-    {
-        std::vector<std::string> runtime;
-        mc::net::registry_runtime_entry_snapshot(key.c_str(), runtime);
-        if (!runtime.empty()) {
-            for (std::size_t i = 0; i < runtime.size(); ++i) {
-                add(runtime[i].c_str(), static_cast<int>(i));
-            }
+    if (runtime) {
+        const auto it = runtime->entries.find(key);
+        if (it != runtime->entries.end()) {
+            const std::size_t base = core ? core->entry_count : 0;
+            for (std::size_t i = 0; i < it->second.size(); ++i)
+                add(it->second[i].c_str(), static_cast<int>(base + i));
             return true;
         }
     }
+    if (core) return true;
 
     // 3) 静态注册表。
     std::size_t static_count = 0;
@@ -215,8 +202,8 @@ bool build_name_index(const std::string& key,
 }
 
 struct BuildContext {
+    const mc::net::RuntimeRegistries* runtime = nullptr;
     ParsedFrame base;
-    std::vector<ModTagSnapshot> mod_tags;
     std::map<std::string, std::map<std::string, ModTagSnapshot>> mod_by_registry;
     std::map<std::string, std::unordered_map<std::string, int>> name_index;
     std::unordered_set<std::string> building;
@@ -230,7 +217,7 @@ struct BuildContext {
             return &it->second;
         }
         std::unordered_map<std::string, int> map;
-        const bool ok = build_name_index(key, map, nullptr);
+        const bool ok = build_name_index(key, map, runtime);
         *known = ok;
         if (!ok) return nullptr;
         auto res = name_index.emplace(key, std::move(map));
@@ -309,6 +296,7 @@ struct BuildResult {
 
 struct StatsCache {
     std::mutex mutex;
+    mc::net::RegistrySnapshot source;
     bool built[2] = {false, false};
     BuildResult results[2];
 };
@@ -318,19 +306,17 @@ StatsCache& stats_cache() {
     return cache;
 }
 
-bool build_frame(bool client_has_core, BuildResult& result) {
+bool build_frame(bool client_has_core, const mc::net::RuntimeRegistries& snapshot, BuildResult& result) {
+    if (snapshot.tags.empty()) return false;
     std::size_t vanilla_size = 0;
     const std::uint8_t* vanilla =
-        mc::net::tags_generated_update_tags_frame(client_has_core, vanilla_size);
+        mc::net::tags_generated_update_tags_frame(vanilla_size);
     BuildContext ctx;
+    if (client_has_core) ctx.runtime = &snapshot;
     if (!parse_generated_frame(vanilla, vanilla_size, ctx.base)) {
         return false;
     }
-    mc::net::registry_runtime_tag_snapshot(ctx.mod_tags);
-    if (ctx.mod_tags.empty()) {
-        return false;  // 无模组标签：调用方使用原版预序列化帧（字节不变）
-    }
-    for (const ModTagSnapshot& tag : ctx.mod_tags) {
+    for (const ModTagSnapshot& tag : snapshot.tags) {
         ctx.mod_by_registry[tag.registry_id][tag.tag_id] = tag;
     }
 
@@ -339,7 +325,7 @@ bool build_frame(bool client_has_core, BuildResult& result) {
     for (const auto& reg_entry : ctx.mod_by_registry) {
         const std::string& registry_key = reg_entry.first;
         bool known = false;
-        const auto* index = ctx.index_for(registry_key, &known);
+        ctx.index_for(registry_key, &known);
         if (!known) {
             // 不在网络注册表空间（如 worldgen/structure、模组私有注册表）：跳过并计数。
             ctx.skipped_tags += reg_entry.second.size();
@@ -411,24 +397,26 @@ bool build_frame(bool client_has_core, BuildResult& result) {
 namespace mc::net {
 
 bool tags_runtime_append_update_tags(WriteBuffer& out, bool client_has_core) {
+    return tags_runtime_append_snapshot(out, client_has_core, registry_runtime_snapshot());
+}
+
+bool tags_runtime_append_snapshot(WriteBuffer& out, bool client_has_core, const RegistrySnapshot& snapshot) {
     const int slot = client_has_core ? 0 : 1;
     StatsCache& cache = stats_cache();
-    {
-        std::lock_guard<std::mutex> lock(cache.mutex);
-        if (!cache.built[slot]) {
-            BuildResult r;
-            cache.results[slot] = std::move(r);
-            cache.built[slot] = true;
-            BuildResult built;
-            if (build_frame(client_has_core, built)) {
-                cache.results[slot] = std::move(built);
-            }
-        }
-        if (!cache.results[slot].built) {
-            return false;
-        }
-        out.append(cache.results[slot].frame.data(), cache.results[slot].frame.size());
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.source != snapshot) {
+        cache.source = snapshot;
+        cache.built[0] = cache.built[1] = false;
     }
+    if (!cache.built[slot]) {
+        BuildResult next;
+        build_frame(client_has_core, *snapshot, next);
+        cache.results[slot] = std::move(next);
+        cache.built[slot] = true;
+    }
+    const auto& result = cache.results[slot];
+    if (!result.built) return false;
+    out.append(result.frame.data(), result.frame.size());
     return true;
 }
 
@@ -437,7 +425,7 @@ TagsRuntimeStats tags_runtime_stats() noexcept {
     StatsCache& cache = stats_cache();
     std::lock_guard<std::mutex> lock(cache.mutex);
     for (int i = 0; i < 2; ++i) {
-        if (cache.results[i].built) {
+        if (cache.built[i] && cache.results[i].built) {
             stats.built = true;
             stats.mod_registries = cache.results[i].mod_registries;
             stats.mod_tags = cache.results[i].mod_tags;

@@ -31,7 +31,8 @@ final class Protocol765Mojang {
         var data = packet.e().a();
         try {
             var biomes = registries.d(ke.at);
-            for (int index = 0; index < 24; index++) {
+            int height = StockTerrain.height(chunks);
+            for (int index = 0; index < height; index++) {
                 int count = data.getUnsignedShort(data.readerIndex());
                 var section = new dlp(biomes);
                 section.a(data);
@@ -127,6 +128,11 @@ final class Protocol765Mojang {
                     compareTags(first, second);
                 } else if (packet instanceof aak) {
                     compareChunks(wire, encoded);
+                } else if (phase == 3 && client && id == 0x07) {
+                    // BlockEntityData: the codec can reorder compound keys.
+                    check(wire.readLong() == encoded.readLong() && wire.n() == encoded.n() &&
+                          Objects.equals(wire.q(), encoded.q()) && !wire.isReadable() && !encoded.isReadable(),
+                          "changed block entity update");
                 } else if (packet instanceof adc) {
                     check(advancements(wire).equals(advancements(encoded)), "changed advancements");
                 } else {
@@ -157,7 +163,7 @@ final class Protocol765Mojang {
                 recipes++;
             } else if (packet instanceof zu) {
                 inventories++;
-            } else if (packet instanceof aeg.b) {
+            } else if (packet instanceof aeg.a || packet instanceof aeg.b) {
                 moves++;
             }
             frames++;
@@ -206,7 +212,8 @@ final class Protocol765Mojang {
         ahi.a();
         var test = new Protocol765Mojang();
         for (int i = 1; i < args.length; i++) test.trace(Path.of(args[i]));
-        check(test.sessions > 0 && test.sections == test.chunks * 24, "missing section evidence");
+        check(test.sessions > 0 && test.sections == StockTerrain.sections(test.chunks),
+              "missing section evidence");
         OUTPUT.printf("PASS stock %s sessions=%d frames=%d joins=%d chunks=%d full=%d known=0 " +
                       "recipes=%d inventories=%d movements=%d semantic=%d sections=%d reordered=%d%n",
                       args[0], test.sessions, test.frames, test.joins, test.chunks, test.full,
