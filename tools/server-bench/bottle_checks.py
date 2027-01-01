@@ -158,6 +158,11 @@ def check_bottles(out, args):
         _, _, _, key = shot.shoot('hold', victim)
         held = shot.until(lambda row: row['p'] != '-' and int(row['p'].split('/')[2]) >= 3)
         assert held['p'].split('/')[1] == key and held['p'].endswith('/false/0.5')
+        expect(admin, '/execute if entity @e[type=experience_bottle]', 'Test passed, count: 1')
+        expect(admin, f'/data get entity {key} id', 'following entity data: "minecraft:experience_bottle"')
+        expect(admin, '/data get entity @n[type=experience_bottle] Item.id',
+               'following entity data: "minecraft:experience_bottle"')
+        expect(admin, '/execute if data entity @n[type=experience_bottle] Owner', 'Test passed')
     projectiles = out / 'world/projectiles.dat'
     payload = projectiles.read_bytes()
     assert payload[:12] == b'ASTARR\0\1\0\0\0\1' and payload[20:36] == uuid.UUID(key).bytes
@@ -169,6 +174,8 @@ def check_bottles(out, args):
         shot = Bottles(admin)
         row = shot.read('resume', held='EXPERIENCE_BOTTLE/2', reward='0')
         assert row['p'].split('/')[1] == key and row['p'].endswith('/false/0.5')
+        expect(admin, f'/data get entity {key} Item.count', 'following entity data: 1')
+        expect(admin, '/execute if entity @e[type=experience_bottle]', 'Test passed, count: 1')
         time.sleep(.95)
         shot.read(p=row['p'], calls='0/0/0/0', reward='0')
     assert len(saved_orbs(path.read_bytes())) == 4096
@@ -181,6 +188,7 @@ def check_bottles(out, args):
         shot = Bottles(admin)
         shot.until(lambda r: r['reward'] == '25' and r['p'] == '-')
         shot.read(pair=pair, calls='0/0/1/1', source=key, total='0')
+        expect(admin, '/execute unless entity @e[type=experience_bottle]', 'Test passed, count: 1')
     data = saved_orbs(path.read_bytes())
     assert len(data) == 4096
     matches = [row for row in data if row[-1] == 3]

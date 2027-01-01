@@ -16,13 +16,17 @@ constexpr std::size_t kCapacity = 2048;
 constexpr int kGroundLifetime = 1200;
 constexpr int kMaxAge = 72000;
 constexpr int kArrowType = 6, kPearlType = 44, kBottleType = 48, kSpectralArrowType = 123;
+constexpr int kEggType = 39, kSnowballType = 120;
 constexpr int kPickup = 1, kCreativePickup = 2, kCritical = 4, kBurning = 8;
 constexpr int kGround = 16, kNoGravity = 32, kLeftShooter = 64;
 constexpr int kPearl = 128, kCrossbow = 256;
 constexpr int kPierceShift = 9, kPierceMask = 127 << kPierceShift;
 constexpr int kSpentShift = 16, kSpentMask = 127 << kSpentShift;
 constexpr int kSpectral = 1 << 23, kBottle = 1 << 24;
-constexpr int kAllFlags = (kCrossbow * 2 - 1) | kPierceMask | kSpentMask | kSpectral | kBottle;
+constexpr int kSnowball = 1 << 25, kEgg = 1 << 26, kColdEgg = 1 << 27, kWarmEgg = 1 << 28;
+constexpr int kThrowableMask = kPearl | kBottle | kSnowball | kEgg;
+constexpr int kAllFlags = (kCrossbow * 2 - 1) | kPierceMask | kSpentMask | kSpectral |
+                          kBottle | kSnowball | kEgg | kColdEgg | kWarmEgg;
 constexpr std::size_t kWords = 22;
 using Words = std::array<std::int64_t, kWords>;
 using Uuid = std::array<std::uint8_t, 16>;
@@ -36,7 +40,7 @@ struct Arrow {
     int glow_ticks{};
     // Publication state and removal are deliberately transient.
     bool removed{}, changed{true}, fresh{true}, metadata_dirty{true};
-    bool bottle_effect{};
+    bool bottle_effect{}, throw_effect{};
     int collector{};
     // The remaining penetration budget survives restart. Wire IDs are specific
     // to a process, and only needed to avoid hitting one body several times.
@@ -50,9 +54,16 @@ struct Arrow {
     bool grounded() const noexcept { return (flags & kGround) != 0; }
     bool pearl() const noexcept { return (flags & kPearl) != 0; }
     bool bottle() const noexcept { return (flags & kBottle) != 0; }
-    bool throwable() const noexcept { return (flags & (kPearl | kBottle)) != 0; }
+    bool egg() const noexcept { return (flags & kEgg) != 0; }
+    bool snowball() const noexcept { return (flags & kSnowball) != 0; }
+    bool breaks_on_impact() const noexcept { return (flags & (kEgg | kSnowball)) != 0; }
+    bool throwable() const noexcept { return (flags & kThrowableMask) != 0; }
     bool spectral() const noexcept { return (flags & kSpectral) != 0; }
-    int type() const noexcept { return pearl() ? kPearlType : bottle() ? kBottleType : spectral() ? kSpectralArrowType : kArrowType; }
+    int type() const noexcept {
+        if (egg()) return kEggType;
+        if (snowball()) return kSnowballType;
+        return pearl() ? kPearlType : bottle() ? kBottleType : spectral() ? kSpectralArrowType : kArrowType;
+    }
     Words encode() const noexcept;
 };
 
@@ -81,9 +92,9 @@ int load(const char* world_dir);
 int save(const char* world_dir);
 
 // Advances no part of the trajectory when an intervening chunk is unloaded.
-// Bottles integrate gravity and drag before the segment is clipped. No
+// Bottles, eggs and snowballs apply gravity and drag before clipping. No
 // acceleration or movement is committed when that segment is not loaded.
-bool bottle_sweep(Arrow& a, const mc_chunk_store* store, Impact& hit, bool water);
+bool throwable_sweep(Arrow& a, const mc_chunk_store* store, Impact& hit, bool water);
 bool sweep(const Arrow& a, const mc_chunk_store* store, Impact& hit);
 double contact(const Arrow& a, double x, double y, double z, double width, double height);
 void fly(Arrow& a, bool in_water);

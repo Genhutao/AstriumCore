@@ -93,7 +93,7 @@ bool hit_player(const Arrow& a, const PlaySlotPtr& shooter, int source, const Pl
         play_shield_feedback(feedback,pos.x,pos.y,pos.z,a.dimension);
         return false;
     }
-    constexpr int arrow_damage_type = 0;
+    const int arrow_damage_type = a.breaks_on_impact() ? 44 : 0; // thrown or arrow
     if (result == MC_COMBAT_KILL) victim->death = {shooter->entity_id,{},arrow_damage_type,damage};
     auto& sync = combat_pending_health_sync()[target];
     sync.settled_health = static_cast<float>(mc_entity_health(slot));
@@ -143,8 +143,59 @@ bool hit_mob(const Arrow& a, const PlaySlotPtr& shooter, int source, const mc_mo
 
 struct MobTargets {
     int count = -1;
+    // A plugin can request 127 hatches per egg and veto them all. Bound
+    // even that unsuccessful work by one full mob pool per dimension/tick.
+    int hatch_budget = mc::mobs::kCapacity;
     mc_mob_view values[mc::mobs::kCapacity];
 };
+
+struct BreakPoint {
+    double x, y, z;
+    explicit BreakPoint(const Arrow& a, double t)
+        : x(a.x + a.vx*t), y(a.y + a.vy*t), z(a.z + a.vz*t) {}
+    void apply(Arrow& a) const { a.x = x; a.y = y; a.z = z; }
+};
+
+// Run each callback without a pool or observer lock. Admission creates a
+// private candidate only visible to CreatureSpawnEvent until it is accepted.
+void hatch(Arrow& a, int face, MobTargets& mobs) {
+    HostActionCall call;
+    if (!call.env || !call.jni.egg_hatch || !call.jni.hatch_spawn) return;
+    auto* env = call.env;
+    auto plan = static_cast<jbyteArray>(env->CallStaticObjectMethod(
+            call.jni.bootstrap_cls,call.jni.egg_hatch,a.id));
+    if (call.failed("networkEggHatch") || !plan) return;
+    const auto length = env->GetArrayLength(plan);
+    std::array<jbyte,66> data{};
+    if (length >= 3 && length < static_cast<jsize>(data.size())) {
+        env->GetByteArrayRegion(plan,0,length,data.data());
+    }
+    env->DeleteLocalRef(plan);
+    if (call.failed("networkEggHatch(plan)") || a.removed || data[0] <= 0) return;
+    const auto* species = reinterpret_cast<const char*>(data.data()+2);
+    const auto variant = static_cast<std::uint8_t>((a.flags & projectiles::kColdEgg) ? 2 :
+            (a.flags & projectiles::kWarmEgg) ? 3 : 1);
+    const float yaw = arrow_packets::yaw(a);
+    for (int i = 0; i < data[0] && mobs.hatch_budget > 0; ++i) {
+        const auto wire = mc::mobs::begin_hatch(a.dimension,species,a.x,a.y,a.z,yaw,face,
+                                              data[1] == 1,variant);
+        if (wire <= 0) break;
+        --mobs.hatch_budget;
+        const bool accepted = env->CallStaticBooleanMethod(call.jni.bootstrap_cls,
+                call.jni.hatch_spawn,a.dimension,wire) == JNI_TRUE;
+        const bool failed = call.failed("networkHatchSpawn");
+        mc::mobs::finish_hatch(static_cast<std::uint32_t>(wire),accepted && !failed && !a.removed);
+        if (failed || a.removed) break;
+    }
+}
+
+void break_thrown(Arrow& a, const BreakPoint& point, int face, MobTargets& mobs) {
+    if (a.removed) return;
+    point.apply(a);
+    if (a.egg()) hatch(a,face,mobs);
+    if (!a.removed) a.throw_effect = true;
+    a.removed = true;
+}
 
 // The caller reserves one orb row before advancing the bottle. Failure of
 // admission pauses the tick, without re-firing plugin events on the same hit.
@@ -212,7 +263,8 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         const auto& mob = mobs.values[i];
         const auto* type = mc_mobs_type_by_id(mob.net_type);
         if (!type) continue;
-        const double t = projectiles::contact(a,mob.x,mob.y,mob.z,type->width,type->height);
+        const auto scale = mc::mobs::size_scale(mob);
+        const double t = projectiles::contact(a,mob.x,mob.y,mob.z,type->width * scale,type->height * scale);
         if (t >= nearest || a.struck(static_cast<int>(mob.wire_id)) ||
             !sees_mob(shooter,a.dimension,static_cast<int>(mob.wire_id)) ||
             mc_mobs_pool_slot_of_wire(mob.wire_id) != mob.pool_slot) continue;
@@ -222,7 +274,12 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
     }
     if (!victim && !target) return false;
     const auto id = victim ? victim->entity_id : static_cast<int>(target->wire_id);
-    if (reward ? !bottle_impact(a,id,nearest,wall,*reward) : !hit_event(a,id,wall)) {
+    const BreakPoint point(a,nearest);
+    const BreakPoint start(a,0);
+    if (a.breaks_on_impact()) point.apply(a);
+    const bool accepted = reward ? bottle_impact(a,id,nearest,wall,*reward) : hit_event(a,id,wall);
+    if (a.breaks_on_impact()) start.apply(a); // damage rechecks the complete segment
+    if (!accepted) {
         if (a.removed) return true;
         // Re-check the complete new segment if a listener redirected the
         // arrow or built cover while cancelling the entity contact.
@@ -230,8 +287,19 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         const auto* store = a.dimension == 0 ? mc_store_current() : mc_store_dimension_store(a.dimension);
         return !projectiles::sweep(a,store,wall);
     }
-    if (a.throwable()) {
+    if (a.pearl() || a.bottle()) {
         a.removed = true;
+        return true;
+    }
+    if (a.breaks_on_impact()) {
+        if (!a.removed && available_for_combat(shooter) && shooter->dimension == a.dimension &&
+                host_player_slot(shooter->entity_id) == source) {
+            if (victim) (void)hit_player(a,shooter,source,victim,slots);
+            else (void)hit_mob(a,shooter,source,*target);
+        }
+        // A zero-damage hit or a cancelled damage event still shatters an
+        // egg or snowball. Cancelling the contact itself took the branch above.
+        break_thrown(a,point,-1,mobs);
         return true;
     }
     if (a.removed || !available_for_combat(shooter) || shooter->dimension != a.dimension ||
@@ -282,8 +350,10 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
         // listener twice. Preserve the pre-impact projectile, including age.
         bottle.emplace();
         if (!bottle->reserve(a.dimension,a.shooter.data(),a.x,a.y,a.z)) return;
+    }
+    if (bottle || a.breaks_on_impact()) {
         water = survival_is_water(survival_block_name(mc_store_get(store,x,y,z)));
-        if (!projectiles::bottle_sweep(a,store,wall,water)) return;
+        if (!projectiles::throwable_sweep(a,store,wall,water)) return;
     } else if (!projectiles::sweep(a,store,wall)) return;
     const auto index = owner(a,slots,players);
     const PlaySlotPtr missing;
@@ -314,6 +384,13 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
             a.removed = true;
             return;
         }
+        if (a.breaks_on_impact()) {
+            const BreakPoint point(a,wall.t);
+            point.apply(a);
+            (void)hit_event(a,0,wall);
+            break_thrown(a,point,wall.face,mobs);
+            return;
+        }
         (void)hit_event(a,0,wall);
         if (a.pearl()) a.removed = true; // cancelling teleport does not refund the pearl
         if (a.removed) return;
@@ -326,7 +403,8 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
             return;
         }
     }
-    projectiles::fly(a,bottle ? water : survival_is_water(survival_block_name(mc_store_get(store,x,y,z))));
+    projectiles::fly(a,(bottle || a.breaks_on_impact()) ? water :
+                     survival_is_water(survival_block_name(mc_store_get(store,x,y,z))));
 }
 
 struct Publication {
@@ -375,6 +453,7 @@ bool publish(const PlaySlotPtr& viewer, const Slots& slots, std::span<const Arro
         if (a.removed || !visible) {
             if (existing) {
                 if (visible && a.bottle_effect) arrow_packets::bottle_splash(frame,a);
+                if (visible && a.throw_effect) append_play_entity_status(frame,a.id,3);
                 if (visible && a.collector > 0 && actor && actor->entity_id == a.collector)
                     append_play_take_item_entity(frame,a.id,a.collector,1);
                 removed.push_back(a.id);
@@ -409,7 +488,10 @@ bool projectile_net_tick() {
     // The fixed-capacity vectors keep references stable across recursive plugin launches.
     // Do not process the newly appended arrows until next tick.
     static projectile_tick::MobTargets targets[3];
-    for (auto& candidates : targets) candidates.count = -1;
+    for (auto& candidates : targets) {
+        candidates.count = -1;
+        candidates.hatch_budget = mc::mobs::kCapacity;
+    }
     static projectile_tick::Scratch scratch;
     auto& players = scratch.players;
     players.begin_tick(slots.size(), active.size(), [&](std::size_t index) {

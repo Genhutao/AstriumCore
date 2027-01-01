@@ -105,6 +105,7 @@ public final class PlayerDamage {
     private static DamageType nativeType(int damageType) {
         return switch (damageType) {
             case 0 -> DamageType.ARROW;
+            case 44 -> DamageType.THROWN;
             case 3 -> DamageType.CAMPFIRE;
             case 6 -> DamageType.DROWN;
             case 10 -> DamageType.FALL;

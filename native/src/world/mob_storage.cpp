@@ -17,12 +17,13 @@ static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(double) == 8);
 // Only worlds with a live spectral effect require v3. Keep writing v2
 // for unaffected dimensions so their existing readers remain usable.
+constexpr char kHatched[] = "MCMOBS4\n";
 constexpr char kEffects[] = "MCMOBS3\n";
 constexpr char kMagic[] = "MCMOBS2\n";
 constexpr char kLegacy[] = "MCMOBS1\n";
 constexpr std::size_t kMagicBytes = 8;
 constexpr std::size_t kNameLimit = 4096;
-constexpr std::size_t kMaxSize = 20 + (kNameLimit + 87) * kCapacity;
+constexpr std::size_t kMaxSize = 20 + (kNameLimit + 90) * kCapacity;
 
 struct Reader {
     const std::uint8_t* current;
@@ -53,10 +54,12 @@ bool valid(const Record& record) {
         std::fabs(s.x) <= 30000000 && std::fabs(s.z) <= 30000000 && std::fabs(s.y) <= 4096 &&
         std::isfinite(s.vx) && std::isfinite(s.vy) && std::isfinite(s.vz) &&
         std::isfinite(s.yaw) && std::isfinite(s.pitch) && std::isfinite(s.health) && s.health > 0 &&
-        s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0;
+        s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
+        s.growth_ticks <= 24000 && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
+        (s.hatched <= 1 || record.name == "chicken");
 }
 
-bool decode(Reader& reader, bool legacy, bool effects, Record& record) {
+bool decode(Reader& reader, bool legacy, bool effects, bool hatches, Record& record) {
     std::uint16_t length;
     if (!reader.next(length) || !length || length > kNameLimit || reader.remaining < length) return false;
     record.name.assign(reinterpret_cast<const char*>(reader.current), length);
@@ -69,6 +72,7 @@ bool decode(Reader& reader, bool legacy, bool effects, Record& record) {
         !reader.next(s.yaw) || !reader.next(s.pitch) || !reader.next(s.age_ticks) ||
         !reader.next(s.attack_cooldown) || !reader.next(grounded) || grounded > 1 ||
         (!legacy && !reader.next(s.out_of_range_ticks)) || (effects && !reader.next(s.glow_ticks))) return false;
+    if (hatches && (!reader.next(s.growth_ticks) || !reader.next(s.hatched))) return false;
     s.on_ground = grounded != 0;
     return valid(record);
 }
@@ -104,7 +108,8 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::ifstream input(path, std::ios::binary);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool effects = !std::memcmp(bytes.data(), kEffects, kMagicBytes);
+    const bool hatches = !std::memcmp(bytes.data(), kHatched, kMagicBytes);
+    const bool effects = hatches || !std::memcmp(bytes.data(), kEffects, kMagicBytes);
     Reader reader{bytes.data() + kMagicBytes, bytes.size() - kMagicBytes};
     if (!legacy) {
         if ((!effects && std::memcmp(bytes.data(), kMagic, kMagicBytes) != 0) || reader.remaining < 12) return false;
@@ -120,7 +125,7 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::vector<Record> staged;
     staged.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (!decode(reader, legacy, effects, staged.emplace_back())) return false;
+        if (!decode(reader, legacy, effects, hatches, staged.emplace_back())) return false;
     }
     if (reader.remaining) return false;
     records.swap(staged);
@@ -132,9 +137,11 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     if (records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool effects = std::any_of(records.begin(),records.end(),
+    const bool hatches = std::any_of(records.begin(),records.end(),
+            [](const Record& row){ return row.state.hatched != 0; });
+    const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = effects ? kEffects : kMagic;
+    const char* magic = hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
     append(bytes, static_cast<std::uint32_t>(records.size()));
@@ -142,6 +149,10 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
         if (!valid(row)) return false;
         encode(bytes, row);
         if (effects) append(bytes, row.state.glow_ticks);
+        if (hatches) {
+            append(bytes, row.state.growth_ticks);
+            append(bytes, row.state.hatched);
+        }
     }
     append(bytes, static_cast<std::uint32_t>(mz_crc32(MZ_CRC32_INIT, bytes.data(), bytes.size())));
     std::filesystem::create_directories(path.parent_path());

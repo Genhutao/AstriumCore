@@ -32,7 +32,8 @@ public final class CombatMob implements InvocationHandler {
     private final double[] state = new double[4];
     private final LivingEntity api;
     private long motionTick = Long.MIN_VALUE;
-    private int age, targetId, glowTicks;
+    private int age, targetId, glowTicks, growthTicks, hatchVariant;
+    private boolean pendingHatch;
     private float yaw, pitch;
     private boolean onGround;
     private double width, height, eyeHeight, vx, vy, vz;
@@ -108,13 +109,21 @@ public final class CombatMob implements InvocationHandler {
     }
 
     synchronized LivingEntity update(long[] row, int i, long tick, MobViews.Type spec) {
-        width = spec.width();
-        height = spec.height();
-        if (type == EntityType.UNKNOWN) eyeHeight = height * .85;
         onGround = (row[i + 1] & 1) != 0;
         glowTicks = (int)row[i + 1] >>> 1;
         age = (int) (row[i + 2] >>> 32);
-        targetId = (int) row[i + 2];
+        // Real player IDs are positive. An ageable spawn carries a tagged
+        // negative value instead of a target, keeping the row width stable.
+        int target = (int) row[i + 2];
+        boolean hatch = (target & 0xfff80000) == 0x80000000;
+        pendingHatch = hatch && (target & 0x40000) != 0;
+        hatchVariant = hatch ? (target >>> 16) & 3 : 0;
+        growthTicks = hatch ? target & 0xffff : 0;
+        targetId = hatch ? 0 : target;
+        double scale = growthTicks == 0 ? 1 : .5;
+        width = spec.width() * scale;
+        height = spec.height() * scale;
+        eyeHeight = type == EntityType.UNKNOWN ? height * .85 : EntityDefaults.forType(type).eyeHeight() * scale;
         yaw = Float.intBitsToFloat((int) (row[i + 3] >>> 32));
         pitch = Float.intBitsToFloat((int) row[i + 3]);
         vx = Double.longBitsToDouble(row[i + 4]);
@@ -122,6 +131,18 @@ public final class CombatMob implements InvocationHandler {
         vz = Double.longBitsToDouble(row[i + 6]);
         motionTick = tick;
         return api;
+    }
+
+    synchronized void invalidateHatch() { motionTick = Long.MIN_VALUE; }
+
+    private org.bukkit.entity.Chicken.Variant chickenVariant() {
+        if (type != EntityType.CHICKEN) throw new UnsupportedOperationException("No variant for " + type);
+        refresh();
+        return switch (hatchVariant) {
+            case 2 -> org.bukkit.entity.Chicken.Variant.COLD;
+            case 3 -> org.bukkit.entity.Chicken.Variant.WARM;
+            default -> org.bukkit.entity.Chicken.Variant.TEMPERATE;
+        };
     }
 
     private synchronized boolean sample() {
@@ -164,7 +185,18 @@ public final class CombatMob implements InvocationHandler {
             case "getName" -> name;
             case "getWorld" -> world;
             case "getServer" -> org.bukkit.Bukkit.getServer();
-            case "isValid", "isInWorld" -> refresh();
+            case "isValid", "isInWorld" -> refresh() && !pendingHatch;
+            case "getAge" -> { refresh(); yield -growthTicks; }
+            case "isAdult", "canBreed" -> { refresh(); yield growthTicks == 0; }
+            case "isBaby" -> { refresh(); yield growthTicks > 0; }
+            case "getAgeLock", "isChickenJockey" -> false;
+            case "getVariant" -> chickenVariant();
+            case "getEntitySpawnReason" -> {
+                refresh();
+                yield hatchVariant != 0 || pendingHatch
+                        ? org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.EGG
+                        : org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
+            }
             case "getWidth" -> { refresh(); yield width; }
             case "getHeight" -> { refresh(); yield height; }
             case "getBoundingBox" -> bounds();

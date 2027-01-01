@@ -110,6 +110,7 @@ def check_crossbows(out, args):
         # the wire before the next test modifies the shooter's inventory.
         arrow = arrows[0][1]
         expect(admin, '/execute if entity @e[type=arrow,distance=..12]', 'Test passed, count: 1')
+        expect(admin, '/execute if entity @e[type=#minecraft:arrows,distance=..12]', 'Test passed, count: 1')
         expect(admin, '/execute in minecraft:the_nether unless entity @e[type=arrow,distance=..12]', 'Test passed')
         expect(admin, f'/data get entity {arrow} id', 'following entity data: "minecraft:arrow"')
         expect(admin, '/data get entity @n[type=arrow] inGround', 'following entity data: 1b')

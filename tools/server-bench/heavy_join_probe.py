@@ -1241,7 +1241,7 @@ def wait_text(bot, start: int, text: str | None = None, timeout: float = 4.0,
             elif joined and time.monotonic() - last_change >= settle:
                 return joined
         time.sleep(0.04)
-    return joined
+    return texts_since(bot, start)
 
 
 def _sign_extend_bits(value: int, bits: int) -> int:
@@ -1480,6 +1480,46 @@ def decode_inventory_sync(packets, max_slots: int = 64):
     return out
 
 
+def wait_hand_pickup(bot, start, pos, expected, *, require_drop=False, timeout=12.0):
+    """Observe one dig through its asynchronous confirmation and inventory sync.
+
+    Wall-clock delays include the plugin callback, the tick-side drop queue, the
+    pickup cooldown and the per-connection flush. Consume only the packet slice
+    already copied. An append while decoding must be read on the next iteration.
+    """
+    t0 = time.monotonic()
+    broken, drops, syncs = {}, [], []
+    picked = False
+    # The item cooldown is measured in game ticks. A modded world can
+    # stall after acknowledging the dig. Allow a bounded extension only
+    # for confirmed air and fewer than two subsequent time samples.
+    time_samples = 0
+    x, y, z = pos
+    while True:
+        packets = bot.packets[start:]
+        start += len(packets)
+        for upd in decode_block_updates(packets):
+            if upd['pos'] == [x, y, z]:
+                broken = {'x': x, 'y': y, 'z': z, 'state': upd['state'], 'pid': upd['pid']}
+        for pkt in packets:
+            if pkt[0] == 0x6F and broken.get('state') == 0:
+                time_samples += 1
+            if pkt[0] == PID_PLAY_ADD_ENTITY:
+                ae = parse_add_entity(pkt[1])
+                if (ae and ae['type'] == 71 and abs(ae['x'] - (x + 0.5)) <= 3.0
+                        and abs(ae['z'] - (z + 0.5)) <= 3.0):
+                    drops.append(ae)
+        updates = decode_inventory_sync(packets)
+        syncs.extend(updates)
+        picked |= any(expected(w) for w in updates)
+        elapsed = time.monotonic() - t0
+        confirmed = broken.get('state') == 0
+        limit = timeout * 3 if confirmed and time_samples < 2 else timeout
+        if (confirmed and picked and (drops or not require_drop)) or elapsed >= limit:
+            return broken, drops, syncs, picked, round(1000 * elapsed, 1)
+        time.sleep(0.04)
+
+
 def wait_play_settled(bot, timeout: float = 8.0) -> bool:
     """第 158 轮（round 114）：等待新进服 bot 收到服务端 PLAY 收尾标记（Declare Commands
     0x10 + Chunk Batch Finished 0x0B），确保宿主 N4 init / play_slots_add 已完成——否则
@@ -1499,13 +1539,11 @@ def wait_play_settled(bot, timeout: float = 8.0) -> bool:
 
 
 def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0, retries: int = 2):
-    # Round 62/139: under CPU contention or heavy mod tick stalls (big-globe/decocraft
-    # worldgen) the bridge occasionally reports the command was not executed:
-    # "命令未执行（命令通道失败）..." or "NOT EXECUTED: Java executeFromNetwork 返回 null
-    # （tick 线程未运行/超时/队列满）". A short probe timeout can also return an empty
-    # reply before that 7-10s bridge timeout marker arrives. Retry (up to 3 attempts)
-    # only on these transient markers or an expected-text command with an empty reply;
-    # an executed command with any real reply is never retried. Attempts are recorded.
+    # A pending command can be claimed for 3 s and finish up to 6 s later.
+    # An empty window never proves the command was cancelled. Only the bridge's
+    # explicit NOT EXECUTED reply permits resubmission, even for an expected text.
+    if text is not None:
+        timeout = max(timeout, 10.0)
     attempts = 0
     for attempt in range(retries + 1):
         attempts = attempt + 1
@@ -1513,11 +1551,10 @@ def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0, retrie
         t0 = time.monotonic()
         bot.command(cmd)
         reply = wait_text(bot, start, text=text, timeout=timeout)
-        transient = ('NOT EXECUTED' in reply or '命令未执行' in reply
-                     or (text is not None and reply == ''))
+        transient = 'NOT EXECUTED' in reply or '命令未执行' in reply
         if not transient or attempt >= retries:
             break
-        time.sleep(1.2 if reply == '' else 0.6)
+        time.sleep(0.6)
     newpkts = bot.packets[start:]
     return {
         'cmd': cmd,
@@ -3778,7 +3815,7 @@ def run_slug(slug: str, args) -> dict:
                     for pkt in new_pkts:
                         if pkt[0] in (0x14, 0x12, 0x6A):
                             consumed_sync += decode_inventory_sync([pkt])
-                    seen_place = len(bot.packets)
+                    seen_place += len(new_pkts)
                     if placed and consumed_sync:
                         break
                 mb['place_updates'] = place_updates[:8]
@@ -3796,29 +3833,19 @@ def run_slug(slug: str, args) -> dict:
             bot.player_action(0, 0, -59, 0, 1, 102)
             time.sleep(0.15)
             bot.player_action(2, 0, -59, 0, 1, 103)
-            time.sleep(1.9)
-            broken = {}
-            drops = []
-            pickup_sync = []
-            for upd in decode_block_updates(bot.packets[st_brk:]):
-                if upd['pos'] == [0, -59, 0]:
-                    broken = {'x': 0, 'y': -59, 'z': 0, 'state': upd['state'],
-                              'pid': upd['pid']}
-            for pkt in bot.packets[st_brk:]:
-                if pkt[0] == 0x01:
-                    ae = parse_add_entity(pkt[1])
-                    if ae:
-                        drops.append(ae)
-                if pkt[0] in (0x14, 0x12, 0x6A):
-                    pickup_sync += decode_inventory_sync([pkt])
+            def same_stack(w):
+                return (hotbar_slot is not None and w['mod_id'] and w['item_id'] == block_item_id
+                        and w['count'] == give_count
+                        and w['slot'] == (hotbar_slot if w['pid'] == 0x6A else hotbar_slot + 36))
+
+            broken, drops, pickup_sync, picked_ok, mb['pickup_wait_ms'] = wait_hand_pickup(
+                bot, st_brk, (0, -59, 0), same_stack)
             broken_obs = run_cmd(bot, '/execute if block 0 -59 0 minecraft:air run say r21-broken-air',
                                  'r21-broken-air', timeout=5.0)
             mb['broken'] = broken
             mb['broken_observe'] = broken_obs['reply'][:240]
             mb['dropped_entities'] = drops[:6]
             mb['pickup_sync'] = [w for w in pickup_sync if w['mod_id']][:8]
-            picked_ok = any(w['mod_id'] and w['item_id'] == block_item_id
-                            and w['count'] == give_count for w in pickup_sync)
             break_ok = bool(broken.get('state', -1) == 0
                             and 'r21-broken-air' in broken_obs['reply'] and picked_ok)
             # Leave a mod block placed in the world: the shutdown save must persist it via
@@ -3917,7 +3944,7 @@ def run_slug(slug: str, args) -> dict:
         for cmd in tgt['commands']:
             payloads_before = len(CUSTOM_PAYLOAD_EVIDENCE)
             packets_before = len(bot.packets)
-            r = run_cmd(bot, '/' + cmd, timeout=5.0)
+            r = run_cmd(bot, '/' + cmd, timeout=10.0)
             # 该命令期间新到的自定义载荷（命令源玩家连接绑定后，Fabric
             # ServerPlayNetworking.send 会真实下发；/chronicle reset 正是这种静默成功命令）。
             new_payloads = CUSTOM_PAYLOAD_EVIDENCE[payloads_before:]
@@ -4581,7 +4608,7 @@ def run_slug(slug: str, args) -> dict:
                     for pkt in newp:
                         if pkt[0] in (0x14, 0x12, 0x6A):
                             consumed += decode_inventory_sync([pkt])
-                    seen = len(bot.packets)
+                    seen += len(newp)
                     if placed and consumed:
                         break
             obs = run_cmd(bot, '/execute if block 1 -59 1 bigglobe:budding_quartz'
@@ -4592,17 +4619,9 @@ def run_slug(slug: str, args) -> dict:
             bot.player_action(0, 1, -59, 1, 1, 202)
             time.sleep(0.15)
             bot.player_action(2, 1, -59, 1, 1, 203)
-            time.sleep(2.0)
-            drops = []
-            syncs = []
-            for pkt in bot.packets[st_d:]:
-                if pkt[0] == 0x01:
-                    ae = parse_add_entity(pkt[1])
-                    if (ae and ae['type'] == 71 and abs(ae['x'] - 1.5) <= 3.0
-                            and abs(ae['z'] - 1.5) <= 3.0):
-                        drops.append(ae)
-                if pkt[0] in (0x14, 0x12, 0x6A):
-                    syncs += decode_inventory_sync([pkt])
+            _, drops, syncs, _, hb['pickup_wait_ms'] = wait_hand_pickup(
+                bot, st_d, (1, -59, 1),
+                lambda w: w['item_id'] == rq_id and w['count'] > 0, require_drop=True)
             broken_obs = run_cmd(bot, '/execute if block 1 -59 1 minecraft:air'
                                  ' run say r38-broken-air', 'r38-broken-air', timeout=5.0)
             bq_after = [w for w in syncs if w['item_id'] == bq_id and w['count'] > 0]

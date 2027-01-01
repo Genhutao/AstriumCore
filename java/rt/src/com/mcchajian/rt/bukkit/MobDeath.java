@@ -32,6 +32,7 @@ final class MobDeath {
         this.killer = (McPlayer) hit.getDamageSource().getCausingEntity();
         LivingEntity entity = (LivingEntity) hit.getEntity();
         this.position = entity.getLocation().clone();
+        if (entity instanceof org.bukkit.entity.Ageable age && !age.isAdult()) loot = false;
         var drops = loot ? rolls(entity.getName(), lootContext, fallback) : new ArrayList<ItemStack>();
         var event = new EntityDeathEvent(entity, hit.getDamageSource(), drops,
                 loot ? reward(entity, hostile) : 0);

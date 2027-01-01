@@ -168,7 +168,40 @@ public final class DataCommand implements BuiltinCommand {
 
     /** 玩家实体 NBT 只读子集（全部字段来自真实运行时状态）。 */
     static Nbt.CompoundTag playerNbt(final McPlayer player, final String key) {
+        return playerNbt(player, key, InventoryMode.AVAILABLE);
+    }
+
+    enum InventoryMode { COUNTS, AVAILABLE, REQUIRE_COMPONENTS }
+
+    // Selectors request only the keys used by their predicates. /data keeps its full view.
+    static Nbt.CompoundTag playerNbt(final Player player, final String key, final InventoryMode mode) {
         final Nbt.CompoundTag root = new Nbt.CompoundTag();
+        if (key == null || "id".equals(key)) root.putString("id", "minecraft:player");
+        if (key == null || "playerGameType".equals(key)) {
+            root.putInt("playerGameType", player.getGameMode().getValue());
+        }
+        if (key == null || "Tags".equals(key)) {
+            var values = player.getScoreboardTags();
+            if (!values.isEmpty()) {
+                List<Nbt.Tag> tags = new ArrayList<>(values.size());
+                for (String value : values) tags.add(new Nbt.StringTag(value));
+                root.put("Tags", new Nbt.ListTag(Nbt.TAG_STRING, tags));
+            }
+        }
+        if (key == null || "OnGround".equals(key)) root.putByte("OnGround", (byte) (player.isOnGround() ? 1 : 0));
+        if (key == null || "Air".equals(key)) root.put("Air", new Nbt.ShortTag((short) player.getRemainingAir()));
+        if (key == null || "Motion".equals(key) || "Fire".equals(key)) {
+            try {
+                if (key == null || "Motion".equals(key)) {
+                    var v = player.getVelocity();
+                    root.put("Motion", new Nbt.ListTag(Nbt.TAG_DOUBLE, List.of(new Nbt.DoubleTag(v.getX()),
+                            new Nbt.DoubleTag(v.getY()), new Nbt.DoubleTag(v.getZ()))));
+                }
+                if (key == null || "Fire".equals(key)) root.put("Fire", new Nbt.ShortTag((short) player.getFireTicks()));
+            } catch (IllegalStateException | UnsupportedOperationException unavailable) {
+                if (key != null) throw new IllegalArgumentException("Player combat data unavailable", unavailable);
+            }
+        }
         if (key == null || "Health".equals(key)) {
             try {
                 root.put("Health", new Nbt.FloatTag((float) player.getHealth()));
@@ -231,10 +264,42 @@ public final class DataCommand implements BuiltinCommand {
         if (key == null || "XpTotal".equals(key)) root.put("XpTotal", new Nbt.IntTag(player.getTotalExperience()));
         if (key == null || "Inventory".equals(key) || "SelectedItem".equals(key)
                 || "SelectedItemSlot".equals(key)) {
-            readInventory(player, root, key);
+            readInventory(player, root, key, mode);
         }
         if (key == null || "EnderItems".equals(key)) root.put("EnderItems", EnderSlots.entries(player));
         return root;
+    }
+
+    private static final class InventoryReader {
+        private final InventoryMode mode;
+        private Nbt.BoundedReader reader;
+        private int remaining = 4 * 1024 * 1024;
+
+        InventoryReader(InventoryMode mode) {
+            this.mode = mode;
+        }
+
+        void components(PlayerInventoryImpl inv, int slot, Nbt.CompoundTag entry) {
+            if (mode == InventoryMode.COUNTS) return;
+            byte[] payload = inv.getSavedItem(slot).payload();
+            if (payload == null) {
+                // Its original native bytes are retained on disk, not available to the JVM.
+                // In particular, a negative component filter must not match by accident.
+                if (mode == InventoryMode.REQUIRE_COMPONENTS) {
+                    throw new IllegalArgumentException("Cannot query opaque item components in slot " + slot);
+                }
+                return;
+            }
+            if (payload.length == 0) return;
+            if (payload.length > remaining) throw new IllegalArgumentException("Player item NBT limit exceeded");
+            remaining -= payload.length;
+            if (reader == null) reader = new Nbt.BoundedReader(2 * 1024 * 1024, 128, 131072, 262144);
+            if (!(reader.read(payload, true) instanceof Nbt.CompoundTag root)
+                    || !(root.get("components") instanceof Nbt.CompoundTag patch)) {
+                throw new IllegalArgumentException("Invalid player item components in slot " + slot);
+            }
+            entry.put("components", patch);
+        }
     }
 
     private static Nbt.CompoundTag itemTag(final PlayerInventoryImpl.CommandItem item, final int index) {
@@ -250,22 +315,35 @@ public final class DataCommand implements BuiltinCommand {
         return entry;
     }
 
-    private static void readInventory(final McPlayer player, final Nbt.CompoundTag root, final String key) {
-        if (!(player.getInventory() instanceof PlayerInventoryImpl inventory)) return;
+    private static void readInventory(final Player player, final Nbt.CompoundTag root, final String key,
+                                      final InventoryMode mode) {
+        if (!(player.getInventory() instanceof PlayerInventoryImpl inventory)) {
+            if (key != null) throw new IllegalArgumentException("Player inventory unavailable");
+            return;
+        }
         synchronized (inventory) {
+            final var reader = new InventoryReader(mode);
             final int held = inventory.getHeldItemSlot();
             if (key == null || "SelectedItemSlot".equals(key)) {
                 root.put("SelectedItemSlot", new Nbt.IntTag(held));
             }
             if (key == null || "SelectedItem".equals(key)) {
                 final var selected = inventory.commandItem(held);
-                if (selected != null) root.put("SelectedItem", itemTag(selected, -1));
+                if (selected != null) {
+                    var entry = itemTag(selected, -1);
+                    reader.components(inventory, held, entry);
+                    root.put("SelectedItem", entry);
+                }
             }
             if (key == null || "Inventory".equals(key)) {
                 final List<Nbt.Tag> contents = new ArrayList<>();
                 for (int i = 0; i < InventoryLayout.SIZE; ++i) {
                     final var item = inventory.commandItem(i);
-                    if (item != null) contents.add(itemTag(item, i));
+                    if (item != null) {
+                        var entry = itemTag(item, i);
+                        reader.components(inventory, i, entry);
+                        contents.add(entry);
+                    }
                 }
                 root.put("Inventory", new Nbt.ListTag(Nbt.TAG_COMPOUND, contents));
             }

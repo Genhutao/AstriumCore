@@ -2032,6 +2032,14 @@ public final class Bootstrap {
                 && com.mcchajian.rt.bukkit.PlayerMelee.permitsFriendlyFire(target, shooter);
     }
 
+    public static byte[] networkEggHatch(int id) {
+        return com.mcchajian.rt.bukkit.PlayerArrows.hatch(id);
+    }
+
+    public static boolean networkHatchSpawn(int dimension, int wire) {
+        return com.mcchajian.rt.entity.MobViews.approveHatch(dimension,wire);
+    }
+
     public static boolean networkArrowContact(int arrow, int entity, int x, int y, int z, int face) {
         return com.mcchajian.rt.bukkit.PlayerArrows.contact(arrow, entity, x, y, z, face);
     }

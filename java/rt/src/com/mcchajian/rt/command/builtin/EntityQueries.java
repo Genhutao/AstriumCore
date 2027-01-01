@@ -6,7 +6,6 @@ import com.mcchajian.rt.mixin.RealShadowRuntime;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.AbstractArrow;
-import org.bukkit.entity.EnderPearl;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.ExperienceOrb;
@@ -15,6 +14,7 @@ import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.SpectralArrow;
+import org.bukkit.entity.ThrowableProjectile;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.ArrayList;
@@ -38,7 +38,9 @@ final class EntityQueries {
         }
         if (type != EntityType.PLAYER && type != EntityType.ITEM
                 && type != EntityType.EXPERIENCE_ORB && type != EntityType.ARROW
-                && type != EntityType.SPECTRAL_ARROW && type != EntityType.ENDER_PEARL && !type.isAlive()) {
+                && type != EntityType.SPECTRAL_ARROW && type != EntityType.ENDER_PEARL
+                && type != EntityType.EXPERIENCE_BOTTLE && type != EntityType.EGG
+                && type != EntityType.SNOWBALL && !type.isAlive()) {
             throw new IllegalArgumentException("No runtime entity view for " + raw);
         }
         return key;
@@ -53,7 +55,7 @@ final class EntityQueries {
 
     private static boolean readable(Entity entity) {
         return entity instanceof Item || entity instanceof LivingEntity || entity instanceof ExperienceOrb
-                || entity instanceof AbstractArrow || entity instanceof EnderPearl;
+                || entity instanceof AbstractArrow || entity instanceof ThrowableProjectile;
     }
 
     // Select one native pool before taking entity snapshots. Inverted-only
@@ -63,7 +65,8 @@ final class EntityQueries {
             case "minecraft:item" -> Item.class;
             case "minecraft:experience_orb" -> ExperienceOrb.class;
             case "minecraft:arrow", "minecraft:spectral_arrow" -> AbstractArrow.class;
-            case "minecraft:ender_pearl" -> EnderPearl.class;
+            case "minecraft:ender_pearl", "minecraft:experience_bottle", "minecraft:egg", "minecraft:snowball"
+                    -> ThrowableProjectile.class;
             default -> LivingEntity.class;
         };
     }
@@ -209,6 +212,10 @@ final class EntityQueries {
         }
         if ((key == null || "LeftOwner".equals(key)) && entity.hasLeftShooter()) root.putByte("LeftOwner", (byte) 1);
         if (key == null || "HasBeenShot".equals(key)) root.putByte("HasBeenShot", (byte) (entity.hasBeenShot() ? 1 : 0));
+        if (entity instanceof ThrowableProjectile thrown) {
+            if (key == null || "Item".equals(key)) root.put("Item", stackTag(thrown.getItem()));
+            return;
+        }
         if (!(entity instanceof AbstractArrow arrow)) return;
         if (key == null || "life".equals(key)) root.put("life", new Nbt.ShortTag((short) arrow.getLifetimeTicks()));
         if (key == null || "inGround".equals(key)) root.putByte("inGround", (byte) (arrow.isInBlock() ? 1 : 0));

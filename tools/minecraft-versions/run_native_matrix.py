@@ -2,7 +2,7 @@
 """Generate tables and test writable direct PLAY on a single localhost listener, serially.
 
 The short run tests saved-item refusal and two player crafting scenarios on
-every release. --full adds per-adapter startup guards, three world restarts
+every release. --full adds real workbench and chest transactions, per-adapter startup guards, three world restarts
 and concurrent older/774/newer sessions. Each live test uses a fresh copy.
 """
 import argparse
@@ -126,6 +126,11 @@ def run(args):
         for label, extra in [('pocket', []), ('stew', ['--stew'])]:
             exercise(label, 'run_native_pocket', grid + extra, adapted)
         if args.full:
+            # Earlier matrices did not exercise stations. A current archive
+            # declaring that check must never silently pass without it.
+            if (live or 'stations' in read_pass(source / 'report.json')['checks'] or
+                    (source / 'runs/stations/report.json').exists()):
+                exercise('stations', 'run_native_pocket', grid + ['--stations'], adapted)
             for p, folder in tables.items():
                 options = ['--protocol', p, '--tables', folder]
                 if live:

@@ -40,6 +40,8 @@
 #include "../world/furnace_data.h"
 #include "../world/item_stack_limits.h"
 #include "../world/furnace_rules.h"
+#include "../datapack/cooking_index.h"
+#include <cmath>
 #include "../world/brewing_rules.h"
 #include "../world/compost.h"
 
@@ -179,6 +181,8 @@ struct Entry {
     Status status = Status::absent;
     std::vector<std::uint8_t> entity;
     bool changed = false;
+    bool check_lit = true;
+    std::array<std::size_t, 4> clock_offsets{};
     // task-190 运行时状态（不持久化；方块状态/NBT 为权威）：
     bool powered_prev = false;  // dispenser/dropper 红石上升沿检测
     int action_delay = 0;       // 4gt 触发延迟
@@ -530,6 +534,107 @@ constexpr std::array kTimers{
     std::pair{"cooking_total_time", &FurnaceTimers::cooking_total_time},
 };
 
+// Cache only direct, fixed-width integer children of the document that we
+// actually serialized. Never search the byte stream for field names: an item
+// component or a plugin compound can contain the same key. Offsets belong to
+// this exact entity image and are rebuilt after each structural edit.
+void index_clock_fields(Entry& entry, mc_nbt_tag* root) {
+    entry.clock_offsets = {};
+    const auto kind = entry.snapshot.kind;
+    if (!furnace(kind) && !hopper_kind(kind) && !brewing_kind(kind)) return;
+    const auto& bytes = entry.entity;
+    if (bytes.size() < 4 || bytes[0] != MC_NBT_COMPOUND || bytes.back() != MC_NBT_END) return;
+    std::size_t pos = 3u + (static_cast<unsigned>(bytes[1]) << 8) + bytes[2];
+    decltype(entry.clock_offsets) found{};
+    for (std::size_t i = 0; i < mc_nbt_count(root); ++i) {
+        auto* node = mc_nbt_at(root, i);
+        const std::size_t n = mc_nbt_serialized_size(node);
+        if (!n || pos >= bytes.size() || n >= bytes.size() - pos) return;
+        pos += n;
+        const auto type = mc_nbt_type(node);
+        if (type != MC_NBT_BYTE && type != MC_NBT_SHORT && type != MC_NBT_INT) continue;
+        const std::string_view key(mc_nbt_name(node));
+        std::size_t index = found.size(), width = 0;
+        if (furnace(kind) && type == MC_NBT_SHORT) {
+            for (std::size_t j = 0; j < kTimers.size(); ++j) {
+                if (key == kTimers[j].first) { index = j; width = 2; break; }
+            }
+        } else if (hopper_kind(kind) && key == "TransferCooldown" && type == MC_NBT_INT) {
+            index = 0;
+            width = 4;
+        } else if (brewing_kind(kind) && key == "BrewTime" && type == MC_NBT_SHORT) {
+            index = 0;
+            width = 2;
+        } else if (brewing_kind(kind) && key == "Fuel" && type == MC_NBT_BYTE) {
+            index = 1;
+            width = 1;
+        }
+        if (index == found.size()) continue;
+        if (found[index] || n != 3u + key.size() + width) return;
+        found[index] = pos - width;
+    }
+    if (pos + 1 == bytes.size()) entry.clock_offsets = found;
+}
+
+struct ClockEdit {
+    std::size_t offset;
+    int* value;
+    int after;
+    unsigned width;
+};
+
+// Caller holds repository_mutex. Validate *all* old bytes before modifying
+// anything. Missing fields, unusual legacy types and ambiguous documents use
+// the normal parse/edit/serialize path instead.
+bool patch_clock(Entry& entry, std::span<const ClockEdit> edits) {
+    auto& bytes = entry.entity;
+    bool changed = false;
+    for (const auto& edit : edits) {
+        if (edit.after == *edit.value) continue;
+        if (!edit.offset || edit.offset >= bytes.size() || edit.width >= bytes.size() - edit.offset ||
+            edit.after < 0 || edit.after > (edit.width == 1 ? INT8_MAX :
+                edit.width == 2 ? INT16_MAX : INT32_MAX)) return false;
+        std::uint32_t before = 0;
+        for (unsigned i = 0; i < edit.width; ++i) before = (before << 8) | bytes[edit.offset + i];
+        if (before != static_cast<std::uint32_t>(*edit.value)) return false;
+        changed = true;
+    }
+    if (!changed) return true;
+    for (const auto& edit : edits) {
+        if (edit.after == *edit.value) continue;
+        auto raw = static_cast<std::uint32_t>(edit.after);
+        for (unsigned i = edit.width; i != 0; --i) {
+            bytes[edit.offset + i - 1] = static_cast<std::uint8_t>(raw);
+            raw >>= 8;
+        }
+        *edit.value = edit.after;
+    }
+    entry.snapshot.revision = next_revision++;
+    entry.changed = true;
+    return true;
+}
+
+bool patch_furnace(Entry& entry, const FurnaceTimers& after) {
+    std::array<ClockEdit, kTimers.size()> edits{};
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        const auto key = kTimers[i].second;
+        edits[i] = {entry.clock_offsets[i], &(entry.snapshot.timers.*key), after.*key, 2};
+    }
+    return patch_clock(entry, edits);
+}
+
+int furnace_family(Kind kind) {
+    if (kind == Kind::furnace) return 0;
+    if (kind == Kind::blast_furnace) return 1;
+    if (kind == Kind::smoker) return 2;
+    return -1;
+}
+
+int cook_ticks(const mc::recipes::CookingRecipe* recipe, double speed) {
+    return static_cast<int>(std::clamp(std::ceil((recipe ? recipe->ticks : 200) / speed),
+                                       1.0, static_cast<double>(INT16_MAX)));
+}
+
 bool valid_id(const std::string& id) {
     const auto separator = id.find(':');
     if (id.empty() || id.size() > 65535 || separator == 0 || separator == id.size() - 1) {
@@ -603,10 +708,13 @@ bool read_presentation(mc_nbt_tag* root, Snapshot& result) {
 Status decode_entity(mc_nbt_tag* entity, Entry& entry) {
     if (!mc_nbt::serialize_to(entity, entry.entity)) return Status::unreadable;
     if (mc_nbt_find(entity, "LootTable")) return Status::loot_pending;
+    index_clock_fields(entry, entity);
     if (!read_presentation(entity, entry.snapshot)) return Status::unreadable;
     const Kind kind = entry.snapshot.kind;
     entry.snapshot.slot_count = container_slots(kind);
     if (furnace(kind)) {
+        const double speed = mc_nbt_get_double(mc_nbt_find(entity, "Paper.CookSpeedMultiplier"), 1.0);
+        if (std::isfinite(speed) && speed > 0) entry.snapshot.cook_speed = speed;
         for (const auto& [name, member] : kTimers) {
             const int value = integer(entity, name, MC_NBT_SHORT, 0);
             entry.snapshot.timers.*member = value;
@@ -789,7 +897,20 @@ Status update_entity(const Edit& edit, Entry& next) {
         !brewing_kind(next.snapshot.kind)) {
         return Status::invalid;
     }
-    const bool changed_timers = edit.timers && *edit.timers != next.snapshot.timers;
+    auto automatic = next.snapshot.timers;
+    const auto* timers = edit.timers;
+    if (!timers && slot_updates[0] && furnace(next.snapshot.kind)) {
+        const auto& old = next.snapshot.slots[0];
+        const auto& input = *slot_updates[0];
+        if (input.id != old.id || input.payload != old.payload) {
+            const auto* recipe = mc::recipes::cooking_index().find(
+                furnace_family(next.snapshot.kind), input.id.c_str());
+            automatic.cooking_time_spent = 0;
+            automatic.cooking_total_time = cook_ticks(recipe, next.snapshot.cook_speed);
+            timers = &automatic;
+        }
+    }
+    const bool changed_timers = timers && *timers != next.snapshot.timers;
     const bool changed_cooldown =
         edit.transfer_cooldown && *edit.transfer_cooldown != next.snapshot.transfer_cooldown;
     const bool changed_triggered =
@@ -833,14 +954,16 @@ Status update_entity(const Edit& edit, Entry& next) {
     }
     if (changed_timers) {
         for (const auto& [name, member] : kTimers) {
-            const int value = edit.timers->*member;
-            if (value == next.snapshot.timers.*member) continue;
+            const int value = timers->*member;
+            if (value == next.snapshot.timers.*member && mc_nbt_find(entity.get(), name)) continue;
             if (value < 0 || value > INT16_MAX ||
                 !set(entity.get(), tag(mc_nbt_new_short(name, static_cast<std::int16_t>(value))))) {
                 return Status::invalid;
             }
         }
-        next.snapshot.timers = *edit.timers;
+        if ((timers->lit_time_remaining > 0) != (next.snapshot.timers.lit_time_remaining > 0))
+            next.check_lit = true;
+        next.snapshot.timers = *timers;
     }
     if (changed_cooldown) {
         if (!set(entity.get(),
@@ -874,6 +997,7 @@ Status update_entity(const Edit& edit, Entry& next) {
     }
     for (const auto& update : edit.slots) next.snapshot.slots[update.slot] = update.after;
     if (!mc_nbt::serialize_to(entity.get(), next.entity)) return Status::unreadable;
+    index_clock_fields(next, entity.get());
     next.snapshot.revision = next_revision++;
     if (changed_slots) next.snapshot.slot_revision = next.snapshot.revision;
     next.changed = true;
@@ -1535,20 +1659,21 @@ Kind kind_of_state(std::uint32_t state) {
     return Kind::none;
 }
 
-Revision menu_generation(const mc_chunk_store* store, Position pos) {
+Revision menu_generation(const mc_chunk_store* store, Position pos, MenuProgress* progress) {
     std::lock_guard guard(repository_mutex);
     const Entry* entry = find_entry(store, pos);
+    if (progress) *progress = entry ? entry->snapshot.progress() : MenuProgress{};
     return entry ? entry->snapshot.menu_revision() : 0;
 }
 
-Status commit_hopper_menu(const mc_chunk_store* store, Position pos, const Snapshot& seen,
+Status commit_ticking_menu(const mc_chunk_store* store, Position pos, const Snapshot& seen,
                           std::span<const SlotEdit> slots) {
     std::lock_guard guard(repository_mutex);
     const Entry* current = find_entry(store, pos);
-    if (!current || !seen.incarnation || seen.kind != Kind::hopper ||
-        current->snapshot.kind != Kind::hopper || current->snapshot.incarnation != seen.incarnation ||
+    if (!current || !seen.incarnation || !seen.ticking_menu() ||
+        current->snapshot.kind != seen.kind || current->snapshot.incarnation != seen.incarnation ||
         current->snapshot.menu_revision() != seen.menu_revision()) return Status::stale;
-    // Keep the current TransferCooldown, never restore the value seen before JNI validation.
+    // Merge slots with current progress, never restore timers seen before JNI validation.
     const Edit edit{pos, current->snapshot.revision, slots};
     return commit_many_locked(store, std::span(&edit, 1));
 }
@@ -1679,145 +1804,123 @@ Status block_changed(const mc_chunk_store* store, Position pos, Kind before, Kin
     return Status::ok;
 }
 
-int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out) {
+int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out,
+                  const CookingOutputs* components) {
     out.clear();
-    if (store == nullptr) return 0;
+    if (!store) return 0;
     std::lock_guard guard(repository_mutex);
     auto world = repository.find(store);
     if (world == repository.end()) return 0;
-    const auto furnace_kind = [](Kind kind) -> int {
-        switch (kind) {
-            case Kind::furnace: return 0;
-            case Kind::blast_furnace: return 1;
-            case Kind::smoker: return 2;
-            default: return -1;
-        }
-    };
+    int changed = 0;
     for (auto& [chunk, entries] : world->second) {
-        (void)chunk;
+        bool dirty = false;
         for (auto& [pos, entry] : entries) {
-            if (entry.status != Status::ok || !loaded(store, pos)) continue;
-            const int kind = furnace_kind(entry.snapshot.kind);
-            if (kind < 0) continue;
-            const std::uint32_t state_before = mc_store_get(store, pos.x, pos.y, pos.z);
-            if (kind_of_state(state_before) != entry.snapshot.kind) continue;
-
-            const Snapshot before = entry.snapshot;
-            Snapshot next = before;
-            FurnaceTimers timers = before.timers;
-            const bool was_lit = timers.lit_time_remaining > 0;
+            const auto& before = entry.snapshot;
+            const int family = furnace_family(before.kind);
+            if (family < 0 || entry.status != Status::ok) continue;
+            const auto& input = before.slots[0];
+            const auto& fuel = before.slots[1];
+            const auto& output = before.slots[2];
+            auto timers = before.timers;
+            if (!timers.lit_time_remaining && !timers.cooking_time_spent &&
+                (!input.count || !fuel.count) && !entry.check_lit) continue;
+            if (!loaded(store, pos)) continue;
+            const auto state = mc_store_get(store, pos.x, pos.y, pos.z);
+            if (kind_of_state(state) != before.kind) continue;
+            const bool was_lit = entry.check_lit ? state_prop_is(state, "lit", "true")
+                                                : timers.lit_time_remaining > 0;
             if (timers.lit_time_remaining > 0) --timers.lit_time_remaining;
 
-            Stack& input = next.slots[0];
-            Stack& fuel = next.slots[1];
-            Stack& output = next.slots[2];
-            bool recipe_ok = false;
-            char result_item[64] = {};
-            int result_count = 0;
-            if (input.count > 0) {
-                recipe_ok = furnace_find_recipe(kind, input.id.c_str(), result_item,
-                                                sizeof(result_item), &result_count) != 0;
-            }
-            const auto can_burn = [&]() -> bool {
-                if (input.count <= 0 || !recipe_ok) return false;
-                if (output.count <= 0) return true;
-                return output.id == result_item && output.count + result_count <= 64;
-            };
-
-            bool slots_changed = false;
-            bool lit_changed = false;
+            std::vector<SlotEdit> edits;
             if (timers.lit_time_remaining > 0 || (fuel.count > 0 && input.count > 0)) {
-                // Ignite: vanilla only lights when the recipe can currently burn.
-                if (timers.lit_time_remaining <= 0 && can_burn() && fuel.count > 0) {
-                    int burn = 0;
-                    if (furnace_fuel_ticks(fuel.id.c_str(), &burn) != 0 && burn > 0) {
-                        timers.lit_time_remaining = burn;
-                        timers.lit_total_time = burn;
-                        fuel.count -= 1;
-                        if (fuel.count <= 0) {
-                            const char* remainder = furnace_fuel_remainder(fuel.id.c_str());
-                            if (remainder != nullptr) {
-                                fuel.id = remainder;
-                                fuel.count = 1;
-                                fuel.payload.clear();
-                            } else {
-                                fuel = Stack{};
-                            }
+                const auto* recipe = input.count == 0 ? nullptr :
+                    mc::recipes::cooking_index().find(family, input.id.c_str());
+                const std::vector<std::uint8_t>* payload = nullptr;
+                if (recipe && recipe->has_components) {
+                    // The host resolves recipe JSON via the same item codec as
+                    // crafting before taking the repository lock. A failed codec
+                    // must never silently smelt a different, component-free item.
+                    if (components) {
+                        const auto it = components->find(recipe->info->id);
+                        if (it != components->end()) payload = &it->second;
+                    }
+                    if (!payload) recipe = nullptr;
+                }
+                const bool fits = recipe && recipe->count() <= recipe->stack_limit - output.count &&
+                    (output.count == 0 || (output.id == recipe->info->result &&
+                        (payload ? output.payload == *payload : output.payload.empty())));
+                if (timers.lit_time_remaining <= 0 && fits && fuel.count > 0) {
+                    int burn = furnace_item_burn_ticks(furnace_item_id_by_name(fuel.id.c_str()));
+                    if (family != 0) burn /= 2;
+                    if (burn > 0) {
+                        timers.lit_time_remaining = timers.lit_total_time = burn;
+                        auto& consumed = edits.emplace_back(SlotEdit{1, fuel}).after;
+                        decrement_slot(consumed);
+                        if (consumed.count == 0) {
+                            if (const auto* remainder = furnace_fuel_remainder(fuel.id.c_str()))
+                                consumed = Stack{remainder, 1, {}};
                         }
-                        slots_changed = true;
                     }
                 }
-                if (timers.lit_time_remaining > 0 && can_burn()) {
-                    if (timers.cooking_total_time <= 0) {
-                        timers.cooking_total_time = furnace_cook_time(kind);
-                    }
-                    ++timers.cooking_time_spent;
-                    if (timers.cooking_time_spent >= timers.cooking_total_time) {
+                if (timers.lit_time_remaining > 0 && fits) {
+                    if (timers.cooking_total_time <= 0)
+                        timers.cooking_total_time = cook_ticks(recipe, before.cook_speed);
+                    if (++timers.cooking_time_spent >= timers.cooking_total_time) {
                         timers.cooking_time_spent = 0;
-                        timers.cooking_total_time = furnace_cook_time(kind);
-                        if (output.count <= 0) {
-                            output.id = result_item;
-                            output.count = result_count;
-                            output.payload.clear();
-                        } else {
-                            output.count += result_count;
+                        timers.cooking_total_time = cook_ticks(recipe, before.cook_speed);
+                        if (input.id == "minecraft:wet_sponge") {
+                            const auto& current = edits.empty() ? fuel : edits.front().after;
+                            if (current.id == "minecraft:bucket" && current.count == 1) {
+                                if (edits.empty()) edits.emplace_back(SlotEdit{1, {}});
+                                edits.front().after = Stack{"minecraft:water_bucket", 1, {}};
+                            }
                         }
-                        input.count -= 1;
-                        if (input.count <= 0) input = Stack{};
-                        slots_changed = true;
+                        decrement_slot(edits.emplace_back(SlotEdit{0, input}).after);
+                        auto& result = edits.emplace_back(SlotEdit{2, output}).after;
+                        if (result.count == 0) {
+                            result.id = recipe->info->result;
+                            if (payload) result.payload = *payload;
+                        }
+                        result.count += recipe->count();
                     }
                 } else {
                     timers.cooking_time_spent = 0;
                 }
-            } else if (timers.lit_time_remaining <= 0 && timers.cooking_time_spent > 0) {
+            } else if (timers.cooking_time_spent > 0) {
                 timers.cooking_time_spent = std::max(0, timers.cooking_time_spent - 2);
             }
 
-            const bool now_lit = timers.lit_time_remaining > 0;
-            lit_changed = was_lit != now_lit;
-            const bool timers_changed = !(timers == before.timers);
-            if (!slots_changed && !timers_changed && !lit_changed) continue;
-
-            std::vector<SlotEdit> edits;
-            if (slots_changed) {
-                for (int slot = 0; slot < 3; ++slot) {
-                    if (!(next.slots[slot] == before.slots[slot])) {
-                        edits.push_back(SlotEdit{slot, next.slots[slot]});
-                    }
+            const bool lit = timers.lit_time_remaining > 0;
+            const bool modified = !edits.empty() || timers != before.timers;
+            if (modified) {
+                if (!edits.empty() || !patch_furnace(entry, timers)) {
+                    Entry next = entry;
+                    const Edit edit{pos, before.revision, edits, &timers};
+                    if (update_entity(edit, next) != Status::ok) continue;
+                    entry = std::move(next);
                 }
+                dirty = true;
             }
-            Entry next_entry = entry;
-            const Edit edit{pos, before.revision, edits, &timers};
-            const Status status = update_entity(edit, next_entry);
-            if (status != Status::ok) continue;  // unreadable block entity: keep old state
-            if (slots_changed || timers_changed) {
-                (void)mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4);
-            }
-            entry = std::move(next_entry);
-
-            std::uint32_t state_after = state_before;
-            if (lit_changed) {
-                const std::uint32_t toggled = furnace_lit_state(state_before, now_lit ? 1 : 0);
-                if (toggled != 0 &&
-                    mc::store_detail::compare_exchange(store, pos.x, pos.y, pos.z,
-                                                       state_before, toggled) != 0) {
+            entry.check_lit = false;
+            bool toggled = false;
+            auto final_state = state;
+            if (lit != was_lit) {
+                const auto after = furnace_lit_state(state, lit ? 1 : 0);
+                if (after != 0 && mc::store_detail::compare_exchange(
+                        store, pos.x, pos.y, pos.z, state, after) != 0) {
                     (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
-                    state_after = toggled;
+                    final_state = after;
+                    toggled = true;
                 } else {
-                    lit_changed = false;  // block state could not be updated; do not claim it
+                    entry.check_lit = true;
                 }
             }
-            FurnaceTickChange change;
-            change.position = pos;
-            change.snapshot = entry.snapshot;
-            change.before_timers = before.timers;
-            change.slots_changed = slots_changed;
-            change.lit_changed = lit_changed;
-            change.block_state = state_after;
-            out.push_back(std::move(change));
+            if (modified || toggled) ++changed;
+            if (!edits.empty() || toggled) out.push_back({pos, !edits.empty(), toggled, final_state});
         }
+        if (dirty) (void)mc_world_dirty_mark_chunk(chunk.first, chunk.second);
     }
-    return static_cast<int>(out.size());
+    return changed;
 }
 
 // ===========================================================================
@@ -2143,7 +2246,8 @@ void discover_visitor(void* ctx, int cx, int cz) {
             const std::uint32_t state = section[i];
             if (state == 0u) continue;
             const Kind kind = kind_of_state(state);
-            if (!hopper_kind(kind) && !dispenser_kind(kind) && !brewing_kind(kind)) continue;
+            if (!hopper_kind(kind) && !dispenser_kind(kind) && !brewing_kind(kind) &&
+                !furnace(kind)) continue;
             // local = (ly*16 + lz)*16 + lx
             const int lx = i & 15;
             const int lz = (i >> 4) & 15;
@@ -2179,12 +2283,12 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
         for (auto& [chunk, entries] : world->second) {
             (void)chunk;
             for (auto& [pos, entry] : entries) {
-                if (entry.status != Status::ok || !loaded(store, pos)) continue;
+                if (entry.status != Status::ok) continue;
                 if (!hopper_kind(entry.snapshot.kind) && !dispenser_kind(entry.snapshot.kind) &&
                     !brewing_kind(entry.snapshot.kind)) {
                     continue;
                 }
-                todo.push_back(pos);
+                if (loaded(store, pos)) todo.push_back(pos);
             }
         }
         for (const Position pos : todo) {
@@ -2306,7 +2410,12 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                     }
                 }
                 if (!moved && cooldown != ep->snapshot.transfer_cooldown) {
-                    (void)apply_edits_locked(*ep, pos, ep->snapshot, ep->snapshot, &cooldown, nullptr);
+                    const ClockEdit change{ep->clock_offsets[0], &ep->snapshot.transfer_cooldown, cooldown, 4};
+                    if (patch_clock(*ep, std::span(&change, 1))) {
+                        (void)mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4);
+                    } else {
+                        (void)apply_edits_locked(*ep, pos, ep->snapshot, ep->snapshot, &cooldown, nullptr);
+                    }
                 }
                 if (moved || state_changed) {
                     emit_entry_change(out, *ep, pos, moved, state_changed, state);

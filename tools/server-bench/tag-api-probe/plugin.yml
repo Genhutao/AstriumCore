@@ -1,0 +1,11 @@
+name: TagApiProbe
+version: "1.0"
+main: org.astrium.probe.TagApiProbe
+api-version: "1.21"
+commands:
+  tagcheck:
+    description: Compare active Bukkit and Paper tag memberships in a disposable world
+    permission: tagcheck.admin
+permissions:
+  tagcheck.admin:
+    default: op

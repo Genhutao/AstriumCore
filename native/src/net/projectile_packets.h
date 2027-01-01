@@ -20,8 +20,13 @@ inline void metadata(WriteBuffer& frame, const Arrow& a) {
     WriteBuffer data;
     data.append_varint(a.id);
     data.append_u8(0); data.append_u8(0); data.append_u8((a.flags & projectiles::kBurning) ? 1 : 0);
-    if (!a.throwable()) {
-        // ThrownItemProjectile owns index 8 as an ItemStack. Keep the default item for each type.
+    if (a.egg() && (a.flags & (projectiles::kColdEgg | projectiles::kWarmEgg))) {
+        // ThrownItemProjectile.DATA_ITEM_STACK. Ordinary eggs use the prototype.
+        data.append_u8(8); data.append_varint(7);
+        data.append_varint(1);
+        data.append_varint((a.flags & projectiles::kColdEgg) ? 1032 : 1033);
+        data.append_varint(0); data.append_varint(0);
+    } else if (!a.throwable()) {
         data.append_u8(8); data.append_u8(0); data.append_u8((a.flags & projectiles::kCritical) ? 1 : 0);
         if (a.pierce_level() || a.clear_pierce) {
             data.append_u8(9); data.append_u8(0); data.append_u8(static_cast<std::uint8_t>(a.pierce_level()));

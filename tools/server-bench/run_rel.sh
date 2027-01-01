@@ -307,7 +307,7 @@ else
     skip rel-recipe-table "bridge or recipe data missing"
   fi
   PAPER_CHECKS=(grindstone managed_dimension dimension_light chunk_api inhabited_time world_query persistent_api checkpoint recipe_api
-                ray world_handle blockdata dig_progress placement_support vertical_placement offhand_placement
+                ray world_handle tag_api blockdata dig_progress placement_support vertical_placement offhand_placement
                 bucket cauldron ender_chest craft_batch drop_keys menu_api tile_api)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
@@ -325,6 +325,8 @@ else
     done
     run_logged rel-crafting 240 python -B -X utf8 tools/server-bench/crafting_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/crafting" --seconds 55
+    run_logged rel-furnace 240 python -B -X utf8 tools/server-bench/furnace_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$(mktemp -d "$OUT/furnace.XXXXXX")" --seconds 55
     run_logged rel-container 300 python -B -X utf8 tools/server-bench/container_round2_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/container" --seconds 70
     if [ -d build/cmd-probe/plugins ]; then
@@ -369,6 +371,7 @@ else
     skip rel-play-load "host or fixture world missing"
     skip rel-play-stream "host or fixture world missing"
     skip rel-crafting "host or fixture world missing"
+    skip rel-furnace "host or fixture world missing"
     skip rel-container "host or fixture world missing"
     skip rel-command "host or fixture world missing"
     skip rel-func-op "host or fixture world missing"

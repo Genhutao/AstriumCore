@@ -40,6 +40,8 @@ import org.bukkit.util.Vector;
 final class ProjectileView implements InvocationHandler, AutoCloseable {
     static final int PICKUP = 1, CREATIVE = 2, CRITICAL = 4, FIRE = 8, PEARL = 128, CROSSBOW = 256;
     static final int PIERCE_SHIFT = 9, SPECTRAL = 1 << 23, BOTTLE = 1 << 24;
+    static final int SNOWBALL = 1 << 25, EGG = 1 << 26, COLD = 1 << 27, WARM = 1 << 28;
+    private static final int SMALL = PEARL | BOTTLE | SNOWBALL | EGG;
     private static final int DEFAULT_GLOW_TICKS = 200;
     private static final int GROUND = 16, NO_GRAVITY = 32, LEFT = 64;
     private static final int STRIDE = 22;
@@ -66,7 +68,7 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         row[1] = world.dimensionId();
         row[2] = uuid.getMostSignificantBits();
         row[3] = uuid.getLeastSignificantBits();
-        this.thrown = (flags & (PEARL | BOTTLE)) != 0;
+        this.thrown = (flags & SMALL) != 0;
         this.spectral = (flags & SPECTRAL) != 0;
         Class<? extends Projectile> contract;
         if ((flags & PEARL) != 0) {
@@ -77,6 +79,14 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
             contract = ThrownExpBottle.class;
             type = EntityType.EXPERIENCE_BOTTLE;
             itemType = Material.EXPERIENCE_BOTTLE;
+        } else if ((flags & SNOWBALL) != 0) {
+            contract = org.bukkit.entity.Snowball.class;
+            type = EntityType.SNOWBALL;
+            itemType = Material.SNOWBALL;
+        } else if ((flags & EGG) != 0) {
+            contract = org.bukkit.entity.Egg.class;
+            type = EntityType.EGG;
+            itemType = (flags & COLD) != 0 ? Material.BLUE_EGG : (flags & WARM) != 0 ? Material.BROWN_EGG : Material.EGG;
         } else {
             contract = spectral ? SpectralArrow.class : Arrow.class;
             type = spectral ? EntityType.SPECTRAL_ARROW : EntityType.ARROW;
@@ -205,7 +215,7 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
                 double x = Double.longBitsToDouble(source[i+6]);
                 double y = Double.longBitsToDouble(source[i+7]);
                 double z = Double.longBitsToDouble(source[i+8]);
-                boolean small = (source[i+13] & (PEARL | BOTTLE)) != 0;
+                boolean small = (source[i+13] & SMALL) != 0;
                 double radius = small ? .125 : .25;
                 // Chunk queries supply an XZ footprint with zero height. Use
                 // the projectile's own chunk even if its box crosses a seam.

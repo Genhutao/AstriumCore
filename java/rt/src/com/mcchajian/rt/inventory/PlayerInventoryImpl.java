@@ -445,7 +445,9 @@ public final class PlayerInventoryImpl implements PlayerInventory {
     public synchronized boolean commitThrow(CombatItem current, boolean consume,
                                             java.util.function.BooleanSupplier publish) {
         if (!matchesEquipment(current) || (current.before.getType() != Material.ENDER_PEARL &&
-                current.before.getType() != Material.EXPERIENCE_BOTTLE) ||
+                current.before.getType() != Material.EXPERIENCE_BOTTLE &&
+                current.before.getType() != Material.SNOWBALL && current.before.getType() != Material.EGG &&
+                current.before.getType() != Material.BLUE_EGG && current.before.getType() != Material.BROWN_EGG) ||
                 (current.index != heldSlot && current.index != InventoryLayout.SLOT_OFFHAND)) return false;
         ItemStack remaining = null;
         if (consume && current.before.getAmount() > 1) {

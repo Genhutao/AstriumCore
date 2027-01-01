@@ -225,18 +225,35 @@ void trace() {
     bottle.flags = kBottle;
     const auto original = bottle.encode();
     assert(bottle.type() == kBottleType && bottle.throwable() && !bottle.pearl());
-    assert(!bottle_sweep(bottle,&level,hit,false) && original == bottle.encode());
+    assert(!throwable_sweep(bottle,&level,hit,false) && original == bottle.encode());
     level.missing = false;
     assert(sweep(a,&level,hit) && hit.t == 1);
     std::puts("PASS arrow slab, thin-door, unloaded-boundary, hitbox, drag, fire and support semantics");
-    assert(bottle_sweep(bottle,&level,hit,false) && hit.t == 1);
+    assert(throwable_sweep(bottle,&level,hit,false) && hit.t == 1);
     fly(bottle,false);
     assert(std::abs(bottle.x-18.47)<1e-8 && std::abs(bottle.y-(a.y-.07*.99))<1e-8);
     bottle.flags |= kNoGravity;
-    assert(bottle_sweep(bottle,&level,hit,true));
+    assert(throwable_sweep(bottle,&level,hit,true));
     fly(bottle,true);
     assert(std::abs(bottle.vy+.07*.99*.8)<1e-9 && std::abs(bottle.vx-3*.99*.8)<1e-9);
     std::puts("PASS bottle pre-sweep gravity, water inertia, no gravity and unloaded-segment rollback");
+    for (int kind : {kEgg,kEgg | kColdEgg,kEgg | kWarmEgg,kSnowball}) {
+        auto shot = a;
+        shot.flags = kind;
+        assert(shot.throwable() && shot.breaks_on_impact() && !shot.bottle() && !shot.pearl());
+        assert(shot.type() == ((kind & kEgg) ? kEggType : kSnowballType));
+        level.missing = true;
+        const auto old = shot.encode();
+        assert(!throwable_sweep(shot,&level,hit,false) && shot.encode() == old);
+        level.missing = false;
+        assert(throwable_sweep(shot,&level,hit,false) && hit.t == 1);
+        fly(shot,false);
+        assert(std::abs(shot.x-18.47)<1e-8 && std::abs(shot.y-(a.y-.03*.99))<1e-8);
+        assert(throwable_sweep(shot,&level,hit,true));
+        fly(shot,true);
+        assert(std::abs(shot.vy+(.03*.99+.03)*.8)<1e-9);
+    }
+    std::puts("PASS three egg variants and snowballs: gravity, air and water drag, unloaded rollback");
 }
 
 Bytes read(const fs::path& path) {
@@ -378,6 +395,9 @@ void storage(const fs::path& root, bool measure) {
     for (const auto flags : {std::int64_t{kPearl | kSpectral}, INT64_MIN | kSpectral,
                              std::int64_t{kPearl | kBottle}, std::int64_t{kSpectral | kBottle},
                              std::int64_t{kBottle | kPickup}, std::int64_t{kBottle | kCritical},
+                             std::int64_t{kEgg | kSnowball}, std::int64_t{kEgg | kWarmEgg | kColdEgg},
+                             std::int64_t{kColdEgg}, std::int64_t{kSnowball | kWarmEgg},
+                             std::int64_t{kEgg | kPickup}, std::int64_t{kSnowball | kSpectral},
                              std::int64_t{1} << 32, std::int64_t{1} << 31}) {
         const int other = reserve();
         auto denied = make_arrow(other).encode();

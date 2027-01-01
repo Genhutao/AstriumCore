@@ -34,7 +34,7 @@
 - `/spreadplayers` 支持相对中心、`under` 高度上限和同队同点。查询当前维度已加载区块，每次至多取样 1,024 列，先排除危险或空间不足的位置，再搜索满足间距条件的分组落点。找不到完整方案时不移动任何人。逐玩家传送时若有人断开或插件否决，不回滚已成功的独立传送。
 
 - 网络命令通过回执代理发送。解析维度时使用玩家真实实体 ID，显式执行位置和维度由执行上下文提供。需要发包或访问玩家背包时只剥离运行时自身创建的代理，保留原命令发送者的权限检查。修复后在下界对 `@s` 读取维度、查询群系、传送、切换模式、私聊和观察目标均可识别网络玩家。
-- 玩家选择器支持 name、tag、team、gamemode、scores、level、distance、x/y/z、dx/dy/dz、x_rotation、y_rotation、limit 和 sort 等参数，逐项解析后再筛选。玩家写入命令使用 @e、@n 时仍要求显式指定 type=player。每个选择器最多 64 项参数。
+- 玩家选择器支持 name、tag、team、gamemode、scores、level、distance、x/y/z、dx/dy/dz、x_rotation、y_rotation、limit 和 sort 等参数，逐项解析后再筛选。玩家写入命令使用 @e、@n 时要求显式指定 type=player 或成员仅有玩家的正向类型标签。每个选择器最多 64 项参数。
 - `/tp` 与 `/teleport` 支持绝对、相对和局部坐标，以及朝向坐标或目标实体。非零仰角下的局部上方向已校正。切维度请求把目标维度、位置和可选朝向一起传给连接线程，协议 0x46 与服务器保存的玩家朝向一致。
 - `/tp`、`/teleport` 和 `/spreadplayers` 的真实玩家目标通过 `PlayerTeleportEvent` 提交，原因是 `COMMAND`。事件可修改位置与朝向。取消时保留玩家原位置与朝向，不发送传送包。
 - `/ride`、Bukkit 乘客 API 及 `execute on vehicle|passengers` 使用同一组双向乘坐关系。命令目标限在线同维度玩家。重复、自乘、循环和超容量会失败。插件转移乘客时先校验新载具，失败保留原关系。死亡确立、退出和切换维度均会解绑。
@@ -114,10 +114,19 @@
 
 ### 已加载实体的只读查询
 
-- /execute if 或 unless entity、if 或 unless data entity、/data get entity 和 /data modify storage 的 from entity 来源支持按 UUID、@e 和 @n 查找可见于世界 API 的生物、掉落物和经验球。玩家从在线注册表枚举，避免世界句柄重复计数。按距离、范围或坐标筛选时只读执行维度，无位置限制时枚举已挂载维度。查询不会为了匹配选择器而生成区块。
+- /execute if 或 unless entity、if 或 unless data entity、/data get entity 和 /data modify storage 的 from entity 来源支持按 UUID、@e 和 @n 查找可见于世界 API 的生物、掉落物、经验球、箭与投掷物。玩家从在线注册表枚举，避免世界句柄重复计数。按距离、范围或坐标筛选时只读执行维度，无位置限制时枚举已挂载维度。查询不会为了匹配选择器而生成区块。
 - 实体位置、朝向、速度、落地状态、UUID 和维度来自实时句柄。生物可再读 Health，掉落物提供 Item、Age、PickupDelay 及有值的 Owner 和 Thrower，经验球提供 Value、Count 和 Age。生物网络 UUID 仅在当前实例的存活期内稳定。tag 和 predicate 条件目前要求玩家上下文。
 - /loot ... kill <目标> 只计算现有生物战利品表，复用执行者主手的抢夺与火焰附加等级，不伤害目标、不消耗耐久。原生只读句柄暂无生物燃烧状态，该条件按未燃烧处理。未暴露的实体类型、没有表的目标、玩家和非生物目标明确失败。
 - snapshot141 + java-q95 的独立叠加测试覆盖实际网络 UUID、主世界和下界同位置的两头牛、执行位置、掉落物、数据读取与查询权限，共 59/59。配 java-q96 的 player_death_probe.py --orb-api 通过，包含经验球网络 UUID 查询、合并数量、末地隔离和拾取消失。见 build/tmp/continuation/commands 下的 entity-02/result.json 和 queryorb-01.log。
+
+- 投射物的 Owner、HasBeenShot 与离开发射者后的 LeftOwner 来自真实句柄。普通箭、光灵箭可读取 life、inGround、pickup、damage、crit、PierceLevel、item 和有值的 weapon，光灵箭额外暴露 Duration。末影珍珠、经验瓶、蛋和雪球读取大写的 Item，保留蓝色蛋和棕色蛋的不同物品 ID。查询使用运行期实体 ID 与网络 UUID，无额外模拟实体。
+
+### Bukkit 标签和命令查询
+
+- 协议 774 的静态基础来自项目已有的 Update Tags 数据与同版本注册表顺序。生成器核对完整与精简配置共享的五类集合，另核对完整配置的伤害类型。使用本机版本匹配的服务端和 Paper API，运行 `python tools/codegen/gen-tags/generate_bukkit_tags.py --server <server> --check` 可复查二进制索引、标签常量和 Fluid、GameEvent 的绑定。
+- 488 个标签合计 6,239 条成员关系。方块 204 个，物品 198 个，实体类型 46 个，流体 2 个，游戏事件 5 个，伤害类型 33 个。Bukkit 的 Tag 提供前五类的 466 个常量，包括 11 个别名。伤害类型使用 Bukkit.getTag 的 damage_types 名称。实体类型、流体、游戏事件和伤害类型同步提供带 RegistryKey 的 Paper 查询。
+- 世界数据包和已发现模组中的标签支持嵌套、追加、replace 和可选条目。按资源代次建立快照，重载或切换数据包后，已持有的标签句柄会读取新成员，原先返回的不可修改集合保持原值。单个损坏或循环的图不会阻断无关标签。没有对应 Bukkit 句柄的模组内容不会创建假对象。内置标签取自已展开的成员集合，未记录的内置父子依赖没有二次展开。此处未更改入服时的客户端静态标签帧。
+- `@e[type=#minecraft:arrows]` 与 `@a[ type = ! #example:exclude ]` 使用相同成员图。内置命令允许选择器参数之间出现空格，仍执行权限检查。`/execute if block`、`/fill ... replace`、`/clone ... filtered`、`/execute if items`、`/clear` 以及位置和装备谓词在读取时使用同代的标签成员。方块筛选复用方块索引对应的名称，物品筛选为每个条件仅绑定一次成员集合。旧版原生别名保留后备查询。
 
 ### 方块战利品与容器分配
 
@@ -209,7 +218,7 @@
 
 ## 边界
 
-- 玩家名、玩家选择器和 UUID 仍用于玩家写入命令。只读查询另可查找已暴露的生物、掉落物和经验球。玩家 NBT 可读子集包括 Health、Pos、Rotation、UUID、Dimension、食物、经验、选中物品、背包投影和 EnderItems。玩家与生物 NBT 的直接写入都拒绝。
+- 玩家名、玩家选择器和 UUID 仍用于玩家写入命令。只读查询另可查找已暴露的生物、掉落物、经验球、箭与投掷物。玩家 NBT 可读子集包括 Health、Pos、Rotation、UUID、Dimension、食物、经验、选中物品、背包投影和 EnderItems。玩家与生物 NBT 的直接写入都拒绝。
 - 普通玩家背包和方块容器的 Items 投影仅有 id、count 和适用时的 Slot。不能通过投影复制任意隐藏组件。普通数据命令以单个容器为事务边界。区域复制和模板放置支持单次跨区块提交。多个 store 目标、多个玩家及后续掉落物生成各自处理。
 - 跨维度 run 支持 tp、teleport、locate、fillbiome、spawnpoint、setblock、fill、clone、data、item、loot、place、summon、spreadplayers、execute、function、return、scoreboard、tag、team、random、say、ride、forceload、particle、playsound 和 stopsound。if biome 使用当前维度的真实 wire id，也支持已有的群系标签。
 - 输入路径的类型数组支持按下标或通配符读取。类型数组元素写入、任意位置的复合谓词和含空白的命令路径仍未完整支持。条件函数沿用本项目的显式 return 成功语义，未显式返回的函数保留现有默认结果。未覆盖全部原版战利品上下文、实体与组件谓词。
@@ -241,6 +250,19 @@
 - 不读磁盘的名称过滤单独用参数 12 500 1000 name 验证，两版各 5,500 次，耗时 71,707.7 ns 与 67,896.1 ns，线程分配 31,656 B 与 23,128 B。
 - 修饰器用参数 12 5 10 modifier 分别在 overlay41、overlay43 运行，各 55 次。每次先给所有玩家放置苹果，再分 12 个执行源执行受数据包条件控制的数量修改，要求结果 12。耗时 256.89 ms 与 20.91 ms，线程分配 980,800 B 与 160,944 B。两个版本间的磁盘和运行环境噪声未做校正，不能据此换算整服 TPS。
 - 原始日志在 build/tmp/continuation/commands/selector-bench-*.log，base1 至 base3、reuse1 至 reuse3、name-old、name-reuse、modifier-old 和 modifier-reuse 分别记录各场景。独立类目录 overlay43 的命令自测 1215/1215，包括同名谓词与修饰器、分支间动态玩家变化、取消缓存及重载。
+
+### 玩家排序与数量限制
+
+同一微基准使用参数 128 1250 2250 rank，每个场景预热 1,250 条命令，采集 5 组，每组 2,250 条。基准与优化版本按 A、B、B、A 顺序各运行两个进程。JVM 使用 -Xms96m -Xmx160m -XX:ActiveProcessorCount=2 -XX:TieredStopAtLevel=1。下表列出两次中位数的范围及每条命令的线程分配量。基准为 java-q122，优化版为叠加选择器类的 overlaysel02。测量使用 128 个位置固定的玩家代理和真实命令分派。
+
+| 查询 | 优化前 μs | 优化后 μs | 优化前 B | 优化后 B |
+| --- | ---: | ---: | ---: | ---: |
+| 最近 1 人 | 52.1–62.5 | 29.5–30.7 | 12,688 | 6,688 |
+| 最远 8 人 | 49.4–55.3 | 33.0–34.4 | 12,920 | 8,056 |
+| 随机 1 人 | 32.0–35.9 | 28.5–28.9 | 12,120 | 6,640 |
+| 原序 128 人 | 34.1–40.9 | 28.4–29.9 | 12,624 | 8,984 |
+
+最近或最远一人使用一次遍历，少量排序目标用有界堆，距离相同时保留原顺序。随机选择使用蓄水池抽样，原序查询省略排序记录。数值包含选择器外的命令分派成本，不推算网络延迟或服务器 TPS。
 
 ## 多人定向投递实测
 
@@ -411,6 +433,10 @@ cl.exe /nologo /std:c++20 /W4 /EHsc /utf-8 /O2 "/Fo:$referenceDir/vertical_check
 `Material` 缓存不可变的命名空间键。`BlockHarvest` 按材料缓存原生工具规则引用，仍按每个物品栈读取附魔，模组物品继续按自身 ID 分析。原始记录见 `build/tmp/continuation/commands/block-material-bench-01.log`。
 
 ## 验证记录
+
+- r249 的两条地物失败来自请求回复等待不足。服务器首个地物调用耗时 6,523 ms，两条延迟结果都出现在后一条命令的记录中。command_probe.py 默认等待调整为 10 秒，保留显式超时和原始断言，不重发命令。snapshot179 + java-q127 实测全预置地物与物品溢出在内 2,083/2,083 通过。
+- BukkitTagsSelfTest 通过 15,560 条断言，覆盖 466 个常量和六类全量标签成员、旧别名、非法类型、循环、集合不可修改和代次更新。snapshot179 + java-q129 叠加三个命令类在 tag_api_probe.py 通过 50/50，插件仅依赖 Paper API 编译。两个真实客户端检验命令权限、跨区块复制、带属性替换、清理前数量、拒绝非法写入、禁用和重启用数据包及 /reload。同期 Java 命令自测 1,422/1,422，计分板 85/85。
+- snapshot185 + java-q130 叠加投掷物查询后，player_death_probe.py --bottles 三次启动完整通过。使用网络 UUID 和选择器确认冻结的经验瓶及其 Item、Owner，满容量重启后仍可查询，恢复容量并命中后实体消失。
 
 - snapshot130、java-q88 的主手放置 671/671、副手放置 410/410、双格交互 604/604。验证高草下半格、蕨的上半格、邻接点击、取消和插件改写另一格、普通箱子覆盖后存取物品，以及整株替换成竹门。独立结果位于 `build/tmp/continuation/commands/place-09`、`offhand_placement-04` 和 `vertical_placement-10`。
 

@@ -49,7 +49,61 @@ public final class BuiltinCommandAdapter extends Command {
             sender.sendMessage(CommandSupport.PERMISSION_DENIED);
             return true;
         }
-        return builtin.execute(sender, commandLabel, args == null ? new String[0] : args);
+        return builtin.execute(sender, commandLabel, args == null ? new String[0] : joinSelectors(args));
+    }
+
+    // SimpleCommandMap uses Bukkit's ordinary whitespace-delimited arguments.
+    // Reassemble bracketed selector tokens for built-ins only. Keep the fast path
+    // allocation-free and leave broken or oversized selectors to the real parser.
+    static String[] joinSelectors(String[] args) {
+        ArrayList<String> result = null;
+        int from = 0;
+        for (int i = 0; i + 1 < args.length; i++) {
+            String start = args[i];
+            if (start == null || start.length() < 3 || start.charAt(0) != '@'
+                    || start.charAt(2) != '[' || "aprsen".indexOf(start.charAt(1)) < 0
+                    || start.endsWith("]") && start.indexOf('[', 3) < 0
+                    && start.indexOf('"') < 0 && start.indexOf('\'') < 0) continue;
+            int end = i, length = start.length(), lists = 0;
+            char quote = 0;
+            boolean closed = false;
+            scan: while (end < args.length && length <= 8192) {
+                String part = args[end];
+                for (int j = end == i ? 3 : 0; j < part.length(); j++) {
+                    char next = part.charAt(j);
+                    if (quote != 0) {
+                        if (next == '\\') j++;
+                        else if (next == quote) quote = 0;
+                    } else if (next == '"' || next == '\'') {
+                        quote = next;
+                    } else if (next == '[') {
+                        if (++lists > 32) break scan;
+                    } else if (next == ']') {
+                        if (lists > 0) {
+                            lists--;
+                        } else {
+                            closed = j == part.length() - 1;
+                            break scan;
+                        }
+                    }
+                }
+                if (++end < args.length) {
+                    if (args[end] == null) break;
+                    length += 1 + args[end].length();
+                }
+            }
+            if (!closed || end == i) continue;
+            if (result == null) result = new ArrayList<>(args.length - 1);
+            for (; from < i; from++) result.add(args[from]);
+            StringBuilder joined = new StringBuilder(length).append(start);
+            for (int j = i + 1; j <= end; j++) joined.append(' ').append(args[j]);
+            result.add(joined.toString());
+            from = end + 1;
+            i = end;
+        }
+        if (result == null) return args;
+        for (; from < args.length; from++) result.add(args[from]);
+        return result.toArray(String[]::new);
     }
 
     @Override

@@ -15,13 +15,15 @@ from pathlib import Path
 import shutil
 import socket
 import struct
+import subprocess
+import zipfile
 import sys
 import tempfile
 import time
 import uuid
 
 from player_death_probe import ADMIN, ROOT, expect, fp, orb_values, server, wait_until
-from arrow_checks import arrow_spawns, position
+from arrow_checks import arrow_spawns, meta, position
 
 sys.path.insert(0, str(ROOT / 'tools/minecraft-versions'))
 from release_wire import RecordedWire, ReplayWire, configure, login, read_join, read_position, teleport_ack
@@ -29,8 +31,9 @@ from run_native773 import TABLES, TARGET, profile_for
 from viaproxy import LOOPBACK
 
 # Independent registry IDs from the release reports: arrow, crossbow, pearl,
-# pearl entity, charged_projectiles and intangible_projectile. Arrow entity = 4 before 768, otherwise 6.
+# pearl entity, charged_projectiles and intangible_projectile. Protocol 765 sends NBT, no component IDs.
 IDS = {
+    765: (798, 1182, 990, 29, None, None),
     766: (801, 1189, 993, 32, 29, 19), 767: (802, 1192, 993, 32, 29, 19),
     768: (824, 1233, 1033, 43, 39, 20), 769: (833, 1243, 1042, 42, 39, 20),
     770: (842, 1254, 1053, 42, 40, 19), 771: (859, 1273, 1070, 42, 40, 19),
@@ -43,6 +46,7 @@ IDS = {
 
 # The item registry and entity type registry use independent numbers.
 SPECTRAL = {
+    765: (1152, 95),
     766: (1159, 99), 767: (1159, 99), 768: (1201, 117), 769: (1211, 116),
     770: (1222, 117), 771: (1240, 118), 772: (1240, 118), 773: (1287, 120),
     774: (1292, 123), 775: (1293, 123), 776: (1322, 123), 777: (1443, 126), 778: (1468, 128),
@@ -52,6 +56,7 @@ SPECTRAL = {
 # Experience bottle item, thrown entity, orb entity. Protocols before
 # 1.21.5 carry the orb value in a dedicated spawn instead of entity data.
 BOTTLE = {
+    765: (1083, 34, 35),
     766: (1088, 37, 38), 767: (1088, 37, 38), 768: (1129, 47, 48), 769: (1138, 46, 47),
     770: (1149, 46, 47), 771: (1167, 46, 47), 772: (1167, 46, 47), 773: (1213, 47, 48),
     774: (1217, 48, 49), 775: (1218, 48, 49), 776: (1247, 48, 49), 777: (1368, 49, 50),
@@ -59,10 +64,49 @@ BOTTLE = {
 }
 
 
+# Snowball item, egg item, snowball, thrown egg, chicken, chicken variant serializer.
+# From 770 onward the two egg colours follow the ordinary egg in the registry.
+HATCH = {
+    765: (909, 924, 93, 25, 16, None), 766: (912, 927, 97, 28, 19, None),
+    767: (912, 927, 97, 28, 19, None), 768: (936, 951, 114, 38, 25, None),
+    769: (945, 960, 113, 37, 25, None), 770: (954, 969, 114, 37, 25, 28),
+    771: (971, 986, 115, 37, 25, 28), 772: (971, 986, 115, 37, 25, 28),
+    773: (1016, 1031, 117, 38, 25, 27), 774: (1016, 1031, 120, 39, 26, 27),
+    775: (1017, 1032, 120, 39, 26, 30), 776: (1044, 1060, 120, 39, 26, 30),
+    777: (1132, 1148, 123, 40, 26, 30), 778: (1155, 1172, 125, 40, 26, 30),
+}
+
+
+def install_hatch_listener(out):
+    cp = (ROOT / 'tools/codegen/deps-cp.txt').read_text(encoding='utf-8-sig').strip().strip('"')
+    classes = out / 'egg-plugin'
+    source = Path(__file__).with_name('player-death-probe') / 'HatchCompat.java'
+    subprocess.run(['javac', '-proc:none', '-encoding', 'UTF-8', '--release', '21',
+                    '-cp', cp, '-d', str(classes), str(source)], check=True)
+    with zipfile.ZipFile(out / 'plugins/HatchCompat.jar', 'w') as jar:
+        jar.writestr('plugin.yml', "name: HatchCompat\nversion: '1'\nmain: probe.HatchCompat\napi-version: '1.21'\n")
+        jar.write(classes / 'probe/HatchCompat.class', 'probe/HatchCompat.class')
+
+
+def simple_stack(p, item, count):
+    if p == 765:
+        return b'\1' + fp.vi(item) + bytes((count,0))
+    return fp.vi(count) + fp.vi(item) + b'\0\0'
+
+
+def legacy_charge(spectral):
+    # These packets carry named NBT fields, before item components existed.
+    key = b'minecraft:spectral_arrow' if spectral else b'minecraft:arrow'
+    carrier = b'\x08\0\2id' + struct.pack('>H',len(key)) + key + b'\x01\0\5Count\1\0'
+    return b'\x09\0\x12ChargedProjectiles\x0a\0\0\0\3' + 3 * carrier + b'\1\0\7Charged\1'
+
+
 class Client:
     def __init__(self, stack, out, port, profile, reference=None):
         self.p = profile.protocol
-        self.arrow = 4 if self.p < 768 else 6
+        self.arrow = 3 if self.p == 765 else 4 if self.p < 768 else 6
+        _, _, self.snowball, self.egg, self.chicken, _ = HATCH[self.p]
+        self.breaks, self.data, self.chicks = [], {}, {}
         self.spectral_item, self.spectral = SPECTRAL[self.p]
         self.bottle_item, self.bottle, self.orb = BOTTLE[self.p]
         self.orb_ids, self.amounts = set(), {}
@@ -176,8 +220,16 @@ class Client:
                 assert row.unpack('>hhh') == (0, 0, 0)
                 row.finish()
                 self.stopped.add(entity)
+        elif pid == cb['ENTITY_EVENT']:
+            entity, status = row.unpack('>iB')
+            row.finish()
+            if status == 3:
+                self.breaks.append(entity)
         elif pid == cb['SET_ENTITY_DATA']:
             entity = row.varint()
+            if entity in self.chicks or any(s[0] == entity and s[2] in (self.egg,self.snowball) for s in self.shots):
+                self.data[entity] = bytes(row.data[row.offset:])
+                return
             if entity in self.orb_ids:
                 assert p >= 770 and entity not in self.amounts
                 assert row.unpack('>BB') == (8, 1)
@@ -209,7 +261,10 @@ class Client:
                 assert p >= 770 and wire not in self.orb_ids, ('orb requires a dedicated packet', p, wire)
                 self.orb_ids.add(wire)
                 return
-            if kind not in (self.arrow, self.spectral, self.bottle, IDS[p][3]):
+            if kind == self.chicken:
+                self.chicks[wire] = key
+                return
+            if kind not in (self.arrow, self.spectral, self.bottle, self.snowball, self.egg, IDS[p][3]):
                 return
             pos = row.unpack('>ddd')
             if p >= 773:
@@ -233,7 +288,7 @@ class Client:
 
     def use(self):
         self.seq += 1
-        aim = b'' if self.p == 766 else struct.pack('>ff', 0., 0.)
+        aim = b'' if self.p <= 766 else struct.pack('>ff', 0., 0.)
         self.send('USE_ITEM', fp.vi(0) + fp.vi(self.seq) + aim)
         self.wait(lambda: self.seq in self.acks, 'use sequence acknowledgement')
 
@@ -245,6 +300,9 @@ class Client:
         p = self.p
         arrow, bow, pearl, pearl_kind, charges, free = IDS[p]
         if admin:
+            # Chunk Batch Finished precedes publication of the online player.
+            # Do not race the operator against that last stage of login.
+            assert wait_until(lambda: self.name in expect(admin,'/list','There are'), 6), self.name
             expect(admin, '/gamemode survival ' + self.name, 'Survival')
             expect(admin, '/clear ' + self.name, 'Cleared')
             expect(admin, f'/tp {self.name} {x} -59 0.5 0 0', 'Teleported')
@@ -258,7 +316,8 @@ class Client:
             self.wait(lambda: len(self.shots) >= index + count, 'projectile spawns')
             local = self.shots[index:]
             assert len(local) == count, local
-            native_kind = {self.arrow: 6, self.spectral: 123, self.bottle: 48, pearl_kind: 44}[kind]
+            native_kind = {self.arrow: 6, self.spectral: 123, self.bottle: 48, pearl_kind: 44,
+                           self.snowball: 120, self.egg: 39}[kind]
             if admin:
                 assert wait_until(lambda: len(arrow_spawns(admin, start, native_kind)) >= count)
                 control = arrow_spawns(admin, start, native_kind)
@@ -270,7 +329,7 @@ class Client:
                 wire, uid, actual_kind, xyz, velocity = observed
                 assert (wire, uid, xyz, self.entity) == (reference[0], reference[1], tuple(reference[2]), reference[5])
                 assert actual_kind == kind and math.isclose(xyz[0], x, abs_tol=.002)
-                tolerance = .024 if kind == self.bottle else .002
+                tolerance = .045 if kind in (self.snowball,self.egg) else .024 if kind == self.bottle else .002
                 assert math.isclose(math.hypot(*velocity), speed, abs_tol=tolerance), observed
                 assert math.dist(velocity, reference[3]) < .002, (observed, reference)
             return [shot[0] for shot in local]
@@ -292,11 +351,16 @@ class Client:
             if admin and kind == self.spectral:
                 expect(admin, f'/give {self.name} spectral_arrow 2', 'Gave')
             self.use()
-            # Match the three nested item IDs and the two unit markers together.
-            paid = fp.vi(1) + fp.vi(item) + b'\0\0'
-            virtual = fp.vi(1) + fp.vi(item) + b'\1\0' + fp.vi(free)
-            signature = fp.vi(charges) + fp.vi(3) + paid + virtual + virtual
-            self.wait(lambda: any(fp.vi(bow) in packet and signature in packet for packet in self.inventory[prior:]),
+            if p == 765:
+                signature = legacy_charge(kind == self.spectral)
+                outer = b'\1' + fp.vi(bow) + b'\1\x0a'
+            else:
+                # Match the three nested item IDs and the two unit markers together.
+                paid = simple_stack(p,item,1)
+                virtual = fp.vi(1) + fp.vi(item) + b'\1\0' + fp.vi(free)
+                signature = fp.vi(charges) + fp.vi(3) + paid + virtual + virtual
+                outer = fp.vi(bow)
+            self.wait(lambda: any(outer in packet and signature in packet for packet in self.inventory[prior:]),
                       f'three loaded projectiles of type {item} in an inventory packet')
             self.release()
             start = len(admin.packets) if admin else 0
@@ -315,7 +379,7 @@ class Client:
         if admin or 'bottle' in self.reference:
             prior = len(self.inventory)
             equip('experience_bottle 2')
-            self.wait(lambda: any(b'\2' + fp.vi(self.bottle_item) + b'\0\0' in frame
+            self.wait(lambda: any(simple_stack(p,self.bottle_item,2) in frame
                                   for frame in self.inventory[prior:]), 'bottle stack')
             start = len(admin.packets) if admin else 0
             self.use()
@@ -330,7 +394,7 @@ class Client:
             reward = {'bottle': bottle, 'xp': self.xp, 'orbs': values, 'splash': self.splashes[0]}
         prior = len(self.inventory)
         equip('ender_pearl 2')
-        self.wait(lambda: any(b'\2' + fp.vi(pearl) + b'\0\0' in packet for packet in self.inventory[prior:]),
+        self.wait(lambda: any(simple_stack(p,pearl,2) in packet for packet in self.inventory[prior:]),
                   'pearl stack in inventory')
         start = len(admin.packets) if admin else 0
         self.use()
@@ -338,10 +402,47 @@ class Client:
         self.wait(lambda: thrown[0] in self.removed and self.pose[2] > 4.9 and 15. in self.health,
                   'pearl arrival, removal and damage')
         assert self.pose[2] < 5.1 and len(self.shots) == 2 + len(volley) + bool(reward)
+        hatching = {}
+        if admin or 'egg' in self.reference:
+            snow_item, egg_item, snowball, egg, chicken, serializer = HATCH[p]
+            colour = 0 if serializer is None else 1 + p % 2
+            names = ('egg', 'blue_egg', 'brown_egg')
+            for name, item, kind in [('snowball',snow_item,snowball), (names[colour],egg_item+colour,egg)]:
+                prior = len(self.inventory)
+                equip(name + ' 2')
+                self.wait(lambda: any(simple_stack(p,item,2) in b for b in self.inventory[prior:]), name+' stack')
+                current = set(self.chicks)
+                start = len(admin.packets) if admin else 0
+                self.use()
+                wire, = compare(start,len(self.seen),1,1.5,kind)
+                self.wait(lambda: wire in self.removed, name+' break')
+                assert self.breaks.count(wire) == 1 and wire in self.data
+                stack = b'\x08\x07' + simple_stack(p,item,1) if kind == egg and colour else b''
+                assert self.data[wire] == b'\0\0\0' + stack + b'\xff', self.data[wire].hex()
+                if kind == snowball:
+                    hatching['snowball'] = wire
+                    continue
+                if admin:
+                    assert wait_until(lambda: arrow_spawns(admin,start,26))
+                    births = arrow_spawns(admin,start,26)
+                    assert len(births) == 1
+                    child = births[0][0]
+                    assert wait_until(lambda: meta(admin,start,child))
+                    native_variant = bytes((17,27,(0 if colour == 1 else 2))) if colour else b''
+                    assert meta(admin,start,child)[0] == b'\x10\x08\1' + native_variant + b'\xff'
+                else:
+                    child = self.reference['child']
+                self.wait(lambda: child in self.chicks and child in self.data, 'baby chicken')
+                assert set(self.chicks) - current == {child}
+                variant = bytes((17,serializer,0 if colour == 1 else 2)) if colour else b''
+                assert self.data[child] == b'\x10\x08\1' + variant + b'\xff', (p,self.data[child].hex())
+                if admin:
+                    assert self.chicks[child] == births[0][1]
+                hatching.update(egg=wire,material=name,child=child,child_uuid=self.chicks[child])
         if not admin:
             assert self.wire.trace.read(1) == b'', 'trailing replay data'
         return {'protocol': p, 'port': self.port, 'player': self.name, 'wire': self.name + '.bin.gz',
-                'observer': self.seen, **reward,
+                'observer': self.seen, **reward, **hatching,
                 'arrows': straight + volley, 'pearl': thrown[0], 'arrived': self.pose, 'health': 15}
 
 
@@ -387,6 +488,7 @@ def main():
     (out / 'tools/codegen').mkdir(parents=True)
     shutil.copyfile(ROOT / 'tools/codegen/deps-cp.txt', out / 'tools/codegen/deps-cp.txt')
     observed = []
+    install_hatch_listener(out)
     with server(out, args, 'compat', compatibility=tables) as (admin, _):
         # The observer must not compete with the thrower for XP through
         # the impact wall when its lane coincides with a test client.
@@ -398,7 +500,7 @@ def main():
             with ExitStack() as stack:
                 client = Client(stack, out, admin.port, profile)
                 observed.append(client.check(admin, -9.5 + index * 2))
-                print('PASS', profile.release, profile.protocol, 'bow, normal and spectral multishot, XP bottle, pearl and 774 observer', flush=True)
+                print('PASS', profile.release, profile.protocol, 'bow, normal and spectral multishot, XP bottle, pearl, snowball, egg, hatch and 774 observer', flush=True)
             (out / 'results.json').write_text(json.dumps(observed, indent=2), encoding='utf-8')
     print('PASS clean shutdown, protocols checked:', len(observed))
 

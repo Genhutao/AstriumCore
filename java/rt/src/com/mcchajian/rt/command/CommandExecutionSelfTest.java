@@ -3813,9 +3813,47 @@ public final class CommandExecutionSelfTest {
         check("execute.nested exact fork budget", op.messages.size() == 9 && CommandResults.last() == 72,
                 op.messages.toString());
         forkLimit.set(null);
+        final String rank = "/execute positioned 6 70 3 as ";
+        expectContains(op, "selector.nearest retains earlier tie", rank
+                + "@a[sort=nearest,limit=2] if entity @s[name=!Gamma]", "Test passed, count: 2");
+        expectContains(op, "selector.furthest retains first and last", rank
+                + "@a[sort=furthest,limit=2] if entity @s[name=!Beta]", "Test passed, count: 2");
+        expectContains(op, "selector.furthest tie unique", rank
+                + "@p[sort=furthest] if entity @s[name=Alpha]", "Test passed, count: 1");
+        expectContains(op, "selector.random count", rank
+                + "@a[sort=random,limit=2] if entity @s", "Test passed, count: 2");
+        expectContains(op, "selector.spaces", rank
+                + "@a[ name = ! Alpha , sort = nearest , limit = 2 ] if entity @s[ name = ! Gamma ]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.spaced scores setup", "/scoreboard objectives add ranks dummy",
+                "Added objective 'ranks'");
+        expectContains(op, "selector.spaced scores write", "/scoreboard players set @a[ tag = sky ] ranks 5",
+                "Set Beta's score");
+        expectContains(op, "selector.spaced scores", "/execute if entity @a[ scores = { ranks = 5.. } ]",
+                "Test passed, count: 2");
+        expectContains(op, "selector.spaced scores cleanup", "/scoreboard objectives remove ranks",
+                "Removed objective 'ranks'");
+        expectContains(op, "selector.spaced invalid", "/execute if entity @a[ name = Alpha Beta ]",
+                "Invalid player selector");
+        expectContains(op, "selector.quoted space", "/execute unless entity @a[ name = \"Alpha Beta\" ]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.type exclusion", "/execute if entity @a[type=!#minecraft:arrows]",
+                "Test passed, count: 3");
+        expectContains(op, "selector.no implicit entity mutation", "/item clear @e[type=#arrows] mainhand",
+                "Invalid player selector");
+        expectContains(op, "selector.unknown tag", "/execute if entity @e[type=#missing:missing]",
+                "Unknown entity type tag");
         final String select = "/execute if entity ";
         for (String[] test : new String[][] {
                 {"@a[name=!Alpha]", "2"}, {"@a[name=\"Beta\"]", "1"},
+                {"@a[nbt={}]", "3"}, {"@e[nbt={id:\"minecraft:player\"}]", "3"},
+                {"@a[nbt={Tags:[\"sky\"]}]", "2"}, {"@a[nbt={Tags:[\"blue\",\"sky\"]}]", "1"},
+                {"@a[ nbt = ! { Tags: [ \"sky\" ] } ]", "1"},
+                {"@a[nbt={Tags:[\"sky\"]}, nbt=!{Tags:[\"blue\"]}]", "1"},
+                {"@a[nbt={Tags:[\"sky\"] , XpLevel:3}]", "1"},
+                {"@a[nbt={UUID:[I;0,1,0,2]}]", "1"},
+                {"@a[nbt={playerGameType:1},nbt=!{XpLevel:2}]", "1"},
+                {"@a[nbt=!{playerGameType:1b}]", "3"},
                 {"@a[tag=sky,tag=!blue]", "1"}, {"@a[tag=!]", "2"}, {"@a[tag=]", "1"},
                 {"@a[gamemode=creative,level=2..]", "2"}, {"@a[gamemode=!survival,level=..2]", "1"},
                 {"@e[type=minecraft:player,limit=2]", "2"}, {"@r[tag=sky]", "1"},
@@ -3835,7 +3873,27 @@ public final class CommandExecutionSelfTest {
         expectContains(op, "selector.limit nearest entity",
                 "/item replace entity @n[type=player,x=10,y=70,z=3] mainhand with stick",
                 "Replaced mainhand of Gamma with 1 stick");
+        expectContains(op, "selector.nbt.selection", select + "@a[nbt={SelectedItem:{id:\"minecraft:apple\",count:5}}]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.nbt.slot", select + "@a[nbt={Inventory:[{Slot:0b,id:\"minecraft:stick\"}]}]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.nbt.slot type",
+                "/execute unless entity @a[nbt={Inventory:[{Slot:0}]}]", "Test passed, count: 1");
+        expectContains(op, "selector.nbt.missing before candidates",
+                "/item clear @a[name=Nobody,nbt=!{Unknown:2}] mainhand", "Unsupported entity NBT field");
+        expectContains(op, "selector.nbt.nesting",
+                "/item clear @a[nbt={Tags:" + "[".repeat(32) + "0" + "]".repeat(32) + "}] mainhand",
+                "selector nesting limit exceeded");
+        boolean exhausted = false;
+        try {
+            new Snbt.MatchBudget(3).matches(Snbt.parse("{a:[3]}"), Snbt.parse("{a:[1,2,3]}"));
+        } catch (IllegalArgumentException limit) {
+            exhausted = limit.getMessage().contains("comparison limit");
+        }
+        check("selector.nbt.list comparison budget", exhausted, "nested list must consume one shared budget");
         for (String bad : List.of("@a[name=X,name=Y]", "@a[tag=sky,]", "@a[distance=-1]",
+                "@a[nbt=!]", "@a[nbt={Tags:[\"sky\"}}]", "@a[nbt={SelectedItem:{id:}}]",
+                "@a[nbt=!{CustomMissing:1b}]", "@a[nbt=not_a_compound]",
                 "@a[level=-1..]", "@a[distance=..]", "@a[distance=NaN]", "@a[limit=0]",
                 "@s[limit=1]", "@a[scores={a=1,a=2}]", "@a[scores={a=2..1}]", "@a[gamemode=nope]",
                 "@p[sort=reversed]", "@a[bad=option]", "@a[name=\"hi]", "@a[dx=1e60]",
@@ -3850,6 +3908,15 @@ public final class CommandExecutionSelfTest {
         expectContains(op, "selector.multiple give",
                 "/give @a[tag=sky] apple[custom_name=\"A red apple\", custom_data={v: 2}] 4",
                 "Gave 8 apple to 2 players");
+        expectContains(op, "selector.nbt.selected components",
+                select + "@a[nbt={SelectedItem:{components:{\"minecraft:custom_data\": {v: 2}}}}]",
+                "Test passed, count: 2");
+        expectContains(op, "selector.nbt.inventory components",
+                select + "@a[nbt={Inventory:[{Slot:0b,components:{\"minecraft:custom_name\":{text:\"A red apple\"}}}]}]",
+                "Test passed, count: 2");
+        expectContains(op, "selector.nbt.untouched",
+                select + "@a[nbt=!{Inventory:[{components:{\"minecraft:custom_data\":{v:2}}}]}]",
+                "Test passed, count: 1");
         check("selector.shared give detached", inventories.get(0).commandItem(0).count() == 4
                 && inventories.get(1).commandItem(0).count() == 4, "4 each");
         expectContains(op, "selector.item give", "/item give @a[gamemode=survival] stick 3", "Gave 3 stick to Gamma");
@@ -4071,6 +4138,23 @@ public final class CommandExecutionSelfTest {
         checkForkedSelectors(op, actors, root);
         checkForkedModifiers(op, root.getParent().resolve("item_modifier"));
         final String filter = "/execute positioned 30 70 0 if entity @a[";
+        Path entityTags = root.resolveSibling("tags").resolve("entity_type");
+        writeText(entityTags.resolve("agents.json"),
+                "{\"values\":[\"minecraft:player\",{\"id\":\"minecraft:unavailable\",\"required\":false}]}");
+        writeText(entityTags.resolve("group.json"), "{\"values\":[\"#r19test:agents\"]}");
+        writeText(entityTags.resolve("recursion.json"), "{\"values\":[\"#r19test:recursion\"]}");
+        writeText(entityTags.resolve("unknown.json"), "{\"values\":[\"minecraft:not_registered\"]}");
+        CommandFunctions.invalidateTagCache();
+        expectContains(op, "selector.tag.nested", "/execute if entity @e[type=#r19test:group]",
+                "Test passed, count: 3");
+        expectContains(op, "selector.tag.cycle", "/execute if entity @e[type=#r19test:recursion]",
+                "Cyclic entity_type tag");
+        expectContains(op, "selector.tag.unregistered", "/execute if entity @e[type=#r19test:unknown]",
+                "Unknown entity_type member");
+        writeText(entityTags.resolve("agents.json"), "{\"values\":[\"#minecraft:arrows\"]}");
+        CommandFunctions.invalidateTagCache();
+        expectContains(op, "selector.tag.refresh", "/execute unless entity @a[type=#r19test:group]",
+                "Test passed, count: 1");
         expectContains(op, "predicate.selector candidates", filter + "predicate=r19test:who]", "Test passed, count: 3");
         expectContains(op, "predicate.selector source", filter + "predicate=r19test:left]", "Test passed, count: 1");
         expectContains(op, "predicate.selector repeated", filter + "predicate=!r19test:left,predicate=r19test:who]",

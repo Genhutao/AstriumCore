@@ -67,6 +67,11 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
     if (v.flags & MC_MOB_FLAG_GLOWING) {
         append_play_entity_flags(frame,static_cast<std::int32_t>(v.wire_id),kPlayEntityFlagGlowing);
     }
+    if (v.flags & (MC_MOB_FLAG_BABY | MC_MOB_FLAG_COLD_CHICKEN | MC_MOB_FLAG_WARM_CHICKEN)) {
+        const int variant = (v.flags & MC_MOB_FLAG_COLD_CHICKEN) ? 0 :
+                            (v.flags & MC_MOB_FLAG_WARM_CHICKEN) ? 2 : -1;
+        append_play_mob_age(frame,static_cast<std::int32_t>(v.wire_id),(v.flags & MC_MOB_FLAG_BABY) != 0,variant);
+    }
     return true;
 }
 

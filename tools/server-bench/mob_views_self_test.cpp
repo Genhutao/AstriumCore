@@ -26,6 +26,9 @@ void WriteBuffer::append(const void* bytes, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) append_u8(in[i]);
 }
 
+void append_play_mob_age(WriteBuffer& output, std::int32_t id, bool baby, int variant) {
+    note(output,static_cast<std::uint8_t>(80 + (baby ? 4 : 0) + variant),id);
+}
 void append_play_entity_flags(WriteBuffer& output, std::int32_t id, std::uint8_t flags) {
     assert(flags == kPlayEntityFlagGlowing);
     note(output,flags,id);
@@ -140,7 +143,16 @@ void check_membership() {
     assert(append_mob_spawn_frame(frame,illuminated) && frame.size() == 6);
     assert(frame.data()[0] == spawn && frame.data()[3] == kPlayEntityFlagGlowing &&
            frame.data()[2] == 72 && frame.data()[5] == 72);
-    std::puts("PASS 3145728 mob-observer decisions and late-viewer glow replay");
+    illuminated.net_type = 26;
+    illuminated.flags = MC_MOB_FLAG_BABY | MC_MOB_FLAG_WARM_CHICKEN;
+    WriteBuffer chick;
+    assert(append_mob_spawn_frame(chick,illuminated) && chick.size() == 6);
+    assert(chick.data()[3] == 86 && chick.data()[5] == 72);
+    illuminated.flags = MC_MOB_FLAG_COLD_CHICKEN;
+    WriteBuffer adult;
+    assert(append_mob_spawn_frame(adult,illuminated) && adult.size() == 6);
+    assert(adult.data()[3] == 80 && adult.data()[5] == 72);
+    std::puts("PASS 3145728 mob-observer decisions and late-viewer glow, age, variant replay");
 }
 }
 }

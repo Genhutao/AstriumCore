@@ -8,7 +8,6 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -34,12 +33,14 @@ def main() -> int:
     ap.add_argument('--region', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--seconds', type=int, default=45)
+    ap.add_argument('--classes', type=Path)
+    ap.add_argument('--demo', type=Path)
     args = ap.parse_args()
     root = Path(__file__).resolve().parents[2]
     out = args.out.resolve()
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        ap.error('--out must be a new or empty scratch directory')
     world = out / 'world'
     shutil.copytree(args.region, world / 'region')
     for name in ('level.dat', 'data'):
@@ -56,8 +57,10 @@ def main() -> int:
                                 'name': 'ProbeA', 'level': 4,
                                 'bypassesPlayerLimit': False}]), encoding='utf8')
     port = free_port()
-    classes = f'{root}/java/rt/build/classes;{root}/java/demo/build/classes'
-    cmd = [str(args.host), '40', '--fast', '--no-probe', '--net-port', str(port),
+    classes = os.pathsep.join(str(p.resolve()) for p in (
+        args.classes or root / 'java/rt/build/classes',
+        args.demo or root / 'java/demo/build/classes'))
+    cmd = [str(args.host.resolve()), '40', '--fast', '--no-probe', '--net-port', str(port),
            '--bind-ip', '127.0.0.1', '--store-attach', str(world / 'region'),
            '--store-area', '4', '--hold-seconds', str(args.seconds),
            '--classes', classes, '--max-players', '4']
@@ -121,6 +124,7 @@ def main() -> int:
                     contentp = p[1]
             time.sleep(0.05)
         time.sleep(0.4)
+        result['checks']['window_open_and_content'] = openp is not None and contentp is not None
         if openp is not None:
             wid, off = read_vi(openp)
             wtype, off = read_vi(openp, off)
@@ -170,6 +174,7 @@ def main() -> int:
                     top = parse_inventory(p[1])
                     break
             result['after_route'] = top
+            result['checks']['route_snapshot'] = top is not None and top['window'] == wid
             if top:
                 slots = {s[0]: (s[1], s[2]) for s in top['slots']}
                 result['checks']['route_input_raw_iron'] = slots.get(0) == (raw, 1)
@@ -182,14 +187,19 @@ def main() -> int:
             progress_seen = []
             lit_updates = []
             output_seen = None
-            while time.time() - cook_start < 14.0:
-                for p in bot.packets[st:]:
+            cursor = st
+            states = []
+            while time.time() - cook_start < 22.0:
+                pending = bot.packets[cursor:]
+                cursor += len(pending)
+                for p in pending:
                     if p[0] == 0x13:
                         o = 0
                         w, o = read_vi(p[1], o)
                         prop = struct.unpack_from('>h', p[1], o)[0]
                         val = struct.unpack_from('>h', p[1], o + 2)[0]
-                        progress_seen.append((prop, val))
+                        if w == wid:
+                            progress_seen.append((prop, val))
                     elif p[0] == 0x08:
                         x, y, z = unpack_block_pos(struct.unpack('>q', p[1][:8])[0])
                         s2, _ = read_vi(p[1], 8)
@@ -197,6 +207,9 @@ def main() -> int:
                             lit_updates.append(s2)
                     elif p[0] == 0x12:
                         ci = parse_inventory(p[1])
+                        if ci['window'] != wid:
+                            continue
+                        states.append(ci['state'])
                         slots = {s[0]: (s[1], s[2]) for s in ci['slots']}
                         if slots.get(2, (0, 0))[0] == ingot:
                             output_seen = ci
@@ -207,7 +220,16 @@ def main() -> int:
             result['progress_count'] = len(progress_seen)
             result['lit_block_updates'] = lit_updates[:20]
             result['output'] = output_seen
-            result['checks']['cook_progress_13'] = any(v > 0 for _, v in progress_seen)
+            result['states'] = states
+            result['checks']['cook_progress_13'] = any(k == 2 and 0 < v < 200 for k, v in progress_seen)
+            result['checks']['cooking_duration'] = (3, 200) in progress_seen
+            result['checks']['fuel_duration'] = (1, 1600) in progress_seen
+            # Opening, two clicks, fuel ignition and completion can refresh slots.
+            # Timer-only updates must not invalidate the state id or resend contents.
+            result['checks']['progress_without_full_images'] = (
+                3 <= len(states) <= 7 and len(set(states)) == len(states)
+                and len([v for prop, v in progress_seen if prop == 2]) > 10)
+            result['checks']['output_extracted_to_player'] = False
             result['checks']['cook_output_iron_ingot'] = output_seen is not None
             result['checks']['lit_block_state_changed'] = any(
                 s != placed for s in lit_updates if s != 0)
@@ -251,6 +273,7 @@ def main() -> int:
             bot.close()
         proc.wait(timeout=args.seconds + 15)
     result['host_exit'] = proc.returncode
+    result['checks']['clean_exit'] = proc.returncode == 0
     failed = [k for k, v in result['checks'].items() if not v]
     result['failed'] = failed
     result['pass'] = not failed

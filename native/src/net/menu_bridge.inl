@@ -170,8 +170,10 @@ bool send(PlayRuntime& r, StoredWindow& view) {
     r.window_state_id = state;
     if (r.open_window_kind == kOpenWindowChest) r.chest_binding = view.chest;
     if (r.stored_window_kind != Kind::none || r.open_window_kind == kOpenWindowEnder ||
-            r.open_window_kind == kOpenWindowPlugin)
+            r.open_window_kind == kOpenWindowPlugin) {
         r.stored_window_revision = view.storage.menu_revision();
+        r.stored_progress = view.storage.progress();
+    }
     return true;
 }
 
@@ -235,8 +237,8 @@ bool apply(Access& access, StoredWindow& view, std::span<const std::uint8_t> edi
     } else if (!changes.empty()) {
         const auto status = r.open_window_kind == kOpenWindowChest
             ? commit_chest(access.store, view.chest, changes)
-            : view.storage.kind == Kind::hopper
-            ? commit_hopper_menu(access.store, access.pos, view.storage, changes)
+            : view.storage.ticking_menu()
+            ? commit_ticking_menu(access.store, access.pos, view.storage, changes)
             : commit(access.store, access.pos, view.storage.revision, changes);
         if (status != Status::ok) return false;
     }

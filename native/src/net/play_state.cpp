@@ -1693,6 +1693,22 @@ void append_play_player_air(WriteBuffer& out, std::int32_t entity_id, std::int32
     packet_append(out, kPlayClientboundSetEntityData, payload.data(), payload.size());
 }
 
+void append_play_mob_age(WriteBuffer& out, std::int32_t entity_id, bool baby, int chicken_variant) {
+    if (entity_id <= 0) return;
+    WriteBuffer payload;
+    payload.append_varint(entity_id);
+    payload.append_u8(16); // AgeableMob.DATA_BABY_ID
+    payload.append_varint(8);
+    payload.append_u8(baby ? 1 : 0);
+    if (chicken_variant >= 0 && chicken_variant <= 2) {
+        payload.append_u8(17); // Chicken.DATA_VARIANT_ID
+        payload.append_varint(27);
+        payload.append_varint(chicken_variant);
+    }
+    payload.append_u8(0xff);
+    packet_append(out,kPlayClientboundSetEntityData,payload.data(),payload.size());
+}
+
 void append_play_entity_flags(WriteBuffer& out, std::int32_t entity_id, std::uint8_t flags) {
     if (entity_id <= 0) return;
     WriteBuffer payload;

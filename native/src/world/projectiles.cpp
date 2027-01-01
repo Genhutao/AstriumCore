@@ -104,7 +104,9 @@ bool decode(const Words& fields, Arrow& a) {
     a.flags = static_cast<int>(packed & 0x7fffffff);
     a.glow_ticks = static_cast<int>(packed >> 32);
     if (a.spectral() ? a.throwable() : a.glow_ticks != 0) return false;
-    if (a.bottle() && a.pearl()) return false;
+    const auto kind = a.flags & kThrowableMask;
+    const auto variant = a.flags & (kColdEgg | kWarmEgg);
+    if ((kind & (kind - 1)) || (variant && (!a.egg() || variant == (kColdEgg | kWarmEgg)))) return false;
     for (int* field : {&a.punch,&a.age,&a.life,&a.block_x,&a.block_y,&a.block_z,&a.state,&a.shake}) {
         const auto n = fields[index++];
         if (n < INT32_MIN || n > INT32_MAX) return false;
@@ -265,7 +267,8 @@ bool update(int id, const Words* fields) {
     if (fields) {
         Arrow a;
         if (!decode(*fields,a) || a.id != id || a.uuid != original->uuid ||
-            a.type() != original->type() || a.dimension != original->dimension || a.age != original->age) return false;
+            a.type() != original->type() || ((a.flags ^ original->flags) & (kColdEgg | kWarmEgg)) ||
+            a.dimension != original->dimension || a.age != original->age) return false;
         a.fresh = original->fresh;
         a.flags = (a.flags & ~kSpentMask) | (original->flags & kSpentMask);
         a.pierced = std::move(original->pierced);
@@ -397,12 +400,13 @@ double contact(const Arrow& a, double x, double y, double z, double width, doubl
            axis(a.y,a.vy,y-.3,y+height+.3) ? enter : 1;
 }
 
-bool bottle_sweep(Arrow& a, const mc_chunk_store* store, Impact& hit, bool water) {
+bool throwable_sweep(Arrow& a, const mc_chunk_store* store, Impact& hit, bool water) {
     const double x = a.vx, y = a.vy, z = a.vz;
     const double drag = water ? .8 : .99;
     a.vx = x * drag;
     a.vz = z * drag;
-    a.vy = (y - ((a.flags & kNoGravity) ? 0 : .07)) * drag;
+    const double gravity = a.bottle() ? .07 : .03;
+    a.vy = (y - ((a.flags & kNoGravity) ? 0 : gravity)) * drag;
     if (sweep(a, store, hit)) return true;
     a.vx = x; a.vy = y; a.vz = z;
     return false;
@@ -412,7 +416,7 @@ void fly(Arrow& a, bool in_water) {
     a.x += a.vx;
     a.y += a.vy;
     a.z += a.vz;
-    if (!a.bottle()) {
+    if (!a.throwable() || a.pearl()) {
         const double drag = in_water ? (a.pearl() ? .8 : .6) : .99;
         a.vx *= drag;
         a.vy *= drag;

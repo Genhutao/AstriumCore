@@ -18,16 +18,22 @@ import com.mcchajian.rt.command.CommandFunctions;
 import com.mcchajian.rt.mod.ModLoader;
 
 /** Shared data-pack precedence, mod indexing and bounded reads for JSON and NBT resources. */
-final class CommandResources {
+public final class CommandResources {
     private record Resource(Path jar, String entry) {}
-    private static final Map<String, List<String>> FOLDERS = Map.of(
-            "configured_feature", List.of("worldgen/configured_feature/"),
-            "placed_feature", List.of("worldgen/placed_feature/"),
-            "structure", List.of("worldgen/structure/"),
-            "template_pool", List.of("worldgen/template_pool/"),
-            "template", List.of("structure/", "structures/"),
-            "predicate", List.of("predicate/", "predicates/"),
-            "item_modifier", List.of("item_modifier/", "item_modifiers/"));
+    private static final Map<String, List<String>> FOLDERS = Map.ofEntries(
+            Map.entry("configured_feature", List.of("worldgen/configured_feature/")),
+            Map.entry("placed_feature", List.of("worldgen/placed_feature/")),
+            Map.entry("structure", List.of("worldgen/structure/")),
+            Map.entry("template_pool", List.of("worldgen/template_pool/")),
+            Map.entry("template", List.of("structure/", "structures/")),
+            Map.entry("predicate", List.of("predicate/", "predicates/")),
+            Map.entry("item_modifier", List.of("item_modifier/", "item_modifiers/")),
+            Map.entry("tags/block", List.of("tags/block/")),
+            Map.entry("tags/item", List.of("tags/item/")),
+            Map.entry("tags/entity_type", List.of("tags/entity_type/")),
+            Map.entry("tags/game_event", List.of("tags/game_event/")),
+            Map.entry("tags/damage_type", List.of("tags/damage_type/")),
+            Map.entry("tags/fluid", List.of("tags/fluid/")));
     private static final Pattern RESOURCE = Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
     private static Map<String, Resource> loaded;
     private final List<Path> packs = CommandFunctions.worldDatapackDirs();
@@ -85,6 +91,13 @@ final class CommandResources {
         String id = raw.contains(":") ? raw : "minecraft:" + raw;
         if (valid(id)) return id;
         throw new IllegalArgumentException("Invalid " + label + " id: " + raw);
+    }
+
+    /** Supplied tag files only. RegistryTags owns the built-in metadata. */
+    public static List<String> tagIds(String kind) {
+        String key = "tags/" + kind;
+        if (!FOLDERS.containsKey(key)) throw new IllegalArgumentException("Unknown tag type: " + kind);
+        return ids(key, Set.of());
     }
 
     static List<String> ids(String kind, Set<String> builtins) {

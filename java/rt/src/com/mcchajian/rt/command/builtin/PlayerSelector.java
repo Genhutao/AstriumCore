@@ -28,6 +28,9 @@ import org.bukkit.scoreboard.Team;
 import org.bukkit.util.BoundingBox;
 
 import com.mcchajian.rt.command.CommandResults;
+import com.mcchajian.rt.command.CommandFunctions;
+import com.mcchajian.rt.command.RegistryTags;
+import com.mcchajian.rt.command.Snbt;
 
 /**
  * Shared selector parser. Player commands require a positive player type for @e / @n.
@@ -40,6 +43,10 @@ final class PlayerSelector {
 
     private record Text(String value, boolean inverted) {
         boolean matches(String actual) { return value.equals(actual) != inverted; }
+    }
+
+    private record TypeTest(Set<String> ids, boolean inverted) {
+        boolean matches(String actual) { return ids.contains(actual) != inverted; }
     }
 
     private record Range(double min, double max) {
@@ -74,7 +81,9 @@ final class PlayerSelector {
     private final List<Text> modes = new ArrayList<>();
     private final Map<String, int[]> scores = new LinkedHashMap<>();
     private List<String> predicates;
-    private List<Text> entityTypes;
+    private List<TypeTest> entityTypes;
+    private EntityNbtFilter nbt;
+    private AdvancementSelector advancements;
     private Class<? extends Entity> family;
     private boolean playerType;
     private String sort;
@@ -111,12 +120,12 @@ final class PlayerSelector {
 
     private boolean includesPlayers() {
         if (entityTypes == null) return true;
-        for (Text type : entityTypes) if (!type.matches("minecraft:player")) return false;
+        for (TypeTest type : entityTypes) if (!type.matches("minecraft:player")) return false;
         return true;
     }
 
     private boolean playersOnly() {
-        return playerType || level != null || !modes.isEmpty();
+        return playerType || level != null || advancements != null || !modes.isEmpty();
     }
 
     private static PlayerSelector parse(String target, boolean entityRead) {
@@ -125,6 +134,7 @@ final class PlayerSelector {
         Cache cache = CommandResults.forkLocal(Cache.class, Cache::new);
         if (cache == null) return read(target, entityRead);
         String cacheKey = entityRead ? "entities:" + target : target;
+        if (target.indexOf('#') >= 0) cacheKey = CommandFunctions.resourceGeneration() + ":" + cacheKey;
         PlayerSelector prior = cache.selectors.get(cacheKey);
         if (prior != null) return prior;
         PlayerSelector parsed = read(target, entityRead);
@@ -146,10 +156,11 @@ final class PlayerSelector {
         }
         if (target.length() > 8192) throw invalid("selector length limit exceeded");
         PlayerSelector result = new PlayerSelector(target.charAt(1));
-        String options = target.substring(3, target.length() - 1);
+        String options = target.substring(3, target.length() - 1).strip();
         if (!options.isEmpty()) {
             int start = 0, count = 0;
-            boolean brace = false;
+            int depth = 0;
+            char[] closing = null;
             char quote = 0;
             for (int i = 0; i <= options.length(); ++i) {
                 char c = i == options.length() ? ',' : options.charAt(i);
@@ -158,24 +169,23 @@ final class PlayerSelector {
                     else if (c == quote) quote = 0;
                 } else if (c == '\'' || c == '"') {
                     quote = c;
-                } else if (c == '{') {
-                    if (brace) throw invalid("nested option object");
-                    brace = true;
-                } else if (c == '}') {
-                    if (!brace) throw invalid("unexpected '}'");
-                    brace = false;
-                } else if (c == '[' || c == ']') {
-                    throw invalid("unexpected bracket");
-                } else if (c == ',' && !brace) {
+                } else if (c == '{' || c == '[') {
+                    if (depth == 0 && c == '[') throw invalid("unexpected bracket");
+                    if (closing == null) closing = new char[32];
+                    if (depth == closing.length) throw invalid("selector nesting limit exceeded");
+                    closing[depth++] = c == '{' ? '}' : ']';
+                } else if (c == '}' || c == ']') {
+                    if (depth == 0 || closing[--depth] != c) throw invalid("unexpected '" + c + "'");
+                } else if (c == ',' && depth == 0) {
                     if (++count > MAX_OPTIONS) throw invalid("too many options");
                     String option = options.substring(start, i);
                     int eq = option.indexOf('=');
                     if (eq <= 0) throw invalid("expected option=value");
-                    result.accept(option.substring(0, eq), option.substring(eq + 1), entityRead);
+                    result.accept(option.substring(0, eq).strip(), option.substring(eq + 1).strip());
                     start = i + 1;
                 }
             }
-            if (quote != 0 || brace) throw invalid("unterminated option");
+            if (quote != 0 || depth != 0) throw invalid("unterminated option");
         }
         if (entityRead && !result.playersOnly() && (result.predicates != null || !result.tags.isEmpty())) {
             throw invalid("tag and predicate filters require type=minecraft:player");
@@ -208,7 +218,16 @@ final class PlayerSelector {
         return new Range(min, max);
     }
 
-    private void accept(String key, String value, boolean entityRead) {
+    private void accept(String key, String value) {
+        if ("nbt".equals(key)) {
+            if (nbt == null) nbt = new EntityNbtFilter();
+            try {
+                nbt.add(value);
+            } catch (IllegalArgumentException malformed) {
+                throw invalid(malformed.getMessage());
+            }
+            return;
+        }
         if ("predicate".equals(key)) {
             if (predicates == null) predicates = new ArrayList<>();
             predicates.add(value);
@@ -216,8 +235,7 @@ final class PlayerSelector {
         }
         boolean inverted = value.startsWith("!");
         boolean invertible = switch (key) {
-            case "name", "gamemode", "team", "tag" -> true;
-            case "type" -> entityRead;
+            case "name", "gamemode", "team", "tag", "type" -> true;
             default -> false;
         };
         if (!"tag".equals(key)) {
@@ -229,13 +247,13 @@ final class PlayerSelector {
             }
         }
         if (invertible) {
-            String raw = inverted ? value.substring(1) : value;
+            String raw = inverted ? value.substring(1).stripLeading() : value;
             if (!raw.isEmpty() && (raw.charAt(0) == '"' || raw.charAt(0) == '\'')) {
                 if (raw.length() < 2 || raw.charAt(0) != raw.charAt(raw.length() - 1)) throw invalid(key);
                 raw = ((com.mcchajian.rt.inventory.Nbt.StringTag)
                         com.mcchajian.rt.command.Snbt.parse(raw)).value();
             } else if (raw.indexOf('=') >= 0 || raw.indexOf('{') >= 0 || raw.indexOf('"') >= 0
-                    || raw.indexOf('\'') >= 0 || raw.indexOf('!') >= 0) {
+                    || raw.indexOf('\'') >= 0 || raw.indexOf('!') >= 0 || raw.indexOf(' ') >= 0) {
                 throw invalid("invalid " + key);
             }
             Text text = new Text(raw, inverted);
@@ -245,13 +263,7 @@ final class PlayerSelector {
                     names.add(text);
                 }
                 case "tag" -> tags.add(text);
-                case "type" -> {
-                    String id = EntityQueries.validateType(raw);
-                    if (entityTypes == null) entityTypes = new ArrayList<>();
-                    entityTypes.add(new Text(id, inverted));
-                    playerType = !inverted && id.equals("minecraft:player");
-                    if (!inverted && !playerType) family = EntityQueries.family(id);
-                }
+                case "type" -> acceptType(raw, inverted);
                 case "team" -> teams.add(text);
                 case "gamemode" -> {
                     if (!List.of("creative", "survival", "adventure", "spectator").contains(raw)) {
@@ -264,12 +276,6 @@ final class PlayerSelector {
             return;
         }
         switch (key) {
-            case "type" -> {
-                if (!value.equals("player") && !value.equals("minecraft:player")) {
-                    throw invalid("only type=minecraft:player is supported");
-                }
-                playerType = true;
-            }
             case "sort" -> {
                 if (type == 's' || !List.of("nearest", "furthest", "random", "arbitrary").contains(value)) {
                     throw invalid("invalid sort: " + value);
@@ -288,6 +294,13 @@ final class PlayerSelector {
                 }
             }
             case "scores" -> readScores(value);
+            case "advancements" -> {
+                try {
+                    advancements = AdvancementSelector.read(value);
+                } catch (IllegalArgumentException malformed) {
+                    throw invalid(malformed.getMessage());
+                }
+            }
             case "distance" -> distance = range(key, value, false);
             case "x_rotation" -> pitch = range(key, value, true);
             case "y_rotation" -> yaw = range(key, value, true);
@@ -301,14 +314,44 @@ final class PlayerSelector {
         }
     }
 
+    private void acceptType(String raw, boolean inverted) {
+        Set<String> values;
+        try {
+            if (raw.startsWith("#")) {
+                String id = CommandResources.id(raw.substring(1), "entity type tag");
+                values = RegistryTags.current("entity_types").members(id);
+                if (values == null) throw new IllegalArgumentException("Unknown entity type tag: #" + id);
+            } else {
+                values = Set.of(EntityQueries.validateType(raw));
+            }
+        } catch (IllegalArgumentException badType) {
+            throw invalid(badType.getMessage());
+        }
+        if (entityTypes == null) entityTypes = new ArrayList<>();
+        entityTypes.add(new TypeTest(values, inverted));
+        playerType = !inverted && values.size() == 1 && values.contains("minecraft:player");
+        if (!inverted && !playerType) {
+            for (String id : values) {
+                Class<? extends Entity> candidate = EntityQueries.family(id);
+                if (family != null && family != candidate) {
+                    family = null;
+                    break;
+                }
+                family = candidate;
+            }
+        }
+    }
+
     private void readScores(String value) {
         if (!value.startsWith("{") || !value.endsWith("}")) throw invalid("expected scores={objective=range}");
-        if (value.length() == 2) return;
-        for (String test : value.substring(1, value.length() - 1).split(",", -1)) {
+        String content = value.substring(1, value.length() - 1).strip();
+        if (content.isEmpty()) return;
+        for (String test : content.split(",", -1)) {
             int eq = test.indexOf('=');
             if (eq <= 0 || scores.size() >= MAX_OPTIONS) throw invalid("invalid score filter");
-            String key = test.substring(0, eq);
-            int[] range = ExecuteCommand.parseScoreRange(test.substring(eq + 1));
+            String key = test.substring(0, eq).strip();
+            if (key.isEmpty() || key.indexOf(' ') >= 0) throw invalid("invalid score filter");
+            int[] range = ExecuteCommand.parseScoreRange(test.substring(eq + 1).strip());
             if (range == null || scores.put(key, range) != null) throw invalid("invalid score range for " + key);
         }
     }
@@ -329,6 +372,7 @@ final class PlayerSelector {
     private <T extends Entity> List<T> query(CommandSender sender, Collection<? extends T> candidates) {
         var filter = predicates == null ? null : CommandPredicates.selector(predicates);
         if (candidates.isEmpty()) return List.of();
+        Snbt.MatchBudget comparisons = nbt == null ? null : new Snbt.MatchBudget(262144);
         boolean box = dx != null || dy != null || dz != null;
         boolean spatial = spatial();
         boolean byDistance = sort.equals("nearest") || sort.equals("furthest");
@@ -381,6 +425,9 @@ final class PlayerSelector {
                 squared = distanceSquared(candidate, ox, oy, oz);
             }
             if (distance != null && !distance.contains(Math.sqrt(squared))) continue;
+            if (advancements != null && (!(candidate instanceof Player player)
+                    || !advancements.matches(CommandSupport.targetPlayer(player)))) continue;
+            if (nbt != null && !nbt.test(candidate, comparisons)) continue;
             // Entity selectors evaluate a predicate at the candidate, even when
             // an outer execute has moved its command origin or switched dimensions.
             if (filter != null && (!(candidate instanceof Player player)
@@ -448,7 +495,7 @@ final class PlayerSelector {
     private boolean matches(Entity candidate, Scoreboard board) {
         if (entityTypes != null) {
             String id = EntityQueries.type(candidate);
-            for (Text filter : entityTypes) if (!filter.matches(id)) return false;
+            for (TypeTest filter : entityTypes) if (!filter.matches(id)) return false;
         }
         for (Text name : names) if (!name.matches(candidate.getName())) return false;
         Player player = candidate instanceof Player p ? p : null;

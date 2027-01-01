@@ -37,18 +37,29 @@ public final class PlayerMelee {
     private boolean projectile;
 
     /** Projectile hits share defense, death and rewards, without resetting the melee cooldown. */
-    PlayerMelee(LivingEntity victim, McPlayer attacker, org.bukkit.entity.AbstractArrow arrow, int resistance) {
+    PlayerMelee(LivingEntity victim, McPlayer attacker, org.bukkit.entity.Projectile missile, int resistance) {
         this.attacker = attacker;
         this.victim = victim;
         this.weapon = null;
         this.strength = 0;
         this.projectile = true;
-        var source = DamageSource.builder(DamageType.ARROW)
-                .withCausingEntity(attacker).withDirectEntity(arrow).build();
-        int base = (int) Math.ceil(arrow.getDamage() * arrow.getVelocity().length());
-        if (arrow.isCritical()) base += java.util.concurrent.ThreadLocalRandom.current().nextInt(base / 2 + 2);
+        var source = DamageSource.builder(missile instanceof org.bukkit.entity.AbstractArrow
+                        ? DamageType.ARROW : DamageType.THROWN)
+                .withCausingEntity(attacker).withDirectEntity(missile).build();
+        int base;
+        boolean critical = false;
+        double impulse = .4;
+        if (missile instanceof org.bukkit.entity.AbstractArrow arrow) {
+            base = (int) Math.ceil(arrow.getDamage() * arrow.getVelocity().length());
+            critical = arrow.isCritical();
+            if (critical) base += java.util.concurrent.ThreadLocalRandom.current().nextInt(base / 2 + 2);
+            impulse += arrow.getKnockbackStrength() * .6;
+        } else {
+            base = missile instanceof org.bukkit.entity.Snowball &&
+                    victim.getType() == org.bukkit.entity.EntityType.BLAZE ? 3 : 0;
+        }
         defense = new PlayerProtection(victim, source, DamageCause.PROJECTILE, base, resistance,
-                arrow.isCritical(), 0, .4 + arrow.getKnockbackStrength() * .6);
+                critical, 0, impulse);
     }
 
     public PlayerMelee(McPlayer victim, McPlayer attacker, int flags, int attackBonus, int resistance) {

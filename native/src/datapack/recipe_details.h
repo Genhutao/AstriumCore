@@ -14,9 +14,11 @@ using Choices = std::vector<std::string>;
 struct Details {
     std::array<Choices, MC_DP_RECIPE_SLOTS> choices;
     std::string components;
+    int cooking_time = 0;
+    float experience = 0;
     bool empty() const noexcept {
         for (const auto& list : choices) if (!list.empty()) return false;
-        return components.empty();
+        return components.empty() && !cooking_time && !experience;
     }
 };
 using DetailsById = std::unordered_map<std::string, Details>;

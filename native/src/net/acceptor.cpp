@@ -86,6 +86,8 @@
 #include "player_pose_views.h"
 #include "player_equipment_views.h"
 #include "../world/furnace_rules.h"
+#include "../datapack/crafting_index.h"
+#include "../datapack/cooking_index.h"
 #include "../world/brewing_rules.h"
 #include "../world/crafting_rules.h"
 #include "../world/compost.h"
@@ -1023,14 +1025,6 @@ struct PlaySlot : PlayOutbox {
     std::int8_t track_last_head = 0;
     std::uint64_t track_ticks = 0;         // 参与追踪的 tick 数（诊断）
     std::uint64_t track_packets = 0;       // 本实体发出的追踪包数（诊断）
-    // 熔炉窗口共享给宿主 tick 线程（进度/输出/点亮广播仅读此小结构；连接线程在
-    // 打开/点击/关闭时更新）。tick 线程不触碰 PlayRuntime（连接线程栈局部）。
-    std::mutex furnace_window_mutex;
-    std::int32_t furnace_window_id = 0;
-    std::int32_t furnace_window_x = 0;
-    std::int32_t furnace_window_y = 0;
-    std::int32_t furnace_window_z = 0;
-    std::int32_t furnace_window_state = 1;
     // Allocated only on receipt of a valid minecraft:register. Guarded by write_mutex.
     std::unique_ptr<std::unordered_set<std::string>> plugin_channels;
     std::size_t plugin_channel_bytes = 0;
@@ -1887,8 +1881,8 @@ jboolean JNICALL commit_inventory_click(JNIEnv* env, jclass, jlong token) {
             const auto edits = std::span(*request->slot_edits).first(request->slot_edit_count);
             const auto status = chest.layout.kind != mc::containers::Kind::none
                 ? mc::containers::commit_chest(request->store, chest, edits)
-                : request->view->storage.kind == mc::containers::Kind::hopper
-                ? mc::containers::commit_hopper_menu(request->store, request->position,
+                : request->view->storage.ticking_menu()
+                ? mc::containers::commit_ticking_menu(request->store, request->position,
                                                      request->view->storage, edits)
                 : mc::containers::commit(request->store, request->position,
                                          request->view->storage.revision, edits);
@@ -8321,6 +8315,10 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         } else if ((v.flags & MC_MOB_FLAG_HURT) != 0U && (tr.flags & MC_MOB_FLAG_HURT) == 0U) {
             mc::net::append_play_entity_status(changed, static_cast<std::int32_t>(v.wire_id), 2);
         }
+        if (!created && ((tr.flags ^ v.flags) & MC_MOB_FLAG_BABY)) {
+            mc::net::append_play_mob_age(changed,static_cast<std::int32_t>(v.wire_id),
+                    (v.flags & MC_MOB_FLAG_BABY) != 0);
+        }
         if (!created && ((tr.flags ^ v.flags) & MC_MOB_FLAG_GLOWING)) {
             mc::net::append_play_entity_flags(changed,static_cast<std::int32_t>(v.wire_id),
                     (v.flags & MC_MOB_FLAG_GLOWING) ? mc::net::kPlayEntityFlagGlowing : 0);
@@ -9950,6 +9948,8 @@ struct ClientStateJni {
     jmethodID death_menu = nullptr;
     jmethodID arrow_target = nullptr;
     jmethodID arrow_contact = nullptr;
+    jmethodID egg_hatch = nullptr;
+    jmethodID hatch_spawn = nullptr;
     jmethodID bottle_impact = nullptr;
     jmethodID arrow_damage = nullptr;
     jmethodID arrow_pickup = nullptr;
@@ -10360,6 +10360,8 @@ bool client_state_actions_ensure(std::string& why) {
     }
     jni.arrow_target = optional("networkArrowTarget", "(II)Z");
     jni.arrow_contact = optional("networkArrowContact", "(IIIIII)Z");
+    jni.egg_hatch = optional("networkEggHatch", "(I)[B");
+    jni.hatch_spawn = optional("networkHatchSpawn", "(II)Z");
     jni.bottle_impact = optional("networkBottleImpact", "(IIIIII)J");
     jni.arrow_damage = optional("networkArrowDamage", "(IIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.arrow_pickup = optional("networkArrowPickup", "(II)Z");
@@ -10773,6 +10775,7 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
                           const projectiles::Arrow* arrow) {
     const auto* store = dimension == 0 ? mc_store_current() : mc_store_dimension_store(dimension);
     const auto* type = mc_mobs_type_by_id(mob.net_type);
+    const double scale = mc::mobs::size_scale(mob);
     double ax = 0, ay = 0, az = 0;
     const auto valid = [&] {
         return available_for_combat(attacker) && attacker->dimension == dimension &&
@@ -10783,11 +10786,11 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
             mc_combat_hurt_time(mob.pool_slot) <= 0 &&
             !mcchajian::bridge::hot::combat_state()->slots[mob.pool_slot].invulnerable &&
             mcchajian::bridge::hot::entity_position(attacker_slot, &ax, &ay, &az) &&
-            (!arrow || (type && arrow_hits(*arrow, store, mob.x, mob.y, mob.z, type->width, type->height)));
+            (!arrow || (type && arrow_hits(*arrow, store, mob.x, mob.y, mob.z, type->width * scale, type->height * scale)));
     };
     const auto eye = [&] { return player_eye_height(attacker->pose_flags.load(std::memory_order_acquire)); };
     if (!store || !type || !valid() || (!arrow && !mc::combat::player_melee_in_reach(store, ax, ay, az, eye(),
-            mob.x, mob.y, mob.z, type->width, type->height, kPlayerAttackMaxDistanceSq))) return 0;
+            mob.x, mob.y, mob.z, type->width * scale, type->height * scale, kPlayerAttackMaxDistanceSq))) return 0;
     const int loot = arrow ? ((arrow->flags & projectiles::kBurning) ? 0x100 : 0) : inventory_held_loot_context(attacker->entity_id);
     HostActionCall call;
     auto* env = call.env;
@@ -12245,7 +12248,7 @@ struct PlayRuntime {
     // closed/disconnected with a full inventory. Discard the reservation on placement.
     mc::containers::Stack menu_cursor;
     std::unique_ptr<mc_itemdrop_batch> cursor_drop;
-    std::array<mc::containers::Stack, BREWING_SLOT_COUNT> brewing_slots{};
+    mc::containers::MenuProgress stored_progress{};
 
     // ---- N4：移动同步 / 动态区块（全部为连接线程局部状态）----
     PlaySlotPtr slot;                      // 在线玩家槽（PLAY 注册后非空）
@@ -13507,39 +13510,10 @@ bool append_stored_window(WriteBuffer& frame, int entity, int window, int state,
         static_cast<std::size_t>(window_slots),
         std::span(contents.patches).first(static_cast<std::size_t>(storage_slots)),
         std::span(carried.data(), carried.size()));
-    if (contents.storage.kind == mc::containers::Kind::brewing_stand) {
-        mc::net::append_play_container_set_data(frame, window, 0, contents.storage.brew_time);
-        mc::net::append_play_container_set_data(frame, window, 1, contents.storage.brew_fuel);
-    }
+    const auto progress = contents.storage.progress();
+    for (int i = 0; i < progress.count; ++i)
+        mc::net::append_play_container_set_data(frame, window, i, progress.values[i]);
     return true;
-}
-
-// Publish this connection's open furnace window to the tick thread (locked small copy).
-void publish_furnace_window(PlayRuntime& runtime, std::int32_t window_id,
-                            std::int32_t x, std::int32_t y, std::int32_t z,
-                            std::int32_t state) {
-    if (!runtime.slot) return;
-    std::lock_guard<std::mutex> guard(runtime.slot->furnace_window_mutex);
-    runtime.slot->furnace_window_id = window_id;
-    runtime.slot->furnace_window_x = x;
-    runtime.slot->furnace_window_y = y;
-    runtime.slot->furnace_window_z = z;
-    runtime.slot->furnace_window_state = state;
-}
-
-void update_furnace_window_state(PlayRuntime& runtime, std::int32_t state) {
-    if (!runtime.slot) return;
-    std::lock_guard<std::mutex> guard(runtime.slot->furnace_window_mutex);
-    if (runtime.slot->furnace_window_id != 0) {
-        runtime.slot->furnace_window_state = state;
-    }
-}
-
-void clear_furnace_window(PlayRuntime& runtime) {
-    if (!runtime.slot) return;
-    std::lock_guard<std::mutex> guard(runtime.slot->furnace_window_mutex);
-    runtime.slot->furnace_window_id = 0;
-    runtime.slot->furnace_window_state = 1;
 }
 
 // Declared before the menu lock on purpose. The completion callback can
@@ -13608,7 +13582,6 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
             close_ender_view(entity);
             return false;
         }
-        clear_furnace_window(runtime);
         runtime.stored_crafting_window = false;
         runtime.protocol_menu = mc::net::kPlayMenuTypeGeneric9x3;
         runtime.open_window_kind = kOpenWindowEnder;
@@ -13677,7 +13650,6 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
     const bool sent = play_slot_send_frame(runtime.slot, frame);
     if (sent) {
         // 登记箱子窗口（关箱时用同一 windowId 匹配 + 同一箱子位置发 block.chest.close）。
-        clear_furnace_window(runtime);
         runtime.stored_crafting_window = false;
         opening.sent = true;
         runtime.protocol_menu = type;
@@ -13900,15 +13872,6 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     if (window_kind == kOpenWindowFurnace || window_kind == kOpenWindowHopper ||
         window_kind == kOpenWindowBrewing || window_kind == kOpenWindowDispenser) {
         append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
-        if (window_kind == kOpenWindowFurnace) {
-            // AbstractFurnaceMenu ContainerData: 0=litTimeRemaining, 1=litTotalTime,
-            // 2=cookingTimer, 3=cookingTotalTime.  Vanilla sends these after the content.
-            const auto& t = contents.storage.timers;
-            mc::net::append_play_container_set_data(frame, window_id, 0, t.lit_time_remaining);
-            mc::net::append_play_container_set_data(frame, window_id, 1, t.lit_total_time);
-            mc::net::append_play_container_set_data(frame, window_id, 2, t.cooking_time_spent);
-            mc::net::append_play_container_set_data(frame, window_id, 3, t.cooking_total_time);
-        }
     } else if (window_kind == kOpenWindowCrafting) {
         append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
     } else if (is_repair_window(window_kind)) {
@@ -13953,7 +13916,6 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
         runtime.open_window_z = use.z;
         if (window_kind == kOpenWindowStonecutter || window_kind == kOpenWindowSmithing) {
             // 客户端可直接打开另一菜单，不能把上一窗口的 BE 或工作台视图用作临时菜单。
-            clear_furnace_window(runtime);
             runtime.stored_window_kind = mc::containers::Kind::none;
             runtime.stored_window_incarnation = 0;
             runtime.stored_window_revision = 0;
@@ -13961,14 +13923,12 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
             runtime.cutter = {};
             runtime.smithing = std::move(table);
         } else if (window_kind == kOpenWindowEnchanting) {
-            clear_furnace_window(runtime);
             runtime.stored_window_kind = mc::containers::Kind::none;
             runtime.stored_window_incarnation = 0;
             runtime.stored_window_revision = 0;
             runtime.stored_crafting_window = false;
             runtime.enchanting = std::move(enchanting);
         } else if (is_repair_window(window_kind)) {
-            clear_furnace_window(runtime);
             runtime.stored_window_kind = mc::containers::Kind::none;
             runtime.stored_window_incarnation = 0;
             runtime.stored_window_revision = 0;
@@ -13977,15 +13937,13 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
         } else if (window_kind == kOpenWindowFurnace) {
             runtime.stored_window_kind = furnace_kind;
             runtime.stored_window_incarnation = contents.storage.incarnation;
-            runtime.stored_window_revision = contents.storage.revision;
-            publish_furnace_window(runtime, window_id, use.x, use.y, use.z, 1);
+            runtime.stored_window_revision = contents.storage.menu_revision();
+            runtime.stored_progress = contents.storage.progress();
         } else if (window_kind == kOpenWindowBrewing || window_kind == kOpenWindowHopper || window_kind == kOpenWindowDispenser) {
             // 与箱子/熔炉共用 stored-window 事务：连接循环按 menu_generation 变化
             // 重同步（hoppers tick 改槽后 GUI 生效），点击提交回 BE。
             runtime.stored_window_kind = hopper_dispenser_kind;
-            if (window_kind == kOpenWindowBrewing) {
-                std::copy_n(contents.storage.slots.begin(), BREWING_SLOT_COUNT, runtime.brewing_slots.begin());
-            }
+            runtime.stored_progress = contents.storage.progress();
             runtime.stored_window_incarnation = contents.storage.incarnation;
             runtime.stored_window_revision = contents.storage.menu_revision();
         } else if (window_kind == kOpenWindowCrafting) {
@@ -14302,7 +14260,6 @@ bool handle_play_container_close(std::uint64_t conn_index,
     runtime.stored_crafting_window = false;
     runtime.crafting_window = {};
     runtime.menu_cursor = mc::containers::Stack{};
-    clear_furnace_window(runtime);
     if (return_temporary && kind != kOpenWindowChest && kind != kOpenWindowEnder)
         return inventory_send_container_sync(runtime.slot, conn_index, "menu contents returned");
     if (kind == kOpenWindowSmithing)
@@ -15070,7 +15027,6 @@ bool close_stored_window(PlayRuntime& runtime, bool consumed = false, bool resyn
     runtime.stored_crafting_window = false;
     runtime.crafting_window = {};
     runtime.menu_cursor = mc::containers::Stack{};
-    clear_furnace_window(runtime);
     if (!play_slot_send_frame(runtime.slot, frame)) return false;
     // 失效关窗路径在同步锁内；退还后同步背包，不能再次申请同一把锁。
     return !resync || (!smithing && !cutter && !return_chest_cursor && !return_temporary) || inventory_send_container_sync_locked(
@@ -16014,9 +15970,25 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
         return close_stored_window(runtime);
     }
     const bool chest = runtime.open_window_kind == kOpenWindowChest;
-    if (!click && !ender && (chest ? mc::containers::chest_current(store, runtime.chest_binding)
-                         : mc::containers::menu_generation(store, pos) == runtime.stored_window_revision)) {
-        return true;
+    if (!click && !ender) {
+        if (chest) {
+            if (mc::containers::chest_current(store, runtime.chest_binding)) return true;
+        } else {
+            mc::containers::MenuProgress current;
+            const auto revision = mc::containers::menu_generation(store, pos, &current);
+            if (revision && revision == runtime.stored_window_revision) {
+                if (current.count == 0 || current.values == runtime.stored_progress.values) return true;
+                WriteBuffer frame;
+                for (int i = 0; i < current.count; ++i) {
+                    if (current.values[i] != runtime.stored_progress.values[i])
+                        mc::net::append_play_container_set_data(
+                            frame, runtime.open_window_id, i, current.values[i]);
+                }
+                if (frame.size() && !play_slot_send_frame(runtime.slot, frame)) return false;
+                runtime.stored_progress = current;
+                return true;
+            }
+        }
     }
     StoredWindow contents;
     const auto read = [&] {
@@ -16038,19 +16010,6 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
         if (status == EnderRead::unchanged) return true;
         if (status == EnderRead::failed) return close_stored_window(runtime);
     } else if (!read()) return close_stored_window(runtime);
-    const bool brewing = runtime.open_window_kind == kOpenWindowBrewing;
-    const bool slots_changed = brewing && !std::equal(runtime.brewing_slots.begin(),
-        runtime.brewing_slots.end(), contents.storage.slots.begin());
-    // A timer tick changes the repository revision, not the menu state id. Advancing
-    // that id for progress alone would invalidate in-flight clicks on real clients.
-    if (brewing && !click && !slots_changed) {
-        WriteBuffer progress;
-        mc::net::append_play_container_set_data(progress, runtime.open_window_id, 0, contents.storage.brew_time);
-        mc::net::append_play_container_set_data(progress, runtime.open_window_id, 1, contents.storage.brew_fuel);
-        if (!play_slot_send_frame(runtime.slot, progress)) return false;
-        runtime.stored_window_revision = contents.storage.revision;
-        return true;
-    }
     if (!encode_stored_window(contents)) return close_stored_window(runtime);
     const InventoryEntityScope scope(runtime.slot->entity_id);
     if (click) {
@@ -16059,14 +16018,14 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
         // 本连接轮询刷新前到达的旧点击也必须拒绝，不能对新槽内容重新解释。
         const bool stale_chest = (chest && contents.chest.revisions != runtime.chest_binding.revisions) ||
             (ender && contents.storage.revision != runtime.stored_window_revision);
-        const bool stale_hopper = runtime.open_window_kind == kOpenWindowHopper &&
+        const bool stale_slots = !chest && !ender &&
             contents.storage.menu_revision() != runtime.stored_window_revision;
         const bool committed = (chest || ender ||
                                 runtime.open_window_kind == kOpenWindowFurnace ||
                                 runtime.open_window_kind == kOpenWindowBrewing ||
                                 runtime.open_window_kind == kOpenWindowHopper ||
                                 runtime.open_window_kind == kOpenWindowDispenser) &&
-            !stale_chest && !stale_hopper && !slots_changed && click->state_id == runtime.window_state_id &&
+            !stale_chest && !stale_slots && click->state_id == runtime.window_state_id &&
             refresh_runtime_gamemode(runtime, runtime.slot->conn_index) != 3 &&
             supported_click(*click) &&
             apply_menu_click(runtime.slot->entity_id, *click, prepared, &contents, store, pos,
@@ -16108,10 +16067,7 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
     runtime.window_state_id = state;
     runtime.stored_window_revision = contents.storage.menu_revision();
     if (chest) runtime.chest_binding = contents.chest;
-    if (brewing) std::copy_n(contents.storage.slots.begin(), BREWING_SLOT_COUNT, runtime.brewing_slots.begin());
-    if (runtime.open_window_kind == kOpenWindowFurnace) {
-        update_furnace_window_state(runtime, state);
-    }
+    runtime.stored_progress = contents.storage.progress();
     return true;
 }
 
@@ -21127,86 +21083,42 @@ void Acceptor::set_world_state(const struct mc_worldtime* world_time) {
             snapshot.raining ? 1 : 0, snapshot.thundering ? 1 : 0);
 }
 
-// Furnace block-entity tick: advance tracked furnace-family block entities, broadcast
-// lit block updates, and push Container Set Data(0x13) / output resync (0x12) to players
-// that currently have the matching furnace window open.  Tick thread only; the open
-// window identity is a small mutex-guarded copy on PlaySlot.
+// Resolve component JSON once during host operation, outside the repository
+// lock. Recipes are populated before the JVM starts and immutable during play.
+static const mc::containers::CookingOutputs& cooking_outputs() {
+    static const auto outputs = [] {
+        mc::containers::CookingOutputs result;
+        for (const auto& row : mc::recipes::cooking_index().records()) {
+            if (!row.has_components) continue;
+            const mc::crafting::Preview preview{
+                row.info->result, row.count(), -1,
+                mc::recipes::crafting_index().result_components(*row.info), row.info->id};
+            std::vector<std::uint8_t> payload;
+            if (crafting_result_payload(preview, payload))
+                result.emplace(row.info->id, std::move(payload));
+            else log_net("cannot encode cooking output for recipe %s", row.info->id);
+        }
+        return result;
+    }();
+    return outputs;
+}
+
+// A furnace without viewers needs no network inventory image. Open menus
+// consume progress deltas on the connection thread under the normal menu
+// lock, in the same order as clicks, cursor changes, and plugin callbacks.
 static void play_furnace_tick() {
     auto* store = mc_store_current();
-    if (store == nullptr) return;
+    if (!store) return;
     std::vector<mc::containers::FurnaceTickChange> changes;
-    if (mc::containers::tick_furnaces(store, changes) <= 0) return;
-    const auto slots = play_slots_snapshot_all();
+    mc::containers::tick_furnaces(store, changes, &cooking_outputs());
     for (const auto& change : changes) {
-        // Furnace item/timer changes change the analog output; refresh adjacent comparators.
-        mc_redstone_notify_container_change(change.position.x, change.position.y,
-                                            change.position.z);
+        if (change.slots_changed) {
+            mc_redstone_notify_container_change(change.position.x, change.position.y,
+                                                change.position.z);
+        }
         if (change.lit_changed) {
             (void)broadcast_play_block_update(change.position.x, change.position.y,
                                               change.position.z, change.block_state);
-        }
-        if (slots.empty()) continue;
-        StoredWindow view;
-        view.storage = change.snapshot;
-        const bool encoded = encode_stored_window(view);
-        if (change.lit_changed || change.slots_changed) {
-            log_net_hot("furnace tick: pos=(%d,%d,%d) lit %d->%d cook %d/%d->%d/%d "
-                        "slots_changed=%d block_state=%u",
-                        change.position.x, change.position.y, change.position.z,
-                        change.before_timers.lit_time_remaining,
-                        change.snapshot.timers.lit_time_remaining,
-                        change.before_timers.cooking_time_spent,
-                        change.before_timers.cooking_total_time,
-                        change.snapshot.timers.cooking_time_spent,
-                        change.snapshot.timers.cooking_total_time,
-                        change.slots_changed ? 1 : 0, change.block_state);
-        }
-        for (const auto& slot : slots) {
-            if (!slot) continue;
-            std::int32_t window_id = 0, wx = 0, wy = 0, wz = 0, state = 1;
-            {
-                std::lock_guard<std::mutex> guard(slot->furnace_window_mutex);
-                window_id = slot->furnace_window_id;
-                wx = slot->furnace_window_x;
-                wy = slot->furnace_window_y;
-                wz = slot->furnace_window_z;
-                state = slot->furnace_window_state;
-            }
-            if (window_id == 0 || wx != change.position.x || wy != change.position.y ||
-                wz != change.position.z) {
-                continue;
-            }
-            // The tick thread has no connection-local InventoryEntityScope; pin the
-            // target player explicitly or the snapshot would read the default player.
-            const InventoryEntityScope scope(slot->entity_id);
-            mc::net::PlayInventoryItem inventory[mc::net::kPlayInventorySyncSlots];
-            const bool inv_ok = inventory_read_snapshot(inventory);
-            WriteBuffer frame;
-            if (change.slots_changed && encoded && inv_ok) {
-                append_stored_window(frame, slot->entity_id, window_id, state, view,
-                                     inventory);
-            }
-            const auto& before = change.before_timers;
-            const auto& after = change.snapshot.timers;
-            if (after.lit_time_remaining != before.lit_time_remaining) {
-                mc::net::append_play_container_set_data(frame, window_id, 0,
-                                                        after.lit_time_remaining);
-            }
-            if (after.lit_total_time != before.lit_total_time) {
-                mc::net::append_play_container_set_data(frame, window_id, 1,
-                                                        after.lit_total_time);
-            }
-            if (after.cooking_time_spent != before.cooking_time_spent) {
-                mc::net::append_play_container_set_data(frame, window_id, 2,
-                                                        after.cooking_time_spent);
-            }
-            if (after.cooking_total_time != before.cooking_total_time) {
-                mc::net::append_play_container_set_data(frame, window_id, 3,
-                                                        after.cooking_total_time);
-            }
-            if (frame.size() > 0) {
-                (void)play_slot_send_frame(slot, frame);
-            }
         }
     }
 }

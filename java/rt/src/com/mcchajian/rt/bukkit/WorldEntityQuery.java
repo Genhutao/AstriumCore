@@ -34,6 +34,8 @@ final class WorldEntityQuery {
         if (type.isAssignableFrom(org.bukkit.entity.Arrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.SpectralArrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.ThrownExpBottle.class) ||
+                type.isAssignableFrom(org.bukkit.entity.Snowball.class) ||
+                type.isAssignableFrom(org.bukkit.entity.Egg.class) ||
                 type.isAssignableFrom(org.bukkit.entity.EnderPearl.class) || type.isAssignableFrom(Proxy.class)
                 || org.bukkit.entity.AbstractArrow.class.isAssignableFrom(type)) result |= PROJECTILES;
         // A mob may implement ageable, vehicle, inventory holder, etc. Only

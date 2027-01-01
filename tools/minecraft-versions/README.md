@@ -94,19 +94,20 @@ $world = "$batch/translated-340-02/astrium/backend/world"
 $common = @('--java', $java, '--java25', $java25, '--references', "$batch/references")
 $run = "$batch/direct-matrix"
 python -u -B "$tools/run_native_matrix.py" @common --host $exe --classes java/rt/build/classes `
-    --demo java/demo/build/classes --world $world --out $run --minimum 766 --full
-python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 766 --full
+    --demo java/demo/build/classes --world $world --out $run --minimum 765 --full
+python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 765 --full
 ```
 
-- `--minimum 766` 选择 1.20.5 到 26.4，共 20 个发行版。`--minimum 767` 选择 1.21 到 26.4，共 18 个发行版。`--minimum 768` 可复现 16 版报告，`--minimum 769` 可复现 14 版报告，`--minimum 773` 可复现最先接入的九个版本。省略该参数会覆盖当前所有可写适配器。
+- `--minimum 765` 选择 1.20.3 到 26.4，共 22 个发行版。`--minimum 766` 选择 1.20.5 到 26.4，共 20 个发行版。`--minimum 767` 选择 1.21 到 26.4，共 18 个发行版。`--minimum 768` 可复现 16 版报告，`--minimum 769` 可复现 14 版报告，`--minimum 773` 可复现最先接入的九个版本。省略该参数会覆盖当前所有可写适配器。
 - 初次运行生成 `$run/tables/native<协议>-tables`。之后可用 `--tables "$run/tables"` 复用。每次使用新输出目录。脚本串行运行 JVM，先验证拒绝危险存档，再做两轮各版本背包合成、停服、切换协议和重登。第二轮还检查可疑炖菜组件在存档和网络中的效果与持续时间。
-- `--full` 追加各协议的启动拒绝、三轮世界读写与三人同时在线。`--replay` 不启动宿主，只读取已完成的 PLAY 转录和存档，复核原始 JAR 的包编解码。每个适配发行版独立读取对应原版类库，普通 774 对照使用协议脚本复核。现场拒绝启动用例只在实机阶段执行。
+- `--full` 追加工作台和共享箱实测、各协议的启动拒绝、三轮世界读写与三人同时在线。`--replay` 不启动宿主，只读取已完成的 PLAY 转录和存档，复核原始 JAR 的包编解码。每个适配发行版独立读取对应原版类库，普通 774 对照使用协议脚本复核。现场拒绝启动用例只在实机阶段执行。
 - 如使用不同构建目录，可增加 `--deps-cp <依赖清单>`，并替换示例中的宿主、Java 类目录和未改动测试世界。切勿把先前运行的 `server/world` 副本用作下一次的输入。
 
-## 1.20.5 至 1.21.10 原生接入可写的 1.21.11 世界
+## 1.20.3 至 1.21.10 原生接入可写的 1.21.11 世界
 
 | 普通宿主参数 | 可接入版本 | 动态注册表 | 主要差异 |
 |---|---|---:|---|
+| `--compat-765 <表目录>` | 1.20.3、1.20.4 | 6 张 145 项 | 单包注册表、旧 NBT 物品、1,174 条具名配方，无已知数据包协商 |
 | `--compat-766 <表目录>` | 1.20.5、1.20.6 | 8 张 196 项 | 旧属性修饰符 UUID、静态附魔编号、1,175 条具名配方，屏蔽实验内容 |
 | `--compat-767 <表目录>` | 1.21、1.21.1 | 11 张 313 项 | 整包同步 1,290 条具名配方，旧传送、时间和窗口格式 |
 | `--compat-768 <表目录>` | 1.21.2、1.21.3 | 12 张 323 项 | 群系直接调色板 6 位，不发送 Player Loaded，旧式点击预测 |
@@ -117,6 +118,8 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 | `--compat-773 <表目录>` | 1.21.9、1.21.10 | 21 张 363 项 | 方块状态与 774 一致，仍需转换物品和部分实体编号 |
 
 单协议脚本均接受 `--protocol <协议号>`。示例使用 773，改成其他版本时为四条命令加相同的参数，使用不同的表目录和新的报告目录。直连早期版本须使用 `online-mode=false`，无法表达的真实物品、区块状态和未支持的组件会中止对应连接。1.20.5 至 1.21.4 的窗口点击目前只接收无组件的预测栈，服务端仍可下发和持久化已支持的组件。
+
+765 表由 [JAR 导出器](../../native/tests/registry_765_mojang.java)读取各版的实际包分发表。两版都验证包编号、完整注册表、12 组标签和可用内容。24,276 个状态可双向转换，另 2,368 个实验状态不开放。1,160 个配方键可以对应后端。旧 NBT 物品可以按常规槽位、原版默认耐久和可疑炖菜效果显示。创造栏写入只接受无标签或单一合法损伤值，窗口预测只接受无标签或默认零损伤。装填弩的箭仅用于显示，服务端保留多重射击的回收限制。未知标签、重复字段和无法恢复的组件不能写回。详见[双版本实服与跨版重登](../../docs/audits/2026-12-29-version-coverage.md#q183-原生-765-和-22-版背包切换)。
 
 766 的两份原版 JAR 不导出 `packets.json`。本地脚本从各自的网络编解码器读取完整的包编号，并按原版功能开关排除仅开启实验特性时可用的物品、方块、实体和附魔。24,276 个可用方块状态可双向转换，另 2,408 个实验状态不能写入。创造模式交互距离使用对应原版的两个 UUID，使用物品时采用服务器已确认的朝向。配方书可与后端匹配 1,161 个配方键。
 
@@ -213,7 +216,7 @@ python -B "$tools/guard_native_inventory.py" @options --replay
 
 先按上文生成 773 和 778 两份表，再执行以下命令。`--replay` 仅需报告、宿主日志、玩家文件和双向转录，可移除运行目录中的 `server` 子目录。复核不会启动宿主。要换成 26.1.2、26.2 或 26.3，请同步更换 `--modern-protocol`、`--modern-tables` 和新输出路径。
 
-旧版参数可改用 `--old-protocol 766 --old-tables <766 表目录>`。运行时加 `--controls` 会让两名玩家分别蹲下、起立、疾跑和停止，另外两端各自核对。766 和 767 还会在重新登录后核对旧版配方书的界面设置与已读键。回放会按原报告选择同样的检查。
+旧版参数可改用 `--old-protocol 765 --old-tables <765 表目录>`。运行时加 `--controls` 会让两名玩家分别蹲下、起立、疾跑和停止，另外两端各自核对。765 到 767 还会在重新登录后核对旧版配方书的界面设置与已读键。回放会按原报告选择同样的检查。
 
 ```powershell
 $room = "$batch/direct-mixed"
@@ -227,9 +230,27 @@ python -B "$tools/run_native_mixed.py" @opts --replay --java $java --java25 $jav
 
 普通 774 控制账户负责解锁配方。两个其他协议的账户直接发送移动、聊天、创造物品栏、放置和破坏包。三方分别核对玩家列表、实体坐标、金块状态和聊天发送者。最后构造 774 无对应项的物品，确认只拒绝该连接，随后以相同 UUID 和 774 协议重登，核对位置与物品数量。[三人测试证据](../../docs/audits/2026-12-29-version-coverage.md#q131-普通服三人同时在线)
 
+### 工作台合成与共享箱重登
+
+在已生成的本地适配表上运行 `--stations`。它使用同一张真实工作台和一个 27 格箱子。每人批量合成 68 块橡木板、检查过期点击与光标，再按玩家编号存入不同数量的下界之星。服务重启后以另一发行版和同一 UUID 进入并取回原物。验证会重新读取两份区域快照、每个玩家文件和双向包记录。
+
+```powershell
+$grid = @()
+foreach ($p in 765..778) {
+    if ($p -ne 774) { $grid += @("--tables$p", "$run/tables/native$($p)-tables") }
+}
+$stations = "$batch/stations"
+python -B "$tools/run_native_pocket.py" @grid --stations --out $stations --host $exe `
+    --classes java/rt/build/classes --demo java/demo/build/classes --world $world
+python -B "$tools/run_native_pocket.py" @grid --stations --out $stations --replay @common `
+    --stock-out "$batch/stations-stock"
+```
+
+[本轮报告](../../docs/audits/2026-12-29-version-coverage.md#q183-工作台与实体箱跨版本存取)单列原版重编码时改变槽位顺序的次数。回放只允许映射表键的先后顺序改变，逐格比对物品字节，并完整比对窗口编号、状态、点击方式、光标和余下字节。
+
 ### 九个发行版的 2×2 背包合成和跨协议重登
 
-在上文五份适配表齐备后执行。第一轮用九个不同的账号依次进入同一个后端，实测原木合成、混合木板合成、过期修订回滚及逐槽背包更新。重启后所有账号使用不同的协议重登。复核检查两轮玩家文件和合成结果，对适配版本额外执行 8 个原版 JAR 的双向包回放。可逐个追加 `--tables766` 到 `--tables772` 及各自表目录。给两条命令都添加 `--stew` 并使用新输出路径，则改测可疑炖菜和组件跨版本持久化。详见[九版合成](../../docs/audits/2026-12-29-version-coverage.md#q140-九个发行版背包合成与重登)及[十二版组件验证](../../docs/audits/2026-12-29-version-coverage.md#q146-和-q148-十二版背包与组件存档)。
+在上文五份适配表齐备后执行。第一轮用九个不同的账号依次进入同一个后端，实测原木合成、混合木板合成、过期修订回滚及逐槽背包更新。重启后所有账号使用不同的协议重登。复核检查两轮玩家文件和合成结果，对适配版本额外执行 8 个原版 JAR 的双向包回放。可逐个追加 `--tables765` 到 `--tables772` 及各自表目录。给两条命令都添加 `--stew` 并使用新输出路径，则改测可疑炖菜和组件跨版本持久化。详见[九版合成](../../docs/audits/2026-12-29-version-coverage.md#q140-九个发行版背包合成与重登)及[十二版组件验证](../../docs/audits/2026-12-29-version-coverage.md#q146-和-q148-十二版背包与组件存档)。
 
 ```powershell
 $pocket = @('--out', "$batch/pocket")

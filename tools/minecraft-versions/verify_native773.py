@@ -23,6 +23,7 @@ from viaproxy import check_java, loopback_java_hosts
 
 SOURCES = {p: ROOT / f'native/tests/protocol{773 if p <= 773 else 778}_mojang.java' for p in TABLES}
 SOURCES[765] = ROOT / 'native/tests/protocol765_mojang.java'
+CLICK_SOURCE = ROOT / 'native/tests/protocol_compat_click.java'
 
 
 def official(java, directory, release, traces, out, *, expected=None):
@@ -42,10 +43,14 @@ def official(java, directory, release, traces, out, *, expected=None):
                            '<PatternLayout pattern="%msg%n"/></Console></Appenders><Loggers>'
                            '<Root level="info"><AppenderRef ref="Console"/></Root></Loggers></Configuration>',
                            encoding='utf-8')
+        template = stock_source(SOURCES[protocol], protocol, work, release)
+        driver = work / 'StockReplay.java'
+        driver.write_text(template.read_text('utf8') + '\n' + CLICK_SOURCE.read_text('utf8'), encoding='utf8')
+        driver_sha256 = sha256_file(driver)
         command = [str(java), '-Xmx224m', '-XX:ActiveProcessorCount=1', '-XX:+UseSerialGC',
                    '-Dlog4j2.configurationFile=' + logging.as_uri(),
                    '-Djava.awt.headless=true', loopback_java_hosts(work), '--class-path', classpath,
-                   str(stock_source(SOURCES[protocol], protocol, work, release)), release,
+                   str(driver), release,
                    *(str(trace) for trace in traces)]
         with log.open('xb') as stream:
             result = subprocess.run(command, cwd=work, timeout=240, stdout=stream, stderr=subprocess.STDOUT)
@@ -63,7 +68,8 @@ def official(java, directory, release, traces, out, *, expected=None):
             values['inventories'] >= len(traces) and values['recipes'] > 0,
             'incomplete stock results')
     require(values['sections'] == 24 * values['chunks'], 'incomplete stock terrain decoding')
-    return dict(values, jar_sha1=digest, log_sha256=sha256_file(log))
+    require(0 <= values['reordered'] <= values['semantic'], 'invalid reorder count')
+    return dict(values, jar_sha1=digest, log_sha256=sha256_file(log), driver_sha256=driver_sha256)
 
 
 def check_archive(root, tables, protocol=773):

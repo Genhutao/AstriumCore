@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise 2x2 player crafting and cross-release re-entry on a single writable 774 listener."""
+"""Exercise player crafting, station menus and cross-release re-entry on a writable 774 listener."""
 import argparse
 import json
 from pathlib import Path
@@ -8,16 +8,16 @@ import shutil
 import struct
 
 from play393 import MAX_NBT_TAGS
+from native_stations import REGION, Stations, click as menu_click, saved_region, saved_stations
 from release_chunks import bounded, require
 from release_gameplay import TARGETS, field_name, read_menu, read_stack, saved_inventory
 from release_wire import list_command, offline_id, probe, replay
-from run_native773 import (RELEASE_PROTOCOL, TABLES, TARGET, captured_config, config_sections, predicted_stack,
-                           profile_for)
+from run_native773 import RELEASE_PROTOCOL, TABLES, TARGET, captured_config, config_sections, profile_for
 from run_native_mixed import connection, creative
 from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapshot, write_json
 from run_release_play import ROOT, check_status, free_ports, stage, start_backend, stop_host, wait_log
 from verify_native773 import SOURCES, official
-from viaproxy import check_java, encode_varint
+from viaproxy import check_java
 
 VERSIONS = ('1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1', '1.21.2', '1.21.3', '1.21.4', '1.21.5', '1.21.6',
             '1.21.7', '1.21.8',
@@ -40,11 +40,7 @@ ITEMS = {
 
 
 def click(protocol, state, slot, button=0, mode=0, *, carried=None, changed=()):
-    body = b'\0' + encode_varint(state) + struct.pack('>hB', slot, button) + encode_varint(mode)
-    body += encode_varint(len(changed))
-    for index, stack in changed:
-        body += struct.pack('>h', index) + predicted_stack(stack, protocol)
-    return body + predicted_stack(carried, protocol)
+    return menu_click(protocol, 0, state, slot, button, mode, carried=carried, changed=changed)
 
 
 class Pocket:
@@ -308,7 +304,19 @@ def variants(readback, versions):
         yield f'Bag{index}', target
 
 
-def session(tables, folder, row, readback, role, release, nonce, log, stew):
+def scenario(profile, readback, role, players, stew, stations):
+    if stations:
+        return Stations(profile, readback, int(role[3:]), players, ITEMS[profile.protocol])
+    return (Stew if stew else Pocket)(profile, readback)
+
+
+def saved_result(path, readback, role, stew, stations):
+    if stations:
+        return saved_stations(path, int(role[3:]), readback)
+    return read_saved(path, stew)
+
+
+def session(tables, folder, row, readback, role, release, nonce, log, stew, stations=False):
     protocol = RELEASE_PROTOCOL[release]
     profile = profile_for(tables.get(protocol, tables[773]), release)
     player = role + nonce
@@ -317,18 +325,31 @@ def session(tables, folder, row, readback, role, release, nonce, log, stew):
     core = release if protocol >= 766 and readback and TARGET.get(protocol) == release else None
     require(row['username'] == player and row['uuid'] == str(offline_id(player)) and
             row['protocol'] == protocol and row['release'] == release and row['pass'] and
-            row['trace_sha256'] == sha256_file(trace) and row['saved'] == read_saved(data, stew) and
+            row['trace_sha256'] == sha256_file(trace) and
+            row['saved'] == saved_result(data, readback, role, stew, stations) and
             row['status']['advertised_protocol'] == protocol and
             row['status']['ping_sent'] == row['status']['pong_received'], 'wrong session or file digest')
     if protocol in tables:
         section = config_sections(tables[protocol] / TABLES[protocol][0], protocol)
         require(captured_config(trace, protocol) == section[bool(core)], 'wrong CONFIG registry and tag frames')
-    game = Stew if stew else Pocket
-    outcome = replay(trace, profile, row, game=game(profile, readback), known_core=core)
+    game = scenario(profile, readback, role, len(versions_for(tables)), stew, stations)
+    outcome = replay(trace, profile, row, game=game, known_core=core)
     require(all(row.get(k) == val for k, val in json.loads(json.dumps(outcome)).items()), 'live vs replay mismatch')
     conn = connection(log, row)
     require(f'[net] playerdata conn={conn} save uuid={row["uuid"]} name="{player}"' in log, 'missing player save')
-    if not readback:
+    if stations:
+        require(len(row['screens']) == (1 if readback else 2), 'missing station menu')
+        local = log[log.index(f'[net] play conn={conn} player registry:'):]
+        local = local[:local.index(f'[net] conn={conn} play stats:')]
+        expected = (f'container click committed: window={row["screens"][-1][0]} slot={game.owner} '
+                    'mode=2 changes=2 cursor_after=0')
+        require(local.count('container click committed:') == 1 and expected in local and
+                f'play conn={conn} chest GUI: hit=(10,5,8)' in local, 'missing authoritative chest swap')
+        if not readback:
+            require(f'play conn={conn} crafting GUI: hit=(6,5,8)' in local and
+                    f'slot=37 (menu) count={game.owner + 1} itemId=1240 -> applied' in local,
+                    'missing backend workbench or nether star')
+    elif not readback:
         events = [line for line in log.splitlines() if f'play conn={conn} Window Click(' in line]
         require(sum('result=rejected reason=stale-state' in l for l in events) == (1 if stew else 2),
                 'stale rejection mismatch')
@@ -342,6 +363,8 @@ def archive(tables, out, report):
             report['tables'] == {str(p): TABLES[p][1] for p in tables}, 'wrong pocket archive')
     versions = versions_for(tables)
     traces = {version: [] for version in versions}
+    stations = report.get('stations', False)
+    require(not (stations and report.get('stew')), 'ambiguous station archive')
     for readback, label in enumerate(('craft', 'restart')):
         phase = report[label]
         folder = out / label
@@ -349,10 +372,12 @@ def archive(tables, out, report):
         log = log_path.read_text('utf-8', errors='replace')
         require(phase['shutdown']['exit_code'] == 0 and phase['shutdown']['stopped'] and
                 phase['log'] == sha256_file(log_path) and len(phase['sessions']) == len(versions), 'incomplete phase')
+        if stations:
+            require(phase['region'] == saved_region(folder, len(versions), readback), 'changed physical chest')
         for role, release in variants(readback, versions):
             row = phase['sessions'][role]
             traces[release].append(session(tables, folder, row, readback, role, release, report['nonce'], log,
-                                           report.get('stew', False)))
+                                           report.get('stew', False), stations))
     return traces
 
 def stock(args, traces, tables, out, paired=None):
@@ -392,11 +417,12 @@ def run(args):
     tables = {p: path.resolve(strict=True) for p in TABLES if (path := getattr(args, f'tables{p}'))}
     versions = versions_for(tables)
     paired = getattr(args, 'paired_stew', None)
-    require(paired is None or (args.replay and not args.stew and args.stock_out),
+    require(paired is None or (args.replay and not args.stew and not args.stations and args.stock_out),
             '--paired-stew needs a wood --replay and --stock-out')
     if args.replay:
         report = json.loads((out / 'report.json').read_text('utf8'))
-        require(report['pass'] and report.get('stew', False) == args.stew, 'failed source or incorrect --stew')
+        require(report['pass'] and report.get('stew', False) == args.stew and
+                report.get('stations', False) == args.stations, 'failed source or incorrect scenario')
         traces = archive(tables, out, report)
         if paired is not None:
             # Reuse the pinned stock JVM for the same release across both
@@ -426,8 +452,7 @@ def run(args):
     server = stage(args, out, admin, port, motd)
     world = server / 'world'
     require(tree_snapshot(world)['sha256_manifest'] == before['sha256_manifest'], 'world copy mismatch')
-    game = Stew if args.stew else Pocket
-    report = {'schema': 'astrium.direct-pocket.v1', 'nonce': nonce, 'stew': args.stew,
+    report = {'schema': 'astrium.direct-pocket.v1', 'nonce': nonce, 'stew': args.stew, 'stations': args.stations,
               'source': before, 'host': sha256_file(args.host),
               'bridge': sha256_file(args.host.with_name('mcchajian_bridge.dll')), 'pass': False,
               'tables': {str(p): TABLES[p][1] for p in tables}}
@@ -447,21 +472,26 @@ def run(args):
                 player = role + nonce
                 path = folder / (role + '.bin.gz')
                 status = check_status(port, protocol, motd)
+                game = scenario(profile, readback, role, len(versions), args.stew, args.stations)
                 row = phase['sessions'][role] = probe(port, profile, player, args.timeout, path,
-                                                     game=game(profile, readback), known_core=core)
+                                                     game=game, known_core=core)
                 require(row['wire_pass'], f'{role} {release}: {row.get("error")}, stages={row.get("revisions")}')
                 log_text = wait_log(log, f'unregister player "{player}"', host, 12)
                 conn = connection(log_text, row)
                 wait_log(log, f'[net] close conn={conn}\n', host, 12)
                 data = folder / (role + '.dat')
                 shutil.copy2(world / 'playerdata' / (row['uuid'] + '.dat'), data)
-                row.update(status=status, saved=read_saved(data, args.stew), trace_sha256=sha256_file(path))
+                row.update(status=status, saved=saved_result(data, readback, role, args.stew, args.stations),
+                           trace_sha256=sha256_file(path))
                 row['pass'] = True
                 print('PASS', label, role, release, flush=True)
             stop_host(host, port, motd, admin, native)
             phase['shutdown'] = stop_process(host, 'Astrium')
             host = None
             phase['log'] = sha256_file(log)
+            if args.stations:
+                shutil.copy2(world / 'region' / REGION, folder / REGION)
+                phase['region'] = saved_region(folder, len(versions), readback)
         report['source_unchanged'] = tree_snapshot(args.world) == before
         archive(tables, out, report)
         report['pass'] = True
@@ -485,6 +515,8 @@ if __name__ == '__main__':
     parser.add_argument('--timeout', type=bounded_int(10, 180), default=30)
     parser.add_argument('--startup-timeout', type=bounded_int(30, 300), default=120)
     parser.add_argument('--replay', action='store_true')
-    parser.add_argument('--stew', action='store_true', help='craft and persist a component-bearing suspicious stew')
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument('--stew', action='store_true', help='craft and persist a component-bearing suspicious stew')
+    scenarios.add_argument('--stations', action='store_true', help='craft at a workbench and share a physical chest')
     parser.add_argument('--paired-stew', type=Path, help='replay both recorded scenarios in one stock JVM per release')
     run(parser.parse_args())

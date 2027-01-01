@@ -6,6 +6,7 @@ import unittest
 
 from generate_native773 import (DIGESTS, KEYS, NAMED_RECIPES, PATCHES, SOURCE, SOURCE_767, canonical_tags, named_recipes,
                                 pairing, stock_source)
+from native_stations import CHEST, chest_contents, click as menu_click
 from release_wire import player_loaded_marker
 from run_native773 import (EXTRA_RELEASES, NEIGHBOURS, RELEASE_PROTOCOL, STARS, TABLES, TARGET,
                            predicted_stack, roles_for)
@@ -23,7 +24,7 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(set(PATCHES), set(DIGESTS))
         self.assertEqual(set(NEIGHBOURS), set(TABLES))
         self.assertEqual(set(VERSIONS), set(RELEASE_PROTOCOL))
-        for mapping in [GOLD_ITEM, GOLD_STATE, PLAYER, ITEMS, STEW_IDS, MUSHROOM_STEW, STARS]:
+        for mapping in [GOLD_ITEM, GOLD_STATE, PLAYER, ITEMS, STEW_IDS, MUSHROOM_STEW, STARS, CHEST]:
             self.assertEqual(set(mapping), set(TABLES) | {774})
         for p, target in TARGET.items():
             self.assertEqual(RELEASE_PROTOCOL[target], p)
@@ -56,6 +57,33 @@ class NativeProfiles(unittest.TestCase):
             self.assertEqual(predicted_stack(None, p), b'\0')
             self.assertEqual(click(p, 1, 42, 1, 2, carried=(1, 12), changed=[(36, None)]),
                              b'\0\1\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))
+
+    def test_shared_chest_preserves_every_neighbour_across_release_switches(self):
+        phases = [list(variants(step, VERSIONS)) for step in (0, 1)]
+        count = len(VERSIONS)
+        actual = {}
+        for step, roles in enumerate(phases):
+            for owner, (_, release) in enumerate(roles):
+                protocol = RELEASE_PROTOCOL[release]
+                for after in (False, True):
+                    if after:
+                        if step:
+                            self.assertEqual(actual.pop(owner), owner + 1)
+                        else:
+                            actual[owner] = owner + 1
+                    want = {slot: (STARS[protocol], amount) for slot, amount in actual.items()}
+                    self.assertEqual(chest_contents(protocol, owner, count, step, after), want)
+        self.assertEqual(actual, {})
+        for owner, players in [(-1, 1), (0, 0), (1, 1), (0, 28)]:
+            self.assertRaises(ValueError, chest_contents, 774, owner, players, 0, True)
+
+    def test_station_slot_predictions_and_header_bounds(self):
+        for p in STARS:
+            item = STARS[p], 4
+            data = menu_click(p, 2, 1, 3, 1, 2, changed=[(3, item), (55, None)])
+            self.assertEqual(data, b'\2\1\0\3\1\2\2\0\3' + predicted_stack(item, p) + b'\0\x37\0\0')
+        for window, state in [(-1, 1), (128, 2), (0, -1), (1, 32768)]:
+            self.assertRaises(ValueError, menu_click, 774, window, state, 1)
 
     def test_player_loaded_is_required_only_on_the_wire_that_has_it(self):
         direct = {'enums': {'source': 'official server report'}}

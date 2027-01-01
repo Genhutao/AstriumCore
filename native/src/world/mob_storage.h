@@ -17,6 +17,11 @@ struct State {
     int age_ticks = 0, attack_cooldown = 0, out_of_range_ticks = 0;
     bool on_ground = false;
     int glow_ticks = 0;
+    // Egg-born ageable mobs keep their remaining loaded growth ticks. A
+    // hatched chicken additionally remembers its cold/temperate/warm variant.
+    std::uint16_t growth_ticks = 0;
+    std::uint8_t hatched = 0; // 0 other, 1 standard, 2 cold, 3 warm
+    double size_scale() const noexcept { return growth_ticks ? .5 : 1.; }
 };
 
 // Persist the type key, never an entity-pool slot, ephemeral network ID or

@@ -17,6 +17,7 @@
 // ============================================================================
 #include "datapack.h"
 #include "crafting_index.h"
+#include "cooking_index.h"
 #include "miniz.h"
 #include "pack.h"
 #include "recipe.h"
@@ -66,6 +67,7 @@ struct BuildContext {
 
 struct ExportState {
     mc::recipes::CraftingIndex crafting;
+    mc::recipes::CookingIndex cooking;
     bool                           loaded = false;
     unsigned char*                 block = nullptr;
     uint64_t                       block_bytes = 0;
@@ -314,7 +316,10 @@ int publish_records(const std::vector<mc_recipe_record>& records,
     // 发布：先替换表指针，再写环境变量（单线程初始化阶段调用，无需加锁）。
     ExportState& st = state();
     try {
-        st.crafting = mc::recipes::CraftingIndex({block_records, records.size()}, std::move(details));
+        mc::recipes::CookingIndex cooking({block_records, records.size()}, details);
+        mc::recipes::CraftingIndex crafting({block_records, records.size()}, std::move(details));
+        st.crafting = std::move(crafting);
+        st.cooking = std::move(cooking);
     } catch (const std::bad_alloc&) {
         std::free(block);
         return -1;
@@ -400,6 +405,10 @@ int recipes_load_impl(const char* world_dir, const char* mods_dir) {
 }
 
 } // namespace
+
+const mc::recipes::CookingIndex& mc::recipes::cooking_index() noexcept {
+    return state().cooking;
+}
 
 const mc::recipes::CraftingIndex& mc::recipes::crafting_index() noexcept {
     return state().crafting;

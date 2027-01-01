@@ -148,6 +148,39 @@ public final class CommandSupport {
 
     // ---------------------------------------------------------------- 目标解析
 
+    /**
+     * Bukkit plugin query. Paper parses with overridePermissions=true and returns a mutable,
+     * detached list. Player command dispatch must still use playerTargets or EntityQueries.find.
+     */
+    public static List<org.bukkit.entity.Entity> selectEntities(CommandSender sender, String selector) {
+        if (selector == null) throw new IllegalArgumentException("selector cannot be null");
+        if (sender == null) throw new IllegalArgumentException("CommandSender sender cannot be null");
+        if (selector.isEmpty() || selector.length() > 8192 || !selector.equals(selector.strip())) {
+            throw new IllegalArgumentException("Invalid entity selector");
+        }
+        List<? extends org.bukkit.entity.Entity> selected;
+        if (selector.charAt(0) == '@') {
+            String token = selector.length() == 2 ? selector + "[]" : selector;
+            selected = token.startsWith("@e") || token.startsWith("@n")
+                    ? PlayerSelector.entities(sender, token) : PlayerSelector.parse(token).select(sender);
+        } else {
+            String token = selector;
+            if (token.charAt(0) == '\'' || token.charAt(0) == '"') {
+                token = ((com.mcchajian.rt.inventory.Nbt.StringTag) com.mcchajian.rt.command.Snbt.parse(token)).value();
+            } else if (!token.matches("[a-zA-Z0-9_.+\\-]+")) {
+                throw new IllegalArgumentException("Spurious trailing data in selector: " + selector);
+            }
+            if (token.isEmpty() || token.charAt(0) == '@' || (token.length() > 16 && (token.length() != 36
+                    || !token.matches("[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}")))) {
+                throw new IllegalArgumentException("Invalid player name or UUID: " + selector);
+            }
+            selected = EntityQueries.find(sender, token);
+        }
+        var result = new ArrayList<org.bukkit.entity.Entity>(selected.size());
+        for (var entity : selected) result.add(entity instanceof Player player ? targetPlayer(player) : entity);
+        return result;
+    }
+
     public static boolean canUseSelectors(final CommandSender sender) {
         return sender != null && sender.hasPermission("minecraft.command.selector");
     }

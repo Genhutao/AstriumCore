@@ -16,9 +16,9 @@ constexpr double tolerance = 1e-7;
 
 struct Size {
     double radius, height;
-    explicit Size(const mc_mob_type_def& def) noexcept :
-        radius(def.width > 0 ? 0.5 * def.width : 0.3),
-        height(def.height > 0 ? def.height : 1.8) {}
+    explicit Size(const mc_mob_type_def& def, double scale = 1.) noexcept :
+        radius((def.width > 0 ? 0.5 * def.width : 0.3) * scale),
+        height((def.height > 0 ? def.height : 1.8) * scale) {}
 
     Box body(double x, double y, double z) const noexcept {
         return {x - radius, y, z - radius, x + radius, y + height, z + radius};

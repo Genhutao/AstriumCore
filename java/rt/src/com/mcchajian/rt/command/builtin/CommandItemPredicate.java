@@ -15,6 +15,7 @@ import org.bukkit.inventory.ItemStack;
 
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.command.Snbt;
+import com.mcchajian.rt.command.RegistryTags;
 import com.mcchajian.rt.inventory.Nbt;
 
 /** Shared /clear and /execute if items filter. Bare item, tag and count checks need no metadata. */
@@ -88,7 +89,7 @@ final class CommandItemPredicate {
     }
 
     private final String id;
-    private final String tag;
+    private final Predicate<String> tag;
     private final List<List<Predicate<Input>>> clauses = new ArrayList<>();
     private boolean needsComponents;
 
@@ -130,7 +131,7 @@ final class CommandItemPredicate {
         int open = token.indexOf('[');
         String base = open < 0 ? token : token.substring(0, open);
         boolean byTag = base.startsWith("#");
-        tag = byTag ? CommandJson.id(base.substring(1), "item tag") : null;
+        tag = byTag ? tagPredicate(CommandJson.id(base.substring(1), "item tag")) : null;
         id = byTag || "*".equals(base) ? null : ItemArgument.id(ItemArgument.prototype(base));
         if (open >= 0) readTerms(token.substring(open + 1, token.length() - 1));
     }
@@ -333,10 +334,16 @@ final class CommandItemPredicate {
 
     boolean accepts(String item) {
         if (id != null) return id.equals(item);
-        return tag == null || inTag(item, tag);
+        return tag == null || tag.test(item);
     }
 
-    static boolean inTag(String item, String tag) {
+    static Predicate<String> tagPredicate(String tag) {
+        Set<String> members = RegistryTags.current("items").members(tag);
+        // Preserve the legacy native aliases when a modern ID is not present.
+        return members != null ? members::contains : item -> nativeTag(item, tag);
+    }
+
+    private static boolean nativeTag(String item, String tag) {
         try {
             int result = NativeBridge.itemTagContains(item, tag);
             if (result < 0) throw new IllegalStateException("tag lookup failed");

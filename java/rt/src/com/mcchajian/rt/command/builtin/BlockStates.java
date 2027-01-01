@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -16,6 +17,7 @@ import com.mcchajian.rt.BlockRegistry;
 import com.mcchajian.rt.BlockStateCatalog;
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.McWorld;
+import com.mcchajian.rt.command.RegistryTags;
 import com.mcchajian.rt.inventory.ItemRegistryIds;
 import com.mcchajian.rt.store.StoreView;
 
@@ -30,7 +32,7 @@ import com.mcchajian.rt.store.StoreView;
  *   <li>{@code [prop=val,...]} 属性：用宿主已注册的 {@link NativeBridge#blockStateString(int)}
  *       枚举该方块 state 区间内的规范字符串，建立"属性组合 → stateId"目录；
  *       属性是否存在/取值是否合法、合并默认值后的 state 全部来自注册表真实数据。
- *       标签用原生方块标签注册表判断。</li>
+ *       标签使用当前数据包与内置注册表的不可变快照，保留原生旧别名。</li>
  * </ul>
  *
  * <p><b>属性语义</b>：与 vanilla {@code BlockStateArgument} 一致 —— 未写出的属性取该方块的
@@ -68,9 +70,16 @@ public final class BlockStates {
         public final String blockId;
         /** 显式给出的属性（可能为空；不可变）。 */
         public final Map<String, String> requestedProps;
+        private final Set<String> tagMembers;
 
         Resolved(final int state, final int blockIndex, final Material material,
                  final String blockId, final Map<String, String> requestedProps) {
+            this(state, blockIndex, material, blockId, requestedProps, null);
+        }
+
+        private Resolved(int state, int blockIndex, Material material, String blockId,
+                         Map<String, String> requestedProps, Set<String> tagMembers) {
+            this.tagMembers = tagMembers;
             this.state = state;
             this.blockIndex = blockIndex;
             this.material = material;
@@ -154,14 +163,21 @@ public final class BlockStates {
             if (!tag.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) {
                 throw new BlockStateException("Invalid block tag '" + blockToken + "'");
             }
+            final Set<String> members;
             try {
-                if (NativeBridge.blockTagKnown(tag) != 1) {
+                members = RegistryTags.current("blocks").members(tag);
+            } catch (IllegalArgumentException invalid) {
+                throw new BlockStateException(invalid.getMessage());
+            }
+            try {
+                // A few historical API aliases exist only in the native registry.
+                if (members == null && NativeBridge.blockTagKnown(tag) != 1) {
                     throw new BlockStateException("Unknown block tag '" + blockToken + "'");
                 }
             } catch (LinkageError unavailable) {
                 throw new BlockStateException("Block tag registry is unavailable");
             }
-            return new Resolved(-1, -1, null, "#" + tag, parseProps(propsToken, blockToken));
+            return new Resolved(-1, -1, null, "#" + tag, parseProps(propsToken, blockToken), members);
         }
         if (blockToken.startsWith("#")) {
             throw new BlockStateException(
@@ -385,6 +401,18 @@ public final class BlockStates {
         }
     }
 
+    // Name strings are reused across the entire /fill and /clone region. Only
+    // initialize this table in a real host when a tag predicate actually runs.
+    private static final class BlockKeys {
+        static final String[] NAMES = names();
+
+        private static String[] names() {
+            String[] result = new String[BlockRegistry.BLOCK_COUNT];
+            for (int i = 0; i < result.length; ++i) result[i] = "minecraft:" + BlockRegistry.blockName(i);
+            return result;
+        }
+    }
+
     /**
      * 过滤方块是否匹配当前 state（{@code /fill ... replace <filter>}）：
      * 方块 id 必须相同；过滤方块带属性时，显式属性必须与当前 state 的属性逐一相等
@@ -393,6 +421,17 @@ public final class BlockStates {
     public static boolean matches(final Resolved filter, final int currentState) {
         if (filter == null) {
             return true;
+        }
+        if (filter.tagMembers != null) {
+            if (currentState < 0) return false;
+            if (currentState < BlockRegistry.STATE_COUNT) {
+                int index = BlockRegistry.blockOfState(currentState);
+                if (!filter.tagMembers.contains(BlockKeys.NAMES[index])) return false;
+                return filter.requestedProps.isEmpty() || catalog(index).matches(currentState, filter.requestedProps);
+            }
+            String id = com.mcchajian.rt.mixin.RealShadowRuntime.runtimeBlockIdForState(currentState);
+            return id != null && filter.tagMembers.contains(id) && (filter.requestedProps.isEmpty()
+                    || statePropsOf(currentState).entrySet().containsAll(filter.requestedProps.entrySet()));
         }
         if (filter.material == null) {
             if (filter.blockId.startsWith("#")) {

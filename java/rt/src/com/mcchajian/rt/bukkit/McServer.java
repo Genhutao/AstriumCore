@@ -1228,20 +1228,17 @@ public final class McServer implements Server {
         return RegistryBlockData.create(p0, p1);
     }
     public  <T extends org.bukkit.Keyed> org.bukkit.Tag<T> getTag(java.lang.String p0, org.bukkit.NamespacedKey p1, java.lang.Class<T> p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.getTag（缺标签数据）");
+        return BukkitTags.get(p0, p1, p2);
     }
     public  <T extends org.bukkit.Keyed> java.lang.Iterable<org.bukkit.Tag<T>> getTags(java.lang.String p0, java.lang.Class<T> p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.getTags（缺标签数据）");
+        return BukkitTags.all(p0, p1);
     }
     public  org.bukkit.loot.LootTable getLootTable(org.bukkit.NamespacedKey p0) {
         throw new UnsupportedOperationException(
                 "not implemented: McServer.getLootTable（缺战利品表数据）");
     }
     public  java.util.List<org.bukkit.entity.Entity> selectEntities(org.bukkit.command.CommandSender p0, java.lang.String p1) throws java.lang.IllegalArgumentException {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.selectEntities（缺命令发送者实现）");
+        return com.mcchajian.rt.command.builtin.CommandSupport.selectEntities(p0, p1);
     }
     public  org.bukkit.structure.StructureManager getStructureManager() {
         throw new UnsupportedOperationException(

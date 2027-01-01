@@ -11,6 +11,14 @@ namespace mc::mobs {
 // Internal host interfaces. The existing C functions retain overworld defaults.
 int summon(int dimension, const char* type, double x, double y, double z);
 bool needs_tick(int dimension);
+inline double size_scale(const mc_mob_view& mob) noexcept {
+    return (mob.flags & MC_MOB_FLAG_BABY) ? .5 : 1.;
+}
+// A pending hatch reserves a real pool slot. It remains invisible to public
+// snapshots until CreatureSpawnEvent succeeds on the host thread.
+int begin_hatch(int dimension, const char* type, double x, double y, double z, float yaw,
+                int face, bool ageable, std::uint8_t variant);
+void finish_hatch(std::uint32_t wire, bool published);
 // A negative impulse preserves mc_mobs_player_attack's legacy velocity handling.
 int player_hit(mc_bridge* bridge, std::uint32_t wire, int attacker, double damage,
                double ax, double ay, double az, double impulse, int looting, int smelts,

@@ -198,6 +198,41 @@ public final class PlayerArrows {
         return (1L << 33) | (event.getShowEffect() ? 1L << 32 : 0) | Math.max(0,event.getExperience());
     }
 
+    /** Impact callbacks may change the proposed count and species before any pool slot is reserved. */
+    public static byte[] hatch(int id) {
+        if (!(ProjectileView.byId(id) instanceof org.bukkit.entity.Egg egg) || !egg.isValid()) return null;
+        var random = java.util.concurrent.ThreadLocalRandom.current();
+        boolean hatching = random.nextInt(8) == 0;
+        byte count = (byte)(!hatching ? 0 : random.nextInt(32) == 0 ? 4 : 1);
+        var type = EntityType.CHICKEN;
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins != null && egg.getShooter() instanceof org.bukkit.entity.Player player) {
+            var playerEvent = new org.bukkit.event.player.PlayerEggThrowEvent(player,egg,hatching,count,type);
+            plugins.call(playerEvent);
+            if (!egg.isValid()) return null;
+            hatching = playerEvent.isHatching();
+            count = hatching ? playerEvent.getNumHatches() : 0;
+            type = playerEvent.getHatchingType();
+        }
+        if (plugins != null) {
+            var hatch = new com.destroystokyo.paper.event.entity.ThrownEggHatchEvent(egg,hatching,count,type);
+            plugins.call(hatch);
+            if (!egg.isValid()) return null;
+            hatching = hatch.isHatching();
+            count = hatch.getNumHatches();
+            type = hatch.getHatchingType();
+        }
+        if (!hatching || count <= 0 || !type.isAlive() || !type.isSpawnable()) return null;
+        var contract = type.getEntityClass();
+        if (contract == null) return null;
+        byte[] name = type.getKey().getKey().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] result = new byte[2 + name.length];
+        result[0] = count;
+        result[1] = (byte)(org.bukkit.entity.Ageable.class.isAssignableFrom(contract) ? 1 : 0);
+        System.arraycopy(name,0,result,2,name.length);
+        return result;
+    }
+
     public static boolean contact(int id,int entity,int x,int y,int z,int face) {
         var event = contactEvent(id,entity,x,y,z,face);
         if (event == null) return false;
@@ -208,7 +243,9 @@ public final class PlayerArrows {
     }
 
     public static PlayerMelee damage(int id,int source,int entity,int resistance) {
-        if (!(ProjectileView.byId(id) instanceof AbstractArrow arrow)) return null;
+        var arrow = ProjectileView.byId(id);
+        if (!(arrow instanceof AbstractArrow || arrow instanceof org.bukkit.entity.Egg ||
+                arrow instanceof org.bukkit.entity.Snowball)) return null;
         var player = PlayerRegistry.get(source);
         if (player == null || arrow.getShooter() != player ||
                 !ready(player,(McWorld)arrow.getWorld(),player.getGameMode())) return null;

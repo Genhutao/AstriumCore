@@ -9,6 +9,8 @@
 #include "recipe_details.h"
 
 #include <charconv>
+#include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -699,8 +701,19 @@ bool parse_fields(Scanner& scanner, RecipeFields& fields) {
         } else if (std::strcmp(key, "ingredients") == 0) {
             if (!parse_ingredients_array(scanner, fields)) return false;
         } else if (std::strcmp(key, "ingredient") == 0) {
-            if (!parse_ingredient(scanner, fields.single_item, kItemCap, 1)) return false;
+            if (!parse_ingredient(scanner, fields.single_item, kItemCap, 1,
+                    fields.details ? &fields.details->choices[0] : nullptr)) return false;
             fields.has_single = true;
+        } else if (std::strcmp(key, "cookingtime") == 0) {
+            double ticks;
+            if (!scanner.read_number(ticks) || ticks < 1 || ticks > INT16_MAX || std::trunc(ticks) != ticks)
+                return false;
+            if (fields.details) fields.details->cooking_time = static_cast<int>(ticks);
+        } else if (std::strcmp(key, "experience") == 0) {
+            double xp;
+            if (!scanner.read_number(xp) || !std::isfinite(xp) || xp < 0 ||
+                xp > (std::numeric_limits<float>::max)()) return false;
+            if (fields.details) fields.details->experience = static_cast<float>(xp);
         } else if (std::strcmp(key, "result") == 0) {
             if (!parse_result(scanner, fields.result_item, kItemCap, fields.result_count,
                               fields.has_result, fields.details)) {
@@ -839,8 +852,6 @@ int build_recipe(const RecipeFields& fields, mc_recipe* recipe, char* unsupporte
     } else if (type_is(fields.type, "smelting") || type_is(fields.type, "blasting") ||
                type_is(fields.type, "smoking") || type_is(fields.type, "campfire_cooking") ||
                type_is(fields.type, "stonecutting")) {
-        // 5 种「单原料 + 产物」类型：本解析器只取 ingredient/result，其余字段
-        // （experience/cookingtime/group）按原版数据包默认值由 Java 侧呈现。
         ok = fill_single(fields, recipe) && fields.has_result;
         if (ok) copy_result(fields, recipe);
     } else if (type_is(fields.type, "smithing_transform")) {

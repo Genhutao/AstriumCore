@@ -77,6 +77,7 @@ struct Mob : mc::mobs::State {
     mc::mobs::navigation::Route route;
     bool hurt_this_tick = false;
     bool glow_added_this_tick = false;
+    bool pending_hatch = false;
 };
 
 struct MobWorld {
@@ -453,7 +454,7 @@ constexpr DropDef kDrops[] = {
 };
 
 void spawn_drops_for(MobWorld& world, Mob& m, int looting, int smelts_loot) {
-    if (world.store == nullptr || m.def == nullptr) return;
+    if (world.store == nullptr || m.def == nullptr || m.growth_ticks) return;
     if (!g_mob_loot) {
         // round 130: doMobLoot=false — 击杀照常结算（伤害/死亡/移除/击退），仅不生成击杀掉落物。
         log_mob("mob loot suppressed (doMobLoot=false) mob=%s", m.def->name);
@@ -618,7 +619,7 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
             const auto& other = world.mobs[i];
             if (!other.active || !other.def) continue;
             if (mc::mobs::motion::intersects(body,
-                    mc::mobs::motion::Size(*other.def).body(other.x, other.y, other.z))) {
+                    mc::mobs::motion::Size(*other.def,other.size_scale()).body(other.x, other.y, other.z))) {
                 occupied = true;
                 break;
             }
@@ -663,6 +664,7 @@ int save_world(const char* root, const MobWorld& world) {
     records.reserve(records.size() + world.count);
     for (int i = 0; i < world.count; ++i) {
         const auto& mob = world.mobs[i];
+        if (mob.pending_hatch) continue;
         if (!mob.active || !mob.def || !mob.def->name) return -1;
         records.push_back({mob.def->name, static_cast<std::int32_t>(mob.def->id), mob});
     }
@@ -1094,6 +1096,52 @@ int summon(int dimension, const char* type, double x, double y, double z) {
     return summon_impl(world, type, x, y, z, false);
 }
 
+int begin_hatch(int dimension, const char* type, double x, double y, double z, float yaw,
+                int face, bool ageable, std::uint8_t variant) {
+    if (!valid_dimension(dimension) || !type || !*type || !std::isfinite(yaw) ||
+        !(std::abs(x) <= 30000000 && std::abs(z) <= 30000000 && std::abs(y) <= 4096)) return 0;
+    auto& world = worlds[dimension];
+    if (!world.store || !loaded(world, x, z) || world.count >= kMaxMobs ||
+            world.pending.size() >= static_cast<std::size_t>(kMaxMobs - world.count)) return 0;
+    const auto* def = mc_mob_type_find(type);
+    if (!def || !(def->width > 0 && def->height > 0)) return 0;
+    const motion::Size size(*def,ageable ? .5 : 1.);
+    // The hit position lies on a face. Move the newborn's body clear of
+    // that face and never materialize it inside a wall or an unloaded cell.
+    constexpr double pad = .0001;
+    switch (face) {
+        case 0: y -= size.height + pad; break;
+        case 1: y += pad; break;
+        case 2: z -= size.radius + pad; break;
+        case 3: z += size.radius + pad; break;
+        case 4: x -= size.radius + pad; break;
+        case 5: x += size.radius + pad; break;
+    }
+    if (!loaded(world,x,z) || !motion::Obstacles(world.store,size.body(x,y,z)).empty()) return 0;
+    const auto id = summon_impl(world,type,x,y,z,true);
+    if (id <= 0) return 0;
+    auto& child = world.mobs[world.count - 1];
+    child.pending_hatch = true;
+    child.yaw = yaw;
+    if (ageable) {
+        child.growth_ticks = 24000;
+        child.hatched = def->id == 26 && (variant == 2 || variant == 3) ? variant : 1;
+    }
+    return id;
+}
+
+void finish_hatch(std::uint32_t wire, bool published) {
+    const auto found = locate(wire);
+    if (!found.world) return;
+    auto& child = found.world->mobs[found.index];
+    if (!child.pending_hatch) return;
+    if (!published || !loaded(*found.world,child.x,child.z)) {
+        remove_mob_at(*found.world,found.index);
+        return;
+    }
+    child.pending_hatch = false;
+}
+
 bool needs_tick(int dimension) {
     if (!valid_dimension(dimension)) return false;
     const auto& world = worlds[dimension];
@@ -1121,13 +1169,14 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
     const int idx = found.index;
     Mob& m = world.mobs[idx];
     if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
-    if (!m.def) return 0;
+    if (!m.def || m.pending_hatch) return 0;
+    const auto scale = m.size_scale();
     if (arrow) {
         projectiles::Impact wall;
         if (arrow->removed || arrow->grounded() || !projectiles::sweep(*arrow,world.store,wall) ||
-            projectiles::contact(*arrow,m.x,m.y,m.z,m.def->width,m.def->height) >= wall.t) return 0;
+            projectiles::contact(*arrow,m.x,m.y,m.z,m.def->width*scale,m.def->height*scale) >= wall.t) return 0;
     } else if (!mc::combat::player_melee_in_reach(world.store, ax, ay, az, eye_height,
-            m.x, m.y, m.z, m.def->width, m.def->height, 36.0)) return 0;
+            m.x, m.y, m.z, m.def->width*scale, m.def->height*scale, 36.0)) return 0;
     if (out_slot != nullptr) *out_slot = m.pool_slot;
     const int rc = impulse < 0 ?
         mc_combat_attack(bridge, attacker_pool_slot, m.pool_slot, static_cast<float>(damage)) :
@@ -1189,6 +1238,7 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     out.vy = mob->vy;
     out.vz = mob->vz;
     out.flags = mob->on_ground ? MC_MOB_FLAG_ON_GROUND : 0u;
+    if (mob->growth_ticks) out.flags |= MC_MOB_FLAG_BABY;
     return true;
 }
 
@@ -1203,12 +1253,19 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
         return std::bit_cast<std::int64_t>((static_cast<std::uint64_t>(high) << 32) | low);
     };
     const auto append = [&](const Mob& m) {
-        if (!m.active || !m.def || m.pool_slot < 0 || m.health <= 0 || !loaded(world, m.x, m.z)) return;
+        if (!m.active || !m.def || m.pool_slot < 0 || m.health <= 0 || !loaded(world, m.x, m.z) ||
+                (m.pending_hatch && wanted != m.wire_id)) return;
         rows.push_back(pair(m.wire_id, static_cast<std::uint32_t>(m.pool_slot)));
         // Preserve the original low bit. Remaining ticks fit in 31 bits.
         const auto flags = (static_cast<std::uint32_t>(m.glow_ticks) << 1) | (m.on_ground ? 1u : 0u);
         rows.push_back(pair(static_cast<std::uint32_t>(m.def->id), flags));
-        rows.push_back(pair(static_cast<std::uint32_t>(m.age_ticks), static_cast<std::uint32_t>(m.target_player)));
+        // Network IDs are positive. Reuse a negative target tag for the
+        // ageable hatch data, preserving the seven-word snapshot contract.
+        const auto target = m.hatched || m.pending_hatch ?
+                0x80000000u | (m.pending_hatch ? 0x40000u : 0u) |
+                (static_cast<std::uint32_t>(m.hatched) << 16) | m.growth_ticks :
+                static_cast<std::uint32_t>(m.target_player);
+        rows.push_back(pair(static_cast<std::uint32_t>(m.age_ticks), target));
         rows.push_back(pair(std::bit_cast<std::uint32_t>(m.yaw), std::bit_cast<std::uint32_t>(m.pitch)));
         rows.push_back(std::bit_cast<std::int64_t>(m.vx));
         rows.push_back(std::bit_cast<std::int64_t>(m.vy));
@@ -1256,7 +1313,7 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
     int n = 0;
     for (int i = 0; i < world.count && n < max; ++i) {
         const Mob& m = world.mobs[i];
-        if (!m.active || !loaded(world, m.x, m.z)) continue;
+        if (!m.active || m.pending_hatch || !loaded(world, m.x, m.z)) continue;
         mc_mob_view& v = out[n++];
         std::memset(&v, 0, sizeof(v));
         v.wire_id = m.wire_id;
@@ -1278,6 +1335,9 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.hurt_this_tick) v.flags |= MC_MOB_FLAG_HURT;
         if (m.health <= 0.0) v.flags |= MC_MOB_FLAG_DEAD;
         if (m.glow_ticks > 0) v.flags |= MC_MOB_FLAG_GLOWING;
+        if (m.growth_ticks) v.flags |= MC_MOB_FLAG_BABY;
+        if (m.hatched == 2) v.flags |= MC_MOB_FLAG_COLD_CHICKEN;
+        if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
     }
     return n;
 }
@@ -1339,6 +1399,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         Mob& m = world.mobs[i];
         if (!m.active || !loaded(world, m.x, m.z)) continue;
         if (m.age_ticks < (std::numeric_limits<int>::max)()) ++m.age_ticks;
+        if (m.growth_ticks) --m.growth_ticks;
         m.hurt_this_tick = false;
         if (m.hurt_ticks > 0) --m.hurt_ticks;
         if (m.attack_cooldown > 0) --m.attack_cooldown;
@@ -1373,7 +1434,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         }
         if (m.target_player != target_id) m.route.cancel();
         m.target_player = target_id;
-        const motion::Size size(*m.def);
+        const motion::Size size(*m.def,m.size_scale());
 
         double move_dx = 0.0, move_dz = 0.0, speed = 0.0;
         if (target_id != 0) {
@@ -1432,7 +1493,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         }
 
         // 远距消失（64 格内无玩家连续 600 tick）。
-        if (m.age_ticks > 200 && nearest_any > kDespawnRange * kDespawnRange) {
+        if (!m.hatched && m.age_ticks > 200 && nearest_any > kDespawnRange * kDespawnRange) {
             if (m.out_of_range_ticks <= kDespawnTicks) ++m.out_of_range_ticks;
             if (m.out_of_range_ticks > kDespawnTicks) {
                 log_mob("mob despawn (out of range) wire=%u", m.wire_id);

@@ -1,5 +1,8 @@
 # 手写运行时类白名单：生成器跳过这些 FQN（契约 bukkit-event-subset-v1 §6）
 org.bukkit.Server
+org.bukkit.Tag
+org.bukkit.Fluid
+org.bukkit.GameEvent
 org.bukkit.block.Block
 org.bukkit.block.PistonMoveReaction
 # ---- P0-03：BlockState 改为手写真实接口（真实实现类

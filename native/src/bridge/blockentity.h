@@ -131,6 +131,7 @@ int mc_container_command_copy(const struct mc_chunk_store* store, int x, int y, 
 #include <optional>
 #include <span>
 #include <utility>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -186,6 +187,11 @@ struct FurnaceTimers {
     bool operator==(const FurnaceTimers&) const = default;
 };
 
+struct MenuProgress {
+    std::array<int, 4> values{};
+    int count = 0;
+};
+
 struct Snapshot {
     Kind kind = Kind::none;
     Revision revision = 0;
@@ -193,39 +199,48 @@ struct Snapshot {
     int slot_count = 0;
     std::array<Stack, kMaxSlots> slots;
     FurnaceTimers timers;
+    double cook_speed = 1.0;
     // 容器扩展（task-190）：
     int transfer_cooldown = 0;  // hopper: NBT TransferCooldown（服务端 tick 冷却）
     bool triggered = false;     // dispenser/dropper: NBT Triggered 兼容镜像（状态以方块状态为准）
     // 容器第二轮（task-193）：brewing_stand 计时（NBT BrewTime / Fuel）。
     int brew_time = 0;          // 剩余酿造 tick（400gt/次；0 = 未在酿造）
     int brew_fuel = 0;          // 剩余可酿造次数（烈焰粉每次充能 20）
-    // A hopper's private cooldown is persisted, but not part of its menu. The incarnation
-    // is the first unique token; every slot mutation (including A -> B -> A) replaces it.
     // Null on ordinary storage. Slot/timer changes share this immutable
     // document. An open listener changing a name or lock replaces it.
     std::shared_ptr<const std::vector<std::uint8_t>> presentation;
     Revision slot_revision = 0;
+    // Progress and transfer cooldowns never invalidate a click. Slot edits,
+    // including changing a slot and changing it back, always invalidate one.
+    bool ticking_menu() const noexcept {
+        return kind == Kind::hopper || kind == Kind::brewing_stand || kind == Kind::furnace ||
+               kind == Kind::blast_furnace || kind == Kind::smoker;
+    }
     Revision menu_revision() const noexcept {
-        return kind == Kind::hopper ? (slot_revision ? slot_revision : incarnation) : revision;
+        return ticking_menu() ? (slot_revision ? slot_revision : incarnation) : revision;
+    }
+    MenuProgress progress() const noexcept {
+        if (kind == Kind::brewing_stand) return {{brew_time, brew_fuel}, 2};
+        if (kind == Kind::furnace || kind == Kind::blast_furnace || kind == Kind::smoker)
+            return {{timers.lit_time_remaining, timers.lit_total_time,
+                     timers.cooking_time_spent, timers.cooking_total_time}, 4};
+        return {};
     }
 };
 
-// One furnace tick result (after state), emitted by tick_furnaces() for network
-// progress/block updates.  `before_timers` is the pre-tick timer snapshot.
+// The connection owns menu updates, including progress and the carried stack.
+// Tick notifications describe only changes that also affect the world.
 struct FurnaceTickChange {
     Position position;
-    Snapshot snapshot;
-    FurnaceTimers before_timers;
     bool slots_changed = false;
     bool lit_changed = false;
     std::uint32_t block_state = 0;
 };
 
-// Advance every loaded/tracked furnace-family block entity by one server tick
-// (vanilla AbstractFurnaceBlockEntity.serverTick: fuel burn, cook progress,
-// 200/100-tick output, lit state update, timers persisted to the block entity).
-// Returns number of changed furnaces; changes are appended to `out`.
-int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out);
+using CookingOutputs = std::map<std::string_view, std::vector<std::uint8_t>>;
+// Returns the number of changed furnaces, including pure progress changes.
+int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out,
+                  const CookingOutputs* components = nullptr);
 
 // One hopper/dispenser/dropper tick change (task-190). Emitted by tick_containers().
 //  * slots_changed: BE 槽位发生变化（宿主据此通知相邻比较器刷新模拟输出）。
@@ -361,8 +376,8 @@ bool preview_chest_action(const mc_chunk_store* store, Position position, std::u
 // This tracks managed block transitions and container edits. Ordinary state-only ABA is
 // outside this witness. The final commit also checks the expected block state.
 Revision block_generation(const mc_chunk_store* store, Position position);
-Revision menu_generation(const mc_chunk_store* store, Position position);
-Status commit_hopper_menu(const mc_chunk_store* store, Position position, const Snapshot& seen,
+Revision menu_generation(const mc_chunk_store* store, Position position, MenuProgress* progress = nullptr);
+Status commit_ticking_menu(const mc_chunk_store* store, Position position, const Snapshot& seen,
                           std::span<const SlotEdit> slots);
 
 // Call after a positive event decision. Checks and publishes the block and its matching

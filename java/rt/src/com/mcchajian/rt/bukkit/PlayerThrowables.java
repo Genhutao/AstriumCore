@@ -10,6 +10,8 @@ import org.bukkit.Material;
 import org.bukkit.Sound;
 import org.bukkit.SoundCategory;
 import org.bukkit.entity.EnderPearl;
+import org.bukkit.entity.Egg;
+import org.bukkit.entity.Snowball;
 import org.bukkit.entity.ThrownExpBottle;
 import org.bukkit.entity.Projectile;
 import org.bukkit.util.Vector;
@@ -18,7 +20,11 @@ import org.bukkit.util.Vector;
 enum PlayerThrowables {
     PEARL(Material.ENDER_PEARL, EnderPearl.class, ProjectileView.PEARL, Sound.ENTITY_ENDER_PEARL_THROW, 20),
     EXPERIENCE(Material.EXPERIENCE_BOTTLE, ThrownExpBottle.class, ProjectileView.BOTTLE,
-            Sound.ENTITY_EXPERIENCE_BOTTLE_THROW, 0);
+            Sound.ENTITY_EXPERIENCE_BOTTLE_THROW, 0),
+    SNOWBALL(Material.SNOWBALL, Snowball.class, ProjectileView.SNOWBALL, Sound.ENTITY_SNOWBALL_THROW, 0),
+    EGG(Material.EGG, Egg.class, ProjectileView.EGG, Sound.ENTITY_EGG_THROW, 0),
+    BLUE_EGG(Material.BLUE_EGG, Egg.class, ProjectileView.EGG | ProjectileView.COLD, Sound.ENTITY_EGG_THROW, 0),
+    BROWN_EGG(Material.BROWN_EGG, Egg.class, ProjectileView.EGG | ProjectileView.WARM, Sound.ENTITY_EGG_THROW, 0);
 
     private final Material material;
     private final Class<? extends Projectile> type;
@@ -37,12 +43,18 @@ enum PlayerThrowables {
     static PlayerThrowables forItem(Material material) {
         if (material == Material.ENDER_PEARL) return PEARL;
         if (material == Material.EXPERIENCE_BOTTLE) return EXPERIENCE;
+        if (material == Material.SNOWBALL) return SNOWBALL;
+        if (material == Material.EGG) return EGG;
+        if (material == Material.BLUE_EGG) return BLUE_EGG;
+        if (material == Material.BROWN_EGG) return BROWN_EGG;
         return null;
     }
 
     static PlayerThrowables forType(Class<?> type) {
         if (type == PEARL.type) return PEARL;
         if (type == EXPERIENCE.type) return EXPERIENCE;
+        if (type == SNOWBALL.type) return SNOWBALL;
+        if (type == EGG.type) return EGG;
         return null;
     }
 
@@ -54,9 +66,9 @@ enum PlayerThrowables {
         var direction = origin.getDirection();
         if (this == PEARL) return direction.multiply(1.5);
         // Only the vertical component uses the experience bottle's -20 degree offset.
-        direction.setY(-Math.sin(Math.toRadians(origin.getPitch() - 20.0))).normalize();
+        if (this == EXPERIENCE) direction.setY(-Math.sin(Math.toRadians(origin.getPitch() - 20.0))).normalize();
         var random = ThreadLocalRandom.current();
-        return direction.add(new Vector(spread(random), spread(random), spread(random))).multiply(.7);
+        return direction.add(new Vector(spread(random), spread(random), spread(random))).multiply(this == EXPERIENCE ? .7 : 1.5);
     }
 
     private static boolean ready(McPlayer owner, McWorld world, GameMode mode) {

@@ -1,5 +1,6 @@
 package com.mcchajian.rt.bukkit;
 
+import com.mcchajian.rt.command.RegistryTags;
 import com.mcchajian.rt.command.builtin.BiomeTags;
 import com.mcchajian.rt.world.StructureIndex;
 import io.papermc.paper.registry.RegistryKey;
@@ -32,6 +33,9 @@ public final class McRegistry<T extends Keyed> implements Registry<T> {
     private final RegistryKey<T> registry;
     private volatile Index<T> index;
     private volatile Map<String, Tag<T>> tags;
+    private volatile ProjectedTags<T> projected;
+
+    private record ProjectedTags<T extends Keyed>(RegistryTags.Snapshot source, Map<String, Tag<T>> tags) {}
 
     private McRegistry(RegistryKey<T> registry, Supplier<Stream<T>> source) {
         this.registry = registry;
@@ -96,7 +100,30 @@ public final class McRegistry<T extends Keyed> implements Registry<T> {
     @Override public int size() { return entries().values.size(); }
     @Override public Iterator<T> iterator() { return entries().values.values().iterator(); }
 
+    private Map<String, Tag<T>> projected(String name) {
+        var source = RegistryTags.current(name);
+        var current = projected;
+        if (current != null && current.source == source) return current.tags;
+        var result = new LinkedHashMap<String, Tag<T>>();
+        for (String key : source.names()) {
+            try {
+                var members = source.members(key).stream().map(registry::typedKey)
+                        .filter(member -> get(member) != null).toList();
+                result.put(key, new Members<>(registry.tagKey(key), members));
+            } catch (IllegalArgumentException invalidTag) {
+                // Invalid user definitions stay unavailable without hiding other tags.
+            }
+        }
+        var complete = new ProjectedTags<>(source, Collections.unmodifiableMap(result));
+        projected = complete;
+        return complete.tags;
+    }
+
     private Map<String, Tag<T>> tags() {
+        if (registry == RegistryKey.ENTITY_TYPE) return projected("entity_types");
+        if (registry == RegistryKey.FLUID) return projected("fluids");
+        if (registry == RegistryKey.GAME_EVENT) return projected("game_events");
+        if (registry == RegistryKey.DAMAGE_TYPE) return projected("damage_types");
         if (registry != RegistryKey.BIOME && registry != RegistryKey.STRUCTURE) return Map.of();
         var result = tags;
         if (result != null) return result;

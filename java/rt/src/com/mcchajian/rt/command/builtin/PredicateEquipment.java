@@ -32,12 +32,12 @@ final class PredicateEquipment {
             JsonObject item = object(entry.getValue(), "item predicate");
             fields(item, "items", "count", "components", "predicates");
             Set<String> names = new HashSet<>();
-            List<String> tags = new ArrayList<>();
+            List<Predicate<String>> tags = new ArrayList<>();
             if (item.has("items")) {
                 for (String raw : choices(item.get("items"), "items")) {
                     charge.accept(depth + 1);
                     if (raw.startsWith("#")) {
-                        tags.add(CommandJson.id(raw.substring(1), "item tag"));
+                        tags.add(CommandItemPredicate.tagPredicate(CommandJson.id(raw.substring(1), "item tag")));
                     } else {
                         String id = CommandJson.id(raw, "item");
                         names.add(id.equals("minecraft:air") ? id : ItemArgument.id(ItemArgument.prototype(id)));
@@ -94,11 +94,11 @@ final class PredicateEquipment {
         }
     }
 
-    private record Slot(int index, Set<String> names, List<String> tags, Range count,
+    private record Slot(int index, Set<String> names, List<Predicate<String>> tags, Range count,
                         CommandItemPredicate components) {
         private boolean accepts(String id) {
             if (names.isEmpty() && tags.isEmpty() || names.contains(id)) return true;
-            for (String tag : tags) if (CommandItemPredicate.inTag(id, tag)) return true;
+            for (var tag : tags) if (tag.test(id)) return true;
             return false;
         }
 

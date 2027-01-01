@@ -67,6 +67,7 @@ import net.minecraft.world.level.chunk.PalettedContainerFactory;
 final class Protocol778Mojang {
     private static final PrintStream OUTPUT = System.out;
     private final int protocol = SharedConstants.getProtocolVersion();
+    private int reordered;
     private final boolean blockBiomes = protocol == 778;
     private RegistryAccess registries;
     private PalettedContainerFactory palettes;
@@ -256,7 +257,10 @@ final class Protocol778Mojang {
                 var again = codec.decode(encoded);
                 check(!encoded.isReadable(), "trailing re-encoded bytes");
                 encoded.readerIndex(0);
-                if (packet instanceof ClientboundLevelChunkWithLightPacket) {
+                if (phase == 3 && !client && StockClick.matches(this.protocol, id)) {
+                    StockClick.compare(wire, encoded, this.protocol);
+                    reordered++;
+                } else if (packet instanceof ClientboundLevelChunkWithLightPacket) {
                     compareChunks(wire, encoded);
                 } else if (packet instanceof ClientboundUpdateRecipesPacket) {
                     check(recipeProperties(wire, id).equals(recipeProperties(encoded, id)), "changed recipe properties");
@@ -409,9 +413,9 @@ final class Protocol778Mojang {
         }
         check(replay.sessions > 0, "no PLAY evidence");
         OUTPUT.printf("PASS stock %s sessions=%d frames=%d joins=%d chunks=%d full=%d known=%d " +
-                      "recipes=%d inventories=%d movements=%d semantic=%d sections=%d%n",
+                      "recipes=%d inventories=%d movements=%d semantic=%d sections=%d reordered=%d%n",
                       args[0], replay.sessions, replay.frames, replay.joins, replay.chunks, replay.full,
                       replay.known, replay.recipeBooks, replay.inventories, replay.movements, replay.semantic,
-                      replay.sections);
+                      replay.sections, replay.reordered);
     }
 }

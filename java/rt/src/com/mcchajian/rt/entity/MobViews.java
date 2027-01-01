@@ -97,6 +97,7 @@ public final class MobViews {
         var entities = new ArrayList<LivingEntity>(rows.length / STRIDE);
         long tick = NativeBridge.unsafeTicks();
         for (int i = 0; i < rows.length; i += STRIDE) {
+            if (((int) rows[i + 2] & 0xfffc0000) == 0x80040000) continue; // not yet published
             int id = (int) (rows[i] >>> 32), slot = (int) rows[i];
             int networkType = (int) (rows[i + 1] >>> 32);
             var type = TYPES.computeIfAbsent(networkType, MobViews::describe);
@@ -105,6 +106,29 @@ public final class MobViews {
             if (mob != null) entities.add(mob.update(rows, i, tick, type));
         }
         return entities;
+    }
+
+    /** The native host releases a rejected slot without ever exposing it to observers. */
+    public static boolean approveHatch(int dimension, int wire) {
+        var world = BukkitBridge.world(dimension);
+        if (world == null || wire <= 0) return false;
+        long[] row = query(world, wire);
+        if (row == null || row.length != STRIDE || (int)(row[0] >>> 32) != wire ||
+                ((int)row[2] & 0xfffc0000) != 0x80040000) return false;
+        var type = TYPES.computeIfAbsent((int)(row[1] >>> 32), MobViews::describe);
+        if (!type.living()) return false;
+        CombatMob mob = CombatMob.resolve(world,wire,(int)row[0],type.name,type.maxHealth);
+        if (mob == null) return false;
+        var entity = mob.update(row,0,NativeBridge.unsafeTicks(),type);
+        var event = new org.bukkit.event.entity.CreatureSpawnEvent(entity,
+                org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.EGG);
+        try {
+            var plugins = BukkitBridge.pluginManager();
+            if (plugins != null) plugins.call(event);
+            return !event.isCancelled();
+        } finally {
+            mob.invalidateHatch();
+        }
     }
 
     // Retained handles refresh on demand. A world/nearby query already

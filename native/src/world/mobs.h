@@ -52,7 +52,10 @@ enum {
     MC_MOB_FLAG_HOSTILE   = 1u << 1,
     MC_MOB_FLAG_HURT      = 1u << 2,  // 本 tick 受到伤害（网络层发 Entity Event 2）
     MC_MOB_FLAG_DEAD      = 1u << 3,
-    MC_MOB_FLAG_GLOWING   = 1u << 4
+    MC_MOB_FLAG_GLOWING   = 1u << 4,
+    MC_MOB_FLAG_BABY      = 1u << 5,
+    MC_MOB_FLAG_COLD_CHICKEN = 1u << 6,
+    MC_MOB_FLAG_WARM_CHICKEN = 1u << 7
 };
 
 typedef struct mc_mob_attack_event {

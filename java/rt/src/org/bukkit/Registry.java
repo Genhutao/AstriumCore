@@ -46,11 +46,12 @@ public interface Registry<T extends Keyed> extends Iterable<T> {
     Registry<org.bukkit.entity.Villager.Profession> VILLAGER_PROFESSION = null;
     Registry<org.bukkit.entity.Villager.Type> VILLAGER_TYPE = null;
     Registry<org.bukkit.entity.memory.MemoryKey<?>> MEMORY_MODULE_TYPE = null;
-    Registry<org.bukkit.Fluid> FLUID = null;
+    Registry<org.bukkit.Fluid> FLUID = McRegistry.of(RegistryKey.FLUID, Fluid::values);
     Registry<org.bukkit.entity.Frog.Variant> FROG_VARIANT = null;
     Registry<org.bukkit.entity.Wolf.Variant> WOLF_VARIANT = null;
     Registry<org.bukkit.map.MapCursor.Type> MAP_DECORATION_TYPE = null;
-    Registry<org.bukkit.GameEvent> GAME_EVENT = null;
+    Registry<org.bukkit.GameEvent> GAME_EVENT = McRegistry.of(RegistryKey.GAME_EVENT,
+            () -> GameEvent.values().toArray(GameEvent[]::new));
     Registry<io.papermc.paper.datacomponent.DataComponentType> DATA_COMPONENT_TYPE = null;
     Registry<org.bukkit.GameRule<?>> GAME_RULE = McRegistry.of(RegistryKey.GAME_RULE, GameRule::values);
     Registry<org.bukkit.potion.PotionEffectType> EFFECT = MOB_EFFECT;

@@ -1,0 +1,12 @@
+name: HatchProbe
+version: '1.0.0'
+main: probe.HatchProbe
+api-version: '1.21'
+commands:
+  hatchprobe:
+    description: Exercise snowball impacts, egg hatching and growth
+    usage: /hatchprobe state
+    permission: hatchprobe.admin
+permissions:
+  hatchprobe.admin:
+    default: op

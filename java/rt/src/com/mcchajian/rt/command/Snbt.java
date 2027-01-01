@@ -674,11 +674,31 @@ public final class Snbt {
     // Compound predicates require a typed subset. List predicates require each element
     // to have a match, independent of order. Numeric 2b and 2 are distinct NBT values.
     public static boolean matches(final Nbt.Tag expected, final Nbt.Tag actual) {
+        return matches(expected, actual, null);
+    }
+
+    /** Shared by all comparisons made for one selector, including nested list searches. */
+    public static final class MatchBudget {
+        private int remaining;
+        public MatchBudget(int comparisons) {
+            if (comparisons < 1) throw new IllegalArgumentException("Invalid NBT comparison budget");
+            remaining = comparisons;
+        }
+
+        public boolean matches(Nbt.Tag expected, Nbt.Tag actual) {
+            return Snbt.matches(expected, actual, this);
+        }
+    }
+
+    private static boolean matches(final Nbt.Tag expected, final Nbt.Tag actual, final MatchBudget budget) {
+        if (budget != null && --budget.remaining < 0) {
+            throw new IllegalArgumentException("Selector NBT comparison limit exceeded");
+        }
         if (actual == null || expected.id() != actual.id()) return false;
         if (expected instanceof Nbt.CompoundTag compound) {
             final Nbt.CompoundTag candidate = (Nbt.CompoundTag) actual;
             for (final var entry : compound.entries().entrySet()) {
-                if (!matches(entry.getValue(), candidate.get(entry.getKey()))) return false;
+                if (!matches(entry.getValue(), candidate.get(entry.getKey()), budget)) return false;
             }
             return true;
         }
@@ -688,7 +708,7 @@ public final class Snbt {
             for (final Nbt.Tag test : list.values()) {
                 boolean found = false;
                 for (final Nbt.Tag value : values) {
-                    if (matches(test, value)) {
+                    if (matches(test, value, budget)) {
                         found = true;
                         break;
                     }
