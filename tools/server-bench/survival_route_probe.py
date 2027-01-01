@@ -885,16 +885,18 @@ class Route:
             from survival_stronghold import eat
             eat(self, target=19)
             hunt(self)
-        self.descend_bridge()
+        else:
+            self.descend_bridge()
 
-    def descend_bridge(self):
+    def descend_bridge(self, guard=None):
+        walk = guard.retreat if guard else self.step
         for z in (7, 6, 5):
-            self.step(-2, 65, z)
+            walk(-2, 65, z)
         for step in reversed(range(25)):
-            self.step(-2, 40 + step, -20 + step)
+            walk(-2, 40 + step, -20 + step)
         for cell in [(-2, 41, -21), (-1, 40, -21), (0, 40, -21), (1, 40, -21),
                      (1, 40, -20), (1, 40, -19), (1, 40, -18), (0, 40, -18)]:
-            self.step(*cell)
+            walk(*cell)
 
     def return_home(self, materials=False, fortress=False):
         x, y, z = map(math.floor, self.pos)
@@ -1022,14 +1024,19 @@ def main():
                         help='Continue from a previous Normal run directory without modifying it.')
     parser.add_argument('--verify', type=Path,
                         help='Read an unpacked checkpoint and check its history, save and inventories offline.')
+    parser.add_argument('--verify-attempt', type=Path,
+                        help='Check a local JSONL attempt and all its saves offline. Exit 3 if failed, 4 if open.')
     parser.add_argument('--bundle', action='store_true',
                         help='Pack the final world and results into a verified ZIP beside the run.')
     args = parser.parse_args()
-    if args.verify:
-        if any((args.resume, args.stage, args.bundle, args.journey, args.eyes, args.via_crystal,
-                args.materials, args.blaze, args.pearls, args.eye, args.fortress, args.input_first)):
-            parser.error('--verify is a read-only check and cannot run any stages')
-        from survival_stronghold import verify
+    if args.verify or args.verify_attempt:
+        if any((args.verify and args.verify_attempt, args.resume, args.stage, args.bundle, args.journey,
+                args.eyes, args.via_crystal, args.materials, args.blaze, args.pearls, args.eye,
+                args.fortress, args.input_first)):
+            parser.error('choose one read-only check without any stages')
+        from survival_stronghold import verify, verify_attempt
+        if args.verify_attempt:
+            raise SystemExit(verify_attempt(args.verify_attempt.resolve()))
         verify(args.verify.resolve())
         return
     if args.journey and (args.stage or args.eyes):
@@ -1107,9 +1114,9 @@ def run(args):
             route.portal()
             route.return_home(args.materials, args.fortress or route.blaze)
     result('clean shutdown after disconnect')
-    route.audit(out, time.monotonic() - started, reserve, args.attempt)
     from survival_stronghold import hashes
     (out / 'sha256.json').write_text(json.dumps(hashes(out / 'world'), indent=2) + '\n', encoding='utf8')
+    route.audit(out, time.monotonic() - started, reserve, args.attempt)
     if args.journey or (args.stage and not reserve):
         out = (journey if args.journey else continue_route)(args, registry, out)
     if args.bundle:

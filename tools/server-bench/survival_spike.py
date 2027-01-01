@@ -13,8 +13,9 @@ from survival_stronghold import drop_to, health
 
 def jump_place(r, material):
     x, y, z = map(math.floor, r.pos)
-    check(r.block((x, y - 1, z)) not in AIR and
-          all(r.block((x, h, z)) in AIR for h in range(y, y + 4)), 'obstructed climb', r.pos)
+    column = [r.block((x, h, z)) for h in range(y - 1, y + 4)]
+    check(column[0] not in AIR and all(kind in AIR for kind in column[1:]),
+          'obstructed climb', r.pos, column)
     key = material.upper()
     r.pocket.refresh()
     if r.pocket.slots[36 + r.hot][1] != item(key):

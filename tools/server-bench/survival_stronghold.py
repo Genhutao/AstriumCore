@@ -144,7 +144,7 @@ def check_history(root, current):
     return len(past) + 1
 
 
-def verify(root):
+def verify(root, *, quiet=False):
     """Read a trusted local result. Never open a socket or rewrite the world."""
     data = json.loads((root / 'results.json').read_text(encoding='utf8'))
     recorded = json.loads((root / 'sha256.json').read_text(encoding='utf8'))
@@ -176,6 +176,8 @@ def verify(root):
     if stage == 'home':
         check(player['XpTotal'] == data['xp_total'] and player['XpLevel'] == data['xp_level']
               and data['xp_total'] == data['xp_before_dragon'] + 12000, 'incorrect XP on return')
+    if quiet:
+        return data
     result(f'checked {legs} successful legs, {len(recorded)} hashed files and {len(seen)} inventory slots')
     if (run := data.get('attempt')) is None:
         result('legacy save, earlier invocations and retries are not recorded')
@@ -183,6 +185,76 @@ def verify(root):
         result(f'one invocation from a fresh world, completed stages = {run["leg"]}')
     else:
         result(f'resumed from a checkpoint, stages in this invocation = {run["leg"]}')
+    return data
+
+
+def verify_attempt(path):
+    """Audit one local invocation. A valid journal can still report a failed run."""
+    events = [json.loads(line) for line in path.read_text(encoding='utf8').splitlines()]
+    check(events and events[0]['event'] == 'start' and events[0]['leg'] == 0, 'missing attempt start')
+    first = events[0]
+    origin = 'resume' if first['source'] is not None else 'fresh'
+    check(first['origin'] == origin and uuid.UUID(first['id']).hex == first['id'], 'invalid start', first)
+
+    def state(data):
+        return (data.get('health'), data.get('food'), data.get('items', {}).get('ENDER_EYE', 0),
+                data.get('saved_pos'))
+
+    def recorded(row):
+        return row['health'], row['food'], row['eyes'], row['pos']
+
+    leg, saved, elapsed = 0, 0, 0.
+    last, begin, data = {}, None, None
+    status = 'open'
+    for event in events[1:]:
+        kind, seconds = event['event'], event['seconds']
+        check(status == 'open' and event['id'] == first['id'] and event['origin'] == origin
+              and math.isfinite(seconds) and seconds >= elapsed, 'inconsistent attempt', event)
+        elapsed = seconds
+        if kind == 'begin':
+            leg += 1
+            check(begin is None and event['leg'] == leg, 'skipped or unfinished leg', leg)
+            begin = event
+            if data or origin == 'fresh':
+                check(event['previous'] == (record_hash(data) if data else None)
+                      and recorded(event) == state(data or {}), 'starting state or record changed', leg)
+            else:
+                check(isinstance(event['previous'], str) and len(event['previous']) == 64,
+                      'missing source digest', leg)
+            last = {key: event[key] for key in ('stage', 'directory', 'previous')}
+            continue
+        check(event['leg'] == leg and all(event.get(k) == v for k, v in last.items()), 'leg mismatch', event)
+        if kind == 'saved':
+            check(begin is not None, 'unpaired save', leg)
+            folder = (path.parent / event['directory']).resolve()
+            check(folder.parent == path.parent.resolve() and folder.name == event['directory'],
+                  'expected a sibling run directory', leg)
+            data = verify(folder, quiet=True)
+            check(data['attempt'] == {k: event[k] for k in ('id', 'origin', 'leg', 'previous')}
+                  and event['digest'] == record_hash(data) and recorded(event) == state(data),
+                  'journal differs from saved record', leg)
+            stage = data.get('stage', 'eye' if data['items'].get('ENDER_EYE') else 'route')
+            check(stage == event['stage'], 'stage mismatch', stage, event['stage'])
+            if leg == 1 and origin == 'resume':
+                # Use only the copied history. The original need not be present.
+                history = (folder / 'history').glob('*.json')
+                prior = max((json.loads(f.read_text(encoding='utf8')) for f in history),
+                            key=lambda row: row['elapsed_seconds'])
+                check(recorded(begin) == state(prior), 'starting state differs from copied record')
+            saved, begin = leg, None
+        else:
+            check(kind in ('complete', 'failed'), 'unexpected event', event)
+            if kind == 'complete':
+                check(saved > 0 and saved == leg and (not first['journey'] or last['stage'] == 'home'),
+                      'premature completion', leg)
+            else:
+                check(event.get('reason'), 'failure without a reason')
+            status = kind
+    print(f'{status.upper()} {origin} attempt {first["id"]}, {saved} verified saves, '
+          f'last stage {last.get("stage", "-")}, last event at {elapsed:.2f}s', flush=True)
+    if status == 'failed':
+        print(events[-1]['reason'], events[-1].get('detail', ''), flush=True)
+    return {'complete': 0, 'failed': 3, 'open': 4}[status]
 
 
 def saved_inventory(route, data):
@@ -275,7 +347,11 @@ def walk(r, target, *, patrol=False):
     # using only the packets received by this session, including changed chunks.
     r.block(target)
     x, y, z = target
+    if patrol:
+        settle(r)
     route = path_to(r, (x + .5, y, z + .5), .01)
+    if route is None and patrol and not r.dimension:
+        route = path_to(r, (x + .5, y, z + .5), .01, climb=min(r.pocket.total('COBBLESTONE'), 5))
     check(route is not None, 'no path', r.pos, target, sorted(r.chunks))
     if patrol:
         from survival_supplies import defend_path
@@ -434,7 +510,6 @@ def foray(r, stage):
             for cell in approach[-5:]:
                 r.step(*cell)
         hunt(r)
-        r.descend_bridge()
         r.cross_back((0, 40, -17), first, 0)
         return
     first, earliest = enter_nether(r)
@@ -455,7 +530,6 @@ def foray(r, stage):
         result(f'reached the fortress wing at {r.pos}')
         return
     hunt(r)
-    r.descend_bridge()
     r.cross_back((0, 40, -17), first, earliest)
 
 
@@ -514,8 +588,9 @@ def drop_to(r, y, *, limit=4):
         r.bot.send(0x1d, struct.pack('>dddB', x, height, z, height == y))
         time.sleep(.05)
     r.pos = x, float(y), z
-    check(not any(p in (0x42, 0x46, 0x50) for p, _, _ in r.bot.packets[mark:]),
-          'unsupported fall', r.pos)
+    received = {p for p, _, _ in r.bot.packets[mark:]}
+    check(0x42 not in received, 'death during fall', r.pos)
+    check(not received.intersection((0x46, 0x50)), 'unexpected teleport during fall', r.pos)
 
 
 def settle(r):
@@ -528,6 +603,30 @@ def settle(r):
     check(footing is not None, 'unsafe crater at the worksite', r.pos)
     drop_to(r, footing + 1)
     result(f'found solid ground below a damaged worksite at {r.pos}')
+
+
+def received_cobble(bot, mark):
+    """Count items collected by this player, including old drops in the crater."""
+    seen, taken = {}, 0
+    for index, (pid, body, _) in enumerate(bot.packets):
+        if pid == 1:
+            uid, pos = fp.read_vi(body)
+            if fp.read_vi(body, pos + 16)[0] == 71:
+                seen[uid] = 0
+        elif pid == 0x61:
+            uid, pos = fp.read_vi(body)
+            if uid in seen and body[pos:pos+2] == b'\x08\x07':
+                count, pos = fp.read_vi(body, pos + 2)
+                seen[uid] = count if count and fp.read_vi(body, pos)[0] == item('COBBLESTONE') else 0
+        elif pid == 0x7a and index >= mark:
+            uid, pos = fp.read_vi(body)
+            collector, pos = fp.read_vi(body, pos)
+            if seen.get(uid) and collector == bot.entity_id:
+                n, end = fp.read_vi(body, pos)
+                check(end == len(body) and 0 < n <= seen[uid], 'invalid collected stack', uid, n)
+                seen[uid] -= n
+                taken += n
+    return taken
 
 
 def descend(r):
@@ -544,12 +643,13 @@ def descend(r):
     top = int(r.pos[1])
     r.select()
     counts = Counter()
+    mark = len(r.bot.packets)
     stone = r.pocket.total('COBBLESTONE')
     deepslate = r.pocket.total('COBBLED_DEEPSLATE')
     tool = None
     wear = 0
     sealed = False
-    times = {'grass_block': 18, 'dirt': 15, 'stone': 12, 'deepslate': 23,
+    times = {'grass_block': 18, 'dirt': 15, 'stone': 12, 'cobblestone': 15, 'deepslate': 23,
              'chiseled_stone_bricks': 12}
     y = top - 1
     while y >= -32:
@@ -572,7 +672,13 @@ def descend(r):
             result(f'checked the shallow gap below {pos}, landing at {landing}')
         else:
             check(below in times, 'unsafe shaft', y, below)
-        if block not in ('grass_block', 'dirt'):
+        if block in ('grass_block', 'dirt'):
+            # A repaired entrance has mined cobblestone above the topsoil.
+            # Leave the pick in the inventory while digging dirt by hand.
+            if tool is not None:
+                r.select()
+                tool = None
+        else:
             if tool is None:
                 r.pocket.refresh()
                 idx = r.pocket.slot('STONE_PICKAXE', wear)
@@ -588,6 +694,15 @@ def descend(r):
         counts[block] += 1
         drop_to(r, landing)
         y = landing
+        if landing < pos[1] and pos[1] >= original - 4 and r.pocket.total('SHIELD'):
+            # An open crater can conceal a creeper below the old surface.
+            # Face the new threats before opening the inventory or digging.
+            clear_worksite(r, minimum=4.)
+            settle(r)
+            y = int(r.pos[1])
+            r.select()
+            tool = None
+            result(f'defended the lower entrance at {r.pos}')
         if not sealed and y <= top - 3:
             # Seal the shaft from below before a zombie can follow us.
             # The roof must stand on a real side face above eye height.
@@ -607,14 +722,25 @@ def descend(r):
                 sealed = True
                 result(f'sealed the shaft from below at {roof}')
                 break
-            check(sealed, 'no solid wall to seal the entrance', roof)
+            # A blast may have taken out all four neighbouring walls. Seal
+            # once we actually have a solid attachment beside our roof.
+            check(sealed or y > top - 12, 'no solid wall to seal the entrance', roof)
         if tool is not None and y % 20 == 0:
             r.pocket.refresh()
             check(r.pocket.slots[tool][2].get(3) == wear,
                   'shaft tool wear', y, wear, r.pocket.slots[tool])
             print('SHAFT', y, 'fresh stone pick damage', wear, flush=True)
         y -= 1
-    r.wait_for('COBBLESTONE', stone + counts['stone'])
+    mined = counts['stone'] + counts['cobblestone']
+    r.pocket.refresh()
+    received = r.pocket.total('COBBLESTONE') - stone
+    if received > mined:
+        # A blast can also break the adjacent bridge. Only accept extra
+        # material if actual pickup packets account for the complete delta.
+        taken = received_cobble(r.bot, mark)
+        check(taken == received, 'unaccounted cobblestone', mined, received, taken)
+        result(f'confirmed {taken - mined} additional cobblestone from nearby item entities')
+    r.wait_for('COBBLESTONE', stone + max(mined, received))
     r.wait_for('COBBLED_DEEPSLATE', deepslate + counts['deepslate'])
     check(r.pocket.slots[tool][2].get(3) == wear, 'final tool wear', wear, r.pocket.slots[tool])
     result(f'mined through {dict(counts)} to the stronghold at {r.pos}')

@@ -159,6 +159,25 @@ class Guard:
             self.active = False
             time.sleep(.05)
 
+    def retreat(self, x, y, z):
+        """Retreat at normal walking speed, blocking any volley down the bridge."""
+        fight = self.encounter
+        fight.scan()
+        if any(self.r.block((x, h, z)) in ('fire', 'soul_fire') for h in (y, y + 1)):
+            self.release()
+            for h in (y, y + 1):
+                self.r.clear_fire(x, h, z)
+        now = time.monotonic()
+        if (fight.incoming(20.)[1] is not None or fight.nearest(118)[0] <= 18
+                or fight.nearest(14)[0] < 4. or now < fight.last_volley + .9
+                or any('charged' in m and 2. <= now - m['charged'] < 4.
+                       for m in fight.actors.values())):
+            self.raise_shield()
+            self.r.step(x, y, z, guarded=self.face)
+        else:
+            self.release()
+            self.r.step(x, y, z)
+
     def remove(self):
         from survival_route_probe import EMPTY, item
         if self.retire_if_broken():
@@ -330,4 +349,4 @@ def raid(r, encounter, path):
     while len(path) > start:
         maintain_guard()
         walk(path[-2])
-    shield.remove()
+    return shield

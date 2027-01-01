@@ -66,6 +66,8 @@ class Encounter:
                     # The native observer sends DATA_CREEPY first. A former
                     # target can teleport back while we are pursuing another.
                     mob['angry'] = bool(raw[offset + 2])
+                    if raw[offset + 3:offset + 5] == b'\x12\x08':
+                        mob['stared'] = bool(raw[offset + 5])
             elif pid == 0x22 and raw[4] == 2:
                 uid = struct.unpack_from('>i', raw)[0]
                 if uid in self.actors:
@@ -101,6 +103,48 @@ class Encounter:
             if dist**2 - towards**2 / sum(v*v for v in vel) <= 4.**2:
                 nearest = dist, uid
         return nearest
+
+    def lure(self, uid, guard):
+        """Try to draw one distant enderman across a cliff with eye contact."""
+        from survival_route_probe import AIR
+        mob = self.actors[uid]
+        if mob.get('angry') or mob.get('looked') or self.incoming()[1] is not None:
+            return False
+        x, y, z = self.r.pos
+        eye = x, y + 1.62, z
+        target = mob['x'], mob['y'] + 2.55, mob['z']
+        samples = math.ceil(2 * math.dist(eye, target))
+        # Do not look into opaque terrain or wait on unrevealed columns.
+        for i in range(1, samples):
+            cell = tuple(math.floor(a + (b - a)*i/samples) for a, b in zip(eye, target))
+            if (cell[0] >> 4, cell[2] >> 4) not in self.r.chunks or self.r.block(cell) not in AIR:
+                return False
+        mob['looked'] = True
+        guard.target = uid
+        guard.raise_shield()
+        for _ in range(9):
+            self.scan()
+            if uid not in self.actors or mob.get('angry') or self.incoming()[1] is not None:
+                break
+            dx, dy, dz = mob['x'] - x, mob['y'] + 2.55 - eye[1], mob['z'] - z
+            yaw = math.degrees(math.atan2(-dx, dz))
+            pitch = math.degrees(math.atan2(-dy, math.hypot(dx, dz)))
+            self.bot.send(0x1f, struct.pack('>ffB', yaw, pitch, 1))
+            time.sleep(.05)
+        # Look down immediately. Continuing to stare stops their approach.
+        guard.yaw = None
+        guard.face(x, z)
+        if not (mob.get('angry') and mob.get('stared')):
+            guard.release()
+            return False
+        print('ENDERMAN confirmed stare', uid, 'range', round(math.dist(eye, target), 2), flush=True)
+        until = time.monotonic() + 5
+        while uid in self.actors and time.monotonic() < until:
+            if math.dist(self.r.pos, (mob['x'], mob['y'], mob['z'])) <= 3.15:
+                break
+            guard.face(x, z)
+            time.sleep(.04)
+        return True
 
     def swing(self, uid, aim, *, jump_guard=None):
         mob = self.actors[uid]
@@ -171,7 +215,7 @@ class Encounter:
 
 
 
-def path_to(r, goal, reach, *, garden=False):
+def path_to(r, goal, reach, *, garden=False, climb=0):
     """Route over received terrain only. Never request an unseen column."""
     start = tuple(map(math.floor, r.pos))
     floors = {'netherrack', 'warped_nylium', 'crimson_nylium', 'blackstone', 'basalt',
@@ -191,6 +235,7 @@ def path_to(r, goal, reach, *, garden=False):
         air += ('short_grass', 'nether_portal', 'torch', 'wall_torch')
     gx, gy, gz = goal
     seen = {start: None}
+    blocks = {start: 0} if climb else None
     queue = [(0., 0, start)]
     while queue and len(seen) < 2400:
         _, cost, cell = heapq.heappop(queue)
@@ -204,7 +249,10 @@ def path_to(r, goal, reach, *, garden=False):
         for xx, zz in ((x + 1, z), (x - 1, z), (x, z - 1), (x, z + 1)):
             if (xx >> 4, zz >> 4) not in r.chunks:
                 continue
-            for yy in ((y,) if garden else (y, y - 1, y + 1)):
+            levels = (y,) if garden else (y, y - 1, y + 1)
+            if climb and blocks[cell] < climb:
+                levels += tuple(range(y + 2, y + 2 + min(4, climb - blocks[cell])))
+            for yy in levels:
                 nxt = xx, yy, zz
                 if nxt in seen or r.block((xx, yy - 1, zz)) not in floors:
                     continue
@@ -212,9 +260,18 @@ def path_to(r, goal, reach, *, garden=False):
                     continue
                 if yy > y and r.block((x, y + 2, z)) not in air:
                     continue
+                # An exit from a blast crater may require pillaring before
+                # the final one-block jump. Each jump needs clear headroom.
+                rises = max(0, yy - y - 1)
+                if rises and any(r.block((x, h, z)) not in ('air', 'cave_air', 'void_air')
+                                 for h in range(y, yy + 2)):
+                    continue
                 seen[nxt] = (x, y, z)
+                if climb:
+                    blocks[nxt] = blocks[cell] + rises
                 estimate = abs(xx + .5 - gx) + abs(zz + .5 - gz) + abs(yy - gy) * .25
-                heapq.heappush(queue, (cost + 1 + estimate, cost + 1, nxt))
+                next_cost = cost + 1 + 4 * rises
+                heapq.heappush(queue, (next_cost + estimate, next_cost, nxt))
                 break
     return None
 
@@ -365,6 +422,9 @@ def pearls(route, amount=1):
             if uid == engaged and elapsed < 1.4:
                 time.sleep(.04)
                 continue
+            if guard and not engaged and threat[1] is None and 18. <= dist < 48. and encounter.lure(uid, guard):
+                provoked.add(uid)
+                continue
             steps = path_to(route, target, 2.85)
             if not steps:
                 ignored.add(uid)
@@ -459,12 +519,16 @@ def hunt(route):
             route.step(*cell)
     require(route.pos == (trail[-1][0] + .5, 65., 8.5), 'wrong fortress wing', route.pos)
     earlier = route.blaze_kills
-    raid(route, encounter, trail)
+    guard = raid(route, encounter, trail)
     require(route.blaze_kills > earlier, 'a blaze rod without a kill')
     route.stops.append(('blaze_rod', route.pos))
+    # Blazes can follow the player past the bend. Keep the offhand available
+    # until the stairs are behind us, then free it for inventory operations.
+    encounter.deadline = time.monotonic() + 30 + (len(trail) + 36) * 1.35
     for cell in reversed(trail[:-1]):
-        encounter.scan()
-        route.step(*cell)
+        guard.retreat(*cell)
+    route.descend_bridge(guard)
+    guard.remove()
     encounter.scan()
     require(route.tool_wear('STONE_SWORD') == route.sword_hits, 'sword wear', route.sword_hits)
     rods = route.pocket.total('BLAZE_ROD')

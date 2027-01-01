@@ -97,8 +97,12 @@ def clear_worksite(r, minimum=1.2):
         # A mob on the lip of a two-block crater may be close but its
         # body can be completely occluded by the upper wall.
         screened = {uid for uid, mob in fight.actors.items() if abs(mob['y'] - r.pos[1]) > 1.5}
-        targets = [fight.nearest(kind, screened) for kind in (150, 115, 32, 124)]
-        distance, uid = min(targets, key=lambda x: x[0])
+        # A primed creeper on a ledge remains dangerous even when we cannot
+        # reach it with a sword. Prioritise the blast over melee attackers.
+        distance, uid = fight.nearest(32)
+        if distance > 4.:
+            targets = [fight.nearest(kind, screened) for kind in (150, 115, 32, 124)]
+            distance, uid = min(targets, key=lambda x: x[0])
         now = time.monotonic()
         if distance <= 18:
             guard.species = fight.actors[uid]['type']
@@ -306,6 +310,18 @@ def defend_path(r, route):
                 missed = uid
         if not changed:
             try:
+                if cell[1] > r.pos[1] + 1:
+                    x, y, z = map(math.floor, r.pos)
+                    if any(r.block((x, h, z)) not in AIR for h in range(y, cell[1] + 2)):
+                        # A neighbouring field may have started pouring into
+                        # the crater during combat. Recheck the new blocks.
+                        tx, ty, tz = target
+                        route = path_to(r, (tx + .5, ty, tz + .5), .01,
+                                        climb=min(r.pocket.total('COBBLESTONE'), 5))
+                        check(route, 'blocked crater exit', r.pos,
+                              [r.block((x, h, z)) for h in range(y - 1, cell[1] + 2)])
+                        continue
+                    cell = repair_footing(r, guard, cell)
                 r.step(*cell, guarded=guard.face if guard.active else False)
             except FootingLost:
                 # Block updates can arrive after the last combat packet.
@@ -375,5 +391,6 @@ def farm(r):
     result(f'harvested {potatoes} potatoes and three wheat, crafted a loaf and placed a village oven')
     cook(r, FARM_OVEN, 'POTATO', 'BAKED_POTATO', potatoes)
     eat(r, target=19)
+    settle(r)
     r.stops.append(('farm', r.pos))
     result(f'baked {potatoes} potatoes using the remaining oak planks')

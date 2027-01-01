@@ -15,9 +15,9 @@ import unittest
 from unittest.mock import patch
 
 from functional_probe import vi
-from survival_hunt import Encounter, fortress_path
+from survival_hunt import Encounter, fortress_path, path_to
 from survival_route_probe import EMPTY, PLAYER, SEED, SPAWN, Route
-from survival_stronghold import Attempt, check_history, drop_to
+from survival_stronghold import Attempt, check_history, descend, drop_to, received_cobble, verify_attempt
 from survival_supplies import defend_path, repair_footing
 from survival_wing import Guard
 
@@ -42,6 +42,17 @@ class RouteTest(unittest.TestCase):
             self.assertTrue(all(math.dist(a, b) == 1 for a, b in zip(path, path[1:])))
             self.r.pos = (wing + .5, 65., 8.5)
             self.assertEqual(fortress_path(self.r), path)
+
+    def test_planner_requires_a_block_for_each_rise_and_jump_headroom(self):
+        terrain = {(0, 66, 0): 'stone', (1, 69, 0): 'dirt', (2, 71, 0): 'grass_block'}
+        self.r.block = lambda p: terrain.get(p, 'air')
+        goal = (2.5, 72., .5)
+        self.assertIsNone(path_to(self.r, goal, .01))
+        self.assertIsNone(path_to(self.r, goal, .01, climb=2))
+        self.assertEqual(path_to(self.r, goal, .01, climb=3), [(1, 70, 0), (2, 72, 0)])
+        for obstruction in ('spruce_leaves', 'water'):
+            terrain[0, 71, 0] = obstruction
+            self.assertIsNone(path_to(self.r, goal, .01, climb=5))
 
     @patch('time.sleep')
     def test_jump_and_low_ceiling(self, _):
@@ -96,6 +107,62 @@ class RouteTest(unittest.TestCase):
         packets.append((0x4b, vi(1) + vi(401), 0))
         fight.scan()
         self.assertEqual(fight.incoming(), (15., None))
+
+    @patch('survival_wing.time.monotonic')
+    def test_return_to_portal_keeps_shield_available_for_late_volleys(self, clock):
+        clock.return_value = 200.
+        r = self.r
+        guard = Guard.__new__(Guard)
+        guard.r, guard.encounter = r, Encounter(r)
+        raised = []
+        guard.raise_shield = lambda: raised.append(True)
+        guard.release = lambda: raised.append(False)
+        r.block = lambda _: 'air'
+        steps = []
+        r.step = lambda *p, guarded=None: steps.append((p, guarded))
+        guard.retreat(0, 67, 1)
+        self.assertEqual(steps[-1][1], None)
+        # A second blaze behind us charges as we retreat down the lane.
+        guard.encounter.actors[9] = dict(type=14, x=-23., y=67., z=.5)
+        r.bot.packets.append((0x61, vi(9) + b'\x10\0\x01\xff', 0))
+        guard.retreat(0, 67, 2)
+        clock.return_value += 2.01
+        guard.retreat(0, 67, 3)
+        self.assertEqual(steps[-1][1], guard.face)
+        r.bot.packets.append((0x61, vi(9) + b'\x10\0\0\xff', 0))
+        guard.retreat(0, 67, 4)
+        self.assertEqual(raised, [False, False, True, False])
+        guard.encounter.actors[17] = dict(type=118, x=-8., y=67., z=.5)
+        r.descend_bridge(guard)
+        lane = steps[4:]
+        self.assertTrue(all(cb == guard.face for _, cb in lane))
+        self.assertEqual((len(lane), lane[0][0], lane[-1][0]), (36, (-2, 65, 7), (0, 40, -18)))
+
+    def test_enderman_lure_requires_unobstructed_view_and_both_flags(self):
+        for blocked, stared in ((True, True), (False, False), (False, True)):
+            self.sent.clear()
+            self.r.bot.packets.clear()
+            self.r.chunks[0, 1] = None
+            self.r.block = lambda pos: 'stone' if blocked and pos[2] == 7 else 'air'
+            fight = Encounter(self.r)
+            fight.actors[31] = dict(type=41, x=.5, y=67., z=22.5)
+            guard = SimpleNamespace(raise_shield=lambda: None, release=lambda: None,
+                                    face=lambda x, z: fight.scan())
+
+            def tick(_):
+                if len(self.sent) == 5 and not self.r.bot.packets:
+                    body = vi(31) + bytes((17, 8, 1, 18, 8, int(stared), 255))
+                    self.r.bot.packets.append((0x61, body, 0))
+                    body = vi(31) + struct.pack('>ddddddffB', .5, 67., 2.5, 0, 0, 0, 0., 0., 0)
+                    self.r.bot.packets.append((0x23, body, 0))
+
+            with patch('time.sleep', side_effect=tick):
+                self.assertEqual(fight.lure(31, guard), not blocked and stared)
+            self.assertEqual(len(self.sent), 0 if blocked else 5)
+            for pid, body in self.sent:
+                yaw, pitch, ground = struct.unpack('>ffB', body)
+                self.assertEqual((pid, yaw, ground), (0x1f, 0., 1))
+                self.assertAlmostEqual(pitch, -math.degrees(math.atan2(.93, 22)), 5)
 
     @patch('time.sleep')
     @patch('survival_wing.Guard')
@@ -208,6 +275,99 @@ class RouteTest(unittest.TestCase):
             for attempt, end in ((run, 'complete'), (continuation, 'failed')):
                 lines = attempt.path.read_text(encoding='utf8').splitlines()
                 self.assertEqual(json.loads(lines[-1])['event'], end)
+
+    @patch('survival_stronghold.verify')
+    def test_attempt_journal_is_distinct_from_the_last_saved_leg(self, verify):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            out = base / 'survival-reserve-check'
+            out.mkdir()
+            args = SimpleNamespace(out=base, resume=None, journey=False, via_crystal=False)
+            log = Attempt(args)
+            log.begin(out, 'reserve')
+            self.assertEqual(verify_attempt(log.path), 4)
+            verify.assert_not_called()
+            row = dict(stage='reserve', health=20., food=20, items={}, saved_pos=list(SPAWN))
+            log.write(out, row)
+            verify.return_value = row
+            self.assertEqual(verify_attempt(log.path), 4)
+            verify.assert_called_once_with(out, quiet=True)
+            log.report('complete')
+            self.assertEqual(verify_attempt(log.path), 0)
+            events = [json.loads(line) for line in log.path.read_text(encoding='utf8').splitlines()]
+
+            def replay(*rows):
+                log.path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf8')
+                return verify_attempt(log.path)
+
+            start, begin, saved, complete = events
+            failed = dict(complete, event='failed', reason='AssertionError', detail='defeated')
+            self.assertEqual(replay(start, begin, failed), 3)
+            for bad in ((start, begin, complete), (start, begin, saved, failed, complete),
+                        (start, dict(begin, eyes=1), saved, complete),
+                        (start, begin, dict(saved, digest='a' * 64), complete),
+                        (start, begin, dict(saved, health=19), complete),
+                        (dict(start, journey=True), begin, saved, complete),
+                        (start, dict(begin, directory='../other'), dict(saved, directory='../other'))):
+                with self.assertRaises(AssertionError):
+                    replay(*bad)
+
+    @patch('survival_stronghold.SHAFT', (22, -27, -43))
+    @patch('survival_stronghold.time.sleep', return_value=None)
+    @patch('survival_supplies.clear_worksite')
+    def test_shaft_reuses_a_mined_bridge_over_an_open_crater(self, defend, _):
+        r = self.r
+        r.pos, r.stops = (22.5, -27., -42.5), []
+        column = {-28: 'cobblestone', -31: 'dirt', -32: 'chiseled_stone_bricks', -36: 'stone_bricks'}
+        r.block = lambda cell: column.get(cell[1], 'air') if cell[0] == 22 else 'stone'
+        inventory = dict(COBBLESTONE=8, COBBLED_DEEPSLATE=0, SHIELD=1, DIRT=2)
+        r.pocket.total = inventory.__getitem__
+        r.pocket.slots[36][2][3] = 0
+        def pick_slot(key, wear):
+            self.assertEqual((key, wear), ('STONE_PICKAXE', r.pocket.slots[36][2][3]))
+            return 36
+
+        r.pocket.slot = pick_slot
+        r.select = lambda key=None: setattr(r, 'hot', 1 if key else 2)
+        r.interact = lambda support, face: (support, face)
+        r.wait_for = lambda key, n: self.assertEqual(inventory[key], n)
+
+        def dig(cell, name, ticks):
+            self.assertEqual(column.pop(cell[1]), name)
+            self.assertEqual(r.hot == 0, name != 'dirt')
+            if r.hot == 0:
+                r.pocket.slots[36][2][3] += 1
+            if name == 'cobblestone':
+                inventory['COBBLESTONE'] += 1
+            if name == 'dirt':
+                inventory['DIRT'] += 1
+
+        def seal(_, roof, blocks):
+            column[roof[1]] = blocks[0]
+            inventory['DIRT'] -= 1
+
+        visits = []
+        defend.side_effect = lambda route, minimum: visits.append(route.pos[1])
+        r.dig, r.update = dig, seal
+        descend(r)
+        self.assertEqual(visits, [-27., -30.])
+        self.assertEqual((column[-28], inventory['COBBLESTONE']), ('dirt', 9))
+        self.assertEqual((r.pos[1], r.pocket.slots[36][2][3]), (-35., 2))
+
+    @patch('survival_stronghold.item', return_value=35)
+    def test_shaft_salvage_requires_real_pickups(self, _):
+        bot = self.r.bot
+        bot.entity_id = 1
+        for uid, material in ((123, 35), (124, 28), (128, 35)):
+            bot.packets.extend(((1, vi(uid) + bytes(16) + vi(71), 0),
+                                (0x61, vi(uid) + bytes([8, 7, 3, material, 0, 0, 255]), 0)))
+        for uid, who in ((123, 1), (124, 1), (128, 2), (123, 1)):
+            bot.packets.append((0x7a, vi(uid) + vi(who) + vi(1), 0))
+        self.assertEqual(received_cobble(bot, 0), 2)
+        self.assertEqual(received_cobble(bot, 7), 1)
+        bot.packets.append((0x7a, vi(123) + vi(1) + vi(3), 0))
+        with self.assertRaises(AssertionError):
+            received_cobble(bot, 0)
 
 
 if __name__ == '__main__':
