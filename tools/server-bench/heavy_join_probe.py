@@ -584,11 +584,12 @@ class HeavyBot(fp.Bot):
 
         # ---- PLAY -----------------------------------------------------------
         self.play_pids.append(pid)
-        rid = fp.read_vi(body)[0] if pid == PID_PLAY_SYNC_POSITION else -1
+        sync = fp.parse_sync_pos(body) if pid == PID_PLAY_SYNC_POSITION else None
+        rid = sync[0] if sync else -1
         self.packets.append((pid, body, rid))
         if pid == PID_PLAY_SYNC_POSITION:
             self.send(0, fp.vi(rid))
-            self.pos = struct.unpack('>ddd', body[1:25])
+            self.pos = sync[1:]
             self.sync_positions.append(self.pos)
             self.ready.set()
         elif pid == 0x2B:  # Keep Alive

@@ -56,6 +56,12 @@ def read_vi(data: bytes, off: int = 0):
     raise ValueError('bad varint')
 
 
+def parse_sync_pos(body: bytes):
+    """Protocol 774 encodes the teleport sequence as a VarInt before the three doubles."""
+    sequence, offset = read_vi(body)
+    return sequence, *struct.unpack_from('>ddd', body, offset)
+
+
 def mcstr(s: str) -> bytes:
     b = s.encode('utf8')
     return vi(len(b)) + b
@@ -233,11 +239,12 @@ class Bot(threading.Thread):
 
         # PLAY: only Sync Position starts with the teleport-id VarInt.  Chunk Data
         # starts with raw big-endian chunk coordinates, so never parse it as VarInt.
-        rid, position_offset = read_vi(body) if pid == 0x46 else (-1, 0)
+        sync = parse_sync_pos(body) if pid == 0x46 else None
+        rid = sync[0] if sync else -1
         self.packets.append((pid, body, rid))
         if pid == 0x46:  # Synchronize Player Position
             self.send(0, vi(rid))
-            self.pos = struct.unpack_from('>ddd', body, position_offset)
+            self.pos = sync[1:]
             self.ready.set()
         elif pid == 0x2B:  # Keep Alive
             self.send(0x1B, body)
@@ -621,6 +628,8 @@ def main() -> int:
             ('unknown', 'definitely-not-a-command', 'Unknown command'),
         ]:
             st = len(a.packets)
+            if label == 'tp':
+                teleport_start = st
             a.command(cmdline)
             # 第 145 轮（round 108）：命令回执改轮询（并发/高负载下固定 0.35s 可能不够；
             # 正常路径首个回执即返回，最多等 2.5s）。
@@ -643,8 +652,12 @@ def main() -> int:
             result['checks']['cmd_' + label] = ok
         result['commands'] = cmd_results
         result['checks']['time_packet_6f'] = any(p[0] == 0x6F for p in a.packets)
+        # The command reply and the synchronization frame have different producers.
+        if is_op:
+            a.wait_packet(lambda p: p[0] == 0x46 and parse_sync_pos(p[1])[1:] == (8.5, 100., 8.5),
+                          5, teleport_start)
         tp_sync = [p for p in a.packets if p[0] == 0x46]
-        result['tp_sync_positions'] = [list(struct.unpack('>ddd', p[1][1:25])) for p in tp_sync]
+        result['tp_sync_positions'] = [list(parse_sync_pos(p[1])[1:]) for p in tp_sync]
         if is_op:
             result['checks']['tp_sync_position'] = any(
                 abs(x - 8.5) < 0.01 and abs(y - 100.0) < 0.01 and abs(z - 8.5) < 0.01

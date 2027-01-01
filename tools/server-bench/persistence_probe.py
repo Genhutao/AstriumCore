@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from functional_probe import (Bot, free_port, item_id, offline_uuid, read_vi, struct,
+from functional_probe import (Bot, free_port, item_id, offline_uuid, parse_sync_pos, read_vi, struct,
                               vi, unpack_block_pos)
 
 
@@ -272,7 +272,7 @@ def main() -> int:
         else:
             raise RuntimeError('host2 not ready')
         time.sleep(0.8)
-        syncs = [list(struct.unpack('>ddd', p[1][1:25])) for p in bot.packets if p[0] == 0x46]
+        syncs = [list(parse_sync_pos(p[1])[1:]) for p in bot.packets if p[0] == 0x46]
         result['reconnect_sync'] = syncs
         result['checks']['reconnect_position'] = any(
             abs(x - 8.5) < 0.01 and abs(y - (-59.0)) < 0.01 and abs(z - 8.5) < 0.01

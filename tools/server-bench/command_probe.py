@@ -2176,11 +2176,11 @@ def probe_fishing_loot(p, a, b):
                         if et == 71 and 2 < x < 6 and 145 <= y < 149 and 20 < z < 24]
             actual = wait_until(additions, 2.0) or []
             # AddEntity can first reach a viewer immediately after the physics step.
-            # A fresh, stationary stack then has fallen exactly 0.04 * 0.98 blocks.
+            # Gravity moves a fresh stack by 0.04 before drag scales its next velocity.
             x, y, z = expected
             p.check(f'loot.fish.spawn.{label}.{name}', len(actual) == 1 and
                     abs(actual[0][0] - x) < 1e-5 and abs(actual[0][2] - z) < 1e-5 and
-                    any(abs(actual[0][1] - y + dy) < 1e-5 for dy in (0, 0.04 * 0.98)), (actual, expected))
+                    any(abs(actual[0][1] - y + dy) < 1e-5 for dy in (0, 0.04)), (actual, expected))
 
     check_drop('decimal', '/loot spawn 3.75 146.25 22.2 loot featprobe:apple', (3.75, 146.25, 22.2))
     expect('spawn.components', f'/data get entity {area} Item.components."minecraft:custom_data".catch',

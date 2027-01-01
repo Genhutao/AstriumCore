@@ -33,7 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from functional_probe import Bot, free_port, item_id, nbt_texts, offline_uuid, vi
+from functional_probe import Bot, free_port, item_id, nbt_texts, offline_uuid, parse_sync_pos, vi
 from container_round2_probe import start_host, connect, find_region, read_vi, wait_join_settled
 from host_readiness import wait_for_host
 from enchanting_probe import Checks
@@ -130,12 +130,6 @@ def parse_respawn(body):
     n, off = read_vi(body, off)
     name = body[off:off + n].decode('utf-8', 'replace')
     return dim_type, name
-
-
-def parse_sync_pos(body):
-    tid, off = read_vi(body, 0)
-    x, y, z = struct.unpack('>ddd', body[off:off + 24])
-    return tid, x, y, z
 
 
 def parse_block_update(body):

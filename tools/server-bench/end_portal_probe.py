@@ -156,7 +156,7 @@ def send_cmd(bot, cmdline: str, timeout: float = 4.0, expect: str | None = None)
 
 
 def sync_positions(bot, start: int):
-    return [struct.unpack('>ddd', p[1][1:25]) for p in bot.packets[start:]
+    return [parse_sync_pos(p[1])[1:] for p in bot.packets[start:]
             if p[0] == SYNC_POS_PID]
 
 

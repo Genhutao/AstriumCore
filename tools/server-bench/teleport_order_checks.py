@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import queue
+import struct
 
 import functional_probe as fp
 from dimension_probe import parse_sync_pos
@@ -13,6 +14,10 @@ ADMIN, RUNNER = 'TeleportHost', 'QuickReply'
 
 
 def run(args):
+    point = (-159.5, -59., 3.5)
+    for tid in (0, 1, 127, 128, 16383, 16384, 2097151, 2097152, 268435455, 268435456, 2147483647):
+        payload = fp.vi(tid) + struct.pack('>ddd24xffI', *point, -90., 55., 0)
+        check(parse_sync_pos(payload) == (tid, *point), 'teleport sequence width', tid)
     out = stage(args, 'teleport-order', ADMIN)
     results = []
     with server(out, args, 'teleport', ADMIN, properties={'view-distance': 2},
