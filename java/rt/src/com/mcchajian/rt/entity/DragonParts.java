@@ -1,5 +1,7 @@
 package com.mcchajian.rt.entity;
 
+import com.mcchajian.rt.bukkit.EntityExposure;
+
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.McWorld;
 import java.lang.reflect.InvocationHandler;
@@ -84,6 +86,14 @@ final class DragonParts {
         }
 
         @Override public Object invoke(Object proxy, Method method, Object[] args) {
+            var exposure = EntityExposure.forMethod(method.getName());
+            if (exposure != null) {
+                if (!dragon.isValid()) return false;
+                var values = snapshot();
+                double height = values[offset + 4];
+                return exposure.test(dragon.getWorld(), values[offset], values[offset + 1], values[offset + 2],
+                        values[offset + 3], height, height * .85);
+            }
             return switch (method.getName()) {
                 case "getParent" -> dragon;
                 case "getType" -> dragon.getType();

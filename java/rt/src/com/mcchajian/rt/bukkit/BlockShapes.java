@@ -94,6 +94,7 @@ public final class BlockShapes implements VoxelShape {
         return bounds == null ? 0.0d : bounds.getMaxY() + dy;
     }
 
+    static int stateCount() { return FLAGS.length; }
     static boolean air(int state) { return (FLAGS[state] & AIR) != 0; }
     static int fluid(int state) { return FLAGS[state] & 3; }
     static boolean source(int state) { return (FLAGS[state] & SOURCE) != 0; }

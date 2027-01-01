@@ -1,0 +1,11 @@
+name: EntityExposureProbe
+version: "1.0"
+main: probe.EntityExposureProbe
+api-version: "1.21"
+commands:
+  exposure:
+    description: Test in-world entity exposure and restore the local fixture
+    permission: exposure.admin
+permissions:
+  exposure.admin:
+    default: op

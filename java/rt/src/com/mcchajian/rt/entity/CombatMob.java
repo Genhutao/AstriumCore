@@ -1,5 +1,7 @@
 package com.mcchajian.rt.entity;
 
+import com.mcchajian.rt.bukkit.EntityExposure;
+
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.McDragonBattle;
 import com.mcchajian.rt.bukkit.McWorld;
@@ -256,6 +258,9 @@ public final class CombatMob implements InvocationHandler {
 
     @Override public synchronized Object invoke(Object proxy, Method method, Object[] args) {
         String operation = method.getName();
+        var exposure = EntityExposure.forMethod(operation);
+        if (exposure != null) return refresh() && exposure.test(world, state[0], state[1], state[2],
+                width, height, eyeHeight);
         return switch (operation) {
             case "getEntityId" -> id;
             case "getUniqueId" -> uuid;

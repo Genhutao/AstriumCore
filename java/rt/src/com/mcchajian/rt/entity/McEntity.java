@@ -1,5 +1,7 @@
 package com.mcchajian.rt.entity;
 
+import com.mcchajian.rt.bukkit.EntityExposure;
+
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
@@ -1312,42 +1314,42 @@ public class McEntity implements Entity {
 
     @Override
     public boolean isInBubbleColumn() {
-        throw new UnsupportedOperationException("not implemented: isInBubbleColumn（缺流体判定接口：store 只有方块 state，无流体/气泡柱查询）");
+        return EntityExposure.BUBBLE_COLUMN.test(this, defaultEyeHeight());
     }
 
     @Override
     public boolean isInLava() {
-        throw new UnsupportedOperationException("not implemented: isInLava（缺流体判定接口：store 只有方块 state，无流体查询）");
+        return EntityExposure.LAVA.test(this, defaultEyeHeight());
     }
 
     @Override
     public boolean isInPowderedSnow() {
-        throw new UnsupportedOperationException("not implemented: isInPowderedSnow（缺流体判定接口：store 只有方块 state，无细雪/实体碰撞查询）");
+        return EntityExposure.POWDER_SNOW.test(this, defaultEyeHeight());
     }
 
     @Override
     public boolean isInRain() {
-        throw new UnsupportedOperationException("not implemented: isInRain（缺天气状态源：native 主循环未维护天气/降雨状态，未解析 level.dat）");
+        return EntityExposure.RAIN.test(this, defaultEyeHeight());
     }
 
     @Override
     public boolean isInWater() {
-        throw new UnsupportedOperationException("not implemented: isInWater（缺流体判定接口：store 只有方块 state，无 waterlogged/流体查询）");
+        return EntityExposure.WATER.test(this, defaultEyeHeight());
     }
 
     @Override
     public boolean isInWaterOrBubbleColumn() {
-        throw new UnsupportedOperationException("not implemented: isInWaterOrBubbleColumn（缺流体判定接口：store 只有方块 state，无流体查询）");
+        return EntityExposure.WATER.test(this, defaultEyeHeight());
     }
 
     @Override
     public boolean isInWaterOrRain() {
-        throw new UnsupportedOperationException("not implemented: isInWaterOrRain（缺流体/天气数据源：native 无流体查询与天气状态）");
+        return EntityExposure.WATER_OR_RAIN.test(this, defaultEyeHeight());
     }
 
     @Override
     public boolean isInWaterOrRainOrBubbleColumn() {
-        throw new UnsupportedOperationException("not implemented: isInWaterOrRainOrBubbleColumn（缺流体/天气数据源：native 无流体查询与天气状态）");
+        return EntityExposure.WATER_OR_RAIN.test(this, defaultEyeHeight());
     }
 
     @Override
@@ -1422,7 +1424,7 @@ public class McEntity implements Entity {
 
     @Override
     public boolean isUnderWater() {
-        throw new UnsupportedOperationException("not implemented: isUnderWater（缺流体判定接口：store 只有方块 state，无流体查询）");
+        return EntityExposure.UNDER_WATER.test(this, defaultEyeHeight());
     }
 
     @Override

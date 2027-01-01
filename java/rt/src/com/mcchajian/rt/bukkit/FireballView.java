@@ -241,6 +241,12 @@ final class FireballView implements InvocationHandler {
 
     @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         String name = method.getName();
+        var exposure = EntityExposure.forMethod(name);
+        if (exposure != null) {
+            var type = small ? EntityType.SMALL_FIREBALL : EntityType.FIREBALL;
+            return refresh(false) && exposure.test(world, row[4], row[5], row[6],
+                    size, size, com.mcchajian.rt.entity.EntityDefaults.forType(type).eyeHeight());
+        }
         switch (name) {
             case "getEntityId": return wire;
             case "getUniqueId": return uuid;

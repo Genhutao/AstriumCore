@@ -4708,13 +4708,6 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         return id > 0 && com.mcchajian.rt.NativeBridge.playerOnGround(id);
     }
 
-    @Override public boolean isUnderWater() { return water.submerged(); }
-    @Override public boolean isInWater() { return water.intersects(1); }
-    @Override public boolean isInLava() { return water.intersects(2); }
-    @Override public boolean isInBubbleColumn() { return water.at(org.bukkit.Material.BUBBLE_COLUMN); }
-    @Override public boolean isInPowderedSnow() { return water.at(org.bukkit.Material.POWDER_SNOW); }
-    @Override public boolean isInWaterOrBubbleColumn() { return isInWater() || isInBubbleColumn(); }
-
     @Override
     public org.bukkit.Location getEyeLocation() {
         // 真实实现：池内坐标 + 眼高（随潜行姿态）→ 真实眼位置。

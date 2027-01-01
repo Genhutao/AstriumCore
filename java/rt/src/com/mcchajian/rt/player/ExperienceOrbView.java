@@ -1,5 +1,7 @@
 package com.mcchajian.rt.player;
 
+import com.mcchajian.rt.bukkit.EntityExposure;
+
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.BukkitBridge;
 import com.mcchajian.rt.bukkit.McPlayer;
@@ -281,6 +283,9 @@ public final class ExperienceOrbView implements InvocationHandler {
 
     @Override public Object invoke(Object proxy, Method method, Object[] args) {
         String name = method.getName();
+        var exposure = EntityExposure.forMethod(name);
+        if (exposure != null) return refresh(false) && exposure.test(world, x, y, z,
+                dimensions().width(), dimensions().height(), dimensions().eyeHeight());
         if ((name.startsWith("set") || name.equals("remove")) && callback != Thread.currentThread()) {
             throw new IllegalStateException("Experience orb changes require the active pickup callback");
         }

@@ -217,6 +217,9 @@ final class CrystalView implements InvocationHandler {
 
     @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         String name = method.getName();
+        var exposure = EntityExposure.forMethod(name);
+        if (exposure != null) return refresh() && exposure.test(world, x + .5, y + 1., z + .5, 2., 2.,
+                com.mcchajian.rt.entity.EntityDefaults.forType(EntityType.END_CRYSTAL).eyeHeight());
         return switch (name) {
             case "getEntityId" -> wire;
             case "getUniqueId" -> uuid;

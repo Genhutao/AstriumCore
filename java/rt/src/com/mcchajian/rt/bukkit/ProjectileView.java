@@ -390,6 +390,12 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
 
     @Override public Object invoke(Object proxy,Method method,Object[] args) throws Throwable {
         String name = method.getName();
+        var exposure = EntityExposure.forMethod(name);
+        if (exposure != null) {
+            double side = thrown ? .25 : .5;
+            return refresh(false) && exposure.test(world, number(6), number(7), number(8),
+                    side, side, com.mcchajian.rt.entity.EntityDefaults.forType(type).eyeHeight());
+        }
         if (name.startsWith("set")) {
             mutate(name,args[0]);
             return null;
