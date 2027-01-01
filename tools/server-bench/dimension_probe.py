@@ -260,11 +260,11 @@ def run(host, region, out, args, ck):
         time.sleep(0.35)
         move(bot, 3.5, -59.0, 6.5)
         time.sleep(0.6)
-        # ignite: flint_and_steel on obsidian (4,-59,5)
+        # Click the eastern face so fire would occupy the inside at (5,-59,5).
         st_ig = len(bot.packets)
         global SEQ
         SEQ += 1
-        bot.use_item_on(4, -59, 5, 1, SEQ)
+        bot.use_item_on(4, -59, 5, 5, SEQ)
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline:
             if any(p[0] in (0x08, 0x52) for p in bot.packets[st_ig:]):

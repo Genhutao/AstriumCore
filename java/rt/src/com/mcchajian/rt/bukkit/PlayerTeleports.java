@@ -69,6 +69,41 @@ public final class PlayerTeleports {
                 Float.isFinite(to.getYaw()) && Float.isFinite(to.getPitch());
     }
 
+    /** Approve the host's movement, never issue a second teleport or a pearl damage callback. */
+    public static double[] gateway(int actor, int dimension, int x, int y, int z,
+                                   double toX, double toY, double toZ) {
+        McWorld.requireEntityThread();
+        McPlayer player = PlayerRegistry.get(actor);
+        if (player == null || !live(player) || transferring(player) || player.isSleeping() ||
+                !(player.getWorld() instanceof McWorld world) || world.dimensionId() != dimension ||
+                !world.isChunkLoaded(x >> 4, z >> 4)) return null;
+        var from = player.getLocation();
+        var proposed = new Location(world, toX, toY, toZ, from.getYaw(), from.getPitch());
+        if (!valid(proposed)) return null;
+        var block = world.getBlockAt(x, y, z);
+        if (!(block.getState() instanceof org.bukkit.block.EndGateway gateway)) return null;
+
+        player.teleporting = true;
+        try {
+            var event = new com.destroystokyo.paper.event.player.PlayerTeleportEndGatewayEvent(
+                    player, from.clone(), proposed, gateway);
+            var plugins = BukkitBridge.pluginManager();
+            if (plugins != null) plugins.call(event);
+            Location to = event.getTo();
+            if (event.isCancelled() || !valid(to) || to.getWorld() != world ||
+                    !live(player) || player.getWorld() != world || player.isSleeping() ||
+                    !world.isChunkLoaded(x >> 4, z >> 4) || block.getType() != org.bukkit.Material.END_GATEWAY ||
+                    !world.getWorldBorder().isInside(to)) return null;
+            var here = player.getLocation();
+            if (from.getX() != here.getX() || from.getY() != here.getY() || from.getZ() != here.getZ())
+                return null;
+            return new double[]{to.getX(), to.getY(), to.getZ(), to.getYaw(),
+                    Math.clamp(to.getPitch(), -90f, 90f)};
+        } finally {
+            player.teleporting = false;
+        }
+    }
+
     private static Set<Relative> relative(TeleportFlag[] flags) {
         if (flags == null || flags.length == 0) return Set.of();
         final var result = EnumSet.noneOf(Relative.class);

@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include "mob_storage.h"
+#include "miniz.h"
 #include <limits>
 #include <thread>
 #include <vector>
@@ -19,6 +22,7 @@
 #include "itemdrop.h"
 #include "projectiles.h"
 #include "dragon_parts.h"
+#include "mob_spawn_fixture.h"
 #include "end_battle.h"
 #include "gameplay_rules.h"
 #include "store.h"
@@ -334,7 +338,7 @@ void flight(const std::filesystem::path& dir) {
         const auto p = end::path(i);
         CHECK(v.wire_id == static_cast<unsigned>(wire) && v.net_type == kDragonType);
         CHECK(close(v.x,p.x) && close(v.y,p.y) && close(v.z,p.z) && close(v.yaw,p.yaw));
-        CHECK(end::state().phase == p.phase && dragon_sitting(wire)==(p.phase==6));
+        CHECK(end::state().phase == p.phase && dragon_sitting(wire)==(p.phase>=5 && p.phase<=7));
         CHECK(dragon_boxes(v,boxes));
         for (const auto& b : boxes) {
             mc_mob_view owner{};
@@ -356,6 +360,150 @@ void flight(const std::filesystem::path& dir) {
         }
     }
     CHECK(perched && airborne);
+}
+
+void storage(const std::filesystem::path& dir) {
+    using namespace end;
+    Arena ritual;
+    ritual.podium = ritual.seeded = ritual.previous = true;
+    ritual.phase = Pillars;
+    ritual.elapsed = 197;
+    ritual.gateways = 8;
+    for (auto c : {Crystal{3,64,0},Crystal{-3,64,0},Crystal{0,64,3},Crystal{0,64,-3}}) {
+        c.origin = 1;
+        c.flags = Ritual;
+        c.aim(42,87,0);
+        c.wire = 100 + static_cast<int>(ritual.crystals.size());
+        ritual.crystals.push_back(c);
+    }
+    Crystal tower{42,86,0,Base|Tower|Invulnerable,2};
+    tower.aim(0,128,0);
+    ritual.crystals.push_back(tower);
+    const auto file = dir/"ritual"/"DIM1"/"mobs.dat";
+    CHECK(save_records(file,2,{},true,&ritual));
+    auto bytes = [&] {
+        std::ifstream stream(file,std::ios::binary);
+        return std::vector<char>(std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>());
+    };
+    const auto pristine = bytes();
+    CHECK(pristine.size()==17+9+5*26+4);
+    CHECK(std::string(pristine.data(),8)=="MCMOBS7\n");
+    std::vector<Record> records;
+    Arena decoded;
+    bool down = false;
+    CHECK(!load_records(file,2,records,&down));
+    CHECK(!load_records(file,1,records,&down,&decoded));
+    CHECK(load_records(file,2,records,&down,&decoded));
+    CHECK(records.empty() && down && decoded.phase==Pillars && decoded.elapsed==197);
+    CHECK(decoded.gateways==8 && decoded.podium && decoded.previous && decoded.seeded && !decoded.open);
+    CHECK(decoded.crystals.size()==5 && !decoded.crystals.front().wire);
+    CHECK(decoded.crystals[4].by==128 && decoded.crystals[2].by==87);
+    decoded.abort();
+    CHECK(decoded.phase==None && !decoded.elapsed);
+    for (const auto& c : decoded.crystals) CHECK(!(c.flags & (Beam|Invulnerable|Ritual)) && !c.by);
+    for (int i=0; i<12; ++i) {
+        auto invalid = ritual;
+        switch (i) {
+            case 0: invalid.phase = None; break;
+            case 1: invalid.elapsed = 400; break;
+            case 2: invalid.gateways = 21; break;
+            case 3: invalid.crystals[0].x = -3; break;
+            case 4: invalid.crystals[3].flags &= ~Ritual; break;
+            case 5: invalid.crystals[1].flags = 255; break;
+            case 6: invalid.crystals[0].by = 2048; break;
+            case 7: invalid.crystals[0].y = 255; break;
+            case 8: invalid.death.remaining = 42; invalid.death.y = 64; break;
+            case 9: invalid.crystals[2].origin = 3; break;
+            case 10: invalid.crystals[1].z = 30000000; break;
+            case 11: invalid.podium = false; break;
+        }
+        CHECK(!save_records(file,2,{},true,&invalid) && bytes()==pristine);
+    }
+    auto reject = [&](const std::vector<char>& raw) {
+        std::ofstream(file,std::ios::binary | std::ios::trunc).write(raw.data(),raw.size());
+        Arena retained;
+        retained.gateways = 19;
+        bool dead = false;
+        CHECK(!load_records(file,2,records,&dead,&retained));
+        CHECK(!dead && records.empty() && retained.gateways==19 && retained.crystals.empty());
+    };
+    for (std::size_t k=0;k<pristine.size();++k) {
+        auto damaged = pristine;
+        damaged[k]^=1;
+        reject(damaged);
+        damaged.resize(k);
+        reject(damaged);
+    }
+    // Coherent checksum, invalid phase/flags or impossible number of rows.
+    for (std::size_t k : {12,17,18,19,21,22,23,24,25,38,39}) {
+        auto damaged = pristine;
+        damaged[k]=static_cast<char>(255);
+        const auto crc = static_cast<std::uint32_t>(mz_crc32(MZ_CRC32_INIT,
+            reinterpret_cast<const unsigned char*>(damaged.data()),damaged.size()-4));
+        std::memcpy(damaged.data()+damaged.size()-4,&crc,4);
+        reject(damaged);
+    }
+    // The clean-shutdown animation checkpoint keeps the XP and the two
+    // attribution UUIDs even though no dragon occupies an entity slot.
+    decoded.death = {129,2.5,67.5,-.5,75.f,12000};
+    decoded.death.source[1]=77;
+    decoded.death.attacker[14]=55;
+    CHECK(save_records(file,2,{},true,&decoded));
+    reset();
+    CHECK(mc_mobs_load((dir/"ritual").string().c_str())==0);
+    CHECK(state().defeated && !state().wire && !enter(nullptr));
+    CHECK(arena().death.remaining==129 && arena().death.xp==12000 && arena().death.wire>0);
+    CHECK(arena().death.source[1]==77 && arena().death.attacker[14]==55);
+    CHECK(mc_entity_alloc_id()==static_cast<unsigned>(arena().death.wire+9));
+    CHECK(arena().crystals.size()==5 && arena().crystals[0].wire!=100);
+    // v6: keep the old kill bit, do not recreate any first-kill reward.
+    CHECK(save_records(file,2,{},true));
+    CHECK(load_records(file,2,records,&down,&decoded));
+    CHECK(decoded.legacy && down && decoded.previous);
+    const auto v6 = bytes();
+    CHECK(save_records(file,2,{},true,&decoded) && bytes()==v6);
+    reset();
+    CHECK(mc_mobs_load((dir/"ritual").string().c_str())==0 && arena().legacy);
+    CHECK(mc_mobs_save((dir/"ritual").string().c_str())==0 && bytes()==v6);
+    reset();
+    CHECK(enter(nullptr));
+    arena().podium = true;
+    arena().seeded = true;
+    arena().breaths.push_back({BreathPool,2.,64.,-7.,0.,0.,0.,2.5f,90,1001});
+    arena().breaths.push_back({Fireball,7.,78.,2.,.25,-.1,.1,0.f,15,1002});
+    arena().breaths.push_back({FireballPool,-4.,68.,7.,0.,0.,0.,3.5f,191,1003});
+    arena().breaths.push_back({BreathPool,.5,64.,-9.5,0.,0.,0.,0.f,55,1004,true});
+    CHECK(mc_mobs_save((dir/"ritual").string().c_str())==1);
+    const auto breathing = bytes();
+    CHECK(load_records(file,2,records,&down,&decoded) && !down && !decoded.legacy);
+    CHECK(decoded.breaths.size()==3 && decoded.breaths[0].radius==2.5f);
+    CHECK(decoded.breaths[1].age==15 && decoded.breaths[1].vy==-.1 && !decoded.breaths[1].wire);
+    CHECK(decoded.breaths[2].kind==FireballPool && decoded.breaths[2].x==-4.);
+    for (int i=0; i<8; ++i) {
+        auto invalid = decoded;
+        switch (i) {
+            case 0: invalid.breaths[0].radius = 0.f; break;
+            case 1: invalid.breaths[0].vx = .2; break;
+            case 2: invalid.breaths[1].vx = 4.; break;
+            case 3: invalid.breaths[1].radius = 2.; break;
+            case 4: invalid.breaths[1].age = 200; break;
+            case 5: invalid.breaths[2].kind = static_cast<BreathKind>(17); break;
+            case 6: invalid.breaths[2].removed = true; break;
+            case 7: invalid.breaths.resize(kMaxBreaths+1); break;
+        }
+        CHECK(!save_records(file,2,records,false,&invalid) && bytes()==breathing);
+    }
+    reset();
+    CHECK(mc_mobs_load((dir/"ritual").string().c_str())==1);
+    CHECK(arena().breaths.size()==3 && arena().breaths[1].wire>0 && arena().breaths[1].wire!=1002);
+    CHECK(arena().breaths[1].vx==.25 && arena().breaths[2].dirty);
+    records.clear();
+    Arena other;
+    other.crystals.push_back({-4,-64,8,0,1});
+    CHECK(save_records(file,0,{},false,&other));
+    CHECK(!save_records(file,1,{},false,&other));
+    CHECK(load_records(file,0,records,&down,&decoded));
+    CHECK(!down && !decoded.podium && decoded.crystals.size()==1 && decoded.crystals[0].y==-64);
 }
 
 void restart(const char* dir) {
@@ -425,6 +573,7 @@ int main(int argc, char** argv) {
     targeting();
     flight(argv[1]);
     restart(argv[1]);
+    storage(argv[1]);
     mc_mobs_shutdown();
     std::printf("PASS dragon parts checks=%u\n",checks);
 }

@@ -5,7 +5,7 @@
 协议 bot + 真实区块/方块状态，非模拟）：
 
   A. 负例：端门未激活（中心 3×3 空气；12 框架仅 2 预置眼）→ `/tp` 到房间中心站立 ~70 tick，
-     不触发维度切换（无 Respawn 0x55 / 无 DIMENSION SWITCH）。
+     不触发维度切换（无 Respawn 0x50 / 无 DIMENSION SWITCH）。
   B. 填眼：创造模式把 16 个 `ender_eye` 放进快捷栏 0 → `/gamemode survival` → 对剩余 10 个
      `end_portal_frame` 发送 Use Item On(0x3F)：每眼写 `eye=true`（保留 facing）、广播
      Block Update(0x08)、扣 1 个末影之眼并回 Set Player Inventory(0x6A)；host 日志 10×
@@ -14,16 +14,14 @@
      聚合 Section Blocks Update(0x52)）；日志 `PORTAL OPENED: 12 eyes -> 3x3 end_portal`。
   D. 去末地：站入中心 `end_portal` 40 tick（2 s）→ 日志 `end portal travel requested ...
      overworld -> the_end` + `DIMENSION SWITCH: overworld -> the_end`；bot 收到
-     Respawn(0x55) + Sync Position(0x46) 到末地平台 (0.5,100,2.5)，随后收到末地新区块
+     Respawn(0x50) + Sync Position(0x46) 到末地平台 (100.5,50,0.5)，随后收到末地新区块
      (0x2C 增加)。
   E. 以命令给予力量和抗性，真实攻击龙身体直至移除。常规伤害、重启和双人战斗另见 dragon_battle_probe.py。
-  F. 返回：`/tp` 到末地返回门 (0.5,100,0.5)（(0,100,0) 的 end_portal，位于 5×5 黑曜石平台）
+  F. 返回：`/tp` 到中央基岩祭坛上的末地返回门 (1.5,64,0.5)
      站立 40 tick → Respawn + Sync Position 回到进入前记录的要塞端门位置
      (base_x+0.5, fy, base_z+0.5)；日志 `the_end -> overworld`；200 tick 冷却内不重复传送。
 
-边界（不伪造）：末地平台固定 (0,99,0) 5×5 黑曜石 + 返回门 (0,100,0)；到达 (0.5,100,2.5)；
-返回点 = 离开主世界时的位置（通常要塞端门中心）；未通过端门进入末地者无返回点（返回门
-不传送）；无末地龙/出口传送门/战利品；框架仅 `eye` 交互（不放置/破坏框架）。
+战斗使用管理员传送到主岛中央以控制耗时。门框激活、末地往返、近战和死亡动画均由服务端处理。
 
 用法：
   python -B -X utf8 tools/server-bench/end_portal_probe.py \
@@ -50,7 +48,8 @@ from functional_probe import (  # noqa: E402
     Bot, free_port, nbt_texts, offline_uuid, read_vi, status_query,
 )
 import worldgen_probe as wp  # noqa: E402
-from dragon_battle_probe import attack, despawns, dragons, metadata  # noqa: E402
+from dragon_battle_probe import LANDING, PORTAL_STEP, attack, check_platform, despawns, dragons, metadata  # noqa: E402
+from dimension_probe import parse_sync_pos  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_HOST = ROOT / 'build/native/msvc-x64-rel/mcchajian_host.exe'
@@ -166,7 +165,7 @@ def wait_sync(bot, start: int, pred, timeout: float = 5.0):
     while time.time() < end:
         for p in bot.packets[start:]:
             if p[0] == SYNC_POS_PID:
-                pos = struct.unpack('>ddd', p[1][1:25])
+                pos = parse_sync_pos(p[1])[1:]
                 if pred(pos):
                     return pos
         time.sleep(0.05)
@@ -186,7 +185,8 @@ def main() -> int:
     ap.add_argument('--out', type=Path, default=ROOT / 'build/end-portal-r144')
     ap.add_argument('--classes', type=Path, default=ROOT / 'java/rt/build/classes')
     ap.add_argument('--demo', type=Path, default=ROOT / 'java/demo/build/classes')
-    ap.add_argument('--seconds', type=int, default=85)
+    ap.add_argument('--seconds', type=int, default=140)
+    ap.add_argument('--deps-cp', type=Path, default=ROOT / 'tools/codegen/deps-cp.txt')
     args = ap.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -228,7 +228,7 @@ def main() -> int:
         classes = os.pathsep.join(map(str, (args.classes.resolve(), args.demo.resolve())))
         deps_dir = out / 'tools/codegen'
         deps_dir.mkdir(parents=True, exist_ok=True)
-        (deps_dir / 'deps-cp.txt').write_bytes((ROOT / 'tools/codegen/deps-cp.txt').read_bytes())
+        (deps_dir / 'deps-cp.txt').write_bytes(args.deps_cp.read_bytes())
         ops = [{'uuid': str(uuid.UUID(bytes=offline_uuid(PLAYER_NAME))),
                 'name': PLAYER_NAME, 'level': 4, 'bypassesPlayerLimit': False}]
         (out / 'ops.json').write_text(json.dumps(ops), encoding='utf8')
@@ -372,10 +372,10 @@ def main() -> int:
               and len(frame_updates) + sec_updates >= 10, result['client_updates'])
         check('client_inventory_sync', inv_updates >= 10, inv_updates)
 
-        # ---- C. 去末地：站入中心 end_portal 40 tick → Respawn + Sync 到 (0.5,100,2.5) ----
+        # ---- C. 去末地：站入中心 end_portal 40 tick → Respawn + Sync 到独立平台 ----
         st_travel = len(bot.packets)
         chunks_before_end = sum(1 for p in bot.packets if p[0] == CHUNK_PID)
-        target_end = (0.5, 100.0, 2.5)
+        target_end = LANDING
         end_pos = None
         end_deadline = time.time() + 6.0
         while time.time() < end_deadline:
@@ -383,7 +383,7 @@ def main() -> int:
             time.sleep(0.12)
             for p in bot.packets[st_travel:]:
                 if p[0] == SYNC_POS_PID:
-                    pp = struct.unpack('>ddd', p[1][1:25])
+                    pp = parse_sync_pos(p[1])[1:]
                     if (abs(pp[0] - target_end[0]) < 0.3
                             and abs(pp[1] - target_end[1]) < 0.3
                             and abs(pp[2] - target_end[2]) < 0.3):
@@ -405,12 +405,19 @@ def main() -> int:
               result['travel_end'])
         check('end_chunks_received', chunks_after_end > chunks_before_end,
               [chunks_before_end, chunks_after_end])
+        check_platform(bot, st_travel)
+        check('end_landing_platform', end_pos == LANDING, end_pos)
 
         # The return gate now opens on a confirmed kill. Keep this geometry
         # probe short with explicit effects instead of bypassing the fight.
         for effect, level in [('resistance', 4), ('strength', 99)]:
             send_cmd(bot, f'effect give {PLAYER_NAME} {effect} 90 {level}', expect='Applied effect')
-        end_fight = time.monotonic() + 36
+        at = len(bot.packets)
+        send_cmd(bot, 'tp 0.5 65 3.5', expect='Teleported')
+        perched = wait_sync(bot, at, lambda p: p == (.5, 65, 3.5), timeout=10)
+        check('tp_to_main_island', perched is not None, perched)
+        bot.move(.5, 65, 3.5)
+        end_fight = time.monotonic() + 62
         while time.monotonic() < end_fight and not dragons(bot):
             time.sleep(.05)
         dragon, = dragons(bot)
@@ -426,14 +433,13 @@ def main() -> int:
         check('dragon_defeated', hp and hp[0] == 200 and len(hp) > 1 and despawns(bot, root),
               {'id': root, 'health': hp, 'phases': phases})
 
-        # ---- D. 末地返回门：/tp 到 (0.5,100,0.5) → 回到要塞端门 ----
+        # ---- D. 末地返回门：/tp 到 (1.5,64,0.5) → 回到要塞端门 ----
         st_ret = len(bot.packets)
-        fb_ret = send_cmd(bot, 'tp 0.5 100 0.5', timeout=4.0)
-        tp2_pred = (lambda p: abs(p[0] - 0.5) < 0.3 and abs(p[2] - 0.5) < 0.3
-                    and abs(p[1] - 100.0) < 1.0)
+        fb_ret = send_cmd(bot, 'tp 1.5 64 0.5', timeout=4.0)
+        tp2_pred = lambda p: p == PORTAL_STEP
         pos_tp2 = wait_sync(bot, st_ret, tp2_pred, timeout=6.0)
         if pos_tp2 is None:
-            fb_ret = send_cmd(bot, 'tp 0.5 100 0.5', timeout=4.0)
+            fb_ret = send_cmd(bot, 'tp 1.5 64 0.5', timeout=4.0)
             pos_tp2 = wait_sync(bot, st_ret, tp2_pred, timeout=6.0)
         # tp 返回门的日志证据在末尾用 log_final 断言（行为侧由返回同步坐标证明）。
         ret_target = (cx_d, cy_d, cz_d)
@@ -441,11 +447,11 @@ def main() -> int:
         back_pos = None
         ret_deadline = time.time() + 8.0
         while time.time() < ret_deadline:
-            bot.move(0.5, 100.0, 0.5)
+            bot.move(*PORTAL_STEP)
             time.sleep(0.12)
             for p in bot.packets[st_ret2:]:
                 if p[0] == SYNC_POS_PID:
-                    pp = struct.unpack('>ddd', p[1][1:25])
+                    pp = parse_sync_pos(p[1])[1:]
                     if (abs(pp[0] - ret_target[0]) < 0.35
                             and abs(pp[1] - ret_target[1]) < 0.35
                             and abs(pp[2] - ret_target[2]) < 0.35):
@@ -488,10 +494,10 @@ def main() -> int:
         gm_ok = ('Set own game mode to Survival mode' in log_final
                  and 'gamemode sync entity_id=1 mode=SURVIVAL' in log_final)
         check('survival_mode', gm_ok, {'log': gm_ok, 'feedback': gm_fb[:80]})
-        # 末地内 `/tp` 走同维度 server teleport（日志 `[player] server teleport ... pos=(0.5,100.0,0.5)`），
+        # 末地内 `/tp` 走同维度 server teleport（日志 `[player] server teleport ... pos=(1.5,64.0,0.5)`），
         # 非 overworld 跨区块中心的 `Java /tp adopted`。
-        tp2_ok = ('[player] server teleport entity_id=1 pos=(0.5,100.0,0.5)' in log_final
-                  and 'cmd="/tp 0.5 100 0.5"' in log_final)
+        tp2_ok = ('[player] server teleport entity_id=1 pos=(1.5,64.0,0.5)' in log_final
+                  and 'cmd="/tp 1.5 64 0.5"' in log_final)
         check('tp_to_end_exit_portal', pos_tp2 is not None and tp2_ok,
               {'sync': pos_tp2, 'log': tp2_ok, 'feedback': fb_ret[:80]})
         check('log_evidence_complete',

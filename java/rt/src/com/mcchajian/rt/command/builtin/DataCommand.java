@@ -189,6 +189,8 @@ public final class DataCommand implements BuiltinCommand {
             }
         }
         if (key == null || "OnGround".equals(key)) root.putByte("OnGround", (byte) (player.isOnGround() ? 1 : 0));
+        if (key == null || "Invulnerable".equals(key))
+            root.putByte("Invulnerable", (byte) (player.isInvulnerable() ? 1 : 0));
         if (key == null || "Air".equals(key)) root.put("Air", new Nbt.ShortTag((short) player.getRemainingAir()));
         if (key == null || "Motion".equals(key) || "Fire".equals(key)) {
             try {

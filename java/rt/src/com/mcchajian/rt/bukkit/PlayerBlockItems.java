@@ -38,11 +38,19 @@ public final class PlayerBlockItems {
     public static int use(McPlayer player, int dimension, int x, int y, int z,
                           int handId, int expected, BlockFace face, float cx, float cy, float cz) {
         if (!(player.getWorld() instanceof McWorld world) || world.dimensionId() != dimension) return 1;
-        if (player.isSneaking()) return 0;
         var inventory = PlayerProtection.inventory(player);
         var hand = handId == 0 ? EquipmentSlot.HAND : EquipmentSlot.OFF_HAND;
         var source = inventory.handSlot(hand);
         if (source == null || source.before() == null || source.before().isModItem()) return 0;
+        if (source.before().getType() == Material.END_CRYSTAL) {
+            return PlayerCrystals.use(player, world, inventory, source, hand, x, y, z, expected, face, cx, cy, cz);
+        }
+        if ((source.before().getType() == Material.FLINT_AND_STEEL ||
+                source.before().getType() == Material.FIRE_CHARGE) &&
+                BukkitBridge.materialOfState(expected) == Material.OBSIDIAN) {
+            return PlayerPortalIgnition.use(player, world, inventory, source, hand, x, y, z, expected, face, cx, cy, cz);
+        }
+        if (player.isSneaking()) return 0;
         var block = world.getBlockAt(x, y, z);
         var row = McBlock.prepareChange(world, x, y, z, 0);
         if (row == null || row[1] != expected) return 1;

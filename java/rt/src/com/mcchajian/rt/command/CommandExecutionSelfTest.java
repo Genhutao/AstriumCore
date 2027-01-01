@@ -3839,6 +3839,17 @@ public final class CommandExecutionSelfTest {
                 "Test passed, count: 1");
         expectContains(op, "selector.type exclusion", "/execute if entity @a[type=!#minecraft:arrows]",
                 "Test passed, count: 3");
+        expectContains(op, "selector.fireball read", "/execute unless entity @e[type=fireball]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.crystal read", "/execute unless entity @e[type=minecraft:end_crystal]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.crystal nbt",
+                "/execute unless entity @e[type=end_crystal,nbt={ShowBottom:1b,beam_target:[I;0,128,0],Invulnerable:0b}]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.fireball nbt",
+                "/execute unless entity @e[type=fireball,nbt={ExplosionPower:1b}]", "Test passed, count: 1");
+        expectContains(op, "selector.fireball not player", "/item clear @e[type=fireball] mainhand",
+                "Invalid player selector");
         expectContains(op, "selector.no implicit entity mutation", "/item clear @e[type=#arrows] mainhand",
                 "Invalid player selector");
         expectContains(op, "selector.unknown tag", "/execute if entity @e[type=#missing:missing]",

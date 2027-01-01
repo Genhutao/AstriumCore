@@ -31,6 +31,14 @@ from heavy_join_probe import (decode_block_updates, decode_inventory_sync,
 
 SEQ = 100
 ITEM = 71
+# Expected survival ticks for the fixture, on the ground with no enchantments.
+# Deliberately do not infer the time from host diagnostics: those are under test.
+DIG_TICKS = {
+    ('stone', None): 150, ('stone', 'wooden_pickaxe'): 23,
+    ('diamond_ore', 'wooden_pickaxe'): 150, ('diamond_ore', 'iron_pickaxe'): 15,
+    ('obsidian', 'iron_pickaxe'): 834, ('obsidian', 'diamond_pickaxe'): 188,
+    ('dirt', None): 15, ('oak_log', None): 60, ('chest', None): 75,
+}
 
 
 def run_cmd(bot, cmd, expect=None, timeout=3.0):
@@ -103,7 +111,7 @@ def _collect_drops(bot, st, x, z):
     return drops, meta
 
 
-def break_block(bot, x, y, z, timeout=3.5, wait_item_id=None):
+def break_block(bot, x, y, z, timeout=3.5, wait_item_id=None, *, ticks):
     """Break a block and collect item drops. Round 128: when a drop is expected, poll the
     Add Entity(0x01)+Set Entity Data(0x61) packets up to 2.5s (slow-host drop sync was a
     known flake; the break itself is still judged by the real 0x08 block update)."""
@@ -111,7 +119,7 @@ def break_block(bot, x, y, z, timeout=3.5, wait_item_id=None):
     st = len(bot.packets)
     SEQ += 1
     bot.player_action(0, x, y, z, 1, SEQ)  # START
-    time.sleep(0.12)
+    time.sleep((ticks + 4) * .05)
     SEQ += 1
     bot.player_action(2, x, y, z, 1, SEQ)  # STOP
     end = time.time() + timeout
@@ -145,7 +153,7 @@ def case(bot, ck, name, block, tool, expect_drop, item_id, pos):
     ck.check(name + '.placed', place(bot, x, y, z, block), block)
     give_tool(bot, tool)
     broke, drops, meta = break_block(
-        bot, x, y, z, wait_item_id=(item_id if expect_drop else None))
+        bot, x, y, z, wait_item_id=(item_id if expect_drop else None), ticks=DIG_TICKS[block, tool])
     ck.check(name + '.broken', broke, 'block update state=0')
     ck.check(name + '.air', 'r59-air' in run_cmd(
         bot, '/execute if block %d %d %d minecraft:air run say r59-air' % (x, y, z),
@@ -182,7 +190,9 @@ def run(host, region, out, args, ck):
     classes = args.classes
     result = {'checks': {}}
     port = free_port()
-    proc = start_host(host, out, world, port, args.seconds + 30, ops, classes)
+    # Add real digging time to the existing start/command/drop budget.
+    digging = (sum(DIG_TICKS.values()) + 2 * DIG_TICKS['dirt', None]) // 20 + 6
+    proc = start_host(host, out, world, port, args.seconds + 30 + digging, ops, classes)
     bot = None
     try:
         bot = connect(port, result)
@@ -190,7 +200,7 @@ def run(host, region, out, args, ck):
         run_cmd(bot, '/gamemode survival', 'Set ProbeA')
         # Mining duration uses the last actual movement flag. Establish ground contact
         # explicitly, and keep all targets in range of the fixture floor.
-        bot.move(1.5, -59.0, 1.5)
+        bot.move(2.5, -59.0, 1.5)
         time.sleep(0.4)
         run_cmd(bot, '/kill @e[type=minecraft:item]', None)
         time.sleep(0.3)
@@ -241,7 +251,8 @@ def run(host, region, out, args, ck):
                  'Modified block data of 4, -59, 4' in r, r[:200])
         time.sleep(0.25)
         give_tool(bot, None)
-        broke, drops, meta = break_block(bot, 4, -59, 4, timeout=6.5, wait_item_id=ids['dirt'])
+        broke, drops, meta = break_block(bot, 4, -59, 4, timeout=6.5, wait_item_id=ids['dirt'],
+                                          ticks=DIG_TICKS['chest', None])
         ck.check('tiledrops.container.broken', broke, 'block update state=0')
         ck.check('tiledrops.container.contents_dropped',
                  any(m.get('item_id') == ids['dirt'] and m.get('count', 0) >= 2 for m in meta),

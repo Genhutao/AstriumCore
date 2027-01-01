@@ -20,6 +20,7 @@
 #include "gameplay_rules.h"
 #include "mob_breeding.h"
 #include "mob_worlds.h"
+#include "mob_spawn_fixture.h"
 #include "store.h"
 
 struct mc_chunk_store {
@@ -400,12 +401,14 @@ extern "C" int mc_entity_spawn(std::uint32_t, double, double, double, double) {
 }
 extern "C" void mc_entity_despawn(int slot) { entities.at(slot) = 0; }
 extern "C" std::uint32_t mc_entity_id(int slot) { return entities.at(slot); }
+extern "C" std::uint32_t mc_entity_alloc_id() { return ++last_id; }
 extern "C" void mc_entity_set_health(int, double) {}
 
 extern "C" double mc_entity_health(int) { return combat_result == MC_COMBAT_KILL ? 0. : 9.; }
 extern "C" int mc_combat_attack(mc_bridge*,int,int,float) { return combat_result; }
 namespace mcchajian::bridge::hot {
 alignas(64) EntityPoolBlock g_entity_pool_block{};
+alignas(64) ItemDropBlock g_itemdrop_block{};
 int spawn_multipart(std::uint32_t,double,double,double,double,std::uint32_t) { std::abort(); }
 }
 // These symbols serve the unrelated host-only diagnostic and arrow paths.

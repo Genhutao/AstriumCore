@@ -62,6 +62,14 @@ struct Policy {
     }
 };
 
+// Furnace acceptance depends on the item and menu type, not the source
+// slot. Native cursor and top stacks lack the Java descriptor's derived bits.
+void classify_furnace(const Options& options, Stack& stack) noexcept {
+    if (stack.empty() || stack.components==Components::unknown) return;
+    if (options.is_smeltable) stack.smeltable=options.is_smeltable(options.classification_context,stack);
+    if (options.is_fuel) stack.fuel=options.is_fuel(options.classification_context,stack);
+}
+
 bool read_player(std::span<const std::int32_t> descriptors, Snapshot& snapshot,
                  Policy& policy) noexcept {
     for (int local = 0; local < kPlayerSlots; ++local) {
@@ -100,13 +108,7 @@ bool read_player(std::span<const std::int32_t> descriptors, Snapshot& snapshot,
         if (policy.options.full_payloads && stack.components == Components::known) {
             policy.player_flags[local] &= ~kHasRawPatch;
         }
-        if (snapshot.menu == MenuKind::furnace && stack.components != Components::unknown) {
-            const auto& options = policy.options;
-            if (options.is_smeltable) {
-                stack.smeltable = options.is_smeltable(options.classification_context, stack);
-            }
-            if (options.is_fuel) stack.fuel = options.is_fuel(options.classification_context, stack);
-        }
+        if (snapshot.menu==MenuKind::furnace) classify_furnace(policy.options,stack);
     }
     return true;
 }
@@ -232,9 +234,11 @@ bool prepare_click(const container_slots::Snapshot& native_snapshot, container_s
     if (!read_player(descriptors, snapshot, policy)) return false;
 
     NativeIdentities identities;
+    if (snapshot.menu==MenuKind::furnace) classify_furnace(options,snapshot.cursor);
     identities.encode(snapshot.cursor);
     for (int i = 0; i < snapshot.top_count; ++i) {
         snapshot.top[i] = native_snapshot.top[i];
+        if (snapshot.menu==MenuKind::furnace) classify_furnace(options,snapshot.top[i]);
         identities.encode(snapshot.top[i]);
     }
     const Rules rules{player_limit, options.top_limit, &policy, may_take, may_place, nullptr,

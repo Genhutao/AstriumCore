@@ -23,7 +23,7 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
     private final EnumMap<Environment, LivingEntity> rejected = new EnumMap<>(Environment.class);
     private final EnumSet<EntityType> allowed = EnumSet.noneOf(EntityType.class);
     private final ArrayList<String> births = new ArrayList<>();
-    private int root, nether, end, admitted;
+    private int root, nether, end, admitted, ghasts;
     private boolean hunt;
     private String fault = "-";
 
@@ -48,7 +48,12 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
             case NORMAL -> ++root;
             case NETHER -> {
                 ++nether;
-                check(mob.getType() == EntityType.ZOMBIFIED_PIGLIN || mob.getType() == EntityType.BLAZE,
+                if (mob.getType() == EntityType.GHAST) {
+                    ++ghasts;
+                    check(mob.getWidth() == 4. && mob.getHeight() == 4. && mob.getHealth() == 10., "ghast-shape");
+                }
+                check(mob.getType() == EntityType.ZOMBIFIED_PIGLIN || mob.getType() == EntityType.BLAZE ||
+                        mob.getType() == EntityType.GHAST,
                         "nether-" + mob.getType());
             }
             case THE_END -> {
@@ -83,6 +88,7 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
                     allowed.add(EntityType.ENDERMAN);
                 }
                 case "blaze" -> allowed.add(EntityType.BLAZE);
+                case "ghast" -> allowed.add(EntityType.GHAST);
                 case "state" -> {}
                 default -> throw new IllegalArgumentException(args[0]);
             }
@@ -100,7 +106,7 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
                             mob.getType() + "/" + mob.getEntitySpawnReason());
                 }
             }
-            player.sendMessage("ND root=" + root + " nether=" + nether + " end=" + end +
+            player.sendMessage("ND root=" + root + " nether=" + nether + " end=" + end + " ghasts=" + ghasts +
                     " rejected=" + rejected.size() + " admitted=" + admitted +
                     " births=" + String.join(",", births) + " actors=" + String.join(",", actors) +
                     " fault=" + fault + " done");

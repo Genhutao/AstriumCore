@@ -14,6 +14,7 @@ import com.mcchajian.rt.entity.EntityProbe;
 import com.mcchajian.rt.event.BlockEvent;
 import com.mcchajian.rt.event.EventBus;
 import com.mcchajian.rt.event.TickEvent;
+import com.mcchajian.rt.inventory.MiningBreak;
 import com.mcchajian.rt.store.StoreView;
 
 import org.bukkit.Bukkit;
@@ -286,6 +287,7 @@ public final class Bootstrap {
         // 默认运行（无插件、无异步任务）时零线程、零输出 —— 43 行默认输出不变。
         com.mcchajian.rt.bukkit.ChunkRequests.reset();
         com.mcchajian.rt.bukkit.PlayerTeleports.reset();
+        com.mcchajian.rt.bukkit.FireballEvents.reset();
         com.mcchajian.rt.scheduler.McScheduler.reset();
         // P5b：复位 Bukkit 桥状态，创建 SimplePluginManager 与 Server 代理（先于插件实例化）
         bukkitDispatched = 0L;
@@ -1130,6 +1132,7 @@ public final class Bootstrap {
         com.mcchajian.rt.mod.FabricEventHooks.onTickStart(tick);
         com.mcchajian.rt.bukkit.ChunkRequests.tick();
         com.mcchajian.rt.bukkit.PlayerTeleports.tick();
+        com.mcchajian.rt.bukkit.FireballEvents.reset();
         com.mcchajian.rt.scheduler.McScheduler.instance().tick(tick);
         // 数据包函数：/schedule 到期执行 + #minecraft:load（首个 tick 一次）/ #minecraft:tick。
         com.mcchajian.rt.command.CommandFunctions.onTick(tick);
@@ -1389,6 +1392,8 @@ public final class Bootstrap {
                         continue;
                     }
                     final int writtenState = (int) (b & 0xFFFFL);
+                    final MiningBreak mining = networkOrigin ? MiningBreak.claim(actorEntityId,
+                            world.dimensionId(), x, y, z, (int) (reserved & 0xFFFFL), false) : null;
                     if (networkOrigin && dispatchInteractBreak(world, x, y, z, actorEntityId,
                             (int) (reserved & 0xFFFFL))) {
                         interactCancelledBreaks++;
@@ -1397,7 +1402,7 @@ public final class Bootstrap {
                         continue;
                     }
                     dispatchBukkit2(world, x, y, z, writtenState, (int) (reserved & 0xFFFFL),
-                            networkOrigin, actorEntityId);
+                            networkOrigin, actorEntityId, mining);
                 } else if (type == EventRing.EV_BLOCK_PLACE
                         || type == EventRing.EV_BLOCK_PLACE_WIDE) {
                     // P1-14 / P0：网络放块 → 真实 BlockPlaceEvent（b/reserved 字段布局不变）。
@@ -1868,9 +1873,10 @@ public final class Bootstrap {
      */
     private static void dispatchBukkit2(final McWorld world, final int x, final int y, final int z,
                                         final int writtenState, final int prevState, final boolean networkOrigin,
-                                        final int actorEntityId) {
+                                        final int actorEntityId, final MiningBreak mining) {
         final SimplePluginManager pm = bukkitPluginManager;
         if (pm == null) {
+            if (mining != null) mining.commit();
             return;
         }
         final BlockPreview preview = networkOrigin ? new BlockPreview(world, x, y, z, prevState) : null;
@@ -1904,6 +1910,7 @@ public final class Bootstrap {
             rollbackBlockState(world, x, y, z, writtenState, prevState);
             return;
         }
+        if (mining != null) mining.commit();
         // Fabric：PlayerBlockBreakEvents.AFTER（破坏真的发生后才派发）。
         com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(world),
@@ -2044,9 +2051,83 @@ public final class Bootstrap {
         return com.mcchajian.rt.entity.MobViews.approveSpawn(dimension,wire,origin);
     }
 
+    public static boolean networkSpawnerSpawn(int dimension, int wire, int x, int y, int z) {
+        return com.mcchajian.rt.entity.MobViews.approveSpawnerSpawn(dimension, wire, x, y, z);
+    }
+
     /** Called on the server thread when the End has players or its last dragon just left. */
     public static void networkDragonTick() {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
+    }
+
+    public static boolean networkFireballLaunch(int dimension, int wire) {
+        return com.mcchajian.rt.bukkit.FireballEvents.launch(dimension, wire);
+    }
+
+    public static boolean networkFireballHit(int dimension, int wire, int target, int x, int y, int z, int face) {
+        return com.mcchajian.rt.bukkit.FireballEvents.hit(dimension, wire, target, x, y, z,
+                face < 0 || face > 5 ? null : blockFaceOf(face));
+    }
+
+    public static long networkFireballPrime(int dimension, int wire) {
+        return com.mcchajian.rt.bukkit.FireballEvents.prime(dimension, wire);
+    }
+
+    public static boolean networkFireballDeflect(int dimension, int wire, int player) {
+        return com.mcchajian.rt.bukkit.FireballEvents.deflect(dimension, wire, player);
+    }
+
+    public static double networkFireballDamage(int dimension, int wire, int mob, int type, double damage) {
+        return com.mcchajian.rt.bukkit.FireballEvents.damage(dimension, wire, mob, type, damage);
+    }
+
+    public static byte[] networkFireballDeath(int dimension, int wire, int mob, int type, int lootContext,
+                                               boolean loot, boolean hostile, boolean xpCapacity, int[] fallback) {
+        return com.mcchajian.rt.bukkit.FireballEvents.death(dimension, wire, mob, type, lootContext,
+                loot, hostile, xpCapacity, fallback);
+    }
+
+    public static void networkFireballDeathApplied(int dimension, int wire, int mob, boolean committed) {
+        if (com.mcchajian.rt.bukkit.FireballEvents.applied(dimension, wire, mob, committed)) entityDeathDispatched++;
+    }
+
+    public static boolean networkBlastIgnite(int dimension, int wire, int kind, int x, int y, int z) {
+        return com.mcchajian.rt.bukkit.FireballEvents.ignite(dimension, wire, kind, x, y, z);
+    }
+
+    public static int[] networkBlockExplosion(int dimension, int wire, int kind, double x, double y, double z,
+                                              float yield, int[] positions) {
+        return com.mcchajian.rt.bukkit.FireballEvents.blocks(dimension, wire, kind, x, y, z, yield, positions);
+    }
+
+    public static long networkCrystalHit(int dimension, int wire, int attacker, int projectile, double amount) {
+        return com.mcchajian.rt.bukkit.DragonEvents.crystalHit(dimension, wire, attacker, projectile, amount);
+    }
+
+    public static double networkDragonHeal(int wire, int crystal, double amount) {
+        return com.mcchajian.rt.bukkit.DragonEvents.heal(wire, crystal, amount);
+    }
+
+    public static int networkDragonPhase(int wire, int from, int to) {
+        return com.mcchajian.rt.bukkit.DragonEvents.phase(wire, from, to);
+    }
+
+    public static double networkDragonCrystalDamage(int wire, int crystal, int player, double amount) {
+        return com.mcchajian.rt.bukkit.DragonEvents.crystalDamage(wire, crystal, player, amount);
+    }
+
+    /** Shared preflight for player and ender pearl contacts. Host owns cooldown and movement. */
+    public static double[] networkEndGateway(int actor, int dimension, int x, int y, int z,
+                                             double toX, double toY, double toZ) {
+        return com.mcchajian.rt.bukkit.PlayerTeleports.gateway(actor, dimension, x, y, z, toX, toY, toZ);
+    }
+
+    public static boolean networkDragonEgg(int actor, int dimension, int x, int y, int z,
+                                           int toX, int toY, int toZ, int hand, int face, boolean attack) {
+        if (hand < 0 || hand > 1 || face < 0 || face > 5) return false;
+        return com.mcchajian.rt.bukkit.DragonEvents.egg(actor, dimension, x, y, z, toX, toY, toZ,
+                hand == 0 ? org.bukkit.inventory.EquipmentSlot.HAND : org.bukkit.inventory.EquipmentSlot.OFF_HAND,
+                blockFaceOf(face), attack);
     }
 
     public static int networkAnimalLove(int dimension, int wire, int feeder, int ticks) {
@@ -2244,8 +2325,15 @@ public final class Bootstrap {
         if (victim == null || victim.getGameMode() == org.bukkit.GameMode.CREATIVE
                 || victim.getGameMode() == org.bukkit.GameMode.SPECTATOR || victim.isInvulnerable()) return null;
         final boolean byMob = actorId > 0;
-        final var attacker = byMob ? com.mcchajian.rt.entity.CombatMob.view(
-                victim.getWorld(), actorId, actorSlot, mobName, maxHealth) : null;
+        final org.bukkit.entity.Entity attacker;
+        if (byMob && actorSlot == -2) {
+            attacker = com.mcchajian.rt.bukkit.FireballEvents.source(victim.getWorld(), actorId);
+        } else if (byMob && actorSlot == -1 && (type == 9 || type == 35)) {
+            attacker = com.mcchajian.rt.bukkit.DragonEvents.crystal(victim.getWorld(), actorId);
+        } else {
+            attacker = byMob ? com.mcchajian.rt.entity.CombatMob.view(
+                    victim.getWorld(), actorId, actorSlot, mobName, maxHealth) : null;
+        }
         if (byMob && attacker == null) return null;
         final var hit = com.mcchajian.rt.player.PlayerDamage.fromHost(victim, type, amount, resistance, attacker);
         if (hit == null) return null;
@@ -2550,11 +2638,14 @@ public final class Bootstrap {
     private static int decideManagedBreak(final int x, final int y, final int z,
                                           final int oldState, final int entityId,
                                           final boolean creative) {
+        pendingMiningBreak = null;
         final Player player = breakEventPlayer(entityId);
         final org.bukkit.GameMode expected = creative ? org.bukkit.GameMode.CREATIVE
                                                        : org.bukkit.GameMode.SURVIVAL;
         if (player == null || player.getGameMode() != expected) return 0;
         if (!(player.getWorld() instanceof McWorld world)) return 0;
+        final MiningBreak mining = creative ? null : MiningBreak.claim(entityId,
+                world.dimensionId(), x, y, z, oldState, true);
         if (dispatchInteractBreak(world, x, y, z, entityId, oldState)) {
             interactCancelledBreaks++;
             return 0;
@@ -2576,13 +2667,14 @@ public final class Bootstrap {
         if (event.isCancelled() || forgeCancelled || !fabricAllowed || player.getGameMode() != expected) {
             return 0;
         }
+        pendingMiningBreak = mining;
         if (!event.isDropItems()) return 1;
         final Material previous = BlockRegistry.materialOfState(oldState);
+        final ItemStack held = mining != null ? mining.original() : player.getInventory().getItemInMainHand();
         if (previous == Material.TALL_GRASS || previous == Material.LARGE_FERN) {
             if (creative) return 1;
             // Both loot tables require an intact matching partner. Native checks it
             // while reserving the drop, then commits both halves under one lock.
-            var held = player.getInventory().getItemInMainHand();
             boolean shears = held != null && held.getType() == Material.SHEARS;
             if (!shears && java.util.concurrent.ThreadLocalRandom.current().nextInt(8) != 0) return 1;
             var drop = !shears ? Material.WHEAT_SEEDS :
@@ -2591,14 +2683,21 @@ public final class Bootstrap {
             return id > 0 && id < (1 << 23) ? (id << 8) | (shears ? 2 : 1) : 0;
         }
         if (previous.name().endsWith("_DOOR") && !com.mcchajian.rt.inventory.BlockHarvest.isCorrectTool(
-                previous, com.mcchajian.rt.inventory.BlockHarvest.heldOf(player.getInventory().getItemInMainHand()))) {
+                previous, com.mcchajian.rt.inventory.BlockHarvest.heldOf(held))) {
             return 1;
         }
         return 2;
     }
 
+    // The host serializes managed decisions and notifies only a successful commit.
+    // A rejected native compare-and-set never charges the hand and the next
+    // decision discards its pending snapshot.
+    private static MiningBreak pendingMiningBreak;
+
     private static void afterManagedBreak() {
-        // 无参保留（当前无调用点；网络破块路径在 decideManagedBreak 之后由调用方处理）。
+        MiningBreak mining = pendingMiningBreak;
+        pendingMiningBreak = null;
+        if (mining != null) mining.commit();
         com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(null, null, null, null, null);
     }
 

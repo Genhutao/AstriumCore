@@ -142,6 +142,7 @@ public final class MobViews {
             case 3 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.EGG;
             case 4 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.BREEDING;
             case 5 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT; // initial End dragon
+            case 6 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.SPAWNER;
             default -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
         };
     }
@@ -218,7 +219,32 @@ public final class MobViews {
     }
 
     /** The native host releases a rejected slot without ever exposing it to observers. */
+    public static boolean approveSpawnerSpawn(int dimension, int wire, int x, int y, int z) {
+        requirePrimary();
+        if (BukkitBridge.pluginManager() == null || org.bukkit.event.entity.EntitySpawnEvent.getHandlerList()
+                .getRegisteredListeners().length == 0) return true;
+        var world = BukkitBridge.world(dimension);
+        if (world == null) return false;
+        var block = world.getBlockAt(x, y, z);
+        if (block.getState() instanceof org.bukkit.block.CreatureSpawner state)
+            return approveSpawn(dimension, wire, 6, state);
+        // A transitional host can supply source coordinates but lacks tile NBT.
+        // Keep its generic spawn event. Never approve a malformed or replaced tile.
+        if (block.getType() != org.bukkit.Material.SPAWNER) return false;
+        try {
+            NativeBridge.worldSpawner(dimension, x, y, z);
+            return false;
+        } catch (UnsatisfiedLinkError oldHost) {
+            return approveSpawn(dimension, wire, 6);
+        }
+    }
+
     public static boolean approveSpawn(int dimension, int wire, int reason) {
+        return approveSpawn(dimension, wire, reason, null);
+    }
+
+    private static boolean approveSpawn(int dimension, int wire, int reason,
+                                        org.bukkit.block.CreatureSpawner spawner) {
         requirePrimary();
         var plugins = BukkitBridge.pluginManager();
         if (plugins == null || org.bukkit.event.entity.EntitySpawnEvent.getHandlerList()
@@ -234,9 +260,15 @@ public final class MobViews {
         CombatMob mob = CombatMob.resolve(world,wire,(int)row[0],type.name,type.maxHealth);
         if (mob == null) return false;
         var entity = mob.update(row,0,NativeBridge.unsafeTicks(),type);
-        var event = new org.bukkit.event.entity.CreatureSpawnEvent(entity,origin(reason));
         ++spawnDepth;
         try {
+            if (spawner != null) {
+                if (spawner.getSpawnedType() != type.entity) return false;
+                var source = new org.bukkit.event.entity.SpawnerSpawnEvent(entity, spawner);
+                plugins.call(source);
+                if (source.isCancelled() || spawner.getBlock().getType() != org.bukkit.Material.SPAWNER) return false;
+            }
+            var event = new org.bukkit.event.entity.CreatureSpawnEvent(entity,origin(reason));
             plugins.call(event);
             return !event.isCancelled();
         } finally {

@@ -1,0 +1,11 @@
+name: GhastFireballProbe
+version: "1.0"
+main: probe.GhastFireballProbe
+api-version: "1.21"
+commands:
+  fireprobe:
+    description: Test real ghast projectiles and cancellable explosions
+    permission: fireprobe.admin
+permissions:
+  fireprobe.admin:
+    default: op

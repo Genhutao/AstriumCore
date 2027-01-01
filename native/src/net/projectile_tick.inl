@@ -277,8 +277,9 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         target = &mob;
         hit_part = part;
     }
-    if (!victim && !target) return false;
-    const auto id = victim ? victim->entity_id : static_cast<int>(target->wire_id);
+    const int crystal = end_world::projectile_contact(a,shooter,nearest);
+    if (!victim && !target && !crystal) return false;
+    const auto id = crystal ? crystal : victim ? victim->entity_id : static_cast<int>(target->wire_id);
     const BreakPoint point(a,nearest);
     const BreakPoint start(a,0);
     if (a.breaks_on_impact()) point.apply(a);
@@ -294,6 +295,14 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
     }
     if (a.pearl() || a.bottle()) {
         a.removed = true;
+        return true;
+    }
+    if (crystal) {
+        if (!a.removed && available_for_combat(shooter) && shooter->dimension == a.dimension &&
+            host_player_slot(shooter->entity_id) == source)
+            (void)end_world::attack_crystal(shooter,crystal,&a);
+        if (a.breaks_on_impact()) break_thrown(a,point,-1,mobs);
+        else a.removed = true;
         return true;
     }
     if (a.breaks_on_impact()) {
@@ -367,6 +376,18 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
     // disappear before a returning player has finished the world handshake.
     if (a.pearl() && (!available_for_combat(source) || !source->player_ready ||
             combat_has_pending_teleport(source->entity_id))) return;
+    // Gateways have no solid collider. Test a full portal cell against the
+    // same segment, before resolving any earlier entity or wall impact.
+    if (a.pearl()) {
+        const mc::collision::Ray ray(a.x,a.y,a.z,a.x+a.vx,a.y+a.vy,a.z+a.vz);
+        (void)ray.clear(64,[&](int bx,int by,int bz) {
+            const auto state=mc_store_get(store,bx,by,bz);
+            if (state != mc::gateways::state()) return true;
+            const double t=ray.clip(1,bx,by,bz);
+            if (t < wall.t) wall={t,bx,by,bz,1,static_cast<int>(state)};
+            return t >= 1;
+        });
+    }
     if (++a.age >= projectiles::kMaxAge) { a.removed = true; return; }
     if (!(a.flags & projectiles::kLeftShooter) && (!source || arrow_player_contact(a,source) == 1))
         a.flags |= projectiles::kLeftShooter;
@@ -381,6 +402,12 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
     }
     if (a.removed) return;
     if (wall.t < 1) {
+        if (a.pearl() && static_cast<std::uint32_t>(wall.state) == mc::gateways::state()) {
+            a.removed = true;
+            const auto tick=mcchajian::bridge::hot::host_tick(mc_bridge_current());
+            (void)end_world::gateway(source,{wall.x,wall.y,wall.z},static_cast<int>(tick));
+            return;
+        }
         // Cancelling a block contact suppresses its interaction. It must not
         // turn a solid block into an opening for a later entity hit.
         if (bottle) {

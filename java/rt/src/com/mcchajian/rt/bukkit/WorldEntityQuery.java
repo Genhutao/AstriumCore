@@ -21,16 +21,20 @@ import org.bukkit.util.BoundingBox;
 final class WorldEntityQuery {
     private WorldEntityQuery() {}
 
-    private static final int DROPS = 1, MOBS = 2, ORBS = 4, PROJECTILES = 8;
-    static final int ALL = DROPS | MOBS | ORBS | PROJECTILES;
+    private static final int DROPS = 1, MOBS = 2, ORBS = 4, PROJECTILES = 8, CRYSTALS = 16, FIREBALLS = 32;
+    static final int ALL = DROPS | MOBS | ORBS | PROJECTILES | CRYSTALS | FIREBALLS;
 
     private static int sources(Class<?> type) {
         if (type == null || type.isAssignableFrom(Entity.class)) return ALL;
         if (Player.class.isAssignableFrom(type) || McEntity.class.isAssignableFrom(type)) return 0;
         int result = 0;
         if (type.isAssignableFrom(McItem.class)) result |= DROPS;
+        if (type.isAssignableFrom(org.bukkit.entity.EnderCrystal.class) || type.isAssignableFrom(Proxy.class)
+                || org.bukkit.entity.EnderCrystal.class.isAssignableFrom(type)) result |= CRYSTALS;
         if (type.isAssignableFrom(ExperienceOrb.class) || type.isAssignableFrom(Proxy.class)
                 || ExperienceOrb.class.isAssignableFrom(type)) result |= ORBS;
+        if (type.isAssignableFrom(org.bukkit.entity.LargeFireball.class) || type.isAssignableFrom(Proxy.class))
+            result |= FIREBALLS;
         if (type.isAssignableFrom(org.bukkit.entity.Arrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.SpectralArrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.ThrownExpBottle.class) ||
@@ -41,6 +45,7 @@ final class WorldEntityQuery {
         // A mob may implement ageable, vehicle, inventory holder, etc. Only
         // exclude families which cannot be native living-mob handles.
         if (!Item.class.isAssignableFrom(type) && !ExperienceOrb.class.isAssignableFrom(type)
+                && !org.bukkit.entity.EnderCrystal.class.isAssignableFrom(type)
                 && !org.bukkit.entity.Projectile.class.isAssignableFrom(type)) result |= MOBS;
         return result;
     }
@@ -56,12 +61,17 @@ final class WorldEntityQuery {
         var mobs = (sources & MOBS) != 0 ? MobViews.snapshotInWorld(world) : List.<Entity>of();
         var orbs = (sources & ORBS) != 0 ? ExperienceOrbView.candidates(world, box, anchors) : List.<Entity>of();
         var projectiles = (sources & PROJECTILES) != 0 ? ProjectileView.snapshot(world, box, anchors) : List.<Entity>of();
-        var result = new ArrayList<Entity>(base.size() + drops.size() + mobs.size() + orbs.size() + projectiles.size());
+        var crystals = (sources & CRYSTALS) != 0 ? CrystalView.snapshot(world, box, anchors, 0) : List.<Entity>of();
+        var fireballs = (sources & FIREBALLS) != 0 ? FireballView.snapshot(world, box, anchors) : List.<Entity>of();
+        var result = new ArrayList<Entity>(base.size() + drops.size() + mobs.size() + orbs.size()
+                + projectiles.size() + crystals.size() + fireballs.size());
         result.addAll(base);
         if (!drops.isEmpty()) result.addAll(drops);
         if (!mobs.isEmpty()) result.addAll(mobs);
         if (!orbs.isEmpty()) result.addAll(orbs);
         if (!projectiles.isEmpty()) result.addAll(projectiles);
+        if (!crystals.isEmpty()) result.addAll(crystals);
+        if (!fireballs.isEmpty()) result.addAll(fireballs);
         return result;
     }
 

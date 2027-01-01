@@ -1,0 +1,11 @@
+name: EndGatewayProbe
+version: "1.0"
+main: probe.EndGatewayProbe
+api-version: "1.21"
+commands:
+  gatewayprobe:
+    description: Inspect persisted gateway state and observe real End gateway contacts
+    permission: gatewayprobe.admin
+permissions:
+  gatewayprobe.admin:
+    default: op

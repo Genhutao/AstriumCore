@@ -1784,8 +1784,13 @@ Status commit_ticking_menu(const mc_chunk_store* store, Position pos, const Snap
     std::lock_guard guard(repository_mutex);
     const Entry* current = find_entry(store, pos);
     if (!current || !seen.incarnation || !seen.ticking_menu() ||
-        current->snapshot.kind != seen.kind || current->snapshot.incarnation != seen.incarnation ||
-        current->snapshot.menu_revision() != seen.menu_revision()) return Status::stale;
+        current->snapshot.kind != seen.kind || current->snapshot.incarnation != seen.incarnation)
+        return Status::stale;
+    // Returning the cursor to a player slot has no dependency on the fuel
+    // being consumed between snapshot and commit. Still verify the lifetime
+    // of this block and reject every stale storage edit or reward claim.
+    if ((!slots.empty() || earned_xp) && current->snapshot.menu_revision() != seen.menu_revision())
+        return Status::stale;
     // Merge slots with current progress, never restore timers seen before JNI validation.
     Edit edit{pos, current->snapshot.revision, slots};
     if (earned_xp) {

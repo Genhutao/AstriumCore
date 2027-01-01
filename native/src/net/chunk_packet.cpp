@@ -53,6 +53,8 @@
 #include "anvil.h"
 #include "light.h"
 #include "store.h"
+#include "end_gateway.h"
+#include "blaze_spawner.h"
 #include "worldgen.h"  // P0：生成区块的群系（worldgen → 0x2C biome cells）
 // 区块 NBT（biomes / block_entities）：store 只保存方块状态，群系/方块实体只能
 // 从区块 NBT 读；NBT 解压/解析走 bridge/nbt.{h,cpp}（与 attrs/anvil 同一实现）。
@@ -1078,6 +1080,63 @@ void build_block_entity_wire(const std::vector<BlockEntityWire>& list,
     }
 }
 
+// Immutable side data can predate a newly placed, edited or removed gateway.
+// Overlay only chunks containing one, leaving the region cache shareable.
+bool build_gateway_overlay(const mc_chunk_store* s, int cx, int cz, const ChunkSideData* side,
+                           std::vector<std::uint8_t>& out) {
+    mc::chunkdata::Snapshot snapshot;
+    if (!mc::chunkdata::read(s, cx, cz, snapshot)) return false;
+    const auto& rows = snapshot.gateways;
+    if (!rows && !snapshot.spawners && mc_store_dimension(s) != 2) return false;
+    std::vector<BlockEntityWire> merged;
+    bool active = false;
+    auto put = [&](mc::gateways::Pos p, const mc::chunkdata::Bytes& bytes) {
+        if ((p.x >> 4) != cx || (p.z >> 4) != cz) return;
+        if (!active && side) merged = side->block_entities;
+        active = true;
+        const auto xz = static_cast<std::uint8_t>(((p.x & 15) << 4) | (p.z & 15));
+        std::erase_if(merged, [=](const auto& entry) {
+            return entry.packed_xz == xz && entry.y == p.y && entry.type_id == mc::gateways::kType;
+        });
+        if (!bytes.empty() && mc_store_get(s, p.x, p.y, p.z) == mc::gateways::state()) {
+            auto wire = mc::gateways::wire(bytes);
+            if (!wire.empty()) merged.push_back({xz, static_cast<std::int16_t>(p.y),
+                                                 mc::gateways::kType, std::move(wire)});
+        }
+    };
+    if (rows && !snapshot.invalid_gateways) {
+        for (const auto& row : *rows) put({row.x, row.y, row.z}, row.nbt);
+    }
+    if (!snapshot.invalid_spawners && snapshot.spawners) {
+        for (const auto& row : *snapshot.spawners) {
+            if ((row.x >> 4) != cx || (row.z >> 4) != cz || (!row.changed && row.delay < -1)) continue;
+            if (!active && side) merged = side->block_entities;
+            active = true;
+            const auto xz = static_cast<std::uint8_t>(((row.x & 15) << 4) | (row.z & 15));
+            std::erase_if(merged,[&](const auto& entry) {
+                return entry.packed_xz == xz && entry.y == row.y && entry.type_id == mc::spawners::kType;
+            });
+            if (!row.data || mc_store_get(s,row.x,row.y,row.z) != mc::spawners::state()) continue;
+            auto wire = mc::spawners::wire(row);
+            if (!wire.empty()) merged.push_back({xz, static_cast<std::int16_t>(row.y),
+                                                 mc::spawners::kType, std::move(wire)});
+        }
+    }
+    if (!snapshot.invalid_gateways && mc_store_dimension(s) == 2) {
+        for (int i = 0; i < 20; ++i) {
+            for (auto p : {mc::end_layout::gateway(i), mc::end_layout::outer_gateway(i)}) {
+                if ((p.x >> 4) != cx || (p.z >> 4) != cz ||
+                    (rows && mc::gateways::locate(*rows, p) != rows->end()) ||
+                    mc_store_get(s, p.x, p.y, p.z) != mc::gateways::state()) continue;
+                mc::chunkdata::Bytes bytes;
+                if (mc::gateways::initial(2, p, bytes)) put(p, bytes);
+            }
+        }
+    }
+    if (active) build_block_entity_wire(merged, out);
+    return active;
+}
+
 std::vector<std::uint8_t>& block_entity_scratch() noexcept {
     static thread_local std::vector<std::uint8_t> buffer;
     return buffer;
@@ -1702,7 +1761,8 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
     // 0d) 方块实体段（VarInt 条目数 + 每条 packed xz/y/type/NBT）。空 = VarInt(0)=1B。
     std::vector<std::uint8_t>& be_wire = block_entity_scratch();
     be_wire.assign(1, 0u);
-    if (side != nullptr && !side->block_entities.empty()) {
+    if ((all_air_chunk || !build_gateway_overlay(s, cx, cz, side, be_wire)) &&
+        side != nullptr && !side->block_entities.empty()) {
         build_block_entity_wire(side->block_entities, be_wire);
     }
     if (prof) {

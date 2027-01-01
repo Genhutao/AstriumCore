@@ -1,0 +1,11 @@
+name: DragonInteractions
+version: "1.0"
+main: probe.DragonInteractions
+api-version: "1.21"
+commands:
+  dragoninteract:
+    description: Set up and validate dragon eggs and bottle collection in an isolated world
+    permission: dragoninteract.admin
+permissions:
+  dragoninteract.admin:
+    default: op

@@ -54,7 +54,10 @@ public final class PlayerDamage {
         var type = nativeType(typeId);
         if (!allowed(type)) return null;
         var builder = DamageSource.builder(type);
-        if (attacker != null) builder.withDirectEntity(attacker).withCausingEntity(attacker);
+        if (attacker instanceof org.bukkit.entity.LargeFireball shot) {
+            builder.withDirectEntity(shot);
+            if (shot.getShooter() instanceof org.bukkit.entity.Entity owner) builder.withCausingEntity(owner);
+        } else if (attacker != null) builder.withDirectEntity(attacker).withCausingEntity(attacker);
         return new PlayerProtection(player, builder.build(), cause(type), amount, resistance,
                 false, 0, attacker == null ? 0 : 0.4);
     }
@@ -107,8 +110,11 @@ public final class PlayerDamage {
             case 0 -> DamageType.ARROW;
             case 44 -> DamageType.THROWN;
             case 3 -> DamageType.CAMPFIRE;
+            case 5 -> DamageType.DRAGON_BREATH;
             case 6 -> DamageType.DROWN;
+            case 9 -> DamageType.EXPLOSION;
             case 10 -> DamageType.FALL;
+            case 14 -> DamageType.FIREBALL;
             case 17 -> DamageType.FREEZE;
             case 20 -> DamageType.HOT_FLOOR;
             case 21 -> DamageType.IN_FIRE;
@@ -118,7 +124,9 @@ public final class PlayerDamage {
             case 31 -> DamageType.ON_FIRE;
             case 32 -> DamageType.OUT_OF_WORLD;
             case 34 -> DamageType.PLAYER_ATTACK;
+            case 35 -> DamageType.PLAYER_EXPLOSION;
             case 40 -> DamageType.STARVE;
+            case 46 -> DamageType.UNATTRIBUTED_FIREBALL;
             case 48 -> DamageType.WITHER;
             default -> DamageType.GENERIC;
         };

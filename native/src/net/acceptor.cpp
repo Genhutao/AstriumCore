@@ -130,6 +130,16 @@
 #include "../world/melee_reach.h"
 #include "../world/mob_worlds.h"
 #include "../world/end_battle.h"
+#include "../world/end_layout.h"
+#include "../world/dragon_egg.h"
+#include "../world/end_gateway.h"
+#include "../world/blaze_spawner.h"
+#include "../world/nether_portal.h"
+#include "../world/large_fireball.h"
+#include "../world/blast_trace.h"
+#include "../world/block_tags.h"
+#include "../bridge/command_blocks.h"
+#include "../world/collision_ray.h"
 #include "../world/ender_eye.h"
 #include "../world/ender_eye_storage.h"
 #include "../world/mob_storage.h"
@@ -942,6 +952,10 @@ struct PlaySlot : PlayOutbox {
     // Sorted only while holding mob_publish_mutex. Never publish before the frame is accepted.
     std::vector<std::int32_t> published_arrows;
     std::vector<std::int32_t> published_eyes;
+    std::vector<std::int32_t> published_crystals;
+    std::vector<std::int32_t> published_breath, published_fireballs;
+    PlayChunkScope crystal_scope{};
+    std::uint64_t crystal_revision = 0;
     bool arrow_repair = false;
     std::mutex mob_publish_mutex;
     PlayChunkScope mob_scope;
@@ -1316,6 +1330,8 @@ struct InventoryJni {
     jmethodID consume = nullptr;
     jmethodID network_item_id = nullptr;
     jmethodID network_item_id_of_state = nullptr;  // (I)I state → 网络 item id（掉落物实体用）
+    jmethodID capture_break_tool = nullptr;
+    jmethodID evaluate_block_drop_at = nullptr;
     jmethodID evaluate_block_drop = nullptr;       // (II)[I 破块真实方块战利品表（第 31/34 轮 entity）
     jmethodID break_ticks_context = nullptr;
     jmethodID break_eye_height = nullptr;
@@ -2059,6 +2075,8 @@ bool inventory_jni_ensure() {
         if (!method && env->ExceptionCheck()) env->ExceptionClear();
         return method;
     };
+    jni.capture_break_tool = optional_menu_method("captureBreakTool", "(IIIIII)V");
+    jni.evaluate_block_drop_at = optional_menu_method("evaluateBlockDrop", "(IIIIII)[I");
     jni.menu_click = optional_menu_method("beforeMenuClick", "(IIIIII)J");
     if (jni.menu_click) {
         JNINativeMethod menu[] = {
@@ -2617,7 +2635,8 @@ int inventory_held_loot_context(int entity_id) {
  * → 调用方回退旧的"方块自身物品"掉落路径（不静默丢掉落）。
  */
 int inventory_block_drop_stacks(int block_state, int actor_entity_id, int* out_ids,
-                                int* out_counts, int max_pairs) {
+                                int* out_counts, int max_pairs, int dim = -1,
+                                int x = 0, int y = 0, int z = 0) {
     InventoryJni& jni = inventory_jni();
     if (max_pairs <= 0 || out_ids == nullptr || out_counts == nullptr) {
         return -1;
@@ -2630,9 +2649,10 @@ int inventory_block_drop_stacks(int block_state, int actor_entity_id, int* out_i
     if (env == nullptr) {
         return -1;
     }
-    jintArray arr = static_cast<jintArray>(env->CallStaticObjectMethod(
-        jni.cls, jni.evaluate_block_drop, static_cast<jint>(block_state),
-        static_cast<jint>(actor_entity_id)));
+    auto arr = static_cast<jintArray>(dim >= 0 && jni.evaluate_block_drop_at
+        ? env->CallStaticObjectMethod(jni.cls, jni.evaluate_block_drop_at, block_state,
+                                      actor_entity_id, dim, x, y, z)
+        : env->CallStaticObjectMethod(jni.cls, jni.evaluate_block_drop, block_state, actor_entity_id));
     if (env->ExceptionCheck() == JNI_TRUE) {
         inventory_jni_note_exception(env, "evaluateBlockDrop");
         env->ExceptionClear();
@@ -7550,6 +7570,19 @@ void entity_tracking_net_tick() {
 //  明确简化（不冒充 vanilla）：伤害固定 = 空手 1.0 点（主手武器/附魔/暴击/护甲未建模）；
 //  距离上限 6 格（vanilla 约 3 格，这里只做"明显作弊"拒绝）。
 // ===========================================================================
+void append_level_event(WriteBuffer& frame, mc::containers::Position p, int event_id, int data);
+namespace fireball_tick {
+bool deflect(const PlaySlotPtr& player, int wire);
+void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
+bool active(int wire);
+int owner(int wire);
+void explode(int dim, int wire, int kind, int actor, bool player, mc::fireballs::Vec center,
+             double radius, bool fire);
+}
+namespace end_world {
+bool attack_crystal(const PlaySlotPtr& attacker, int target, const projectiles::Arrow* projectile);
+}
+
 namespace {
 
 void feed_animal(const PlaySlotPtr&, int, int, int);
@@ -7816,7 +7849,8 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
                            const mc_mob_attack_event* actor, int type, int resistance,
                            double& damage, double& before, double& impulse, bool& synchronous,
                            unsigned* shield_feedback = nullptr, const PlayerLanding* landing = nullptr,
-                           std::optional<CombatMotion>* push = nullptr);
+                           std::optional<CombatMotion>* push = nullptr, int ranged_source = 0,
+                           const CombatMotion* blast = nullptr);
 
 // Java commits shield wear/disable only after the combat pool accepted the hit.
 // Registry IDs are zero based. The sound packet encoder adds one on the wire.
@@ -7887,6 +7921,8 @@ void combat_net_tick() {
             feed_animal(attacker, attacker_slot, target_id, request.hand);
             continue;
         }
+        if (fireball_tick::deflect(attacker,target_id) ||
+            end_world::attack_crystal(attacker,target_id,nullptr)) continue;
         float player_damage = kPlayerAttackDamage;
         // 目标是 mob（生物子系统 wire id）→ 走 mob 结算路径（玩家攻击生物）。
         {
@@ -8240,6 +8276,10 @@ void settle_mob_attack_on_player(const mc_mob_attack_event& ev, int dimension) {
                 ev.damage);
         return;
     }
+    if (ev.damage == 0.) {
+        fireball_tick::launch(ev,dimension,victim);
+        return;
+    }
     const int victim_slot = host_player_slot(ev.target_player_entity_id);
     if (victim_slot < 0 || ev.pool_slot < 0 ||
         !mob_still_in_reach(victim, ev, dimension)) return;
@@ -8323,7 +8363,9 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     if (!store) return;
     auto& tracking = mob_tracking[dimension];
     auto& tracked = tracking.entries;
-    if (tracked.empty() && !tracking.deferred && !mc::mobs::needs_tick(dimension)) return;
+    const auto* dying = dimension == 2 && mc::mobs::end::arena().death.remaining
+        ? &mc::mobs::end::arena().death : nullptr;
+    if (!dying && tracked.empty() && !tracking.deferred && !mc::mobs::needs_tick(dimension)) return;
     static std::vector<mc_mob_player> players;
     static std::vector<mc::mobs::TargetState> targets;
     players.clear();
@@ -8349,8 +8391,21 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     settle_breeding(dimension);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
-    static mc_mob_view buffer[mc::mobs::kCapacity];
-    const int vn = mc::mobs::snapshot(dimension, buffer, mc::mobs::kCapacity);
+    static mc_mob_view buffer[mc::mobs::kCapacity+1];
+    int vn = mc::mobs::snapshot(dimension, buffer, mc::mobs::kCapacity);
+    if (dying) {
+        // The dead dragon is visual only. It cannot be targeted again or
+        // occupy a slot needed by a plugin during the death animation.
+        auto& ghost = buffer[vn++];
+        ghost = {};
+        ghost.wire_id = static_cast<std::uint32_t>(dying->wire);
+        ghost.net_type = mc::mobs::kDragonType;
+        ghost.pool_slot = -1;
+        ghost.flags = MC_MOB_FLAG_DEAD | (9u << MC_MOB_DRAGON_PHASE_SHIFT);
+        ghost.x = dying->x; ghost.z = dying->z;
+        ghost.y = dying->y + .1 * (mc::mobs::end::kDeathTime - dying->remaining);
+        ghost.vy = .1; ghost.yaw = dying->yaw;
+    }
     const std::span<const mc_mob_view> views(buffer, static_cast<std::size_t>(vn));
 
     if (vn == 0 && tracked.empty() && !tracking.deferred) return;
@@ -8379,6 +8434,13 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
                         v.wire_id, v.net_type, v.x, v.y, v.z, v.health);
         } else if ((v.flags & MC_MOB_FLAG_HURT) != 0U && (tr.flags & MC_MOB_FLAG_HURT) == 0U) {
             mc::net::append_play_entity_status(changed, static_cast<std::int32_t>(v.wire_id), 2);
+        }
+        if (!created && v.net_type == mc::mobs::kGhastType &&
+            ((tr.flags ^ v.flags) & MC_MOB_FLAG_CHARGING)) {
+            const bool charging = (v.flags & MC_MOB_FLAG_CHARGING) != 0;
+            mob_views::append_ghast_charging(changed,static_cast<int>(v.wire_id),charging);
+            if (charging) append_level_event(changed,{static_cast<int>(std::floor(v.x)),
+                static_cast<int>(std::floor(v.y)),static_cast<int>(std::floor(v.z))},1015,0);
         }
         if (!created && ((tr.flags ^ v.flags) & MC_MOB_FLAG_BABY)) {
             mc::net::append_play_mob_age(changed,static_cast<std::int32_t>(v.wire_id),
@@ -9806,7 +9868,8 @@ std::size_t sweep_block_rollback_watches() {
                 int tbl_counts[32];
                 const int tbl_pairs =
                     inventory_block_drop_stacks(drop_state, entry.payload_entity_id,
-                                                tbl_ids, tbl_counts, 32);
+                                                tbl_ids, tbl_counts, 32, entry.dimension,
+                                                entry.x, entry.y, entry.z);
                 if (tbl_pairs == 0) {
                     log_net_hot("play Block Break drop: pos=(%d,%d,%d) state=%u (%s) -> "
                             "block loot table evaluated to NO drops (explicit)",
@@ -10031,11 +10094,21 @@ struct ClientStateJni {
     jmethodID egg_hatch = nullptr;
     jmethodID hatch_spawn = nullptr;
     jmethodID dragon_tick = nullptr;
+    jmethodID dragon_phase = nullptr;
+    jmethodID dragon_heal = nullptr;
+    jmethodID crystal_hit = nullptr;
+    jmethodID end_gateway = nullptr;
+    jmethodID fireball_launch = nullptr, fireball_hit = nullptr, fireball_prime = nullptr;
+    jmethodID fireball_deflect = nullptr, fireball_damage = nullptr, fireball_death = nullptr;
+    jmethodID fireball_death_applied = nullptr, block_explosion = nullptr, blast_ignite = nullptr;
+    jmethodID dragon_egg = nullptr;
+    jmethodID dragon_crystal = nullptr;
     jmethodID dragon_melee = nullptr;
     jmethodID dragon_arrow = nullptr;
     jmethodID animal_love = nullptr;
     jmethodID animal_breed = nullptr;
     jmethodID creature_spawn = nullptr;
+    jmethodID spawner_spawn = nullptr;
     jmethodID bottle_impact = nullptr;
     jmethodID arrow_damage = nullptr;
     jmethodID arrow_pickup = nullptr;
@@ -10449,12 +10522,28 @@ bool client_state_actions_ensure(std::string& why) {
     jni.egg_hatch = optional("networkEggHatch", "(I)[B");
     jni.hatch_spawn = optional("networkHatchSpawn", "(II)Z");
     jni.dragon_tick = optional("networkDragonTick", "()V");
+    jni.dragon_phase = optional("networkDragonPhase","(III)I");
+    jni.dragon_heal = optional("networkDragonHeal","(IID)D");
+    jni.crystal_hit = optional("networkCrystalHit","(IIIID)J");
+    jni.fireball_launch = optional("networkFireballLaunch","(II)Z");
+    jni.fireball_hit = optional("networkFireballHit","(IIIIIII)Z");
+    jni.fireball_prime = optional("networkFireballPrime","(II)J");
+    jni.fireball_deflect = optional("networkFireballDeflect","(III)Z");
+    jni.fireball_damage = optional("networkFireballDamage","(IIIID)D");
+    jni.fireball_death = optional("networkFireballDeath","(IIIIIZZZ[I)[B");
+    jni.fireball_death_applied = optional("networkFireballDeathApplied","(IIIZ)V");
+    jni.blast_ignite = optional("networkBlastIgnite","(IIIIII)Z");
+    jni.block_explosion = optional("networkBlockExplosion","(IIIDDDF[I)[I");
+    jni.end_gateway = optional("networkEndGateway","(IIIIIDDD)[D");
+    jni.dragon_egg = optional("networkDragonEgg","(IIIIIIIIIIZ)Z");
+    jni.dragon_crystal = optional("networkDragonCrystalDamage","(IIID)D");
     jni.dragon_melee = optional("networkPlayerMeleeMobPart",
             "(IIIIILjava/lang/String;DI)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.dragon_arrow = optional("networkArrowDamagePart", "(IIIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.animal_love = optional("networkAnimalLove", "(IIII)I");
     jni.animal_breed = optional("networkAnimalBreed", "(IIIIJJII)I");
     jni.creature_spawn = optional("networkCreatureSpawn", "(III)Z");
+    jni.spawner_spawn = optional("networkSpawnerSpawn", "(IIIII)Z");
     jni.bottle_impact = optional("networkBottleImpact", "(IIIIII)J");
     jni.arrow_damage = optional("networkArrowDamage", "(IIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.arrow_pickup = optional("networkArrowPickup", "(II)Z");
@@ -10867,7 +10956,8 @@ MeleeInputs melee_inputs(mc_bridge* bridge, const PlaySlotPtr& attacker) {
 }
 
 bool prepare_mob_death(HostActionCall& call, jobject hit, const mc_mob_view& mob, int dimension,
-                       int loot, bool xp_capacity, MobDeathOutput& death) {
+                       int loot, bool xp_capacity, MobDeathOutput& death,
+                       int ranged_source = 0, int damage_type = 0) {
     const auto* type = mc_mobs_type_by_id(mob.net_type);
     if (!type || !type->name) return false;
     auto* env = call.env;
@@ -10887,8 +10977,11 @@ bool prepare_mob_death(HostActionCall& call, jobject hit, const mc_mob_view& mob
             }
         }
     }
-    const auto result = static_cast<jbyteArray>(env->CallStaticObjectMethod(
-        call.jni.bootstrap_cls, call.jni.mob_death_method, hit, dimension, loot,
+    const auto result = static_cast<jbyteArray>(ranged_source ? env->CallStaticObjectMethod(
+        call.jni.bootstrap_cls, call.jni.fireball_death, dimension, ranged_source,
+        static_cast<jint>(mob.wire_id), damage_type, loot, static_cast<jboolean>(drops),
+        static_cast<jboolean>(type->hostile != 0), static_cast<jboolean>(xp_capacity), fallback) :
+        env->CallStaticObjectMethod(call.jni.bootstrap_cls, call.jni.mob_death_method, hit, dimension, loot,
         static_cast<jboolean>(drops), static_cast<jboolean>(type->hostile != 0),
         static_cast<jboolean>(xp_capacity), fallback));
     if (fallback) env->DeleteLocalRef(fallback);
@@ -11031,8 +11124,12 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
     }
     const double before = mc_entity_health(mob.pool_slot);
     mc::experience::RewardTicket ticket;
+    const bool bound = dragon && dimension == 2 &&
+        mc::mobs::end::state().wire == static_cast<int>(mob.wire_id);
     if (damage >= before && event.hit && jni.mob_death_method) {
-        const bool capacity = ticket.reserve(dimension, attacker->uuid, mob.x, mob.y + 0.3, mob.z);
+        // A battle reward stays in the checksummed death record until it
+        // can be delivered. It does not hold a scarce orb ticket for 10s.
+        const bool capacity = bound || ticket.reserve(dimension, attacker->uuid, mob.x, mob.y + 0.3, mob.z);
         if (!prepare_mob_death(call, event.hit, mob, dimension, loot, capacity, death) ||
             !valid() || mc_mobs_pool_slot_of_wire(mob.wire_id) != mob.pool_slot ||
             mc_entity_health(mob.pool_slot) != before) return 0;
@@ -11043,7 +11140,12 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
     if (rc > 0 && killed && death.xp > 0) {
         std::uint8_t source[16]{};
         mob_views::mob_entity_uuid(mob.wire_id, source);
-        if (!ticket.commit_mob(death.xp, source)) {
+        if (bound) {
+            auto& d = mc::mobs::end::arena().death;
+            d.xp = death.xp;
+            std::memcpy(d.attacker.data(),attacker->uuid,16);
+            std::memcpy(d.source.data(),source,16);
+        } else if (!ticket.commit_mob(death.xp, source)) {
             log_net("play mob XP admission failed: wire=%u reward=%d", mob.wire_id, death.xp);
         }
     }
@@ -11065,7 +11167,9 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
                            const mc_mob_attack_event* actor, int type, int resistance,
                            double& damage, double& before, double& impulse, bool& synchronous,
                            unsigned* shield_feedback, const PlayerLanding* landing,
-                           std::optional<CombatMotion>* push) {
+                           std::optional<CombatMotion>* push, int ranged_source, const CombatMotion* blast) {
+    const auto saved = blast ? read_player_motion(slot) : CombatMotion{};
+    const bool fireball = ranged_source>0 && fireball_tick::active(ranged_source);
     HostActionCall call;
     auto& jni = call.jni;
     auto* env = call.env;
@@ -11074,7 +11178,10 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
     HitReference event{env};
     bool absorbed = false;
     if (synchronous) {
-        const auto* mob = actor ? mc_mobs_type_by_id(mc_mobs_net_type(actor->wire_id)) : nullptr;
+        const int dragon = type == 5 && ranged_source > 0 && mc::mobs::end::state().wire == ranged_source
+            ? ranged_source : 0;
+        const auto* mob = actor ? mc_mobs_type_by_id(mc_mobs_net_type(actor->wire_id))
+                                : dragon ? mc_mobs_type_by_id(mc::mobs::kDragonType) : nullptr;
         if (actor && (!mob || !mob->name || mc_mobs_pool_slot_of_wire(actor->wire_id) != actor->pool_slot)) {
             return MC_COMBAT_INVALID;
         }
@@ -11086,7 +11193,9 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
         } else {
             event.hit = env->CallStaticObjectMethod(jni.bootstrap_cls, jni.incoming_damage_method,
                 victim->entity_id, type, damage, resistance,
-                actor ? static_cast<jint>(actor->wire_id) : 0, actor ? actor->pool_slot : -1,
+                actor ? static_cast<jint>(actor->wire_id) : ranged_source,
+                actor ? actor->pool_slot : dragon ? mc_mobs_pool_slot_of_wire(dragon) :
+                    (fireball ? -2 : -1),
                 name, mob ? static_cast<jdouble>(mob->max_health) : 0.0);
         }
         if (name) env->DeleteLocalRef(name);
@@ -11108,7 +11217,9 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
         }
     }
     if (!std::isfinite(damage) || !(damage > 0 || absorbed) || !available_for_combat(victim) ||
-        victim->dimension != dimension || host_player_slot(victim->entity_id) != slot) return MC_COMBAT_INVALID;
+        victim->dimension != dimension || host_player_slot(victim->entity_id) != slot ||
+        (fireball && !fireball_tick::active(ranged_source)) ||
+        (ranged_source && combat_has_pending_teleport(victim->entity_id))) return MC_COMBAT_INVALID;
     before = mc_entity_health(slot);
     if (!(before > 0)) return MC_COMBAT_INVALID;
     int rc;
@@ -11140,6 +11251,17 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
                 *push = player_push(call, event.hit, false, victim, slot, actor->x, actor->z, impulse,
                                     previous, written);
             }
+        }
+    }
+    if (blast && push && rc==MC_COMBAT_HIT && read_player_motion(slot)==saved) {
+        const double force=std::sqrt(blast->x*blast->x+blast->y*blast->y+blast->z*blast->z);
+        const CombatMotion desired{saved.x+blast->x,saved.y+blast->y,saved.z+blast->z};
+        auto proposed=event_motion(call,event.hit,false,force,saved,desired);
+        if (proposed && available_for_combat(victim) && victim->dimension==dimension &&
+            host_player_slot(victim->entity_id)==slot && read_player_motion(slot)==saved &&
+            !combat_has_pending_teleport(victim->entity_id)) {
+            write_player_motion(slot,*proposed);
+            *push=*proposed;
         }
     }
     return rc;
@@ -14728,6 +14850,13 @@ bool handle_play_client_command(std::uint64_t conn_index,
         runtime.slot->published_arrows.clear();
         append_play_remove_entities(frame, runtime.slot->published_eyes.data(), runtime.slot->published_eyes.size());
         runtime.slot->published_eyes.clear();
+        append_play_remove_entities(frame, runtime.slot->published_crystals.data(), runtime.slot->published_crystals.size());
+        runtime.slot->published_crystals.clear();
+        append_play_remove_entities(frame, runtime.slot->published_breath.data(), runtime.slot->published_breath.size());
+        runtime.slot->published_breath.clear();
+        append_play_remove_entities(frame, runtime.slot->published_fireballs.data(), runtime.slot->published_fireballs.size());
+        runtime.slot->published_fireballs.clear();
+        runtime.slot->crystal_revision = 0;
         runtime.slot->active_hand.store(0, std::memory_order_release);
         runtime.slot->player_epoch.fetch_add(1, std::memory_order_acq_rel);
         g_pose_view_revision.fetch_add(1, std::memory_order_release);
@@ -16213,7 +16342,14 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
         // 本连接轮询刷新前到达的旧点击也必须拒绝，不能对新槽内容重新解释。
         const bool stale_chest = (chest && contents.chest.revisions != runtime.chest_binding.revisions) ||
             (ender && contents.storage.revision != runtime.stored_window_revision);
-        const bool stale_slots = !chest && !ender &&
+        // Ignition can consume one fuel immediately after the preceding click.
+        // A normal click returning the cursor to the player's own slot never
+        // reads a furnace slot. Still validate the window, state and lifetime.
+        const bool player_return = contents.storage.ticking_menu() &&
+            click->mode == 0 && runtime.menu_cursor.count > 0 &&
+            click->slot >= static_cast<int>(contents.storage.slot_count) &&
+            click->slot < static_cast<int>(contents.storage.slot_count) + 36;
+        const bool stale_slots = !chest && !ender && !player_return &&
             contents.storage.menu_revision() != runtime.stored_window_revision;
         const bool committed = (chest || ender ||
                                 runtime.open_window_kind == kOpenWindowFurnace ||
@@ -17059,6 +17195,26 @@ bool play_release_use_action_handled(std::uint64_t conn_index, PlayRuntime& runt
 //       Block Update(旧 state)（见 remember_block_rollback_watch/sweep_block_rollback_watches）。
 //  返回值：false = 协议错误（截断/非法字段 → 断开）；校验失败只拒绝该包。
 // ---------------------------------------------------------------------------
+// Network threads only capture the observed target. Destination selection,
+ // plugin callbacks and the two-block commit run on the simulation thread.
+struct EggUse {
+    int actor,dim,hand,face;
+    mc::dragon_egg::Pos from;
+    std::uint32_t epoch;
+    bool attack;
+};
+std::mutex egg_input_mutex;
+std::vector<EggUse> egg_input;
+
+void queue_egg(const PlaySlotPtr& peer,int dim,int x,int y,int z,int hand,int face,bool attack) {
+    if (!peer || peer->closed || peer->dimension!=dim || peer->respawning || peer->portal_travel_pending) return;
+    std::lock_guard guard(egg_input_mutex);
+    if (egg_input.size() >= 256) return;
+    for (const auto& e : egg_input) if (e.actor==peer->entity_id && e.dim==dim &&
+        e.from.x==x && e.from.y==y && e.from.z==z) return;
+    egg_input.push_back({peer->entity_id,dim,hand,face,{x,y,z},peer->dimension_epoch.load(),attack});
+}
+
 bool handle_play_player_action(std::uint64_t conn_index,
                                const mc::net::PacketView& packet,
                                PlayRuntime& runtime, std::string& why) {
@@ -17182,54 +17338,8 @@ bool handle_play_player_action(std::uint64_t conn_index,
     //   STOP 只在生存进度 >= 1.0 时发，`hio.java:202`）。旧实现只认 STOP ⇒ 真实
     //   客户端创造挖方块被忽略（幽灵方块/回弹）。这里把 creative START 直接送进
     //   下方共享破块完成路径（写 store + 广播 Block Update + 掉落判断，创造无掉落）。
-    const bool creative_instant_break = is_start && action_gamemode == 1;
-    if (is_start && runtime.dig_anim_active) (void)clear_play_break_animation(runtime);
-    if (is_start && !creative_instant_break) {
-        // 生存 START：只登记破坏进度动画（vanilla destroyBlockProgress id/pos/stage 0），
-        // 不写 store；真正毁块由 STOP 完成（既有生存行为不变）。创造模式无 0x05 动画。
-        if (action_gamemode == 0 && runtime.slot != nullptr) {
-            if (runtime.slot->death_event_reported || runtime.slot->respawning ||
-                runtime.slot->portal_travel_pending) return true;
-            // The connection binds its dimension's store at login and on every
-            // travel. Validate before reading the state or advertising a target.
-            auto* anim_store = mc_store_current();
-            if (mc::net::play_validate_block_target(runtime.position, runtime.chunk_view, anim_store,
-                    action.x, action.y, action.z).status != mc::net::PlayBlockTargetStatus::ok) return true;
-            const auto anim_state = mc_store_get(anim_store, action.x, action.y, action.z);
-            if (!anim_state) return true;
-            const int expected_ticks = inventory_block_break_ticks(
-                    static_cast<int>(anim_state), runtime.slot->entity_id, runtime.position, anim_store);
-            if (expected_ticks == -1 || expected_ticks == 0) return true;
-            runtime.dig_anim_dimension = runtime.dimension;
-            runtime.dig_anim_state = anim_state;
-            runtime.dig_anim_active = true;
-            runtime.dig_anim_x = action.x;
-            runtime.dig_anim_y = action.y;
-            runtime.dig_anim_z = action.z;
-            runtime.dig_anim_start = std::chrono::steady_clock::now();
-            runtime.dig_anim_stage = 0;
-            runtime.dig_anim_checked = runtime.dig_anim_start;
-            runtime.dig_anim_total_ms = expected_ticks > 0 ? static_cast<std::int64_t>(expected_ticks) * 50 : 1800;
-            const std::uint64_t anim_sent = broadcast_play_block_destruction(runtime.slot,
-                    runtime.dig_anim_audience, runtime.dig_anim_dimension, action.x, action.y, action.z, 0);
-            ++runtime.dig_anim_packets;
-            log_net_hot("play conn=%llu Block Destruction(0x%X) pos=(%d,%d,%d) "
-                    "stage=0 -> %llu other player(s) (dig START; expected_ticks=%d total_ms=%lld)",
-                    static_cast<unsigned long long>(conn_index),
-                    static_cast<unsigned>(mc::net::kPlayClientboundBlockDestruction),
-                    action.x, action.y, action.z,
-                    static_cast<unsigned long long>(anim_sent), expected_ticks,
-                    static_cast<long long>(runtime.dig_anim_total_ms));
-        }
-        return true;
-    }
-
-    // ---- 共享破块完成路径：创造 START（立即毁块）或 STOP(2) ----
-    ++runtime.break_packets;
-    // ---- block_destruction(0x05) 收尾：STOP = 挖掘结束 ----
-    // vanilla 破块完成时 ServerLevel.destroyBlockProgress(id, pos, -1)：向**其他**玩家
-    // 广播 stage=-1 清除裂纹（破坏者本人本来就没收到过）。生存模式才发；创造 START
-    // 不走破坏进度动画（无 0x05）。
+    const bool was_mining=runtime.dig_anim_active;
+    if (is_start && was_mining) (void)clear_play_break_animation(runtime);
     if (is_stop && runtime.dig_anim_active) {
         const auto anim_sent = clear_play_break_animation(runtime);
         log_net_hot("play conn=%llu Block Destruction(0x%X) pos=(%d,%d,%d) stage=-1 -> "
@@ -17258,6 +17368,86 @@ bool handle_play_player_action(std::uint64_t conn_index,
 
     const std::uint32_t old_state =
         mc::net::play_store_read_block(store, action.x, action.y, action.z);
+    const auto correct = [&] {
+        ++runtime.break_rejected;
+        if (runtime.slot) {
+            WriteBuffer correction;
+            append_play_block_update(correction,action.x,action.y,action.z,old_state);
+            (void)play_slot_send_frame(runtime.slot,correction);
+        }
+        return true;
+    };
+    if (!old_state) return true;
+    if (!runtime.slot || action_gamemode < 0 || action_gamemode > 1 ||
+        runtime.slot->death_event_reported || runtime.slot->respawning ||
+        runtime.slot->portal_travel_pending) return correct();
+    if (action_gamemode == 1) {
+        // Creative clients only send START. Ignore an old survival STOP after
+        // a mode change, even when the target still matches.
+        if (!is_start) return correct();
+    } else {
+        if (mc::dragon_egg::is_egg(old_state)) {
+            if (is_start) queue_egg(runtime.slot,runtime.dimension,action.x,action.y,action.z,0,action.direction,true);
+            return correct();
+        }
+        if (!is_start && (!is_stop || !was_mining ||
+                runtime.dig_anim_dimension != runtime.dimension || runtime.dig_anim_state != old_state ||
+                runtime.dig_anim_x != action.x || runtime.dig_anim_y != action.y || runtime.dig_anim_z != action.z))
+            return correct();
+        const int expected_ticks = inventory_block_break_ticks(
+                static_cast<int>(old_state),runtime.slot->entity_id,runtime.position,store);
+        if (expected_ticks == -1 || mc::blast::unbreakable(old_state)) return correct();
+        // An instant harvest completes on START alone. Other targets must
+        // retain their original dimension, position and block state until STOP.
+        if (is_start && expected_ticks != 0 && expected_ticks != 1) {
+            runtime.dig_anim_dimension = runtime.dimension;
+            runtime.dig_anim_state = old_state;
+            runtime.dig_anim_active = true;
+            runtime.dig_anim_x = action.x;
+            runtime.dig_anim_y = action.y;
+            runtime.dig_anim_z = action.z;
+            runtime.dig_anim_start = std::chrono::steady_clock::now();
+            runtime.dig_anim_stage = 0;
+            runtime.dig_anim_checked = runtime.dig_anim_start;
+            runtime.dig_anim_total_ms = expected_ticks > 0 ? static_cast<std::int64_t>(expected_ticks) * 50 : 1800;
+            const std::uint64_t anim_sent = broadcast_play_block_destruction(runtime.slot,
+                    runtime.dig_anim_audience, runtime.dig_anim_dimension, action.x, action.y, action.z, 0);
+            ++runtime.dig_anim_packets;
+            log_net_hot("play conn=%llu Block Destruction(0x%X) pos=(%d,%d,%d) "
+                    "stage=0 -> %llu other player(s) (dig START; expected_ticks=%d total_ms=%lld)",
+                    static_cast<unsigned long long>(conn_index),
+                    static_cast<unsigned>(mc::net::kPlayClientboundBlockDestruction),
+                    action.x, action.y, action.z,
+                    static_cast<unsigned long long>(anim_sent), expected_ticks,
+                    static_cast<long long>(runtime.dig_anim_total_ms));
+
+            return true;
+        }
+        if (is_stop) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now()-runtime.dig_anim_start).count();
+            const std::int64_t current = expected_ticks < 0 ? 1800 : static_cast<std::int64_t>(expected_ticks)*50;
+            const auto required = (std::max)(runtime.dig_anim_total_ms,current);
+            // Include the START tick and the usual 70% finish tolerance.
+            // Recheck the tool to avoid borrowing another item's speed.
+            if ((elapsed/50 + 1)*500 < required*7) return correct();
+        }
+    }
+    // Record the hand before handing off the event to the tick thread. Loot
+    // may be evaluated after the last point of durability has been consumed.
+    if (old_state && action_gamemode == 0 && runtime.slot && inventory_jni_ensure()) {
+        auto& jni = inventory_jni();
+        bool attached = false;
+        if (JNIEnv* env = jni.capture_break_tool ? inventory_attach(jni, attached) : nullptr) {
+            env->CallStaticVoidMethod(jni.cls, jni.capture_break_tool, runtime.slot->entity_id,
+                mc_store_dimension(store), action.x, action.y, action.z, static_cast<jint>(old_state));
+            if (env->ExceptionCheck()) {
+                inventory_jni_note_exception(env, "captureBreakTool");
+                env->ExceptionClear();
+            }
+            inventory_detach(jni, attached);
+        }
+    }
     const bool vertical = mc::net::vertical::index_of(old_state) != 0;
     if (vertical || mc::net::beds::is_bed(old_state)) {
         const auto pair = vertical ? mc::net::vertical::removal(store, action.x, action.y, action.z, old_state)
@@ -17622,10 +17812,9 @@ std::string dim_block_name(mc_chunk_store* store, int x, int y, int z) {
 // ---------------------------------------------------------------------------
 //  B2：多维度辅助（方块状态查找 / 按需加载区块 / 下界传送门搜索与搭建 / 点燃）
 //
-//  传送门语义（如实）：obsidian 框（内空 2 宽 × 3 高，axis=x 或 z）+ flint_and_steel
-//  点燃 → 内部生成 nether_portal[axis]；玩家站在 portal 中 4 s（80 tick）→ 切维度：
-//  overworld(x,z) ↔ nether(x/8,z/8)；落点附近 16 格内已有传送门则复用，否则按目标
-//  地表搭建（obsidian 框 + portal）。末地无传送门（用 /execute in ... run tp 进入）。
+//  Obsidian interactions use the same host-thread item dispatch as crystals.
+//  nether_portal.cpp validates frame geometry, commits the complete panel
+//  and rechecks connected portal blocks after a frame is broken.
 // ---------------------------------------------------------------------------
 std::uint32_t dim_block_state(const char* name, const char* const* keys = nullptr,
                               const char* const* vals = nullptr, int n = 0) {
@@ -17634,8 +17823,8 @@ std::uint32_t dim_block_state(const char* name, const char* const* keys = nullpt
     for (std::uint32_t i = 0; i < count; ++i) {
         const char* bn = mc_reg_block_name(i);
         if (bn != nullptr && std::strcmp(bn, name) == 0) {
-            const std::uint32_t st = mc_reg_state_of(
-                i, keys, vals, static_cast<std::uint32_t>(n));
+            const std::uint32_t st = n ? mc_reg_state_of(
+                i, keys, vals, static_cast<std::uint32_t>(n)) : mc_reg_block_default_state(i);
             return st <= 0xFFFFu ? st : 0;
         }
     }
@@ -17652,108 +17841,21 @@ bool dim_load_chunk(mc_chunk_store* s, int cx, int cz) {
 bool dim_is_air_name(const std::string& n) {
     return n.empty() || n == "air" || n == "cave_air" || n == "void_air";
 }
-bool dim_is_lava_name(const std::string& n) { return n == "lava" || n == "flowing_lava"; }
-bool dim_is_water_name(const std::string& n) { return n == "water" || n == "bubble_column" || n == "flowing_water"; }
-
-// 在目标维度 store 的 (tx, ty_hint, tz) 附近找现成传送门或搭建一个。
-// 成功写回玩家落点 (ox, oy, oz)（站在 portal 方块内）；调用方须先把 TLS 切到 s。
-bool ensure_portal_in_store(mc_chunk_store* s, int dim, int tx, int y_hint, int tz,
-                            double* ox, double* oy, double* oz) {
-    if (s == nullptr || ox == nullptr || oy == nullptr || oz == nullptr) return false;
-    if (dim != 0 && dim != 1) return false;
-    if (tx < -29999000 || tx > 29999000 || tz < -29999000 || tz > 29999000) return false;
-    const int ccx = tx >> 4;
-    const int ccz = tz >> 4;
-    for (int dx = -1; dx <= 1; ++dx) {
-        for (int dz = -1; dz <= 1; ++dz) (void)dim_load_chunk(s, ccx + dx, ccz + dz);
-    }
-    // 1) 搜索已有传送门（x/z ±16，y 范围按维度）。
-    const int ylo = dim == 0 ? std::max(-60, y_hint - 24) : std::max(3, y_hint - 24);
-    const int yhi = dim == 0 ? std::min(300, y_hint + 24) : std::min(124, y_hint + 24);
-    for (int x = tx - 16; x <= tx + 16; ++x) {
-        for (int z = tz - 16; z <= tz + 16; ++z) {
-            for (int y = yhi; y >= ylo; --y) {
-                if (dim_block_name(s, x, y, z) == "nether_portal") {
-                    *ox = static_cast<double>(x) + 0.5;
-                    *oy = static_cast<double>(y);
-                    *oz = static_cast<double>(z) + 0.5;
-                    return true;
-                }
-            }
-        }
-    }
-    // 2) 搭建新传送门：找地表。
-    int y0 = 0;
-    if (dim == 1) {
-        auto solid_at = [&](int y) {
-            const std::string n = dim_block_name(s, tx, y, tz);
-            return !dim_is_air_name(n) && !dim_is_lava_name(n) && n != "nether_portal" &&
-                   n != "fire" && n != "soul_fire";
-        };
-        int probe = std::min(118, std::max(36, y_hint + 8));
-        // 起点可能埋在地形里：先向上爬到空气，再向下找最高实心面（避免把传送门修进山体）。
-        while (probe < 122 && solid_at(probe)) ++probe;
-        int surf = -1;
-        for (int y = probe; y >= 2; --y) {
-            if (solid_at(y)) {
-                surf = y;
-                break;
-            }
-        }
-        if (surf < 2) surf = 31;
-        y0 = surf + 1;
-    } else {
-        const int start = std::min(300, std::max(-50, y_hint + 8));
-        int surf = -10000;
-        for (int y = start; y >= -62; --y) {
-            const std::string n = dim_block_name(s, tx, y, tz);
-            if (!dim_is_air_name(n) && !dim_is_water_name(n) && !dim_is_lava_name(n) &&
-                n != "nether_portal" && n != "fire" && n != "soul_fire") {
-                surf = y;
-                break;
-            }
-        }
-        if (surf < -62) {
-            // 无地表（虚空/未生成）：在 y_hint 附近用黑曜石平台自建落点。
-            surf = std::max(-60, std::min(280, y_hint - 1));
-        }
-        y0 = surf + 1;
-    }
-    const std::uint32_t obsidian = dim_block_state("obsidian");
-    const char* axis_keys[] = {"axis"};
-    const char* axis_vals[] = {"x"};
-    const std::uint32_t portal_x = dim_block_state("nether_portal", axis_keys, axis_vals, 1);
-    if (obsidian == 0 || portal_x == 0 || y0 < 1 || y0 + 3 > 320) return false;
-    const int x0 = tx;
-    const int z0 = tz;
-    auto put = [&](int x, int y, int z, std::uint32_t st) -> bool {
-        const std::uint32_t old = mc_store_get(s, x, y, z);
-        if (old == st) return true;
-        return play_store_write_block(s, x, y, z, old, st).ok;
-    };
-    for (int x = x0 - 1; x <= x0 + 2; ++x) {
-        if (!put(x, y0 - 1, z0, obsidian)) return false;
-        if (!put(x, y0 + 3, z0, obsidian)) return false;
-    }
-    for (int y = y0; y <= y0 + 2; ++y) {
-        if (!put(x0 - 1, y, z0, obsidian)) return false;
-        if (!put(x0 + 2, y, z0, obsidian)) return false;
-        if (!put(x0, y, z0, portal_x)) return false;
-        if (!put(x0 + 1, y, z0, portal_x)) return false;
-    }
-    *ox = static_cast<double>(x0) + 0.5;
-    *oy = static_cast<double>(y0);
-    *oz = static_cast<double>(z0) + 0.5;
+// The destination search and the complete gate transaction live in
+// world/nether_travel.inl. Return the bottom portal cell in either dimension.
+bool ensure_portal_in_store(mc_chunk_store* store,int dim,int tx,int y_hint,int tz,
+                            double* ox,double* oy,double* oz) {
+    mc::nether_portal::Pos result{};
+    if (!store || mc_store_dimension(store)!=dim || !ox || !oy || !oz ||
+        !mc::nether_portal::destination(store,{tx,y_hint,tz},result)) return false;
+    *ox=result.x+.5;
+    *oy=static_cast<double>(result.y);
+    *oz=result.z+.5;
     return true;
 }
 
-// ============================================================================
-//  第 137 轮（round 104）：末地传送门（ender_eye 填框 → 12 眼激活 3x3 end_portal →
-//  站入传送至末地；末地平台含返回 end_portal → 站入回到进入前的要塞端门位置）。
-//  边界：末地平台为固定 (0, 99, 0) 5×5 黑曜石 + (0,100,0) 返回门；到达 (0.5,100,2.5)；
-//  返回目标 = 离开主世界时的位置（end_return_*；通常即要塞端门中心），200 tick 冷却；
-//  未通过端门进入末地（如 /execute in the_end）者无返回点 → 返回门不传送（明确日志）。
-// ============================================================================
+// The End entrance opens when all twelve eyes face the interior. The
+// separate arrival platform and dragon fight are managed by end_world.
 bool read_end_frame_props(std::uint32_t st, bool* eye, std::string* facing) {
     if (eye != nullptr) *eye = false;
     if (facing != nullptr) *facing = "north";
@@ -17834,146 +17936,8 @@ bool try_open_end_portal(mc_chunk_store* s, int fx, int fy, int fz, int dim,
     return false;
 }
 
-// 末地落点平台：y=99 的 5×5 黑曜石 + (0,100,0) 返回 end_portal；到达 (0.5,100,2.5)。
-// 调用方须先把 TLS 切到末地 store。
-bool ensure_end_arrival_platform(mc_chunk_store* s, bool survival, double* ox, double* oy, double* oz) {
-    if (s == nullptr || ox == nullptr || oy == nullptr || oz == nullptr) return false;
-    for (int dx = -1; dx <= 1; ++dx) {
-        for (int dz = -1; dz <= 1; ++dz) (void)dim_load_chunk(s, dx, dz);
-    }
-    const std::uint32_t obsidian = dim_block_state("obsidian");
-    const std::uint32_t end_portal = dim_block_state("end_portal");
-    if (obsidian == 0 || end_portal == 0) return false;
-    auto put = [&](int x, int y, int z, std::uint32_t st) -> bool {
-        const std::uint32_t old = mc_store_get(s, x, y, z);
-        if (old == st) return true;
-        if (!play_store_write_block(s, x, y, z, old, st).ok) return false;
-        (void)broadcast_play_block_update(x,y,z,st,2);
-        return true;
-    };
-    for (int x = -2; x <= 2; ++x) {
-        for (int z = -2; z <= 2; ++z) {
-            if (!put(x, 99, z, obsidian)) return false;
-        }
-    }
-    // Only survival travel starts the encounter. A second traveller must
-    // never reopen a gate while another player is still fighting.
-    if (survival) (void)mc::mobs::end::enter(approve_creature_spawn);
-    if (!put(0, 100, 0, mc::mobs::end::state().wire ? 0 : end_portal)) return false;
-    *ox = 0.5;
-    *oy = 100.0;
-    *oz = 2.5;
-    return true;
-}
-
-// 检查 (x0..x0+1, y0..y0+2, z0) 或 (x0, y0..y0+2, z0..z0+1) 是否为合法空框，
-// 若合法则写入 portal 方块并广播。返回写入的 portal 数（0 = 不合法）。
-int build_portal_at_frame(mc_chunk_store* s, int axis, int x0, int y0, int z0) {
-    const std::uint32_t obsidian = dim_block_state("obsidian");
-    const char* axis_keys[] = {"axis"};
-    const char* axis_vals[] = {axis == 0 ? "x" : "z"};
-    const std::uint32_t portal = dim_block_state("nether_portal", axis_keys, axis_vals, 1);
-    if (obsidian == 0 || portal == 0) return 0;
-    const int wx = axis == 0 ? 2 : 1;
-    const int wz = axis == 0 ? 1 : 2;
-    auto solid_obsidian = [&](int x, int y, int z) {
-        const std::uint32_t st = mc_store_get(s, x, y, z);
-        if (st == 0) return false;
-        const auto blk = mc_reg_block_of_state_exact(st);
-        const char* nm = blk < mc_reg_block_count() ? mc_reg_block_name(blk) : nullptr;
-        return nm != nullptr && std::strcmp(nm, "obsidian") == 0;
-    };
-    auto empty_or_portal = [&](int x, int y, int z) {
-        const std::string n = dim_block_name(s, x, y, z);
-        return dim_is_air_name(n) || n == "nether_portal" || n == "fire" ||
-               n == "soul_fire" || n == "short_grass" || n == "fern";
-    };
-    // 框：底 y0-1 / 顶 y0+3（宽 wx+2），两侧 x/z 列 y0..y0+2。
-    for (int d = -1; d <= wx; ++d) {
-        const int x = axis == 0 ? x0 + d : x0;
-        const int z = axis == 0 ? z0 : z0 + d;
-        if (!solid_obsidian(x, y0 - 1, z) || !solid_obsidian(x, y0 + 3, z)) return 0;
-    }
-    for (int y = y0; y <= y0 + 2; ++y) {
-        const int xa = axis == 0 ? x0 - 1 : x0;
-        const int za = axis == 0 ? z0 : z0 - 1;
-        const int xb = axis == 0 ? x0 + wx : x0;
-        const int zb = axis == 0 ? z0 : z0 + wx;
-        if (!solid_obsidian(xa, y, za) || !solid_obsidian(xb, y, zb)) return 0;
-    }
-    for (int y = y0; y <= y0 + 2; ++y) {
-        for (int dx = 0; dx < wx; ++dx) {
-            for (int dz = 0; dz < wz; ++dz) {
-                if (!empty_or_portal(x0 + dx, y, z0 + dz)) return 0;
-            }
-        }
-    }
-    int placed = 0;
-    for (int y = y0; y <= y0 + 2; ++y) {
-        for (int dx = 0; dx < wx; ++dx) {
-            for (int dz = 0; dz < wz; ++dz) {
-                const int x = x0 + dx;
-                const int z = z0 + dz;
-                const std::uint32_t old = mc_store_get(s, x, y, z);
-                if (old == portal) continue;
-                if (play_store_write_block(s, x, y, z, old, portal).ok) ++placed;
-            }
-        }
-    }
-    return placed;
-}
-
-// 打火石点燃：在点击的 obsidian 附近尝试所有 2×3 空框（X/Z 轴；y0 取点击 y 的 ±2）。
-bool try_ignite_nether_portal(PlayRuntime& runtime, mc_chunk_store* store, int cx, int cy,
-                              int cz, std::uint32_t sequence) {
-    if (runtime.dimension != 0 && runtime.dimension != 1) return false;
-    for (int axis = 0; axis <= 1; ++axis) {
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -3; dx <= 2; ++dx) {
-                for (int dz = -3; dz <= 2; ++dz) {
-                    const int x0 = cx + dx;
-                    const int y0 = cy + dy;
-                    const int z0 = cz + dz;
-                    if (axis == 0 && z0 != cz) continue;
-                    if (axis == 1 && x0 != cx) continue;
-                    const int placed = build_portal_at_frame(store, axis, x0, y0, z0);
-                    if (placed > 0) {
-                        // 广播 portal 方块（Block Update 队列）+ 回执。
-                        const char* axis_keys[] = {"axis"};
-                        const char* axis_vals[] = {axis == 0 ? "x" : "z"};
-                        const std::uint32_t portal =
-                            dim_block_state("nether_portal", axis_keys, axis_vals, 1);
-                        const int wx = axis == 0 ? 2 : 1;
-                        const int wz = axis == 0 ? 1 : 2;
-                        for (int y = y0; y <= y0 + 2; ++y) {
-                            for (int ddx = 0; ddx < wx; ++ddx) {
-                                for (int ddz = 0; ddz < wz; ++ddz) {
-                                    (void)broadcast_play_block_update(x0 + ddx, y, z0 + ddz,
-                                                                      portal,
-                                                                      runtime.dimension);
-                                }
-                            }
-                        }
-                        if (runtime.slot) {
-                            mc::net::WriteBuffer ack;
-                            mc::net::append_play_block_changed_ack(ack, sequence);
-                            (void)play_slot_send_frame(runtime.slot, ack);
-                        }
-                        log_net("play conn=%llu Use Item On(0x%X) -> PORTAL IGNITED: "
-                                "obsidian frame axis=%c inner=(%d,%d,%d) 2x3 portal blocks=%d "
-                                "(flint_and_steel; no item consumed: durability not modelled)",
-                                static_cast<unsigned long long>(runtime.slot
-                                    ? runtime.slot->conn_index : 0),
-                                static_cast<unsigned>(mc::net::kPlayServerboundUseItemOn),
-                                axis == 0 ? 'x' : 'z', x0, y0, z0, placed);
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    return false;
-}
+#include "end_structures.inl"
+#include "end_crystals.inl"
 
 bool handle_play_use_item_on(std::uint64_t conn_index,
                              const mc::net::PacketView& packet, PlayRuntime& runtime,
@@ -18030,9 +17994,16 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
                     return true;
                 }
             }
-            if (frame_name && runtime.slot && !runtime.sneaking &&
+            if (runtime.slot && mc::dragon_egg::is_egg(frame_state)) {
+                queue_egg(runtime.slot,runtime.dimension,use.x,use.y,use.z,use.hand,use.face,false);
+                ack_player_action_sequence(runtime,use.sequence);
+                return true;
+            }
+            if (frame_name && runtime.slot && (
+                    std::strcmp(frame_name,"obsidian") == 0 || std::strcmp(frame_name,"bedrock") == 0 ||
+                    (!runtime.sneaking &&
                     (std::strcmp(frame_name, "cauldron") == 0 || std::string_view(frame_name).ends_with("_cauldron") ||
-                     std::strcmp(frame_name, "beehive") == 0 || std::strcmp(frame_name, "bee_nest") == 0)) {
+                     std::strcmp(frame_name, "beehive") == 0 || std::strcmp(frame_name, "bee_nest") == 0)))) {
                 const int result = play_use_block_item(runtime.slot->entity_id, runtime.dimension, use, frame_state);
                 if (result != 0) {
                     mc::net::WriteBuffer ack;
@@ -18132,22 +18103,6 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
                             opened ? " | PORTAL OPENED: 12 eyes -> 3x3 end_portal" : "");
                     return true;
                 }
-            }
-        }
-    }
-
-    // ---- B2：flint_and_steel + obsidian → 点燃下界传送门（2×3 空框 + portal）----
-    if (runtime.dimension == 0 || runtime.dimension == 1) {
-        const std::uint32_t click_state =
-            mc::net::play_store_read_block(store, use.x, use.y, use.z);
-        if (click_state != 0) {
-            const auto click_block = mc_reg_block_of_state_exact(click_state);
-            const char* cb_name = click_block < mc_reg_block_count()
-                                      ? mc_reg_block_name(click_block) : nullptr;
-            if (use.hand == 0 && action_gamemode < 2 && cb_name && std::strcmp(cb_name, "obsidian") == 0 &&
-                inventory_held_item_debug().find("FLINT_AND_STEEL") != std::string::npos &&
-                try_ignite_nether_portal(runtime, store, use.x, use.y, use.z, use.sequence)) {
-                return true;
             }
         }
     }
@@ -21463,19 +21418,21 @@ void survival_sync_health(const PlaySlotPtr& slot, const char* why) {
 }
 
 // 对玩家施加一次环境/效果伤害：C++ 池扣血 → Set Health + Damage Event + Hurt 事件。
-void survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount, int dtype,
-                           const char* cause, double resistance_mult, const PlayerLanding* landing = nullptr) {
-    if (!slot || pool_slot < 0 || (!(amount > 0.0) && !landing)) return;
+bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount, int dtype,
+                           const char* cause, double resistance_mult, const PlayerLanding* landing = nullptr,
+                           int ranged_source = 0, const CombatMotion* blast = nullptr) {
+    if (!slot || pool_slot < 0 || (!(amount > 0.0) && !landing)) return false;
     double before = mc_entity_health(pool_slot);
-    if (!(before > 0.0)) return;
+    if (!(before > 0.0)) return false;
     const double mult = std::max(0.0, std::min(1.0, resistance_mult));
     double dmg = amount;
     double impulse = 0;
     bool synchronous = false;
+    std::optional<CombatMotion> push;
     const int rc = settle_incoming_damage(mc_bridge_current(), slot, pool_slot, slot->dimension,
         nullptr, dtype, static_cast<int>(std::lround((1.0 - mult) * 5)), dmg, before, impulse, synchronous,
-        nullptr, landing);
-    if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) return;
+        nullptr, landing, &push, ranged_source, blast);
+    if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) return false;
     const double after = mc_entity_health(pool_slot);
     PlayPlayerState stats;
     std::string text;
@@ -21488,15 +21445,19 @@ void survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
     } else {
         mc::net::append_play_set_health(frame, static_cast<float>(after), 20, 5.0f);
     }
-    mc::net::append_play_damage_event(frame, slot->entity_id, dtype, -1, -1);
+    const int source = ranged_source > 0 ? ranged_source : -1;
+    const int owner = ranged_source>0 ? fireball_tick::owner(ranged_source) : 0;
+    mc::net::append_play_damage_event(frame, slot->entity_id, dtype, owner>0 ? owner : source, source);
     mc::net::append_play_entity_status(frame, slot->entity_id, 2 /* hurt */);
     (void)play_slot_send_frame(slot, frame);
+    if (push) entity_track_knockback(slot->entity_id,source,push);
     if (after <= 0.0) {
-        slot->death = {0, {}, dtype, dmg};
+        slot->death = {owner,owner && !play_slot_by_entity(owner) ? "Ghast" : "",dtype,dmg};
     }
     log_net_hot("play survival damage: player=%d cause=%s dmg=%.2f (mult=%.2f) health "
                 "%.2f -> %.2f type=%d", slot->entity_id, cause, dmg, mult, before, after,
                 dtype);
+    return true;
 }
 
 void survival_tick() {
@@ -21687,7 +21648,7 @@ void survival_tick() {
         // Portal cooldown and dwell time apply to creative players too.
         // The entry switch cannot strand players who are returning from the Nether.
         // ---- 第 137 轮（round 104）：末地传送门旅行（站在 end_portal 中 2 s = 40 tick）----
-        //   主世界端门 → 末地固定平台 (0.5,100,2.5)（含返回门 (0,100,0)）；末地返回门 →
+        //   主世界端门 → 末地东侧独立平台；主岛祭坛返回门 →
         //   离开主世界时记录的端门位置（end_return_*，通常是要塞端门中心），40 tick 冷却。
         {
             const bool in_nether_portal = (feet == "nether_portal" || head == "nether_portal");
@@ -21696,6 +21657,11 @@ void survival_tick() {
             const bool ready = cooldown <= static_cast<std::int32_t>(now) &&
                 !slot->portal_travel_pending.load(std::memory_order_acquire);
             bool handled = false;
+            if (ready && (feet == "end_gateway" || head == "end_gateway")) {
+                t.portal_ticks = 0;
+                if (end_world::gateway(slot,{bx,feet == "end_gateway" ? by : eye_y,bz},static_cast<int>(now)))
+                    continue;
+            }
             if (in_nether_portal && !in_end_portal && ready &&
                 (pdim == 1 || (pdim == 0 && mc::rules::enabled(mc::rules::Id::EnterNether)))) {
                 handled = true;
@@ -21749,7 +21715,7 @@ void survival_tick() {
                             slot->end_return_y = pos.y;
                             slot->end_return_z = pos.z;
                             slot->end_return_valid.store(true, std::memory_order_release);
-                            ok = ensure_end_arrival_platform(dstore, slot->gamemode == 0, &ox, &oy, &oz);
+                            ok = end_world::arrival(dstore, slot->gamemode == 0, &ox, &oy, &oz);
                             if (!ok) slot->end_return_valid.store(false, std::memory_order_release);
                         } else if (slot->end_return_valid.load(std::memory_order_acquire)) {
                             ox = slot->end_return_x;
@@ -22359,6 +22325,9 @@ void experience_net_tick() {
 }
 
 // The tracker shares the host tick's private PlaySlot and combat helpers.
+#include "blast_blocks.inl"
+#include "end_fight.inl"
+#include "fireball_tick.inl"
 #include "projectile_tick.inl"
 #include "ender_eye_tick.inl"
 }  // namespace
@@ -22435,6 +22404,13 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
     runtime.slot->published_arrows.clear();
     append_play_remove_entities(frame, runtime.slot->published_eyes.data(), runtime.slot->published_eyes.size());
     runtime.slot->published_eyes.clear();
+    append_play_remove_entities(frame, runtime.slot->published_crystals.data(), runtime.slot->published_crystals.size());
+    runtime.slot->published_crystals.clear();
+    append_play_remove_entities(frame, runtime.slot->published_breath.data(), runtime.slot->published_breath.size());
+    runtime.slot->published_breath.clear();
+    append_play_remove_entities(frame, runtime.slot->published_fireballs.data(), runtime.slot->published_fireballs.size());
+    runtime.slot->published_fireballs.clear();
+    runtime.slot->crystal_revision = 0;
     runtime.slot->active_hand.store(0, std::memory_order_release);
     runtime.slot->player_epoch.fetch_add(1, std::memory_order_acq_rel);
     g_pose_view_revision.fetch_add(1, std::memory_order_release);
@@ -22533,6 +22509,14 @@ bool approve_creature_spawn(int dimension, int wire, int origin) {
     HostActionCall call;
     if (!call.jni.creature_spawn) return true; // older runtimes have no spawn listener
     if (!call.env) return false;
+    if (origin==6 && call.jni.spawner_spawn) {
+        int x=0,y=0,z=0;
+        if (mc::mobs::spawner_source(dimension,wire,x,y,z)) {
+            const bool ok=call.env->CallStaticBooleanMethod(call.jni.bootstrap_cls,
+                call.jni.spawner_spawn,dimension,wire,x,y,z)==JNI_TRUE;
+            return !call.failed("networkSpawnerSpawn") && ok;
+        }
+    }
     const bool approved = call.env->CallStaticBooleanMethod(call.jni.bootstrap_cls,
             call.jni.creature_spawn,dimension,wire,origin) == JNI_TRUE;
     return !call.failed("networkCreatureSpawn") && approved;
@@ -22682,6 +22666,79 @@ void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32
                 peer->dimension == dimension && peer->mob_scope.radius > 0 && peer->orb_epoch == peer->player_epoch)
             out.push_back(peer->entity_id);
     }
+}
+
+void crystal_tracking_players(int dim, int wire, std::vector<std::int32_t>& out) {
+    out.clear();
+    for (const auto& peer : play_slots_snapshot_all())
+        if (end_world::known(peer,dim,wire)) out.push_back(peer->entity_id);
+}
+
+void crystal_snapshots(int dim, int wire, std::vector<std::int32_t>& out) {
+    out.clear();
+    if (!mc::mobs::end::writable(dim)) return;
+    auto* store = mc_store_dimension_store(dim);
+    for (const auto& c : mc::mobs::end::arena(dim).crystals) {
+        if ((wire && c.wire != wire) || !mc_store_has_chunk(store,c.x>>4,c.z>>4)) continue;
+        out.insert(out.end(),{c.wire,c.x,c.y,c.z,c.flags,c.bx,c.by,c.bz,c.origin});
+    }
+}
+
+void fireball_snapshots(int dim, int wire, std::vector<double>& out) {
+    out.clear();
+    for (const auto& b : fireball_tick::balls) {
+        if (b.removed || b.dimension!=dim || (wire && wire!=b.wire)) continue;
+        out.insert(out.end(),{static_cast<double>(b.wire),static_cast<double>(dim),
+            static_cast<double>(b.owner),b.player?1.:0.,b.position.x,b.position.y,b.position.z,
+            b.velocity.x,b.velocity.y,b.velocity.z,b.power,static_cast<double>(b.age),b.fire?1.:0.});
+    }
+}
+
+bool fireball_action(int wire, int operation, const double* values, int count) {
+    auto* b=fireball_tick::find(wire);
+    return b && b->edit(operation,values,count);
+}
+
+void fireball_trackers(int dim, int wire, std::vector<std::int32_t>& out) {
+    out.clear();
+    const auto* b=fireball_tick::find(wire);
+    if (!b || b->dimension!=dim) return;
+    for (const auto& p : play_slots_snapshot_all())
+        if (fireball_tick::known(p,dim,wire)) out.push_back(p->entity_id);
+}
+
+void publish_spawner(int dim, int x, int y, int z) {
+    auto* store = mc_store_dimension_store(dim);
+    if (!store || mc_store_get(store,x,y,z)!=mc::spawners::state()) return;
+    const auto rows=mc::chunkdata::spawners_in(store,x>>4,z>>4);
+    if (!rows) return;
+    const auto it=mc::spawners::locate(*rows,{x,y,z});
+    if (it==rows->end()) return;
+    const auto tag=mc::spawners::wire(*it);
+    if (tag.empty()) return;
+    WriteBuffer payload,frame;
+    payload.append_i64(end_world::packed(x,y,z));
+    payload.append_varint(mc::spawners::kType);
+    payload.append(tag.data(),tag.size());
+    packet_append(frame,0x06,payload.data(),payload.size());
+    end_world::send_near(frame,dim,x,z);
+}
+
+void publish_end_gateway(int dim, int x, int y, int z) {
+    end_world::publish_gateway(dim,{x,y,z});
+}
+
+int dragon_breath(int actor, int expected) {
+    return end_world::bottle(actor,expected);
+}
+
+bool end_action(int op, const std::int32_t* args, int count) {
+    return end_world::action(op,args,count);
+}
+
+int place_crystal(int op, int actor, int dim, int x, int y, int z, int expected,
+                  int wire, int flags, int bx, int by, int bz) {
+    return end_world::place(op,actor,dim,x,y,z,expected,wire,flags,bx,by,bz);
 }
 
 bool load_ender_eyes(const char* root) noexcept {
@@ -22877,6 +22934,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     // 无 mob 时一次空判断即返回（默认运行零输出、零成本）。
     static thread_local std::vector<std::int32_t> end_players;
     end_players.clear();
+    end_world::before_mobs();
     mob_net_tick(world_time, end_players);
     {
         const auto battle = mc::mobs::end::state();
@@ -22891,25 +22949,12 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
             }
             bar_active = battle.wire != 0;
         }
-        // Retry an unavailable exit after a world reload. Do not replace
-        // player blocks in a completed arena just because a portal is absent.
-        if (battle.defeated && !battle.exit_checked) {
-            auto* end_store = mc_store_dimension_store(2);
-            if (end_store && mc_store_has_chunk(end_store,0,0)) {
-                const auto old = mc_store_get(end_store,0,100,0);
-                const auto portal = dim_block_state("end_portal");
-                if (portal && old == portal) mc::mobs::end::exit_opened();
-                if (portal && !old) {
-                    mc_store_set_thread_current(end_store);
-                    if (play_store_write_block(end_store,0,100,0,0,portal).ok) {
-                        mc::mobs::end::exit_opened();
-                        (void)broadcast_play_block_update(0,100,0,portal,2);
-                    }
-                    mc_store_set_thread_current(nullptr);
-                }
-            }
-        }
     }
+    end_world::tick();
+    fireball_tick::tick();
+    end_world::egg_uses();
+    mc::dragon_egg::tick();
+    mc::nether_portal::tick();
     // 事件生产者修复：真实客户端攻击实体（Use Entity 0x19）→ C++ 战斗结算 →
     // EV_ENTITY_DAMAGE 入环（下一行 jvm.tick 派发 EntityDamageEvent）。无攻击时零成本。
     combat_net_tick();

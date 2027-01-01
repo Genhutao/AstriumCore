@@ -14,11 +14,34 @@ inline constexpr char kTime[] = "InhabitedTime";
 inline constexpr std::size_t kMaxBytes = 2U * 1024U * 1024U;
 using Bytes = std::vector<std::uint8_t>;
 
+// A nullptr list costs no per-cell storage. Empty nbt on a changed row
+// removes exactly one block entity while preserving unrelated list entries.
+struct Gateway {
+    int x, y, z;
+    Bytes nbt;
+    bool changed = false;
+};
+using Gateways = std::vector<Gateway>;
+
+// Spawner timers are mutable during play. Keep the full source row immutable
+// so advancing a countdown never re-encodes NBT or loses custom fields.
+struct Spawner {
+    int x = 0, y = 0, z = 0;
+    std::shared_ptr<const Bytes> data;
+    int delay = -2; // -2 opaque/inactive, -1 initialise, 0 ready, >0 remaining ticks
+    int min_delay = 200, max_delay = 800, count = 4;
+    int limit = 6, activation = 16, range = 4;
+    bool changed = false;
+};
+using Spawners = std::vector<Spawner>;
+
 // Lives with store_chunk, including lazy chunks. The save plan retains immutable
 // bytes after it releases the store lock. Invalid source fields stay opaque.
 struct Snapshot {
     std::shared_ptr<const Bytes> values;
     std::shared_ptr<const Bytes> structures;
+    std::shared_ptr<const Gateways> gateways;
+    std::shared_ptr<const Spawners> spawners;
     std::int64_t inhabited = 0;
     bool invalid_values = false;
     bool invalid_time = false;
@@ -26,7 +49,13 @@ struct Snapshot {
     bool replace_time = false;
     bool invalid_structures = false;
     bool replace_structures = false;
-    bool changed() const noexcept { return replace_values || replace_time || replace_structures; }
+    bool invalid_gateways = false;
+    bool replace_gateways = false;
+    bool invalid_spawners = false;
+    bool replace_spawners = false;
+    bool changed() const noexcept {
+        return replace_values || replace_time || replace_structures || replace_gateways || replace_spawners;
+    }
 };
 
 struct PlayerPoint {
@@ -50,5 +79,9 @@ bool read(const mc_chunk_store* store, int cx, int cz, Snapshot& result);
 bool set_values(mc_chunk_store* store, int cx, int cz, Bytes bytes);
 bool set_structure_data(mc_chunk_store* store, int cx, int cz, const char* key, bool generated,
                         bool add_reference, std::span<const std::uint8_t> values);
+bool set_gateway(mc_chunk_store* store, int x, int y, int z, const Bytes& expected, Bytes proposal);
+bool set_spawner_delay(mc_chunk_store* store, const Spawner& expected, int delay);
+bool has_spawners(const mc_chunk_store* store) noexcept;
+std::shared_ptr<const Spawners> spawners_in(const mc_chunk_store* store, int cx, int cz);
 bool set_time(mc_chunk_store* store, int cx, int cz, std::int64_t ticks);
 } // namespace mc::chunkdata

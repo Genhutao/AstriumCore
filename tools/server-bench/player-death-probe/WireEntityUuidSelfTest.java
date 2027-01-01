@@ -15,8 +15,10 @@ public final class WireEntityUuidSelfTest {
 
     private static UUID expected(WireEntityUuid family, int id) {
         ByteBuffer b = ByteBuffer.allocate(16);
-        if (family == WireEntityUuid.MOB) {
-            b.put("MCMOBS".getBytes(StandardCharsets.US_ASCII));
+        if (family == WireEntityUuid.MOB || family == WireEntityUuid.END_CRYSTAL || family == WireEntityUuid.FIREBALL) {
+            String prefix = family == WireEntityUuid.MOB ? "MCMOBS" :
+                    family == WireEntityUuid.END_CRYSTAL ? "MCCRYS" : "MCFIRE";
+            b.put(prefix.getBytes(StandardCharsets.US_ASCII));
             b.put((byte) (0x40 | (id >>> 24 & 15))).put((byte) (id >>> 16));
             b.put((byte) (0x80 | (id >>> 8 & 63))).put((byte) id);
             b.put("mobs".getBytes(StandardCharsets.US_ASCII));
@@ -55,6 +57,6 @@ public final class WireEntityUuidSelfTest {
                 Integer.MAX_VALUE}) verify(id);
         Random random = new Random(774);
         for (int i = 0; i < 100_000; i++) verify(1 + random.nextInt(Integer.MAX_VALUE));
-        System.out.println("PASS item, mob and orb wire UUIDs, high bits, cross-family and malformed inputs");
+        System.out.println("PASS crystal, item, mob and orb wire UUIDs, high bits, cross-family and malformed inputs");
     }
 }

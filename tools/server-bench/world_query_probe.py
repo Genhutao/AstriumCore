@@ -71,7 +71,17 @@ def verify_structures(out, removed):
             check(info.get('keep_unknown') == 371 and start['Children'][0]['unknown_piece'] == 991
                   and info['starts']['minecraft:village_plains']['id'] == 'INVALID', 'unknown data lost')
         else:
-            check(info['starts'] == {} and len(start['Children']) == (10 if dim == 1 else 2), 'native geometry', dim)
+            check(info['starts'] == {} and len(start['Children']) == (22 if dim == 1 else 2), 'native geometry', dim)
+            if dim == 1:
+                boxes = {tuple(child['BB']) for child in start['Children']}
+                check((-96, 64, 6, 96, 65, 10) in boxes and len(boxes) == 22, 'bridge', boxes)
+                for side in (-1, 1):
+                    x, z = side * 48, 8 + side * 21
+                    check((x - 8, 64, z - 7, x + 8, 73, z + 7) in boxes, 'fortress hall', boxes)
+                    for dx in (-6, 6):
+                        for dz in (-5, 5):
+                            check((x + dx - 1, 20, z + dz - 1, x + dx + 1, 63, z + dz + 1) in boxes,
+                                  'fortress support', boxes)
         print('PASS structure disk', dim, removed, flush=True)
 
 

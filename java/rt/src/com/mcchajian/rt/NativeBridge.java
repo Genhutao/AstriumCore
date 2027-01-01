@@ -799,6 +799,37 @@ public final class NativeBridge {
     public static native long[] mobBreedCause(int dimension, int entityId);
     /** Bound wire, previous kill, portal present, portal X/Y/Z, vanilla phase. Null outside a fight world. */
     public static native long[] endDragonBattle();
+    /** Five ints per entry: x, y, z, current state, proposed state. Interior first, frame last. */
+    public static native int[] worldPortalFrame(int dimension, int x, int y, int z);
+    /** Under one store lock, compare the entire frame and publish the interior only if unchanged. */
+    public static native boolean worldIgnitePortal(int dimension, int[] frame);
+    /** Complete named NBT of a loaded End gateway, or null. No implicit chunk load. */
+    public static native byte[] worldEndGateway(int dimension, int x, int y, int z);
+    /** Compares the original document and writes the entire replacement under the same store lock. */
+    public static native boolean worldWriteEndGateway(int dimension, int x, int y, int z,
+                                                       byte[] expected, byte[] proposal);
+    /** Loaded spawner's named disk NBT, including the current countdown. Never loads a chunk. */
+    public static native byte[] worldSpawner(int dimension, int x, int y, int z);
+    /** Stale NBT, invalid spawn templates and unloaded destinations must be rejected atomically. */
+    public static native boolean worldWriteSpawner(int dimension, int x, int y, int z,
+                                                   byte[] expected, byte[] proposal);
+    /** Additional End fight state: respawn phase ordinal, generated gateways, remaining death ticks. */
+    public static native int[] endState();
+    /** Zero requests a nearby dragon cloud. A positive ID commits one bottle after revalidation. */
+    public static native int dragonBreath(int actor, int expectedWire);
+    /** Each row: entity ID, base block XYZ, flags, beam XYZ, spawn origin. ID 0 selects all. */
+    public static native int[] crystalSnapshots(int dimension, int entityId);
+    public static native int[] crystalTrackers(int dimension, int entityId);
+    /** One row per ghast fireball: id, dimension, owner, player flag, xyz, velocity, power, age, fire. */
+    public static native double[] worldFireballs(int dimension, int entityId);
+    /** Operations remove, velocity xyz, and explosion power + incendiary flag. */
+    public static native boolean worldFireballAction(int entityId, int operation, double[] values);
+    public static native int[] worldFireballTrackers(int dimension, int entityId);
+    /** Server-thread transaction on the End fight or a specific crystal. */
+    public static native boolean endAction(int action, int[] arguments);
+    /** 0 reserve an unpublished wire ID, 1 revalidate and publish, 2 abandon the reservation. */
+    public static native int placeCrystal(int operation, int actor, int dimension, int x, int y, int z,
+                                          int expectedState, int wire, int flags, int beamX, int beamY, int beamZ);
     /** Eight consecutive x/y/z/width/height tuples for a specific loaded parent. */
     public static native double[] endDragonParts(int dimension, int entityId);
     /** Type name, with native width, height and maximum health written to the destination. */

@@ -212,6 +212,23 @@ public final class PlayerProtection {
         return replacement == null ? 2 : 1;
     }
 
+    /** Charge a confirmed break without ever transferring wear to a listener's replacement. */
+    public static void miningWear(McPlayer player, PlayerInventoryImpl.MiningHand capture, int amount) {
+        var inventory = inventory(player);
+        var tool = inventory.currentMiningTool(capture);
+        if (tool == null) return;
+        var world = player.getWorld();
+        try {
+            var next = preparedWear(player, tool, amount, false);
+            if (next == tool.before() || !player.isOnline() || player.getGameMode() != GameMode.SURVIVAL ||
+                    player.getWorld() != world || inventory(player) != inventory) return;
+            if (inventory.commitMiningWear(capture, tool, next) && next == null) broken(player, tool);
+        } finally {
+            // Correct client prediction for Unbreaking, vetoes and slot changes too.
+            if (player.isOnline()) player.updateInventory();
+        }
+    }
+
     static void broken(McPlayer player, CombatItem item) {
         var plugins = BukkitBridge.pluginManager();
         if (plugins != null) plugins.call(new PlayerItemBreakEvent(player, item.before().clone()));

@@ -1,0 +1,11 @@
+name: SpawnerProbe
+version: "1.0"
+main: probe.SpawnerProbe
+api-version: "1.21"
+commands:
+  spawnprobe:
+    description: Inspect a real fortress spawner and its events
+    permission: spawnprobe.admin
+permissions:
+  spawnprobe.admin:
+    default: op

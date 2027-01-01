@@ -23,6 +23,7 @@
 #endif
 #include "../world/worldtime.h"
 #include "../world/worldgen.h"
+#include "../world/dragon_egg.h"
 #include "../world/forceload.h"
 #include "../world/worldsave.h"   // N6：level.dat 退出写回（时间/天气持久化）
 #include "../world/leveldat.h"    // P0：出生点（Data.SpawnX/Y/Z）读取
@@ -1621,6 +1622,7 @@ static void apply_level_gamerules(const mc_leveldat& ld, mc_worldtime* wt, int f
 }
 
 int main(int argc, char** argv) {
+    mc::dragon_egg::reset();
 
     // ---- 品牌横幅（第 17 轮：项目正式命名为 AstriumCore）--------------------
     // 唯一前缀 [astrium]，不与任何门禁断言行冲突；内部标识（mcchajian 包 /
@@ -3515,6 +3517,7 @@ int main(int argc, char** argv) {
     }
     // 生物子系统：回收全部 mob（释放实体池槽；网络已停，不再发包）。
     mc_mobs_shutdown();
+    mc::dragon_egg::reset();
     // 世界模拟：释放内部队列/规则状态（引擎本身由 host_world_tick_wiring_shutdown 停）。
     mc_worldplay_shutdown();
     // P1-13：先停方块刻引擎 + 释放光照域缓存（tick 线程；网络已停，不再发包）。

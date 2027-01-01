@@ -55,6 +55,9 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../world/packet_light_cache.h"
 #include "../../gen/light_data.gen.h"
 #include "../bridge/chunk_extras.h"
+#include "../world/end_gateway.h"
+#include "../world/blaze_spawner.h"
+#include "../world/nether_portal.h"
 #include "structure_starts.h"
 #include "../net/play_chunk_scope.h"
 #include "../net/chunk_packet.h"
@@ -4083,16 +4086,182 @@ jboolean JNICALL mc_jni_launchEnderEye(JNIEnv* env, jclass, jint actor, jint dim
     MC_JNI_GUARD_END(env, "mc_jni_launchEnderEye", JNI_FALSE)
 }
 
+jintArray JNICALL mc_jni_endState(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"endState") || !mc_store_dimension_store(2)) return nullptr;
+    const auto& arena = mc::mobs::end::arena();
+    const jint row[] = {arena.phase, arena.gateways, arena.death.remaining};
+    auto out = env->NewIntArray(3);
+    if (out) env->SetIntArrayRegion(out,0,3,row);
+    return out;
+    MC_JNI_GUARD_END(env, "mc_jni_endState", nullptr)
+}
+
+template <void (*Read)(int, int, std::vector<std::int32_t>&)>
+jintArray JNICALL mc_jni_crystalRead(JNIEnv* env, jclass, jint dimension, jint wire) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"crystalRead") || dimension < 0 || dimension > 2 || wire < 0) return nullptr;
+    std::vector<std::int32_t> rows;
+    Read(dimension,wire,rows);
+    const auto size = static_cast<jsize>(rows.size());
+    auto out = env->NewIntArray(size);
+    if (out && size) {
+        std::vector<jint> fields(rows.begin(),rows.end());
+        env->SetIntArrayRegion(out,0,size,fields.data());
+    }
+    return out;
+    MC_JNI_GUARD_END(env, "mc_jni_crystalRead", nullptr)
+}
+
+jboolean JNICALL mc_jni_endAction(JNIEnv* env, jclass, jint action, jintArray args) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"endAction")) return JNI_FALSE;
+    const auto size = args ? env->GetArrayLength(args) : -1;
+    if (size > static_cast<jsize>(mc::mobs::end::kMaxCrystals)) return JNI_FALSE;
+    std::vector<jint> fields(size > 0 ? size : 0);
+    if (size > 0) {
+        env->GetIntArrayRegion(args,0,size,fields.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
+    }
+    const std::vector<std::int32_t> values(fields.begin(),fields.end());
+    return mc::net::end_action(action,values.data(),size) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_endAction", JNI_FALSE)
+}
+
+jintArray JNICALL mc_jni_worldPortalFrame(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldPortalFrame"), dim);
+    mc::nether_portal::Rows result;
+    if (!store || !mc::nether_portal::frame(store,{x,y,z},result)) return nullptr;
+    const std::vector<jint> data(result.begin(),result.end());
+    const auto n = static_cast<jsize>(data.size());
+    auto array = env->NewIntArray(n);
+    if (array && n) env->SetIntArrayRegion(array,0,n,data.data());
+    return array;
+    MC_JNI_GUARD_END(env, "mc_jni_worldPortalFrame", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldIgnitePortal(JNIEnv* env, jclass, jint dim, jintArray frame) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldIgnitePortal"), dim);
+    if (!store || !frame) return JNI_FALSE;
+    const auto n = env->GetArrayLength(frame);
+    if (n <= 0 || n > mc::nether_portal::kWords * mc::nether_portal::kMaxCells ||
+        n % mc::nether_portal::kWords) return JNI_FALSE;
+    std::vector<jint> data(n);
+    env->GetIntArrayRegion(frame,0,n,data.data());
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    mc::nether_portal::Rows edits(data.begin(),data.end());
+    return mc::nether_portal::ignite(store,edits) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldIgnitePortal", JNI_FALSE)
+}
+
+jdoubleArray JNICALL mc_jni_worldFireballs(JNIEnv* env, jclass, jint dim, jint wire) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env, "worldFireballs") || dim < 0 || dim > 2 || wire < 0) return nullptr;
+    std::vector<double> rows;
+    mc::net::fireball_snapshots(dim,wire,rows);
+    const auto n = static_cast<jsize>(rows.size());
+    auto result = env->NewDoubleArray(n);
+    if (result && n) env->SetDoubleArrayRegion(result, 0, n, rows.data());
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldFireballs", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldFireballAction(JNIEnv* env, jclass, jint wire, jint op, jdoubleArray values) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"worldFireballAction") || wire <= 0) return JNI_FALSE;
+    const auto n = values ? env->GetArrayLength(values) : 0;
+    if (n > 3) return JNI_FALSE;
+    double buffer[3]{};
+    if (n) env->GetDoubleArrayRegion(values,0,n,buffer);
+    return !env->ExceptionCheck() && mc::net::fireball_action(wire,op,buffer,n) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldFireballAction", JNI_FALSE)
+}
+
+static jbyteArray tile_bytes(JNIEnv* env, const mc::chunkdata::Bytes& bytes) {
+    const auto n = static_cast<jsize>(bytes.size());
+    auto result = env->NewByteArray(n);
+    if (result) env->SetByteArrayRegion(result, 0, n, reinterpret_cast<const jbyte*>(bytes.data()));
+    return result;
+}
+
+static bool read_tile_bytes(JNIEnv* env, jbyteArray input, mc::chunkdata::Bytes& bytes, std::size_t limit) {
+    if (!input) return false;
+    const auto n = env->GetArrayLength(input);
+    if (n < 4 || static_cast<std::size_t>(n) > limit) return false;
+    bytes.resize(n);
+    env->GetByteArrayRegion(input, 0, n, reinterpret_cast<jbyte*>(bytes.data()));
+    return !env->ExceptionCheck();
+}
+
+jbyteArray JNICALL mc_jni_worldEndGateway(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldEndGateway"), dim);
+    mc::chunkdata::Bytes bytes;
+    if (!store || !mc::gateways::read(store, {x, y, z}, bytes)) return nullptr;
+    return tile_bytes(env, bytes);
+    MC_JNI_GUARD_END(env, "mc_jni_worldEndGateway", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldWriteEndGateway(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                             jbyteArray expected, jbyteArray proposal) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldWriteEndGateway"), dim);
+    mc::chunkdata::Bytes before, after;
+    if (!store || !read_tile_bytes(env, expected, before, mc::gateways::kLimit) ||
+        !read_tile_bytes(env, proposal, after, mc::gateways::kLimit) ||
+        !mc::chunkdata::set_gateway(store, x, y, z, before, std::move(after))) return JNI_FALSE;
+    mc::net::publish_end_gateway(dim, x, y, z);
+    return JNI_TRUE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldWriteEndGateway", JNI_FALSE)
+}
+
+jbyteArray JNICALL mc_jni_worldSpawner(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldSpawner"), dim);
+    mc::chunkdata::Bytes bytes;
+    if (!store || !mc::spawners::read(store, {x, y, z}, bytes)) return nullptr;
+    return tile_bytes(env, bytes);
+    MC_JNI_GUARD_END(env, "mc_jni_worldSpawner", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldWriteSpawner(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                             jbyteArray expected, jbyteArray proposal) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldWriteSpawner"), dim);
+    mc::chunkdata::Bytes before, after;
+    if (!store || !read_tile_bytes(env, expected, before, mc::chunkdata::kMaxBytes) ||
+        !read_tile_bytes(env, proposal, after, mc::chunkdata::kMaxBytes) ||
+        !mc::spawners::write(store, {x, y, z}, before, after)) return JNI_FALSE;
+    mc::net::publish_spawner(dim, x, y, z);
+    return JNI_TRUE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldWriteSpawner", JNI_FALSE)
+}
+
+jint JNICALL mc_jni_dragonBreath(JNIEnv* env, jclass, jint actor, jint expected) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"dragonBreath")) return -1;
+    return mc::net::dragon_breath(actor,expected);
+    MC_JNI_GUARD_END(env, "mc_jni_dragonBreath", -1)
+}
+
+jint JNICALL mc_jni_placeCrystal(JNIEnv* env, jclass, jint op, jint actor, jint dim,
+        jint x, jint y, jint z, jint expected, jint wire, jint flags, jint bx, jint by, jint bz) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"placeCrystal")) return 0;
+    return mc::net::place_crystal(op,actor,dim,x,y,z,expected,wire,flags,bx,by,bz);
+    MC_JNI_GUARD_END(env, "mc_jni_placeCrystal", 0)
+}
+
 jlongArray JNICALL mc_jni_endDragonBattle(JNIEnv* env, jclass) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env, "endDragonBattle")) return nullptr;
     auto* store = mc_store_dimension_store(2);
     if (!store) return nullptr;
     const auto state = mc::mobs::end::state();
-    const auto block = mc_reg_find_block("end_portal");
-    const bool portal = block >= 0 && mc_reg_block_of_state(mc_store_get(store,0,100,0)) ==
-        static_cast<std::uint32_t>(block);
-    const jlong fields[] = {state.wire, state.defeated, portal, 0, 100, 0, state.phase};
+    const auto& arena = mc::mobs::end::arena();
+    const jlong fields[] = {state.wire, arena.previous, arena.podium, 0, 64, 0, state.phase};
     const auto* viewers = mc::net::current_dragon_viewers();
     const auto extra = viewers ? (std::max)(std::size_t{1}, viewers->size()) : 0;
     auto result = env->NewLongArray(static_cast<jsize>(7 + extra));
@@ -5314,6 +5483,73 @@ bool JvmHost::bind_bridge(std::string& error) {
                         {const_cast<char*>("endDragonParts"),const_cast<char*>("(II)[D"),to_jni_fn(&mc_jni_endDragonParts)}
                     };
                     rc = env_->RegisterNatives(local,dragon,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldPortalFrame","(IIII)[I")) {
+                    JNINativeMethod portal[] = {
+                        {const_cast<char*>("worldPortalFrame"),const_cast<char*>("(IIII)[I"),
+                            to_jni_fn(&mc_jni_worldPortalFrame)},
+                        {const_cast<char*>("worldIgnitePortal"),const_cast<char*>("(I[I)Z"),
+                            to_jni_fn(&mc_jni_worldIgnitePortal)}
+                    };
+                    rc = env_->RegisterNatives(local,portal,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldFireballs","(II)[D")) {
+                    JNINativeMethod fireballs[] = {
+                        {const_cast<char*>("worldFireballs"),const_cast<char*>("(II)[D"),
+                            to_jni_fn(&mc_jni_worldFireballs)},
+                        {const_cast<char*>("worldFireballAction"),const_cast<char*>("(II[D)Z"),
+                            to_jni_fn(&mc_jni_worldFireballAction)},
+                        {const_cast<char*>("worldFireballTrackers"),const_cast<char*>("(II)[I"),
+                            to_jni_fn(&mc_jni_crystalRead<mc::net::fireball_trackers>)}
+                    };
+                    rc = env_->RegisterNatives(local,fireballs,3);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldEndGateway","(IIII)[B")) {
+                    JNINativeMethod gateway[] = {
+                        {const_cast<char*>("worldEndGateway"),const_cast<char*>("(IIII)[B"),
+                            to_jni_fn(&mc_jni_worldEndGateway)},
+                        {const_cast<char*>("worldWriteEndGateway"),const_cast<char*>("(IIII[B[B)Z"),
+                            to_jni_fn(&mc_jni_worldWriteEndGateway)}
+                    };
+                    rc = env_->RegisterNatives(local,gateway,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldSpawner","(IIII)[B")) {
+                    JNINativeMethod spawner[] = {
+                        {const_cast<char*>("worldSpawner"),const_cast<char*>("(IIII)[B"),
+                            to_jni_fn(&mc_jni_worldSpawner)},
+                        {const_cast<char*>("worldWriteSpawner"),const_cast<char*>("(IIII[B[B)Z"),
+                            to_jni_fn(&mc_jni_worldWriteSpawner)}
+                    };
+                    rc = env_->RegisterNatives(local,spawner,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"dragonBreath","(II)I")) {
+                    JNINativeMethod breath = {const_cast<char*>("dragonBreath"),
+                            const_cast<char*>("(II)I"),to_jni_fn(&mc_jni_dragonBreath)};
+                    rc = env_->RegisterNatives(local,&breath,1);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"endState","()[I")) {
+                    JNINativeMethod arena[] = {
+                        {const_cast<char*>("endState"),const_cast<char*>("()[I"),to_jni_fn(&mc_jni_endState)},
+                        {const_cast<char*>("endAction"),const_cast<char*>("(I[I)Z"),to_jni_fn(&mc_jni_endAction)},
+                        {const_cast<char*>("crystalSnapshots"),const_cast<char*>("(II)[I"),
+                             to_jni_fn(&mc_jni_crystalRead<mc::net::crystal_snapshots>)},
+                        {const_cast<char*>("crystalTrackers"),const_cast<char*>("(II)[I"),
+                             to_jni_fn(&mc_jni_crystalRead<mc::net::crystal_tracking_players>)},
+                        {const_cast<char*>("placeCrystal"),const_cast<char*>("(IIIIIIIIIIII)I"),to_jni_fn(&mc_jni_placeCrystal)}
+                    };
+                    rc = env_->RegisterNatives(local,arena,static_cast<jint>(std::size(arena)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

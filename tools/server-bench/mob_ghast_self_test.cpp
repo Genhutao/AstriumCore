@@ -1,0 +1,366 @@
+// Real pool, combat, generated collision data, mob AI and save format.
+// The synthetic floor and wall, disabled JVM and game rule are the fixtures.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <vector>
+#include "mcchajian/registry/api.h"
+#include "mcchajian/bridge/abi.h"
+#include "entitypool.h"
+#include "combat.h"
+#include "itemdrop.h"
+#include "furnace_data.h"
+#include "gameplay_rules.h"
+#include "ghast.h"
+#include "mob_worlds.h"
+#include "mob_spawn_fixture.h"
+
+struct mc_chunk_store {
+    bool loaded = true, wall = false, short_room = false, fluid = false, bricks = false;
+    int missing_x = 999;
+    bool tunnel = false;
+};
+
+namespace {
+using namespace mc::mobs;
+namespace hot = mcchajian::bridge::hot;
+mc_chunk_store worlds[3];
+std::array<std::uint16_t,4096> floor_cells{}, wall_cells{};
+unsigned checks = 0, candidates = 0, rejected = 0;
+bool can_spawn = true;
+int admit = 0;
+
+void check(bool ok, const char* text, int line) {
+    ++checks;
+    if (!ok) {
+        std::fprintf(stderr,"FAIL %d %s\n",line,text);
+        std::exit(1);
+    }
+}
+#define CHECK(expr) check(static_cast<bool>(expr),#expr,__LINE__)
+
+void reset() {
+    mob_fixture::cages.reset();
+    mob_fixture::warped = false;
+    mob_fixture::writes = 0;
+    for (auto& w : worlds) w = {};
+    CHECK(mc_mobs_init(worlds) == 0);
+    mc_mobs_set_natural_spawning(0);
+    mc_mobs_set_loot_enabled(1);
+    can_spawn = true;
+    candidates = rejected = 0;
+    admit = 0;
+}
+
+mc_mob_view only(int type = kGhastType) {
+    mc_mob_view views[2]{};
+    CHECK(snapshot(1,views,2)==1);
+    CHECK(views[0].net_type==type);
+    mc_mob_view ref{};
+    int dim = -1;
+    CHECK(lookup(views[0].wire_id,dim,ref) && dim==1 && ref.net_type==type);
+    CHECK((views[0].flags&MC_MOB_FLAG_CHARGING)==(ref.flags&MC_MOB_FLAG_CHARGING));
+    std::vector<std::int64_t> rows;
+    plugin_snapshot(1,ref.wire_id,rows,true);
+    CHECK(rows.size()==8 && ((rows.back()>>32)&0xffff)==0);
+    CHECK(((rows.back()>>48)&1)==((ref.flags&MC_MOB_FLAG_CHARGING)!=0));
+    CHECK(views[0].hostile && (views[0].flags&MC_MOB_FLAG_HOSTILE));
+    return views[0];
+}
+
+bool gate(int dimension, int wire, int origin) {
+    ++candidates;
+    CHECK(dimension==1 && origin==static_cast<int>(Origin::natural));
+    const int type = mc_mobs_net_type(wire);
+    CHECK(type==kGhastType || type==154 || type==14 || type==41);
+    CHECK(mc_mobs_wire_y(wire)==(type==kGhastType ? 67. : 65.));
+    if (type==kGhastType && admit!=kGhastType) ++rejected;
+    return type==admit;
+}
+
+void spawns(const char* dir) {
+    reset();
+    auto& w = worlds[1];
+    const mc_mob_player observer{99,8.5,65.,8.5};
+    const TargetState observer_state{1.62,false};
+    const auto spawn = [&](int i) { tick(1,i*20,&w,&observer,1,6000,&observer_state,gate); };
+    can_spawn = false;
+    mc_mobs_set_natural_spawning(1);
+    spawn(1);
+    CHECK(!candidates);
+    can_spawn = true;
+    w.short_room = true;
+    CHECK(!ghast::clearance(&w,8,65,8));
+    for (int i=1;i<=150;++i) spawn(i);
+    CHECK(!rejected && candidates==150);
+    w.short_room = false;
+    w.missing_x = -1;
+    CHECK(!ghast::clearance(&w,0,65,8));
+    w.missing_x = 999;
+    w.fluid = true;
+    CHECK(!ghast::clearance(&w,8,65,8));
+    w.fluid = false;
+    CHECK(ghast::clearance(&w,8,65,8) && !ghast::clearance(&w,8,122,8));
+    for (int i=151;i<=500;++i) spawn(i);
+    CHECK(rejected>0 && candidates==500);
+    mc_mob_view view{};
+    CHECK(snapshot(1,&view,1)==0);
+    admit = kGhastType;
+    for (int i=501;i<=1000 && snapshot(1,&view,1)==0;++i) spawn(i);
+    const auto ghast = only();
+    CHECK(ghast.health==10 && !(ghast.flags&(MC_MOB_FLAG_ON_GROUND|MC_MOB_FLAG_CHARGING)));
+    CHECK(mc_mobs_save(dir)==1);
+    reset();
+    worlds[1].loaded=false;
+    CHECK(mc_mobs_load(dir)==1 && snapshot(1,&view,1)==0);
+    worlds[1].loaded=true;
+    tick(1,10,&w,&observer,1,6000,&observer_state,gate);
+    CHECK(!candidates && only().wire_id!=ghast.wire_id);
+    reset();
+    w.bricks = true;
+    admit = 14;
+    mc_mobs_set_natural_spawning(1);
+    spawn(1);
+    CHECK(only(14).health==20);
+
+    reset();
+    mob_fixture::warped = true;
+    admit = 41;
+    mc_mobs_set_natural_spawning(1);
+    w.tunnel = true;
+    for (int i=1;i<=20;++i) spawn(i);
+    CHECK(!candidates && !snapshot(1,&view,1));
+    w.tunnel = false;
+    spawn(21);
+    CHECK(candidates==1 && only(41).health==40);
+}
+
+bool cage_gate(int dimension, int wire, int origin) {
+    ++candidates;
+    CHECK(dimension==1 && origin==static_cast<int>(Origin::spawner));
+    int x=0,y=0,z=0;
+    CHECK(spawner_source(1,wire,x,y,z) && x==8 && y==65 && z==8);
+    CHECK(!spawner_source(0,wire,x,y,z) && !spawner_source(1,wire+1,x,y,z));
+    CHECK(mc_mobs_net_type(wire)==14);
+    if (admit == -1) mob_fixture::cages.reset();
+    return admit!=0;
+}
+
+void cages(const char* dir) {
+    reset();
+    auto& w = worlds[1];
+    mc::chunkdata::Spawner entry;
+    entry.x=8; entry.y=65; entry.z=8;
+    entry.data = std::make_shared<mc::chunkdata::Bytes>(3);
+    entry.delay=2; entry.limit=1; entry.min_delay=7; entry.max_delay=9;
+    auto install = [&] { mob_fixture::cages = std::make_shared<mc::chunkdata::Spawners>(1,entry); };
+    auto delay = [&] { return mob_fixture::cages->front().delay; };
+    install();
+    mc_mob_player p[]{{11,8.5,65.5,21.5},{12,8.5,65.5,20.5}};
+    TargetState state[]{{1.62,false},{1.62,false}};
+    int t=0;
+    auto step = [&](int count=2) { tick(1,++t,&w,p,count,6000,state,cage_gate); };
+    CHECK(needs_tick(1));
+    step(0);
+    can_spawn = false;
+    step();
+    can_spawn = true;
+    w.loaded = false;
+    step();
+    w.loaded = true;
+    p[0].z = 24.5;
+    step(1);
+    CHECK(delay()==2 && mob_fixture::writes==0 && !candidates);
+    p[0].z = 24.49;
+    step(1);
+    CHECK(delay()==1);
+    step();
+    CHECK(delay()==0 && !candidates && mob_fixture::writes==2);
+    mc_mob_view view{};
+    for (int i=0;i<12 && !candidates;++i) step();
+    CHECK(candidates==1 && !snapshot(1,&view,1) && delay()>=7 && delay()<=8);
+    const int cooldown=delay();
+    for (int i=0;i<cooldown;++i) step();
+    CHECK(!delay() && candidates==1);
+    admit=-1;
+    for (int i=0;i<12 && candidates==1;++i) step();
+    CHECK(candidates==2 && !mob_fixture::cages && !snapshot(1,&view,1));
+    int x=0,y=0,z=0;
+    CHECK(!spawner_source(1,0,x,y,z));
+    install();
+    admit=14;
+    for (int i=0;i<14 && candidates==2;++i) step();
+    const auto spawned = only(14);
+    CHECK(candidates==3 && !spawner_source(1,static_cast<int>(spawned.wire_id),x,y,z));
+    for (int i=0;i<10;++i) step();
+    CHECK(candidates==3 && only(14).wire_id==spawned.wire_id);
+    CHECK(mc_mobs_save(dir)==1);
+    reset();
+    CHECK(mc_mobs_load(dir)==1);
+    step();
+    CHECK(!candidates && only(14).wire_id!=spawned.wire_id);
+}
+
+void combat(const char* dir) {
+    reset();
+    auto& w = worlds[1];
+    CHECK(summon(1,"ghast",0.,69.,8.)>0);
+    mc_mob_player players[2]{{4,0.,69.,7.},{5,0.,69.,8.}};
+    TargetState states[2]{{1.62,false},{1.62,true}};
+    mc_mob_attack_event events[2]{};
+    int step = 0;
+    const auto advance = [&](double dx, double dy, bool shot = false) {
+        const auto m = only();
+        players[1] = {5,m.x+dx,m.y+dy,m.z};
+        tick(1,++step,&w,players,2,6000,states);
+        const auto current = only();
+        CHECK(!(current.flags&MC_MOB_FLAG_ON_GROUND));
+        CHECK(take_attacks(0,events,2)==0 && take_attacks(2,events,2)==0);
+        CHECK(take_attacks(1,events,2)==(shot?1:0));
+        CHECK(take_attacks(1,events,2)==0);
+        if (shot) {
+            CHECK(events[0].wire_id==m.wire_id && events[0].pool_slot==m.pool_slot);
+            CHECK(events[0].target_player_entity_id==5 && events[0].damage==0.);
+            CHECK(events[0].x==current.x && events[0].y==current.y && events[0].z==current.z);
+        }
+        return (current.flags&MC_MOB_FLAG_CHARGING)!=0;
+    };
+    for (int i=0;i<25;++i) CHECK(!advance(66,0) && !advance(18,5));
+    for (int i=1;i<=20;++i) CHECK(advance(53,0,i==20)==(i>10 && i<20));
+    CHECK(mc_mobs_save(dir)==1);
+    reset();
+    CHECK(mc_mobs_load(dir)==1);
+    for (int i=1;i<=60;++i) CHECK(advance(30,0,i==60)==(i>50 && i<60));
+    for (int i=1;i<=56;++i) CHECK(advance(16,0)==(i>50));
+    states[1].attackable = false;
+    CHECK(!advance(16,0));
+    states[1].attackable = true;
+    for (int i=1;i<=20;++i) CHECK(advance(7,0,i==20)==(i>10 && i<20));
+    // Sweep against a wall, and reject any ray through the covered cell or
+    // through an unloaded intermediate chunk even if both endpoints exist.
+    reset();
+    w.wall=true;
+    CHECK(summon(1,"ghast",3.,66.,8.)>0);
+    for (int i=0;i<90;++i) {
+        const auto m = only();
+        CHECK(!advance(20.-m.x,0));
+        CHECK(only().x<=6.000001);
+    }
+    State m;
+    m.x=5.8; m.y=66.; m.z=8.; m.vx=3.;
+    ghast::Flight f;
+    ghast::move(&w,1,m,f,[]{return .5;});
+    CHECK(m.x==6. && !m.vx);
+    CHECK(!ghast::sight(&w,m,53.,66.,8.,1.62));
+    w.wall=false;
+    CHECK(ghast::sight(&w,m,53.,66.,8.,1.62));
+    w.missing_x=1;
+    CHECK(!ghast::sight(&w,m,53.,66.,8.,1.62));
+    m.x=13.; m.vx=3.;
+    ghast::move(&w,1,m,f,[]{return .5;});
+    CHECK(m.x==14. && !m.vx);
+    CHECK(!f.shoot(m,true,true));
+    for (int i=1;i<14;++i) CHECK(!f.shoot(m,true,true));
+    CHECK(f.charging());
+    for (int i=0;i<4;++i) CHECK(!f.shoot(m,true,false));
+    CHECK(!f.charging() && f.charge==10);
+    for (int i=0;i<10;++i) CHECK(f.shoot(m,true,true)==(i==9));
+    CHECK(m.attack_cooldown==40 && !f.charging());
+}
+
+void drops() {
+    reset();
+    const int tear = furnace_item_id_by_name("minecraft:ghast_tear");
+    const int powder = furnace_item_id_by_name("minecraft:gunpowder");
+    const int rod = furnace_item_id_by_name("minecraft:blaze_rod");
+    const int pearl = furnace_item_id_by_name("minecraft:ender_pearl");
+    CHECK(fallback_drops("ghast")==std::vector<int>({tear,0,1,powder,0,2}));
+    CHECK(fallback_drops("blaze")==std::vector<int>({rod,0,1}));
+    CHECK(fallback_drops("enderman")==std::vector<int>({pearl,0,1}));
+    const int attacker=mc_entity_spawn(0,8,66,8,20);
+    CHECK(attacker>=0);
+    for (auto name : {"ghast","blaze","enderman"}) {
+        int primary = 0, secondary = 0;
+        for (int i=-2;i<50;++i) {
+            mc_mobs_set_loot_enabled(i>=0);
+            auto id = summon(1,name,9.,66.,8.);
+            CHECK(id>0);
+            CHECK(mc_mobs_player_attack(nullptr,id,attacker,50,8.,66.,8.,nullptr,nullptr,nullptr)==2);
+            if (i<0) CHECK(mc_itemdrop_active_count()==0);
+            for (int slot=0;slot<mc_itemdrop_active_count()+2;++slot) {
+                if (!hot::itemdrop_live_core(slot)) continue;
+                const auto& item=hot::g_itemdrop_block.extra[slot];
+                if (item.item_id==powder) {
+                    CHECK(name[0]=='g' && item.count>=1 && item.count<=2);
+                    secondary+=item.count;
+                } else {
+                    CHECK(item.item_id==(name[0]=='g'?tear:name[0]=='b'?rod:pearl));
+                    CHECK(item.count==1);
+                    primary+=item.count;
+                }
+                mc_itemdrop_despawn(slot);
+            }
+            CHECK(!mc_itemdrop_active_count());
+        }
+        CHECK(primary>0 && primary<50);
+        if (name[0]=='g') CHECK(secondary>0 && secondary<100);
+    }
+    mc_entity_despawn(attacker);
+}
+} // namespace
+
+extern "C" mc_chunk_store* mc_store_current() { return worlds; }
+extern "C" mc_chunk_store* mc_store_dimension_store(int dim) {
+    return dim>=0 && dim<3 ? &worlds[dim] : nullptr;
+}
+extern "C" int mc_store_dimension(const mc_chunk_store* s) {
+    for (int i=0;i<3;++i) if (s==&worlds[i]) return i;
+    return -1;
+}
+extern "C" int mc_store_chunk_is_loaded(const mc_chunk_store* s,int x,int) {
+    return s && s->loaded && s->missing_x!=x;
+}
+extern "C" int mc_store_has_chunk(const mc_chunk_store* s,int x,int z) { return mc_store_chunk_is_loaded(s,x,z); }
+extern "C" int mc_store_load_chunk(mc_chunk_store*,int,int,char*,std::size_t) { std::abort(); }
+extern "C" const std::uint16_t* mc_store_section_ptr(const mc_chunk_store* s,int cx,int,int section) {
+    if (section==8) return s->wall && !cx ? wall_cells.data() : floor_cells.data();
+    return nullptr;
+}
+extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s,int x,int y,int z) {
+    if (s->tunnel && y>=67) return 1;
+    if (s->short_room && y==70) return 1;
+    if (s->fluid && x==10 && y==68 && z==6) return 3;
+    if (y==64 && s->bricks) return 2;
+    if (s->wall && x==8 && y>=64) return 1;
+    return y==64 ? 1u : 0u;
+}
+extern "C" std::uint32_t mc_reg_state_count() { return 4; }
+extern "C" std::uint32_t mc_reg_block_of_state(std::uint32_t state) { return state; }
+extern "C" const char* mc_reg_block_name(std::uint32_t block) {
+    return block==1 ? "netherrack" : block==2 ? "nether_bricks" : block==3 ? "lava" : "air";
+}
+extern "C" std::uint32_t mc_reg_flags(std::uint32_t block) { return block ? MC_REG_FLAG_SOLID : 0u; }
+int mc::rules::get(Id id) noexcept { return id==Id::SpawnMonsters ? can_spawn : 1; }
+extern "C" void mc_itemdrop_ensure_init() { hot::g_itemdrop_block.header.magic = MC_ITEMDROP_MAGIC; }
+extern "C" mc_bridge* mc_bridge_create(std::size_t,std::size_t) { std::abort(); }
+extern "C" void mc_bridge_destroy(mc_bridge*) { std::abort(); }
+extern "C" void mc_bridge_set_current(mc_bridge*) { std::abort(); }
+extern "C" mc_bridge* mc_bridge_current() { return nullptr; }
+extern "C" void mc_bridge_begin_tick(mc_bridge*,std::uint64_t) { std::abort(); }
+
+int main(int argc, char** argv) {
+    CHECK(argc==2 && std::filesystem::create_directories(argv[1]));
+    std::fill_n(floor_cells.begin(),256,std::uint16_t{1});
+    wall_cells=floor_cells;
+    for (int i=0;i<256;++i) wall_cells[i*16+8]=1;
+    spawns(argv[1]);
+    cages(argv[1]);
+    combat(argv[1]);
+    drops();
+    mc_mobs_shutdown();
+    std::printf("PASS ghast spawn, sight, flight, combat, storage and loot checks=%u\n",checks);
+}

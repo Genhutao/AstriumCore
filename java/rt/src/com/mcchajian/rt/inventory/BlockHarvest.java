@@ -69,6 +69,16 @@ public final class BlockHarvest {
         }
     }
 
+    /** Item#mineBlock uses the TOOL component. Shears replace the hardness test with #fire. */
+    public static int damagePerBlock(final ItemStack stack, final String blockId, final int state) {
+        final Held held = heldOf(stack);
+        if (held.tool == null || held.tool.damagePerBlock <= 0 || blockId == null) return 0;
+        if (stack.getType() == Material.SHEARS) {
+            if ("minecraft:fire".equals(blockId) || "minecraft:soul_fire".equals(blockId)) return 0;
+        } else if (hardness(blockId, state) <= 0) return 0;
+        return held.tool.damagePerBlock;
+    }
+
     /** 解析主手物品；null/空 → {@link #EMPTY}。 */
     public static Held heldOf(final ItemStack stack) {
         if (stack == null || stack.isEmpty()) {

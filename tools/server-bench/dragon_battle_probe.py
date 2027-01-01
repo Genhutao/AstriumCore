@@ -15,20 +15,25 @@ from dimension_probe import parse_join_dim, parse_respawn, parse_sync_pos
 from mob_probe import parse_add_entity, parse_remove, parse_sync_position
 from paper_probe_host import arguments, command, compile_plugin, server, stage
 from player_death_probe import orb_values
-from worldgen_probe import parse_chunk_payload, section_state
+from worldgen_probe import leveldat_seed, parse_chunk_payload, section_state
 
 ADMIN = 'DragonWitness'
 ENTRIES = {'DragonNorth': (6.5, -59, 6.5), 'DragonSouth': (5.5, -59, 6.5)}
-LANDING = (.5, 100, 2.5)
-EXIT = (0, 100, 0)
+LANDING = (100.5, 50, .5)
+EXIT = (1, 64, 0)
+PORTAL_STEP = (1.5, 64, .5)
+FOOTHOLD = {'DragonNorth': (.5, 65, 3.5), 'DragonSouth': (.5, 65, -2.5)}
 SPAWN = (2.5, -59, 2.5)
 END = (2, 'minecraft:the_end')
 ROOT = (0, 'minecraft:overworld')
 # 1.21.11 reports/blocks.json and reports/registries.json.
 END_PORTAL = 9267
 OBSIDIAN = 3168
+BEDROCK = 85
+DRAGON_EGG = 9277
+CRYSTAL = 45
 DRAGON = 43
-PERCH = (.5, 101., .5)
+PERCH = (.5, 67.5, .5)
 TITLE = b'entity.minecraft.ender_dragon'
 TITLE_NBT = b'\x0a\x08\x00\x09translate' + struct.pack('>H', len(TITLE)) + TITLE + b'\0'
 
@@ -90,8 +95,11 @@ def prepare(admin, join, *, restart):
         for bot in players:
             command(admin, f'/enchant {bot.name} sharpness 5', 'Applied enchantment')
     for bot in players:
-        chunk = transfer(bot, starts[bot.name], END, LANDING)
-        check_platform(chunk, restart)
+        transfer(bot, starts[bot.name], END, LANDING)
+        check_platform(bot, starts[bot.name])
+    for bot in players:
+        goto(admin, bot, FOOTHOLD[bot.name])
+        check_podium(bot, starts[bot.name], restart)
     print('PASS survival arrival through', 'saved portal' if restart else 'player-activated portal',
           [bot.name for bot in players], flush=True)
     return players
@@ -103,18 +111,53 @@ def transfer(bot, start, target, dest):
     check(parse_respawn(response[1]) == target, 'respawn', bot.name, target, parse_respawn(response[1]))
     check(bot.wait_packet(lambda p: p[0] == 0x46 and parse_sync_pos(p[1])[1:] == dest, 15, start),
           'wrong arrival', bot.name, dest)
-    # Both worlds use chunk (0,0). Only data following Respawn belongs to the target.
+    # Coordinates can alias a previous dimension. Only packets following
+    # Respawn can describe the target's terrain.
     mark = bot.packets.index(response, start) + 1
-    chunk = check(bot.wait_packet(lambda p: p[0] == 0x2c and p[1][:8] == bytes(8), 15, mark),
-                  'target chunk not sent', bot.name, target)
+    chunk = chunk_at(bot, mark, dest[0], dest[2])
     check(sum(p[0] == 0x50 for p in bot.packets[start:]) == 1, 'unexpected second transfer', bot.name)
-    return chunk[1]
+    return chunk
 
 
-def check_platform(body, opened):
-    chunk = parse_chunk_payload(body, section_count=16)
-    check(section_state(chunk, 6, 3, 0, 0) == OBSIDIAN, 'wrong End platform')
-    portal = section_state(chunk, 6, 4, 0, 0)
+def goto(admin, bot, point):
+    x, y, z = point
+    mark = len(bot.packets)
+    command(admin, f'/execute in the_end run tp {bot.name} {float(x)} {float(y)} {float(z)}', 'Teleported')
+    check(bot.wait_packet(lambda p: p[0] == 0x46 and parse_sync_pos(p[1])[1:] == point, 20, mark),
+          'server teleport', bot.name, point, bot.error)
+    bot.move(*point)
+
+
+def chunk_at(bot, start, x, z):
+    coords = struct.pack('>ii', math.floor(x) >> 4, math.floor(z) >> 4)
+    packet = check(bot.wait_packet(lambda p: p[0] == 0x2c and p[1][:8] == coords, 25, start),
+                   'target chunk not sent', bot.name, x, z, bot.error)
+    return packet[1]
+
+
+def end_state(chunk, x, y, z):
+    check((chunk['cx'], chunk['cz']) == (x >> 4, z >> 4), 'wrong End chunk', x, z)
+    return section_state(chunk, y >> 4, y & 15, z & 15, x & 15)
+
+
+def check_platform(bot, start):
+    for z0 in (-2, 0):
+        body = chunk_at(bot, start, 100, z0)
+        chunk = parse_chunk_payload(body, section_count=16)
+        for z in range(z0, 0 if z0 < 0 else 3):
+            for x in range(98, 103):
+                column = [end_state(chunk, x, y, z) for y in range(49, 53)]
+                check(column == [OBSIDIAN, 0, 0, 0], 'End landing platform clearance', x, z, column)
+
+
+def check_podium(bot, start, opened):
+    # Only inspect a chunk sent for this visit. The same (0,0) is also
+    # present in the overworld and contains the players' entrance frame.
+    start = max((i+1 for i in range(start, len(bot.packets)) if bot.packets[i][0] == 0x50), default=start)
+    chunk = parse_chunk_payload(chunk_at(bot, start, 0, 0), section_count=16)
+    column = [end_state(chunk, 0, y, 0) for y in range(64, 69)]
+    check(column == [BEDROCK] * 4 + [DRAGON_EGG if opened else 0], 'podium column', column)
+    portal = end_state(chunk, *EXIT)
     check(portal == (END_PORTAL if opened else 0), 'wrong End exit in chunk', portal, opened)
 
 
@@ -124,10 +167,8 @@ def resume(admin, join):
         bot = join(name)
         fp.wait_initial_sync(bot)
         game = check(bot.wait_packet(lambda p: p[0] == 0x30, 10, 0), 'resume join', name)
-        check(parse_join_dim(game[1]) == END and bot.pos == LANDING, 'lost active battle', name, bot.pos)
-        chunk = check(bot.wait_packet(lambda p: p[0] == 0x2c and p[1][:8] == bytes(8), 15, 0),
-                      'resume chunk', name)
-        check_platform(chunk[1], False)
+        check(parse_join_dim(game[1]) == END and bot.pos == FOOTHOLD[name], 'lost active battle', name, bot.pos)
+        check_podium(bot, 0, False)
         command(admin, f'/execute in the_end if entity @a[name={name},gamemode=survival]', 'Test passed')
         command(admin, f'/effect give {name} resistance 260 4', 'Applied effect')
         command(admin, f'/effect give {name} strength 260 1', 'Applied effect')
@@ -216,10 +257,147 @@ def quiet(bot):
     check(not dragons(bot) and bars(bot) == (None, [], False), 'unexpected dragon or bar', bot.name)
 
 
+def legacy_random(seed):
+    """Independent java.util.Random.next(32) oracle for SpikeFeature / gateway order."""
+    seed ^= 0x5deece66d
+    while True:
+        seed = (seed * 0x5deece66d + 11) & ((1 << 48) - 1)
+        yield seed >> 16
+
+
+def shuffled(seed, count):
+    rng = legacy_random(seed)
+    values = list(range(count))
+    for n in range(count, 1, -1):
+        draw = next(rng) >> 1
+        if n & (n - 1):
+            while draw - draw % n + (n - 1) >= 1 << 31:
+                draw = next(rng) >> 1
+            i = draw % n
+        else:
+            i = (draw * n) >> 31
+        values[i], values[n-1] = values[n-1], values[i]
+    return values
+
+
+def ring(index, count, radius):
+    angle = 2 * (-math.pi + math.pi / count * index)
+    return math.floor(radius * math.cos(angle)), math.floor(radius * math.sin(angle))
+
+
+def pillars(seed):
+    rng = legacy_random(seed)
+    next(rng)
+    for i, j in enumerate(shuffled(next(rng) & 65535, 10)):
+        x, z = ring(i, 10, 42)
+        yield (x, 76 + 3*j, z), 2 + j//3, j in (1, 2)
+
+
+def gates(seed, number):
+    i = shuffled(seed, 20)[-number]
+    x, z = ring(i, 20, 96)
+    ox, oz = ring(i, 20, 1024)
+    return (x, 75, z), (ox, 65, oz)
+
+
+def crystal_spawns(bot, start=0, *, active=False):
+    spawned = {}
+    for pid, body, _ in bot.packets[start:]:
+        if active and pid == 0x4b:
+            for wire in parse_remove(body):
+                spawned.pop(wire, None)
+        if active and pid == 0x50:
+            spawned.clear()
+        if pid != 1:
+            continue
+        entity = parse_add_entity(body)
+        if entity['type'] == CRYSTAL:
+            pos = (entity['x'] - .5, entity['y'] - 1, entity['z'] - .5)
+            check(all(map(float.is_integer, pos)) and entity['data'] == 0 and entity['id'] > 0,
+                  'crystal spawn', entity)
+            check(not active or entity['id'] not in spawned, 'duplicate crystal', entity['id'])
+            spawned[entity['id']] = tuple(map(int, pos))
+    return spawned
+
+
+def live_crystals(bot, start=0):
+    return crystal_spawns(bot, start, active=True)
+
+
+def crystal_meta(bot, wire, start=0):
+    rows = []
+    for pid, body, _ in bot.packets[start:]:
+        if pid != 0x61:
+            continue
+        eid, off = fp.read_vi(body)
+        if eid != wire:
+            continue
+        fields = {}
+        while body[off] != 255:
+            key = body[off]
+            codec, off = fp.read_vi(body, off+1)
+            check(key not in fields, 'duplicate crystal metadata', key, body.hex())
+            if (key, codec) == (8, 11):
+                check(body[off] in (0, 1), 'beam present flag', body.hex())
+                present = body[off]
+                fields[key] = fp.unpack_block_pos(struct.unpack_from('>q', body, off+1)[0]) if present else None
+                off += 1 + 8*present
+            elif (key, codec) == (9, 8):
+                check(body[off] in (0, 1), 'show bottom', body.hex())
+                fields[key] = bool(body[off])
+                off += 1
+            elif (key, codec) == (0, 0):
+                fields[key] = body[off]
+                off += 1
+            else:
+                raise AssertionError(('crystal metadata', wire, key, codec, body.hex()))
+        check(off + 1 == len(body), 'trailing crystal metadata', body.hex())
+        rows.append(fields)
+    return rows
+
+
+def check_pillars(bot, seed):
+    expected = {base for base, _, _ in pillars(seed)}
+    check(wait_until(lambda: set(live_crystals(bot).values()) == expected, 10),
+          'wrong starting crystal positions', bot.name, expected, live_crystals(bot))
+    live = live_crystals(bot)
+    check(len(live) == 10, 'wrong crystal count', bot.name, live)
+    for wire in live:
+        rows = crystal_meta(bot, wire)
+        check(all(row.get(9, True) and row.get(8) is None for row in rows),
+              'unexpected initial tower beams/bases', wire, rows)
+    chunks = {}
+    start = max((i+1 for i, p in enumerate(bot.packets) if p[0] == 0x50), default=0)
+
+    def state(x, y, z):
+        key = x >> 4, z >> 4
+        if key not in chunks:
+            chunks[key] = parse_chunk_payload(chunk_at(bot, start, x, z), section_count=16)
+        return end_state(chunks[key], x, y, z)
+
+    for (x, y, z), radius, cage in pillars(seed):
+        cap, fire = state(x, y, z), state(x, y+1, z)
+        check(cap == BEDROCK and 3174 <= fire <= 3685, 'tower cap/fire', x, y, z, cap, fire,
+              decode_block_updates(bot.packets, start).get((x, y+1, z)))
+        for dx in range(-radius, radius+1):
+            for dz in range(-radius, radius+1):
+                solid = dx*dx + dz*dz <= radius*radius + 1
+                check(state(x+dx, y-1, z+dz) == (OBSIDIAN if solid else 0), 'column radius', x, z, dx, dz)
+        for dx in range(-2, 3):
+            for dz in range(-2, 3):
+                for height in range(4):
+                    bars = cage and (abs(dx) == 2 or abs(dz) == 2 or height == 3)
+                    # Reports/blocks.json has 32 consecutive iron bar states.
+                    check((7757 <= state(x+dx, y+height, z+dz) <= 7788) == bars,
+                          'crystal cage', x, y, z, dx, height, dz)
+    return live
+
+
 def check_exit(admin, opened):
     material = 'end_portal' if opened else 'air'
-    command(admin, '/execute in the_end if block 0 99 0 obsidian '
-                   f'if block 0 100 0 {material}', 'Test passed')
+    egg = 'dragon_egg' if opened else 'air'
+    command(admin, '/execute in the_end if block 0 64 0 bedrock if block 0 67 0 bedrock '
+                   f'if block 0 68 0 {egg} if block 1 64 0 {material}', 'Test passed')
 
 
 def attack(bot, target):
@@ -236,35 +414,100 @@ def paper(admin, operation='state', **expected):
 
 
 def paper_active(admin, operation, eid, hp, spawns, attempts):
-    row = paper(admin, operation, wire=eid, hp=hp, max='200.0', previous='false', portal='-',
+    row = paper(admin, operation, wire=eid, hp=hp, max='200.0', previous='false', portal='0,64,0',
                 bar='true', parts=8, origin='DEFAULT', viewers=','.join(sorted(ENTRIES)),
-                spawns=spawns, attempts=attempts, vetoes=attempts)
+                spawns=spawns, attempts=attempts, vetoes=attempts, healing=10, gateways=0, crystals=0)
     check(math.isclose(float(row['progress']), hp / 200, abs_tol=1e-6), 'Paper bar progress', row)
     return row
 
 
 def paper_defeated(admin, *, restart):
-    row = paper(admin, wire=0, hp=0, max=0, phase='-', previous='true', portal='0,100,0', bar='false',
+    row = paper(admin, wire=0, hp=0, max=0, phase='-', previous='true', portal='0,64,0', bar='false',
                 parts=0, viewers='-', spawns=0, lastValid='false', attempts=0 if restart else 2,
-                vetoes=0 if restart else 1, xp=-1 if restart else 37, initial=-1 if restart else 12000)
+                vetoes=0 if restart else 1, xp=-1 if restart else 37, initial=-1 if restart else 12000,
+                gateways=1, crystals=0, healing=10)
     check(float(row['progress']) == 0 and (row['killer'] == '-' if restart else row['killer'] in ENTRIES),
           'post-death progress or killer', row)
     return row
 
 
-def inspect_fight(bot, eid, bar, initial, events):
+def inspect_breath(bot):
+    """Check the vanilla 774 layouts and match shots to impacts and clouds."""
+    balls, clouds, shots, impacts = {}, {}, [], []
+    for pid, body, _ in bot.packets:
+        if pid == 1:
+            entity = parse_add_entity(body)
+            if entity['type'] == 37:
+                balls[entity['id']] = []
+            if entity['type'] == 3:
+                clouds[entity['id']] = (entity, [])
+        elif pid == 0x2d:
+            code, packed, data, global_event = struct.unpack('>iqiB', body)
+            if code in (1017, 2006):
+                check(not global_event and data == int(code == 2006), 'fireball effect', body.hex())
+                (shots if code == 1017 else impacts).append(fp.unpack_block_pos(packed))
+        elif pid == 0x23:
+            wire, off = fp.read_vi(body)
+            if wire in balls:
+                state = struct.unpack_from('>6dffB', body, off)
+                check(not state[-1] and all(map(math.isfinite, state)), 'fireball movement', wire, state)
+                balls[wire].append(state[:6])
+        elif pid == 0x61:
+            wire, off = fp.read_vi(body)
+            if wire in clouds:
+                # Entity data slots 8/3 radius, 9/8 waiting, 10/16 particle.
+                # Registry entry 8 (dragon_breath) has a float power, unlike
+                # the legacy simple particle of the same name.
+                row = struct.unpack('>BBfBBBBBBfB', body[off:])
+                check(row[:2] == (8, 3) and row[3:5] == (9, 8) and row[5] in (0, 1) and
+                      row[6:] == (10, 16, 8, 1., 255), 'breath metadata', wire, row)
+                clouds[wire][1].append((row[2], row[5]))
+    check(balls and len(shots) == len(impacts) == len(balls), 'missing fireball or impact', shots, impacts)
+    for (wire, route), shot in zip(balls.items(), shots):
+        check(despawns(bot, wire) == 1 and len(route) >= 2 and
+              tuple(map(math.floor, route[0][:3])) == shot and
+              math.isclose(math.hypot(*route[0][3:]), .1), 'fireball launch', wire, shot, route[:1])
+        for before, after in zip(route, route[1:]):
+            speed = (math.hypot(*before[3:]) + .1) * .95
+            check(math.isclose(math.hypot(*after[3:]), speed, rel_tol=1e-6) and
+                  math.dist(after[:3], [a + v for a, v in zip(before[:3], after[3:])]) < 1e-6,
+                  'fireball acceleration', wire, before, after)
+    perched = splash = 0
+    for wire, (entity, rows) in clouds.items():
+        check(rows and rows[0][1] == 1 and despawns(bot, wire) == 1, 'waiting cloud lifecycle', wire, rows[:1])
+        if rows[0][0] == 5.:
+            check(entity['x'] == .5 and entity['z'] == -9.5 and all(r == 5. for r, _ in rows),
+                  'perch cloud', entity, rows[:2])
+            perched += 1
+        else:
+            check(rows[0][0] == 3. and rows[-1][1] == 0 and rows[-1][0] > 3. and
+                  all(math.isclose(b-a, 4/600, abs_tol=5e-7)
+                      for (a, _), (b, _) in zip(rows, rows[1:]) if b != a),
+                  'expanding impact cloud', wire, rows[:2], rows[-2:])
+            splash += 1
+    check(perched and splash == len(impacts), 'breath cloud count', perched, splash)
+    return dict(fireballs=len(balls), perch_clouds=perched, impact_clouds=splash)
+
+
+def inspect_fight(bot, eid, bar, initial, events, breath):
     check(len(dragons(bot)) == 1 and despawns(bot, eid) == 1, 'duplicate or missing dragon', bot.name)
     check(not any(eid < fp.read_vi(body)[0] <= eid + 8 for pid, body, _ in bot.packets if pid == 1),
           'dragon part leaked as separate Add Entity or reused', bot.name)
     health, phases = metadata(bot, eid)
     increases = [(a, b) for a, b in zip(health, health[1:]) if b > a]
-    check(health[0] == initial and len(health) >= 3 and
-          (len(increases) == 1 and 0 < increases[0][0] <= 5.25 and increases[0][1] == 40
-           if events else not increases), 'unexpected health progression', bot.name, health)
-    check(phases[:5] == [6, 4, 0, 3, 6], 'perch, takeoff, circle, land, perch', bot.name, phases)
+    healing = [(a, b) for a, b in increases if b == min(a + 1, 200)]
+    veto = [(a, b) for a, b in increases if 0 < a <= 5.25 and b == 40]
+    check(health[0] == initial and len(health) >= 3 and healing and len(veto) == int(events) and
+          len(increases) == len(healing) + len(veto), 'unexpected damage, healing or veto', bot.name, health)
+    cycle = [6, 7, 5, 4, 0, 1, 0, 3, 6]
+    check(phases[:9] == cycle or (not breath and phases[:5] == [6, 4, 0, 3, 6]),
+          'perch, takeoff, circle, land, perch', bot.name, phases)
     route = trajectory(bot, eid)
-    check(PERCH in route and any(y == 113 and math.isclose(math.hypot(x - .5, z - .5), 11)
-                                 for x, y, z in route), 'incomplete flight', bot.name, route[:3])
+    orbit = [(x, y, z) for x, y, z in route if math.isclose(math.hypot(x - .5, z - .5), 33)]
+    check(PERCH in route and orbit and min(y for x, y, z in orbit) < 93 and
+          max(y for x, y, z in orbit) > 100 and
+          all(math.isclose(y, 96.5 + 8 * (x-.5) * (z-.5) / 33**2, abs_tol=1e-5) for x, y, z in orbit),
+          'incomplete flight', bot.name, orbit[:3])
     identifier, progress, removed = bars(bot)
     check(identifier == bar and removed and math.isclose(progress[0], initial / 200, abs_tol=1e-6)
           and len(progress) >= 3,
@@ -278,18 +521,21 @@ def inspect_fight(bot, eid, bar, initial, events):
                 struct.unpack_from('>i', body)[0] == eid]
     check(2 in statuses and statuses.count(3) == 1, 'root hurt/death', bot.name, statuses)
     check(all(hp > 0 for hp in decode_set_health(bot.packets, 0)), 'unexpected player death', bot.name)
-    check(decode_block_updates(bot.packets, 0).get(EXIT) == END_PORTAL, 'missing opened portal update', bot.name)
+    changes = decode_block_updates(bot.packets, 0)
+    check(changes.get(EXIT) == END_PORTAL and changes.get((0, 68, 0)) == DRAGON_EGG,
+          'missing portal or first egg update', bot.name)
     rewards = orb_values(bot, 0)
     # The host splits the normal 12000 XP award using Paper denominations.
     expected = [37] if events else [1, 73, 149, 617, 1237, 9923]
     check(len({wire for wire, _ in rewards}) == len(expected) and
           sorted(value for _, value in rewards) == expected,
           'experience orb value or duplicate reward', bot.name, rewards)
-    return dict(health=health, progress=progress, phases=phases, positions=len(route),
+    return dict(health=health, progress=progress, phases=phases, positions=len(route), heals=len(healing),
+                breath=inspect_breath(bot) if breath else None,
                 reward=sum(expected), orbs=sorted(rewards))
 
 
-def fight(admin, players, initial, events):
+def fight(admin, players, initial, events, breath=False):
     check(wait_until(lambda: all(dragons(b) for b in players), 8), 'no dragon', [dragons(b) for b in players])
     first, second = players
     dragon, = dragons(first)
@@ -320,9 +566,9 @@ def fight(admin, players, initial, events):
         paper(admin, hits=0, rewrites=0, attempts=0)
     print('PASS shared dragon, distant head and wrong-world body rejected', eid, bar, initial,
           flush=True)
-    deadline = time.monotonic() + 170
+    deadline = time.monotonic() + 250
     attempts = 0
-    veto = None
+    veto = dying = None
     while not despawns(first, eid):
         hp, phases = metadata(first, eid)
         check(time.monotonic() < deadline and all(b.is_alive() and not b.kicked for b in players),
@@ -336,7 +582,16 @@ def fight(admin, players, initial, events):
                 check(not despawns(bot, eid) and not bars(bot)[2] and not orb_values(bot, 0)
                       and EXIT not in decode_block_updates(bot.packets, 0), 'veto side effect', bot.name)
             print('PASS veto restored 40 HP without death, portal opening or XP', flush=True)
-        if phases[-1] != 6:
+        if bars(first)[2] or hp[-1] == 0:
+            if dying is None:
+                dying = time.monotonic()
+                check_exit(admin, False)
+                for bot in players:
+                    check(not despawns(bot, eid) and not orb_values(bot, 0),
+                          'rewards or removal before death animation', bot.name)
+            time.sleep(.1)
+            continue
+        if phases[-1] not in (5, 6, 7):
             time.sleep(.08)
             continue
         # Each player has time to recharge a sword while the other swings.
@@ -363,10 +618,11 @@ def fight(admin, players, initial, events):
                       math.isclose(bars(bot)[1][-1], wounded / 200, abs_tol=1e-6)
                       for bot in players), 3), 'wound not shared with both players')
                 return wounded
+    check(dying is not None and time.monotonic() - dying > 8, 'missing 200-tick death animation', dying)
     check(wait_until(lambda: all(despawns(b, eid) and bars(b)[2] for b in players), 8),
           'missing entity or boss bar cleanup')
     check_exit(admin, True)
-    snapshots = [inspect_fight(b, eid, bar, initial, events) for b in players]
+    snapshots = [inspect_fight(b, eid, bar, initial, events, breath) for b in players]
     check(snapshots[0] == snapshots[1], 'player views disagree', snapshots)
     quiet(admin)
     adjudication = {}
@@ -381,8 +637,7 @@ def fight(admin, players, initial, events):
 def return_home(admin, players, *, fallback):
     starts = {bot.name: len(bot.packets) for bot in players}
     for bot in players:
-        bot.move(.5, 100, 1.5)
-        bot.move(.5, 100, .5)
+        goto(admin, bot, PORTAL_STEP)
     for bot in players:
         transfer(bot, starts[bot.name], ROOT, SPAWN if fallback else ENTRIES[bot.name])
         # Leave the active portal while the transfer cooldown is still in effect.
@@ -391,27 +646,80 @@ def return_home(admin, players, *, fallback):
           'individual portal entry positions', flush=True)
 
 
+def read_arena(out, dimension=2):
+    """Read the isolated fixture's MCMOBS7 generation without using the server codec."""
+    data = (out / ('world/DIM1' if dimension == 2 else 'world') / 'mobs.dat').read_bytes()
+    check(data.startswith(b'MCMOBS7\n') and zlib.crc32(data[:-4]) == struct.unpack('<I', data[-4:])[0],
+          'arena header/CRC', data[:40])
+    offset = 8
+
+    def get(fmt):
+        nonlocal offset
+        decoder = struct.Struct('<' + fmt)
+        value = decoder.unpack_from(data, offset)
+        offset += decoder.size
+        return value
+
+    dim, defeated, count = get('iBI')
+    check(dim == dimension and defeated in (0, 1) and count in (0, 1), 'arena dimension/rows', dim, count)
+    row = None
+    if count:
+        check(get('H12s') == (12, b'ender_dragon'), 'unexpected non-dragon record')
+        row = get('i7d2fiiBiiHBBHHH16s')
+        check(row[0] == DRAGON and row[17] == 5 and not defeated, 'invalid bound dragon', row)
+    flags, gateways, phase, elapsed, remaining, size = get('BBBHHH')
+    check(flags < 64 and gateways <= 20 and phase <= 5 and remaining <= 200 and size <= 512,
+          'arena metadata', flags, gateways, phase, elapsed, remaining, size)
+    crystals = {}
+    for _ in range(size):
+        x, y, z, bits, origin, bx, by, bz = get('iiiBBiii')
+        check((x, y, z) not in crystals and bits < 32 and origin <= 2 and (bits & 2 or not (bx or by or bz)),
+              'invalid crystal record', x, y, z, bits, origin)
+        crystals[x, y, z] = (bits, origin, (bx, by, bz) if bits & 2 else None)
+    breaths = []
+    if flags & 32:
+        count, = get('B')
+        check(count and row and not remaining, 'breath without living dragon', count, row)
+        for _ in range(count):
+            kind, age, radius, *pos = get('BHf6d')
+            check(kind in (0, 1, 2) and age < (220, 200, 620)[kind] and
+                  all(map(math.isfinite, (radius, *pos))), 'invalid saved cloud or fireball', kind, age, pos)
+            breaths.append((kind, age, radius, *pos))
+    death = get('dddfi16s16s') if remaining else None
+    check(offset == len(data) - 4, 'trailing arena data', len(data), offset)
+    return dict(defeated=defeated, row=row, flags=flags, gateways=gateways, phase=phase,
+                elapsed=elapsed, remaining=remaining, crystals=crystals, death=death, breaths=breaths)
+
+
+def check_natural_towers(out, arena):
+    seed = leveldat_seed(out / 'world')
+    check(arena['crystals'] == {base: (17, 0, None) for base, _, _ in pillars(seed)},
+          'natural crystal bases, flags and provenance', arena['crystals'])
+    check(arena['phase'] == 5 and arena['elapsed'] == arena['remaining'] == 0, 'unexpected animation', arena)
+
+
 def check_active(out, wounded):
-    data = (out / 'world/DIM1/mobs.dat').read_bytes()
-    prefix = b'MCMOBS6\n' + struct.pack('<iBIH', 2, 0, 1, 12) + b'ender_dragon'
-    check(data.startswith(prefix) and zlib.crc32(data[:-4]) == struct.unpack('<I', data[-4:])[0],
-          'active fight header/CRC', data[:40])
-    row = struct.unpack('<i7d2fiiBiiHBBHHH16s', data[len(prefix):-4])
+    arena = read_arena(out)
+    check_natural_towers(out, arena)
+    check(arena['row'] and not arena['defeated'] and arena['flags'] == 10 and not arena['gateways'],
+          'active fight state', arena)
+    row = arena['row']
     check(row[0] == DRAGON and row[1:4] == PERCH and row[7] == wounded and row[17] == 5,
           'saved dragon ID/position/health/origin', row)
     print('PASS one persisted active dragon, CRC and actual remaining health', wounded, flush=True)
 
 
 def check_defeated(out):
-    # This fixture disables ambient spawns. All that should remain in the
-    # dimension is one atomically persisted defeat bit, not a hidden dragon.
-    data = (out / 'world/DIM1/mobs.dat').read_bytes()
-    expected = b'MCMOBS6\n' + struct.pack('<iBI', 2, 1, 0)
-    check(data == expected + struct.pack('<I', zlib.crc32(expected)), 'invalid defeat record', data[:50])
+    arena = read_arena(out)
+    check_natural_towers(out, arena)
+    check(arena['defeated'] and not arena['row'] and arena['flags'] == 15 and arena['gateways'] == 1,
+          'invalid defeat record', arena)
 
 
 def main():
     parser = arguments(__doc__)
+    parser.add_argument('--breath', action='store_true',
+                        help='require full phase sequence, fireball acceleration, impact and cloud data')
     parser.add_argument('--events', action='store_true',
                         help='compile the Paper probe, veto one fatal hit and replace the final XP reward')
     parser.add_argument('--deps-cp', type=Path, help='alternate Paper dependency classpath file')
@@ -425,14 +733,16 @@ def main():
         (out / 'plugins').mkdir()
     with server(out, args, 'battle', ADMIN, MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
         players = prepare(admin, join, restart=False)
+        towers = check_pillars(players[0], leveldat_seed(out / 'world'))
+        check(towers == live_crystals(players[1]) and not live_crystals(admin), 'initial crystal viewers')
         wounded = fight(admin, players, 200., args.events)
     check_active(out, wounded)
-    with server(out, args, 'resume', ADMIN) as (admin, join):
+    with server(out, args, 'resume', ADMIN, MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
         players = resume(admin, join)
-        result = fight(admin, players, wounded, args.events)
+        result = fight(admin, players, wounded, args.events, args.breath)
         return_home(admin, players, fallback=True)
     check_defeated(out)
-    with server(out, args, 'reload', ADMIN) as (admin, join):
+    with server(out, args, 'reload', ADMIN, MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
         players = prepare(admin, join, restart=True)
         check_exit(admin, True)
         if args.events:
@@ -441,7 +751,8 @@ def main():
         for bot in [admin, *players]:
             quiet(bot)
     check_defeated(out)
-    result.update(protocol=774, players=list(ENTRIES), saved_health=wounded, restarts=2, events=args.events)
+    result.update(protocol=774, players=list(ENTRIES), saved_health=wounded, restarts=2,
+                  events=args.events, towers=sorted(towers.values()))
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf8')
     print('PASS defeated dragon did not respawn on new survival visits', out / 'result.json')
 

@@ -1,0 +1,11 @@
+name: CrystalProbe
+version: "1.0"
+main: probe.CrystalProbe
+api-version: "1.21"
+commands:
+  crystalprobe:
+    description: Verify crystal events and published entities in a disposable world
+    permission: crystalprobe.admin
+permissions:
+  crystalprobe.admin:
+    default: op

@@ -33,6 +33,19 @@ namespace mc::net {
 void item_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void arrow_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
+// Primary-thread End battle bridge. Crystal placement reserves an identity
+// before Java events and only publishes it after rechecking the hand and site.
+void crystal_tracking_players(int dimension, int wire, std::vector<std::int32_t>& out);
+void crystal_snapshots(int dimension, int wire, std::vector<std::int32_t>& out);
+int dragon_breath(int actor, int expected);
+void publish_end_gateway(int dim, int x, int y, int z);
+void publish_spawner(int dim, int x, int y, int z);
+void fireball_snapshots(int dimension, int wire, std::vector<double>& out);
+void fireball_trackers(int dimension, int wire, std::vector<std::int32_t>& out);
+bool fireball_action(int wire, int operation, const double* values, int count);
+bool end_action(int action, const std::int32_t* args, int count);
+int place_crystal(int op, int actor, int dim, int x, int y, int z, int expected,
+                  int wire, int flags, int bx, int by, int bz);
 bool load_ender_eyes(const char* root) noexcept;
 bool save_ender_eyes(const char* root) noexcept;
 bool launch_ender_eye(int actor, int dimension, double x, double y, double z, int tx, int ty, int tz);

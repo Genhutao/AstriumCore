@@ -436,6 +436,44 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         }
     }
 
+    /**
+     * Multiple breaks can arrive before the next host tick. Only wear committed
+     * through this path carries the token forward. Even an identical replacement
+     * supplied by a plugin is a different stack and must never inherit a debit.
+     */
+    public record MiningHand(Object token, CombatItem item) {}
+    private MiningHand miningHand;
+    private ItemStack miningSource;
+
+    synchronized MiningHand captureMiningHand() {
+        final ItemStack held = slots[heldSlot];
+        if (isEmpty(held)) {
+            miningSource = null;
+            return miningHand = null;
+        }
+        if (miningHand == null || held != miningSource || miningHand.item.index != heldSlot
+                || !miningHand.item.before.equals(held)) {
+            miningHand = new MiningHand(new Object(), new CombatItem(heldSlot, held.clone()));
+            miningSource = held;
+        }
+        return miningHand;
+    }
+
+    public synchronized CombatItem currentMiningTool(MiningHand capture) {
+        return capture != null && miningHand != null && capture.token == miningHand.token
+                && miningSource == slots[heldSlot] && matchesEquipment(miningHand.item)
+                ? miningHand.item : null;
+    }
+
+    public synchronized boolean commitMiningWear(MiningHand capture, CombatItem current, ItemStack next) {
+        if (current == null || current != currentMiningTool(capture) || !publishCombatWear(current, next)) {
+            return false;
+        }
+        miningSource = slots[current.index];
+        miningHand = next == null ? null : new MiningHand(capture.token, new CombatItem(current.index, next));
+        return true;
+    }
+
     /** An owned value snapshot, never a plugin alias to the backing stack. */
     public record HandSlot(int index, int selected, ItemStack before) {
         public ItemStack proposal() { return before == null ? ItemStack.empty() : before.clone(); }
@@ -476,8 +514,20 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         return publishThrow(hand.index, hand.before, consume, publish);
     }
 
-    public static boolean plainEnderEye(ItemStack item) {
-        return item != null && item.getClass() == ItemStack.class && item.getType() == Material.ENDER_EYE
+    /** The native row contains no ItemStack. Never discard a custom component patch. */
+    public synchronized boolean commitEndCrystal(HandSlot hand, boolean consume,
+                                                java.util.function.BooleanSupplier publish) {
+        if (hand == null || (hand.index != heldSlot && hand.index != InventoryLayout.SLOT_OFFHAND)
+                || !currentHandSlot(hand) || !plainEndCrystal(slots[hand.index])) return false;
+        return publishThrow(hand.index, hand.before, consume, publish);
+    }
+
+    public static boolean plainEnderEye(ItemStack item) { return plainStack(item, Material.ENDER_EYE); }
+    public static boolean plainEndCrystal(ItemStack item) { return plainStack(item, Material.END_CRYSTAL); }
+    public static boolean plainGlassBottle(ItemStack item) { return plainStack(item, Material.GLASS_BOTTLE); }
+
+    private static boolean plainStack(ItemStack item, Material material) {
+        return item != null && item.getClass() == ItemStack.class && item.getType() == material
                 && !item.isModItem() && !item.hasItemMeta() && item.getAmount() > 0
                 && item.getAmount() <= item.getMaxStackSize();
     }

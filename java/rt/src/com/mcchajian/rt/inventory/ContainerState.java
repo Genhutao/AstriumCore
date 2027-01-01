@@ -36,7 +36,10 @@ public abstract class ContainerState extends McBlockState implements Container {
     CompoundTag history;
 
     public static BlockState capture(McWorld world, int x, int y, int z, int state, boolean snapshot) {
-        var kind = TileImage.type(BukkitBridge.materialOfState(state));
+        Material material = BukkitBridge.materialOfState(state);
+        if (material == Material.END_GATEWAY) return EndGatewayState.CODEC.capture(world, x, y, z, state, snapshot);
+        if (material == Material.SPAWNER) return CreatureSpawnerState.CODEC.capture(world, x, y, z, state, snapshot);
+        var kind = TileImage.type(material);
         if (kind == null) return null;
         if (org.bukkit.Bukkit.isPrimaryThread()) TileInventory.flushBorrowed();
         TileImage tile;

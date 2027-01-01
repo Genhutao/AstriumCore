@@ -202,8 +202,16 @@ void family(World& w, const char* name, const char* input, const char* result, i
     w.cook(2, 0);
     w.put(center, {{0, {input, 2, marker()}}, {1, {"minecraft:coal", 2, {}}}});
     const int burn = duration * 8;
+    const auto before_ignition = w.get();
     w.cook(1);
     const auto started = w.get();
+    require(before_ignition.menu_revision() != started.menu_revision() &&
+            commit_ticking_menu(w.store, center, before_ignition, {}) == Status::ok &&
+            started.revision == w.get().revision && started.slots == w.get().slots,
+            "ignition rejected a player-only cursor return or rewound the fuel");
+    const SlotEdit restore_fuel{1, before_ignition.slots[1]};
+    require(commit_ticking_menu(w.store, center, before_ignition, {&restore_fuel, 1}) == Status::stale,
+            "a stale fuel edit restored consumed fuel");
     require(started.timers == FurnaceTimers{burn, burn, 1, duration} && started.slots[1].count == 1 &&
             w.cooking.size() == 1 && w.cooking[0].lit_changed && w.cooking[0].slots_changed &&
             w.cooking[0].block_state == w.block(center) && w.block(center) != cold, "wrong ignition");
@@ -253,6 +261,7 @@ void menu(World& w) {
     w.place(center, "furnace");
     require(w.get().incarnation != current.incarnation &&
             commit_ticking_menu(w.store, center, current, {&add, 1}) == Status::stale &&
+            commit_ticking_menu(w.store, center, current, {}) == Status::stale &&
             w.get().slots[1] == Stack{}, "replaced furnace accepted a previous menu");
 }
 

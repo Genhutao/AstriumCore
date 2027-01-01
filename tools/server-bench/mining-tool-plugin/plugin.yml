@@ -1,0 +1,11 @@
+name: MiningToolProbe
+version: "1.0"
+main: probe.MiningToolProbe
+api-version: "1.21"
+commands:
+  mineprobe:
+    description: Observe survival block break and tool wear
+    permission: mineprobe.admin
+permissions:
+  mineprobe.admin:
+    default: op

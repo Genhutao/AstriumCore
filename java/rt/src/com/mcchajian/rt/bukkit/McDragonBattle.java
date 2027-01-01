@@ -26,7 +26,7 @@ public final class McDragonBattle implements DragonBattle {
     private McBossBar bar;
     private long[] state;
     private EnderDragon dragon;
-    private int displayed;
+    private int displayed, lastBound;
     private final java.util.Set<McPlayer> viewers =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
 
@@ -48,6 +48,7 @@ public final class McDragonBattle implements DragonBattle {
             state = null;
         }
         if (state != null && !valid(state)) throw new IllegalStateException("Invalid End battle snapshot");
+        if (state != null && state[0] != 0) lastBound = (int) state[0];
         if (dragon != null && (state == null || state[0] != dragon.getEntityId())) dragon = null;
         return state != null;
     }
@@ -61,6 +62,32 @@ public final class McDragonBattle implements DragonBattle {
     public static EnderDragon.Phase phaseOf(EnderDragon target) {
         var battle = of(target);
         return battle == null ? EnderDragon.Phase.HOVER : PHASES[(int)battle.state[6]];
+    }
+
+    public static void setPhase(EnderDragon target, EnderDragon.Phase phase) {
+        if (phase == null) throw new IllegalArgumentException("Missing dragon phase");
+        var battle = of(target);
+        if (battle == null) throw new IllegalStateException("Dragon is no longer bound to an End fight");
+        int current = (int) battle.state[6];
+        if (current == phase.ordinal()) return;
+        int next = DragonEvents.phase(target.getEntityId(), current, phase.ordinal());
+        if (next >= 0 && next != current && battle.read() && battle.state[0] == target.getEntityId()
+                && battle.state[6] == current) battle.action(9, target.getEntityId(), next);
+    }
+
+    public static Location podium(EnderDragon target) {
+        var battle = of(target);
+        return battle == null ? new Location(target.getWorld(), 0, 0, 0)
+                : new Location(battle.world, battle.state[3], battle.state[4], battle.state[5]);
+    }
+
+    /** The host counts down while Bukkit exposes the elapsed death animation. */
+    public static int deathTicks(EnderDragon target) {
+        if (!(target.getWorld() instanceof McWorld world) || world.dimensionId() != 2) return 0;
+        var battle = world.dragonController();
+        if (!battle.read() || battle.lastBound != target.getEntityId()) return 0;
+        var row = battle.details();
+        return row != null && row.length >= 3 && row[2] > 0 ? 200 - row[2] : 0;
     }
 
     private EnderDragon resolve() {
@@ -158,28 +185,97 @@ public final class McDragonBattle implements DragonBattle {
         return state[1] != 0;
     }
 
-    // The current host has no crystal respawn sequence or generated gateway slots.
-    @Override public RespawnPhase getRespawnPhase() { return RespawnPhase.NONE; }
-    @Override public List<EnderCrystal> getRespawnCrystals() { return List.of(); }
-    @Override public List<EnderCrystal> getHealingCrystals() { return List.of(); }
-    @Override public int getGatewayCount() { return 0; }
+    private static final RespawnPhase[] RESPAWN_PHASES = RespawnPhase.values();
+    private static final int[] NO_ARGS = {};
+
+    static boolean validDetails(int[] details) {
+        return details != null && details.length >= 2 && details[0] >= 0 && details[0] < RESPAWN_PHASES.length
+                && details[1] >= 0 && details[1] <= 20
+                && (details.length < 3 || (details[2] >= 0 && details[2] <= 200));
+    }
+
+    private int[] details() {
+        McWorld.requireEntityThread();
+        if (BukkitBridge.world(2) != world) return null;
+        int[] row;
+        try {
+            row = NativeBridge.endState();
+        } catch (UnsatisfiedLinkError olderHost) {
+            return null;
+        }
+        if (row != null && !validDetails(row)) throw new IllegalStateException("Invalid End respawn snapshot");
+        return row;
+    }
+
+    private boolean action(int operation, int... arguments) {
+        McWorld.requireEntityThread();
+        if (BukkitBridge.world(2) != world) return false;
+        try {
+            return NativeBridge.endAction(operation, arguments);
+        } catch (UnsatisfiedLinkError olderHost) {
+            throw new UnsupportedOperationException("Missing native End fight controls", olderHost);
+        }
+    }
+
+    @Override public RespawnPhase getRespawnPhase() {
+        var row = details();
+        return row == null ? RespawnPhase.NONE : RESPAWN_PHASES[row[0]];
+    }
+
+    @Override public List<EnderCrystal> getRespawnCrystals() {
+        return List.copyOf(CrystalView.snapshot(world, null, false, CrystalView.RESPAWN));
+    }
+
+    @Override public List<EnderCrystal> getHealingCrystals() {
+        return List.copyOf(CrystalView.snapshot(world, null, false, CrystalView.HEALING));
+    }
+
+    @Override public int getGatewayCount() {
+        var row = details();
+        return row == null ? 0 : row[1];
+    }
 
     @Override public boolean setRespawnPhase(RespawnPhase phase) {
         if (phase == null || phase == RespawnPhase.NONE) throw new IllegalArgumentException("Invalid respawn phase");
-        return false; // No active respawn sequence to advance.
+        return getRespawnPhase() != RespawnPhase.NONE && action(4, phase.ordinal());
     }
 
-    private static UnsupportedOperationException unsupported(String feature) {
-        return new UnsupportedOperationException("No native End battle operation for " + feature);
+    @Override public void setPreviouslyKilled(boolean value) {
+        if (!action(1, value ? 1 : 0)) throw new IllegalStateException("Cannot change End fight history");
     }
 
-    @Override public void setPreviouslyKilled(boolean value) { throw unsupported("kill history changes"); }
-    @Override public boolean generateEndPortal(boolean withPortals) { throw unsupported("portal generation"); }
-    @Override public void initiateRespawn() { throw unsupported("crystal respawn"); }
-    @Override public boolean initiateRespawn(Collection<EnderCrystal> crystals) { throw unsupported("crystal respawn"); }
-    @Override public void resetCrystals() { throw unsupported("crystal reset"); }
-    @Override public boolean spawnNewGateway() { throw unsupported("gateway generation"); }
+    @Override public boolean generateEndPortal(boolean withPortals) {
+        return read() && state[2] == 0 && action(2, withPortals ? 1 : 0);
+    }
+
+    @Override public void initiateRespawn() { action(3, (int[]) null); }
+
+    @Override public boolean initiateRespawn(Collection<EnderCrystal> crystals) {
+        if (!hasBeenPreviouslyKilled() || getRespawnPhase() != RespawnPhase.NONE) return false;
+        // The no-argument overload searches the podium. An explicit collection is
+        // a list of supplied crystals and never requests automatic discovery.
+        var selected = new java.util.LinkedHashSet<Integer>();
+        if (crystals != null) for (var crystal : crystals) {
+            if (crystal == null || crystal.getWorld() != world) continue;
+            if (CrystalView.byId(world, crystal.getEntityId()) != crystal) return false;
+            selected.add(crystal.getEntityId());
+        }
+        return action(3, selected.stream().mapToInt(Integer::intValue).toArray());
+    }
+
+    @Override public void resetCrystals() {
+        if (!action(5, NO_ARGS)) throw new IllegalStateException("Cannot reset End crystals");
+    }
+
+    @Override public boolean spawnNewGateway() { return action(6, NO_ARGS); }
+
     @Override public void spawnNewGateway(io.papermc.paper.math.Position position) {
-        throw unsupported("gateway generation");
+        java.util.Objects.requireNonNull(position, "gateway position");
+        if (!Double.isFinite(position.x()) || !Double.isFinite(position.y()) || !Double.isFinite(position.z())) {
+            throw new IllegalArgumentException("Invalid gateway position");
+        }
+        if (!action(6, position.blockX(), position.blockY(), position.blockZ())) {
+            throw new IllegalStateException("Cannot generate End gateway at position");
+        }
     }
 }

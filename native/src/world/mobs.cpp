@@ -30,6 +30,7 @@
 #include "mcchajian/registry/api.h"
 #include "mob_types.h"
 #include "mob_collision.h"
+#include "ghast.h"
 #include "mob_navigation.h"
 #include "melee_reach.h"
 #include "mob_worlds.h"
@@ -37,6 +38,8 @@
 #include "mob_breeding.h"
 #include "projectiles.h"
 #include "mob_index.h"
+#include "chunk_extras.h"
+#include "worldgen.h"
 #include <limits>
 #include "store.h"
 
@@ -83,6 +86,7 @@ struct Mob : mc::mobs::State {
     mc::mobs::navigation::Route route;
     mc::mobs::breeding::Courtship court;
     std::shared_ptr<mc::mobs::dragon::Pose> dragon_parts;
+    std::shared_ptr<mc::mobs::ghast::Flight> flight;
     std::uint64_t feed_revision = 0;
     bool hurt_this_tick = false;
     bool glow_added_this_tick = false;
@@ -102,9 +106,15 @@ struct MobWorld {
     mc::mobs::Breed breeding;
     bool writable = true;
     mc::mobs::end::Battle battle;
+    mc::mobs::end::Arena arena;
 };
 
 MobWorld worlds[mc::mobs::WireIndex::dimensions];
+struct SpawnerSource {
+    int dimension, wire;
+    const mc::chunkdata::Spawner& cage;
+};
+thread_local const SpawnerSource* pending_spawner = nullptr;
 mc::mobs::WireIndex wire_index;
 int active_dragons = 0;
 bool valid_dimension(int dimension) {
@@ -458,6 +468,8 @@ constexpr DropDef kDrops[] = {
     {"cave_spider", 948, 1, 2},
     {"spider", 1122, 0, 1},        // spider_eye
     {"blaze", 1116, 0, 1},         // blaze_rod
+    {"ghast", 1117, 0, 1},         // ghast_tear
+    {"ghast", 950, 0, 2},          // gunpowder
     {"zombified_piglin", 1114, 0, 1},
     {"zombified_piglin", 1118, 0, 1}, // gold_nugget
     {"enderman", 1115, 0, 1},      // ender_pearl
@@ -561,6 +573,7 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
     }
     const bool multipart = def->id == mc::mobs::kDragonType;
     auto parts = multipart ? std::make_shared<mc::mobs::dragon::Pose>() : nullptr;
+    auto flight = def->id == mc::mobs::kGhastType ? std::make_shared<mc::mobs::ghast::Flight>() : nullptr;
     const int slot = multipart ?
         mcchajian::bridge::hot::spawn_multipart(1u, x, y, z, def->max_health, 1+mc::mobs::kDragonParts) :
         mc_entity_spawn(1u, x, y, z, static_cast<double>(def->max_health));
@@ -580,6 +593,7 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
     m.wire_id = wire;
     m.pool_slot = slot;
     m.def = def;
+    m.flight = std::move(flight);
     if (multipart) {
         m.dragon_parts = std::move(parts);
         ++active_dragons;
@@ -605,7 +619,15 @@ int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs
     candidate.origin = origin;
     if (!gate) return wire;
     candidate.pending_spawn = true;
-    const auto accepted = gate(world.dimension,wire,static_cast<int>(origin));
+    auto accepted = gate(world.dimension,wire,static_cast<int>(origin));
+    if (accepted && origin == mc::mobs::Origin::spawner && pending_spawner) {
+        // A listener may remove or reconfigure the cage before publication.
+        const auto& source = pending_spawner->cage;
+        const auto rows = mc::chunkdata::spawners_in(world.store,source.x>>4,source.z>>4);
+        accepted = rows && std::any_of(rows->begin(),rows->end(),[&](const auto& current) {
+            return current.data == source.data;
+        });
+    }
     if (!mc::mobs::finish_spawn(static_cast<std::uint32_t>(wire),accepted)) {
         set_error(accepted ? "target is no longer loaded" : "cancelled by CreatureSpawnEvent");
         return -6;
@@ -616,7 +638,8 @@ int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs
 
 // In a cavern the highest surface is often the roof. Inspect nearby floors
 // in distance order, without loading chunks or accepting fluids as clearance.
-const char* cavern_spawn(int dimension, mc_chunk_store* store, int x, int z, double player_y, int& feet) {
+const char* cavern_spawn(MobWorld& world, mc_chunk_store* store, int x, int z, double player_y, int& feet) {
+    const int dimension = world.dimension;
     if (!std::isfinite(player_y) || player_y < -88 || player_y > 343) return nullptr;
     const int center = static_cast<int>(std::floor(player_y));
     const auto name = [&](int y) -> std::string_view {
@@ -641,9 +664,125 @@ const char* cavern_spawn(int dimension, mc_chunk_store* store, int x, int z, dou
         if (shape.empty() || shape.surface(x + .49, z + .49, x + .51, z + .51, y + 1.) != y) continue;
         feet = y;
         if (dimension == 2) return "enderman";
-        return base == "nether_bricks" ? "blaze" : "zombified_piglin";
+        if (base == "nether_bricks") return "blaze";
+        // The live biome cell also covers reloaded worlds and /fillbiome.
+        // A 2.9-block enderman must not appear under a low ceiling.
+        static const int warped = mc_worldgen_biome_wire_id("minecraft:warped_forest");
+        if (warped >= 0 && mc_worldgen_biome_at_store(store,x,y,z) == warped) {
+            if (!air(y+2)) continue;
+            return "enderman";
+        }
+        // Keep the existing cavern population on narrow ledges. A ghast needs
+        // a wide dry launch volume and the 1-in-20 vanilla spawn check.
+        if ((base == "netherrack" || base == "basalt" || base == "blackstone" ||
+             base == "soul_sand" || base == "soul_soil") && rng_next(world) % 20u == 0 &&
+            mc::mobs::ghast::clearance(store, x, y, z)) {
+            feet += 2;
+            return "ghast";
+        }
+        return "zombified_piglin";
     }
     return nullptr;
+}
+
+bool cage_range(const mc::chunkdata::Spawner& row, const mc_mob_player& player) {
+    const double dx = player.x - (row.x + .5), dy = player.y - (row.y + .5), dz = player.z - (row.z + .5);
+    return dx*dx + dy*dy + dz*dz < row.activation * row.activation;
+}
+
+// A cage is independent of the ordinary per-player natural monster cap.
+// Bound the work by the active players' 16-block neighbourhood, never load
+// remote chunks and keep no pointers to mobs across synchronous listeners.
+void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_player* players,
+               int count, mc::mobs::SpawnGate gate) {
+    using namespace mc::mobs;
+    using namespace mc::mobs::motion;
+    auto* store = world.store;
+    if (row.delay > 0) {
+        (void)mc::chunkdata::set_spawner_delay(store,row,row.delay-1);
+        return;
+    }
+    const auto* def = mc_mob_type_find("blaze");
+    if (!def) return;
+    const auto reset = [&] {
+        const int span = row.max_delay - row.min_delay;
+        const int delay = row.min_delay + (span > 0 ?
+            static_cast<int>(rng_next(world) % static_cast<unsigned>(span)) : 0);
+        return mc::chunkdata::set_spawner_delay(store,row,delay);
+    };
+    const double radius = row.range;
+    const Box vicinity{row.x-radius,row.y-radius,row.z-radius,
+                       row.x+1+radius,row.y+1+radius,row.z+1+radius};
+    const auto full = [&] {
+        int nearby = 0;
+        for (int i=0;i<world.count;++i) {
+            const auto& mob = world.mobs[i];
+            if (mob.active && mob.def == def && intersects(vicinity,Size(*def).body(mob.x,mob.y,mob.z)) &&
+                ++nearby >= row.limit) return true;
+        }
+        return false;
+    };
+    if (row.delay < 0 || world.count >= kTotalCap || full()) {
+        (void)reset();
+        return;
+    }
+    bool reserved = false;
+    for (int attempt=0;attempt<row.count && world.count<kTotalCap;++attempt) {
+        const auto random_axis = [&](int origin) {
+            const double left = rng_unit(world), right = rng_unit(world);
+            return origin + .5 + radius * (left-right);
+        };
+        const double x = random_axis(row.x), z = random_axis(row.z);
+        const int y = row.y + static_cast<int>(rng_next(world) % 3u) - 1;
+        if (y < 1 || y > 125 || !loaded(world,x,z)) continue;
+        const auto box = Size(*def).body(x,y,z);
+        if (!Obstacles(store,box).empty()) continue;
+        const int bx = static_cast<int>(std::floor(x)), bz = static_cast<int>(std::floor(z));
+        if (mc_store_get(store,bx,y,bz) || mc_store_get(store,bx,y+1,bz)) continue;
+        bool occupied = false;
+        for (int i=0;i<world.count && !occupied;++i) {
+            const auto& mob = world.mobs[i];
+            if (mob.active && mob.def)
+                occupied = intersects(box,Size(*mob.def,mob.size_scale()).body(mob.x,mob.y,mob.z));
+        }
+        for (int i=0;i<count && !occupied;++i) {
+            const auto& p = players[i];
+            occupied = box.overlaps(p.x-.3,p.y,p.z-.3,p.x+.3,p.y+1.8,p.z+.3);
+        }
+        if (occupied) continue;
+        if (!reserved && !reset()) return;
+        reserved = true;
+        const int wire = summon_impl(world,"blaze",x,y,z,true);
+        if (wire<=0) return;
+        const SpawnerSource source{world.dimension,wire,row};
+        const auto* previous = pending_spawner;
+        pending_spawner = &source;
+        const int result = authorize_spawn(world,wire,Origin::spawner,gate);
+        pending_spawner = previous;
+        if (result<=0 || full()) return;
+    }
+}
+
+void tick_spawners(MobWorld& world, const mc_mob_player* players, int count, mc::mobs::SpawnGate gate) {
+    if (!players || count<=0 || !world.writable || !mc::chunkdata::has_spawners(world.store) ||
+        !mc::rules::enabled(mc::rules::Id::SpawnMonsters)) return;
+    for (int i=0;i<count;++i) {
+        const auto& p = players[i];
+        if (!(std::abs(p.x)<30000016 && std::abs(p.z)<30000016)) continue;
+        const int px = static_cast<int>(std::floor(p.x))>>4, pz = static_cast<int>(std::floor(p.z))>>4;
+        for (int cx=px-1;cx<=px+1;++cx) for (int cz=pz-1;cz<=pz+1;++cz) {
+            auto rows = mc::chunkdata::spawners_in(world.store,cx,cz);
+            if (!rows) continue;
+            for (const auto& row : *rows) {
+                if (!row.data || row.delay < -1 || (row.x>>4)!=cx || (row.z>>4)!=cz || !cage_range(row,p))
+                    continue;
+                // Two viewers advance a shared timer only once.
+                if (std::any_of(players,players+i,[&](const auto& other) { return cage_range(row,other); }))
+                    continue;
+                tick_cage(world,row,players,count,gate);
+            }
+        }
+    }
 }
 
 int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_player& p, bool fast, int64_t day_time,
@@ -681,7 +820,7 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
                 type = (hostile ? monsters : animals)[rng_next(world) % 4];
             }
         } else {
-            type = cavern_spawn(world.dimension, store, x, z, p.y, sy);
+            type = cavern_spawn(world, store, x, z, p.y, sy);
             if (!type) continue;
         }
         // 生成前检查该处没有已占用的 mob（避免叠加）。
@@ -726,8 +865,10 @@ void activate_pending(MobWorld& world) {
             static_cast<mc::mobs::State&>(mob) = row;
             if (mob.origin == mc::mobs::Origin::end_battle) {
                 world.battle.wire = static_cast<int>(mob.wire_id);
+                world.battle.age = mob.age_ticks;
                 world.battle.phase = mc::mobs::end::path(mob.age_ticks).phase;
-                mc::mobs::dragon_pose(mob.wire_id, world.battle.phase == 6);
+                world.arena.last_phase = world.battle.phase;
+                mc::mobs::dragon_pose(mob.wire_id, world.battle.phase >= 5 && world.battle.phase <= 7);
             }
             mob.health = (std::min)(mob.health, static_cast<double>(mob.def->max_health));
             mc_entity_set_health(mob.pool_slot, mob.health);
@@ -751,7 +892,16 @@ int save_world(const char* root, const MobWorld& world) {
         records.push_back({mob.def->name, static_cast<std::int32_t>(mob.def->id), mob});
     }
     auto path = mc::mobs::save_path(root, world.dimension);
-    if (!mc::mobs::save_records(path, world.dimension, records, world.battle.defeated)) return -1;
+    // Bottle collection can commit between the last simulation step and
+    // shutdown. Never persist a consumed cloud or reject the entire world.
+    const auto* arena = &world.arena;
+    mc::mobs::end::Arena clean;
+    if (std::any_of(arena->breaths.begin(),arena->breaths.end(),[](const auto& b){return b.removed;})) {
+        clean = *arena;
+        std::erase_if(clean.breaths,[](const auto& b){return b.removed;});
+        arena = &clean;
+    }
+    if (!mc::mobs::save_records(path, world.dimension, records, world.battle.defeated, arena)) return -1;
     return static_cast<int>(records.size());
 }
 }  // namespace
@@ -787,6 +937,7 @@ void mc_mobs_shutdown(void) {
         world.births.clear();
         world.breeding = {};
         world.battle = {};
+        world.arena = {};
         world.store = nullptr;
     }
     wire_index.clear();
@@ -818,7 +969,27 @@ int mc_mobs_load(const char* world_dir) {
         world.writable = false;
         try {
             auto path = mc::mobs::save_path(world_dir, world.dimension);
-            world.writable = mc::mobs::load_records(path, world.dimension, world.pending, &world.battle.defeated);
+            world.writable = mc::mobs::load_records(path, world.dimension, world.pending,
+                                                     &world.battle.defeated, &world.arena);
+            if (world.writable) {
+                for (auto& c : world.arena.crystals) c.wire = static_cast<int>(mc_entity_alloc_id());
+                for (auto& b : world.arena.breaths) b.wire = static_cast<int>(mc_entity_alloc_id());
+                if (world.arena.death.remaining)
+                    world.arena.death.wire = static_cast<int>(
+                        mcchajian::bridge::hot::itemdrop_alloc_entity_ids(1 + mc::mobs::kDragonParts));
+                if (world.arena.legacy) {
+                    // v6 stored a much smaller orbit above the former high
+                    // platform. Reproject only the bound dragon, never a mod
+                    // or command summon occupying the same chunk.
+                    for (auto& record : world.pending) {
+                        auto& m = record.state;
+                        if (m.origin != mc::mobs::Origin::end_battle) continue;
+                        const auto p = mc::mobs::end::path(m.age_ticks);
+                        m.x = p.x; m.y = p.y; m.z = p.z; m.yaw = p.yaw;
+                        m.vx = m.vy = m.vz = 0;
+                    }
+                }
+            }
         } catch (...) {}
         if (!world.writable) {
             std::fprintf(stderr, "[mobs] invalid or unreadable dimension=%d; preserving original\n",
@@ -1181,11 +1352,51 @@ int mc_mobs_probe_run(struct mc_chunk_store* store) {
 namespace mc::mobs {
 
 end::Battle end::state() { return worlds[2].battle; }
-void end::exit_opened() { worlds[2].battle.exit_checked = true; }
+end::Arena& end::arena(int dimension) { return worlds[dimension].arena; }
+bool end::writable(int dimension) {
+    return valid_dimension(dimension) && worlds[dimension].store && worlds[dimension].writable;
+}
 
-bool end::enter(SpawnGate gate) {
+bool end::mend(int wire, double expected, double amount) {
+    if (!wire || state().wire != wire || !std::isfinite(amount) || amount <= 0) return false;
+    const auto found = locate(wire);
+    auto* mob = found.world ? &found.world->mobs[found.index] : nullptr;
+    if (!mob || mob->health != expected || expected <= 0 || expected >= 200 ||
+        mc_entity_health(mob->pool_slot) != expected) return false;
+    mob->health = static_cast<float>(std::min(200., expected + amount));
+    mc_entity_set_health(mob->pool_slot,mob->health);
+    return true;
+}
+
+bool end::backlash(int wire, double expected, double damage) {
+    if (!wire || state().wire != wire || !std::isfinite(damage) || damage <= 0) return false;
+    const auto found = locate(wire);
+    auto* mob = found.world ? &found.world->mobs[found.index] : nullptr;
+    if (!mob || mob->health != expected || !(expected > 0) || mc_entity_health(mob->pool_slot) != expected)
+        return false;
+    // Like a lethal blow during flight, the linked crystal can force the
+    // dragon to return to the podium. Its final hit goes through MobDeath.
+    mob->health = static_cast<float>(std::max(1.,expected-damage));
+    mc_entity_set_health(mob->pool_slot,mob->health);
+    mob->hurt_this_tick = true;
+    mob->hurt_ticks = 10;
+    if (mob->health <= 1) mob->age_ticks = cycle-35;
+    return true;
+}
+
+bool end::change_phase(int wire, int phase) {
+    auto& b = worlds[2].battle;
+    if (!wire || b.wire != wire || phase < 0 || phase > 10) return false;
+    b.phase = phase;
+    b.override_until = path((b.age % cycle)+1).phase;
+    dragon_pose(static_cast<std::uint32_t>(wire),phase >= 5 && phase <= 7);
+    return true;
+}
+
+bool end::enter(SpawnGate gate, bool respawn) {
     auto& world = worlds[2];
-    if (!world.writable || world.battle.defeated || !world.store) return false;
+    if (!world.writable || !world.store || world.arena.death.remaining ||
+        (respawn ? (!world.battle.defeated || world.arena.phase != Finished) : world.battle.defeated)) return false;
     if (world.battle.wire) return true;
     activate_pending(world);
     if (world.battle.wire) return true;
@@ -1197,6 +1408,15 @@ bool end::enter(SpawnGate gate) {
     if (authorize_spawn(world, wire, Origin::end_battle, gate) <= 0) return false;
     world.battle = {wire, false, p.phase};
     dragon_pose(static_cast<std::uint32_t>(wire), p.phase == 6);
+    return true;
+}
+
+bool spawner_source(int dimension, int wire, int& x, int& y, int& z) noexcept {
+    const auto* source = pending_spawner;
+    if (!source || source->dimension != dimension || source->wire != wire) return false;
+    x = source->cage.x;
+    y = source->cage.y;
+    z = source->cage.z;
     return true;
 }
 
@@ -1429,7 +1649,7 @@ bool needs_tick(int dimension) {
     if (!valid_dimension(dimension)) return false;
     const auto& world = worlds[dimension];
     return world.count != 0 || !world.pending.empty() || !world.attacks.empty() ||
-        g_natural_spawning;
+        g_natural_spawning || (dimension == 1 && mc::chunkdata::has_spawners(world.store));
 }
 
 std::vector<std::int32_t> fallback_drops(const char* name) {
@@ -1537,34 +1757,9 @@ bool lookup_hit(std::uint32_t target, int& dimension, mc_mob_view& parent, HitBo
     return false;
 }
 
-int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_pool_slot,
-               double damage, double ax, double ay, double az, double impulse,
-               int loot_looting, int loot_smelts, double* out_health, int* out_killed, int* out_slot,
-               bool handled_loot, double revive_health, double eye_height, const projectiles::Arrow* arrow,
-               int part) {
-    const auto found = locate(target_wire_id);
-    if (!found.world) return 0;
-    auto& world = *found.world;
-    const int idx = found.index;
+static int finish_hit(MobWorld& world, int idx, int rc, double impulse, int loot_looting,
+                      int loot_smelts, bool handled_loot, double* out_health, int* out_killed) {
     Mob& m = world.mobs[idx];
-    if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
-    HitBox box;
-    if (m.pending_spawn || !loaded(world,m.x,m.z) || !contact_box(m,part,box)) return 0;
-    if (arrow) {
-        projectiles::Impact wall;
-        if (arrow->dimension != world.dimension || arrow->removed || arrow->grounded() ||
-            (m.dragon_parts && m.dragon_parts->sitting() && !arrow->throwable()) ||
-            !projectiles::sweep(*arrow,world.store,wall) ||
-            projectiles::contact(*arrow,box.x,box.y,box.z,box.width,box.height) >= wall.t) return 0;
-    } else if (!mc::combat::player_melee_in_reach(world.store, ax, ay, az, eye_height,
-            box.x, box.y, box.z, box.width, box.height, 36.0)) return 0;
-    if (m.dragon_parts && impulse > 0) impulse = 0.;
-    if (out_slot != nullptr) *out_slot = m.pool_slot;
-    const int rc = impulse < 0 ?
-        mc_combat_attack(bridge, attacker_pool_slot, m.pool_slot, static_cast<float>(damage)) :
-        mcchajian::bridge::hot::combat_attack_resolved(bridge, attacker_pool_slot, m.pool_slot,
-            static_cast<float>(damage), false, impulse, m.on_ground, revive_health,
-            arrow ? arrow->vx : 0., arrow ? arrow->vz : 0.);
     if (rc == MC_COMBAT_IMMUNE || rc == MC_COMBAT_DEAD || rc == MC_COMBAT_INVULNERABLE) {
         return 0;
     }
@@ -1605,13 +1800,92 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
         log_mob("mob killed type=%s wire=%u pos=(%.2f,%.2f,%.2f) loot=%s",
                 dead.def ? dead.def->name : "?", dead.wire_id, dx, dy, dz,
                 handled_loot ? "event" : "native");
-        if (dead.origin == Origin::end_battle) world.battle = {0, true, 9};
+        if (dead.origin == Origin::end_battle) {
+            world.battle = {0, true, 9};
+            // The mob has already left combat. Keep a non-interactive visual
+            // and any outstanding reward together in the dimension snapshot.
+            world.arena.breaths.clear();
+            world.arena.last_phase = -1;
+            auto& d = world.arena.death;
+            d = {};
+            d.remaining = end::kDeathTime;
+            d.wire = static_cast<int>(dead.wire_id);
+            d.x = dx; d.y = dy; d.z = dz; d.yaw = dead.yaw;
+        }
         remove_mob_at(world, idx);
         return 2;
     }
     if (out_health != nullptr) *out_health = m.health;
     log_mob("mob hurt type=%s wire=%u hp=%.2f", m.def ? m.def->name : "?", m.wire_id, m.health);
     return 1;
+}
+
+int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_pool_slot,
+               double damage, double ax, double ay, double az, double impulse,
+               int loot_looting, int loot_smelts, double* out_health, int* out_killed, int* out_slot,
+               bool handled_loot, double revive_health, double eye_height, const projectiles::Arrow* arrow,
+               int part) {
+    const auto found = locate(target_wire_id);
+    if (!found.world) return 0;
+    auto& world = *found.world;
+    const int idx = found.index;
+    Mob& m = world.mobs[idx];
+    if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
+    HitBox box;
+    if (m.pending_spawn || !loaded(world,m.x,m.z) || !contact_box(m,part,box)) return 0;
+    if (arrow) {
+        projectiles::Impact wall;
+        if (arrow->dimension != world.dimension || arrow->removed || arrow->grounded() ||
+            (m.dragon_parts && m.dragon_parts->sitting() && !arrow->throwable()) ||
+            !projectiles::sweep(*arrow,world.store,wall) ||
+            projectiles::contact(*arrow,box.x,box.y,box.z,box.width,box.height) >= wall.t) return 0;
+    } else if (!mc::combat::player_melee_in_reach(world.store, ax, ay, az, eye_height,
+            box.x, box.y, box.z, box.width, box.height, 36.0)) return 0;
+    if (m.dragon_parts && impulse > 0) impulse = 0.;
+    if (out_slot != nullptr) *out_slot = m.pool_slot;
+    const int rc = impulse < 0 ?
+        mc_combat_attack(bridge, attacker_pool_slot, m.pool_slot, static_cast<float>(damage)) :
+        mcchajian::bridge::hot::combat_attack_resolved(bridge, attacker_pool_slot, m.pool_slot,
+            static_cast<float>(damage), false, impulse, m.on_ground, revive_health,
+            arrow ? arrow->vx : 0., arrow ? arrow->vz : 0.);
+    return finish_hit(world,idx,rc,impulse,loot_looting,loot_smelts,handled_loot,out_health,out_killed);
+}
+
+int impact_hit(mc_bridge* bridge, int dimension, const mc_mob_view& expected, int source_slot,
+               double damage, double impulse, double dx, double dz, bool handled_loot,
+               double revive_health) {
+    const auto found = locate(expected.wire_id);
+    if (!found.world || found.world->dimension != dimension || !bridge ||
+        !(damage > 0 && damage <= 1e12) || !(impulse >= 0 && impulse <= 3.2) ||
+        !std::isfinite(dx) || !std::isfinite(dz)) return 0;
+    auto& world = *found.world;
+    auto& m = world.mobs[found.index];
+    if (m.pending_spawn || m.pool_slot < 0 || m.pool_slot != expected.pool_slot ||
+        m.x != expected.x || m.y != expected.y || m.z != expected.z ||
+        m.health != expected.health || mc_entity_health(m.pool_slot) != expected.health ||
+        !loaded(world,m.x,m.z) || m.health <= 0) return 0;
+    if (m.dragon_parts) impulse = 0;
+    int rc;
+    if (source_slot >= 0 && source_slot != m.pool_slot) {
+        rc = mcchajian::bridge::hot::combat_attack_resolved(bridge,source_slot,m.pool_slot,
+            static_cast<float>(damage),false,impulse,m.on_ground,revive_health,dx,dz);
+    } else {
+        // Environmental explosion (ritual) or a blast hitting its own source.
+        auto& pool = mcchajian::bridge::hot::combat_state()->slots[m.pool_slot];
+        const auto tick = mcchajian::bridge::hot::host_tick(bridge);
+        if (pool.invulnerable || pool.hurt_until_tick > tick) return 0;
+        pool.hurt_until_tick = tick + MC_COMBAT_HURT_TICKS;
+        const auto hp = m.health > damage ? m.health - damage : revive_health;
+        mc_entity_set_health(m.pool_slot,hp);
+        const double distance = std::sqrt(dx*dx + dz*dz);
+        if (distance > 1e-5) {
+            pool.velocity_x = impulse*dx/distance;
+            pool.velocity_z = impulse*dz/distance;
+        }
+        pool.velocity_y = m.on_ground ? (std::min)(.4,impulse) : 0.;
+        rc = hp > 0 ? MC_COMBAT_HIT : MC_COMBAT_KILL;
+    }
+    return finish_hit(world,found.index,rc,impulse,0,0,handled_loot,nullptr,nullptr);
 }
 
 bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
@@ -1634,6 +1908,7 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     out.vz = mob->vz;
     out.flags = mob->on_ground ? MC_MOB_FLAG_ON_GROUND : 0u;
     if (mob->growth_ticks) out.flags |= MC_MOB_FLAG_BABY;
+    if (mob->flight && mob->flight->charging()) out.flags |= MC_MOB_FLAG_CHARGING;
     return true;
 }
 
@@ -1668,7 +1943,10 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
         if (traits) {
             const auto status = life | (static_cast<std::uint32_t>(m.origin) << 19) |
                     (static_cast<std::uint32_t>(m.love_ticks) << 22);
-            rows.push_back(pair(m.cooldown,status));
+            // Bits 32..47 carry the unsigned breeding cooldown. No bits are
+            // borrowed from the full-width glowing timer or hostile target ID.
+            const auto extra = m.flight && m.flight->charging() ? 1u << 16 : 0u;
+            rows.push_back(pair(extra | m.cooldown, status));
         }
     };
     if (wanted) {
@@ -1742,6 +2020,7 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.growth_ticks) v.flags |= MC_MOB_FLAG_BABY;
         if (m.hatched == 2) v.flags |= MC_MOB_FLAG_COLD_CHICKEN;
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
+        if (m.flight && m.flight->charging()) v.flags |= MC_MOB_FLAG_CHARGING;
     }
     return n;
 }
@@ -1772,6 +2051,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         return;  // 无玩家、无 mob：零成本
     }
 
+    if (dimension == 1) tick_spawners(world,players,player_count,gate);
     // 1) 自然刷怪（受上限约束；默认 20 tick 一次；fast 模式每 tick）。
     if (g_natural_spawning && players != nullptr && player_count > 0 && world.count < kTotalCap &&
         (g_spawn_fast || (tick_index % 20u) == 0u)) {
@@ -1809,7 +2089,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (!m.love_ticks && m.court.partner) stop_courtship(m);
         m.hurt_this_tick = false;
         if (m.hurt_ticks > 0) --m.hurt_ticks;
-        if (m.attack_cooldown > 0) --m.attack_cooldown;
+        if (m.attack_cooldown > 0 && !m.flight) --m.attack_cooldown;
         if (m.glow_added_this_tick) m.glow_added_this_tick = false;
         else if (m.glow_ticks > 0) --m.glow_ticks;
 
@@ -1819,7 +2099,11 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 --m.age_ticks;
                 continue;
             }
-            world.battle.phase = next.phase;
+            if (world.battle.override_until != next.phase) {
+                world.battle.override_until = -1;
+                world.battle.phase = next.phase;
+            }
+            world.battle.age = m.age_ticks;
             m.vx = next.x - m.x;
             m.vy = next.y - m.y;
             m.vz = next.z - m.z;
@@ -1829,7 +2113,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             m.yaw = next.yaw;
             m.on_ground = false;
             pool_write_position(m.pool_slot, m.x, m.y, m.z);
-            dragon_pose(m.wire_id, next.phase == 6);
+            dragon_pose(m.wire_id, world.battle.phase >= 5 && world.battle.phase <= 7);
             // Contact damage is rechecked by the host after plugin callbacks.
             if (!m.attack_cooldown) {
                 bool touched = false;
@@ -1854,6 +2138,8 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             continue;
         }
 
+        if (m.flight) ghast::move(store, dimension, m, *m.flight, [&] { return rng_unit(world); });
+
         // Neutral mobs only acquire players after being hurt. This does not
         // model group anger, eye contact or a persistent anger target.
         const bool hostile = m.def && m.def->hostile && (m.anger_ticks > 0 ||
@@ -1864,6 +2150,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         double target_dx = 0.0, target_dz = 0.0, target_distance_sq = 1e9, target_y = 0;
         double target_eye = 1.62;
         double nearest_any = 1e9;
+        bool former_in_range = false;
         if (players != nullptr) {
             for (int pi = 0; pi < player_count; ++pi) {
                 const double dx = players[pi].x - m.x;
@@ -1874,24 +2161,41 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 // Creative observers keep the world active without diverting
                 // aggro. A mode change also invalidates the former route below.
                 if (targets && !targets[pi].attackable) continue;
-                if (hostile && d2 <= kAggroRange * kAggroRange &&
-                    d2 < target_distance_sq) {
-                    target_distance_sq = d2;
-                    target_id = players[pi].entity_id;
-                    target_dx = dx;
-                    target_y = players[pi].y;
-                    if (targets) target_eye = targets[pi].eye_height;
-                    target_dz = dz;
-                }
+                if (!hostile || d2 >= target_distance_sq) continue;
+                if (m.flight) {
+                    if (!(d2 < ghast::range_sq)) continue;
+                    const bool retained = m.target_player == players[pi].entity_id;
+                    if (retained) former_in_range = true;
+                    if (!retained && std::abs(dy) > 4.) continue;
+                    if (!ghast::sight(store, m, players[pi].x, players[pi].y, players[pi].z,
+                                      targets ? targets[pi].eye_height : 1.62)) continue;
+                } else if (!(d2 <= kAggroRange * kAggroRange)) continue;
+                target_distance_sq = d2;
+                target_id = players[pi].entity_id;
+                target_dx = dx;
+                target_y = players[pi].y;
+                if (targets) target_eye = targets[pi].eye_height;
+                target_dz = dz;
             }
         }
         if (m.target_player != target_id) m.route.cancel();
-        m.target_player = target_id;
+        if (m.flight) {
+            // Cover unwinds the charge. A new target, death, a dimension
+            // change or switching to creative/spectator cancels it outright.
+            if (target_id != 0 && target_id != m.target_player) m.flight->charge = 0;
+            if (target_id != 0 || !former_in_range) m.target_player = target_id;
+            if (m.flight->shoot(m, m.target_player != 0, target_id != 0)) {
+                world.attacks.push_back({m.wire_id,m.pool_slot,target_id,0.,m.x,m.y,m.z});
+            }
+        } else m.target_player = target_id;
         const motion::Size size(*m.def,m.size_scale());
 
         double move_dx = 0.0, move_dz = 0.0, speed = 0.0;
         Mob* mate = m.love_ticks ? find_mate(world,m) : nullptr;
-        if (mate) {
+        if (m.flight) {
+            move_dx = target_id ? target_dx : m.vx;
+            move_dz = target_id ? target_dz : m.vz;
+        } else if (mate) {
             const auto heading = navigation::steer(store, size, m, mate->x, mate->y, mate->z,
                                                    m.route, path_budget, m.wire_id, i);
             world.path_cursor = path_budget.next;
@@ -1944,10 +2248,10 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         }
 
         const double old_x = m.x, old_z = m.z;
-        if (!motion::move(store, size, m, move_dx * speed, move_dz * speed) &&
+        if (!m.flight && !motion::move(store, size, m, move_dx * speed, move_dz * speed) &&
                 m.on_ground) m.wander_ticks = 0;
-        if (target_id != 0 || mate) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
-        if (speed > 0.0 && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
+        if (!m.flight && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
+        if ((speed > 0.0 || m.flight) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
             m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);
         }
         if (m.y < -70.0) {

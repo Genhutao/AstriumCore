@@ -114,7 +114,7 @@ class Checks:
 # ---------------------------------------------------------------------------
 #  Minimal NBT reader / level.dat helpers (independent of C++ parsers)
 # ---------------------------------------------------------------------------
-def nbt_decode(raw):
+def nbt_decode(raw, *, network=False):
     import io
     stream = io.BytesIO(raw)
 
@@ -145,6 +145,8 @@ def nbt_decode(raw):
         raise ValueError(f'unexpected NBT tag {kind}')
 
     assert number('B') == 10
+    if network:
+        return tag(10), stream.tell()
     string()
     return tag(10)
 
@@ -476,9 +478,19 @@ def parse_chunk_payload(data, decode_blocks=True, section_count=24):
         })
     assert off == data_end, (off, data_end)
     nbe, off = read_vi(data, off)
+    spawners = {}
+    for _ in range(nbe):
+        xz, y = struct.unpack_from('>Bh', data, off)
+        kind, off = read_vi(data, off + 3)
+        if kind != 9:
+            raise ValueError(f'unexpected generated block entity type: {kind}')
+        pos = cx * 16 + (xz >> 4), y, cz * 16 + (xz & 15)
+        if pos in spawners:
+            raise ValueError(f'duplicate spawner at {pos}')
+        value, size = nbt_decode(data[off:], network=True)
+        off += size
+        spawners[pos] = value
     block_entities_end = off
-    if nbe != 0:
-        raise ValueError(f'unexpected block entities: {nbe}')
     masks = []
     for _ in range(4):
         n, off = read_vi(data, off)
@@ -508,7 +520,7 @@ def parse_chunk_payload(data, decode_blocks=True, section_count=24):
     assert off == len(data), (off, len(data))
     return {
         'cx': cx, 'cz': cz, 'heightmaps': heightmaps, 'sections': sections,
-        'block_entities_end': block_entities_end,
+        'block_entities_end': block_entities_end, 'spawners': spawners,
         'sky_mask': sky_mask, 'block_mask': block_mask,
         'sky_empty': sky_empty, 'block_empty': block_empty,
         'sky_arrays': sky_arrays, 'block_arrays': block_arrays,
@@ -1771,13 +1783,216 @@ def run_bot_join(args, fixture, bridge, out_dir, checks):
 # ---------------------------------------------------------------------------
 #  Main
 # ---------------------------------------------------------------------------
+def end_spikes():
+    """Independent 1.21.11 SpikeCacheLoader reference for the level.dat fixture."""
+    # Random(2357701890557313181).nextLong() & 65535 = 59288.
+    # The second shuffle uses this derived seed, unlike gateways.
+    for i, j in enumerate((6, 0, 8, 7, 2, 1, 9, 4, 3, 5)):
+        a = 2 * (-math.pi + math.pi / 10 * i)
+        yield (math.floor(42 * math.cos(a)), math.floor(42 * math.sin(a)),
+               2 + j // 3, 76 + j * 3, j in (1, 2))
+
+
+def check_end_layout(b, store, checks):
+    """Exercise full-height columns, cross-chunk cages and actual End 0x2C payloads."""
+    chunks = sorted({(x >> 4, z >> 4) for sx, sz, r, _, _ in end_spikes()
+                     for x in range(sx - r, sx + r + 1) for z in range(sz - r, sz + r + 1)})
+    bad, packets, counts = [], {}, collections.Counter()
+    for chunk in chunks:
+        rc, raw = b.encode(store, *chunk)
+        if rc or not raw:
+            bad.append(('encode', chunk, rc))
+            continue
+        packets[chunk] = parse_chunk_payload(raw, section_count=16)
+
+    def expect(x, y, z, name):
+        state = b.get(store, x, y, z)
+        wire = packets.get((x >> 4, z >> 4))
+        got = section_state(wire, y >> 4, y & 15, z & 15, x & 15) if wire else None
+        counts[name] += 1
+        if (got != state or b.block_name(state) != name) and len(bad) < 10:
+            bad.append(((x, y, z), name, b.state_string(state), got))
+        return state
+
+    bar_errors = []
+    for sx, sz, r, height, guarded in end_spikes():
+        for dx in range(-r, r + 1):
+            for dz in range(-r, r + 1):
+                x, z = sx + dx, sz + dz
+                core = dx * dx + dz * dz <= r * r + 1
+                for y in range(0 if core else 66, height):
+                    expect(x, y, z, 'obsidian' if core else 'air')
+                for dy in range(11):
+                    is_bar = guarded and (abs(dx) == 2 or abs(dz) == 2 or dy == 3) and dy <= 3
+                    block = ('iron_bars' if is_bar else 'bedrock' if dx == dz == dy == 0 else
+                             'fire' if dx == dz == 0 and dy == 1 else 'air')
+                    state = expect(x, height + dy, z, block)
+                    if not is_bar:
+                        continue
+                    props = dict(re.findall(r'(\w+)=(true|false)', b.state_string(state)))
+                    want = {'waterlogged': 'false'}
+                    # An iron bar joins exactly its other horizontal cage neighbors.
+                    for side, ax, az in (('north', 0, -1), ('south', 0, 1),
+                                         ('west', -1, 0), ('east', 1, 0)):
+                        edge = max(abs(dx + ax), abs(dz + az))
+                        want[side] = str(edge == 2 or (dy == 3 and edge < 2)).lower()
+                    if props != want and len(bar_errors) < 4:
+                        bar_errors.append(((x, height + dy, z), props, want))
+    checks.check('dimensions.end_obsidian_pillars',
+                 not bad and counts['obsidian'] > 30000 and counts['bedrock'] == counts['fire'] == 10,
+                 {'seed': 2357701890557313181, 'wire_chunks': len(packets),
+                  'cells': dict(counts), 'bad': bad[:4]})
+    checks.check('dimensions.end_iron_cages', not bar_errors and counts['iron_bars'] == 146,
+                 {'bars': counts['iron_bars'], 'state_errors': bar_errors})
+
+    extra = set()
+    def ensure(x, z):
+        chunk = (x >> 4, z >> 4)
+        if chunk not in extra:
+            rc, err = b.load_chunk(store, *chunk)
+            if rc:
+                raise AssertionError(('end.load', chunk, rc, err))
+            extra.add(chunk)
+
+    def name_at(x, y, z):
+        return b.block_name(b.get(store, x, y, z))
+
+    apron, slopes, heights = [], [], []
+    for x in range(-8, 9):
+        for z in range(-8, 9):
+            if x * x + z * z <= 64:
+                ensure(x, z)
+                if name_at(x, 63, z) != 'end_stone' or name_at(x, 64, z) != 'air':
+                    apron.append((x, z))
+    for offset in (-6, 6):
+        for along_x in (True, False):
+            previous = None
+            for step in range(-62, 63):
+                x, z = (step, offset) if along_x else (offset, step)
+                ensure(x, z)
+                h = next((y for y in range(69, 44, -1) if name_at(x, y, z) == 'end_stone'), -1)
+                if previous is not None and abs(h - previous) > 1:
+                    slopes.append((x, z, previous, h))
+                heights.append(h)
+                previous = h
+    checks.check('dimensions.end_main_island_walkable',
+                 not apron and min(heights) > 45 and max(heights) - min(heights) >= 3 and not slopes,
+                 {'apron_errors': apron[:3], 'path_columns': len(heights),
+                  'heights': [min(heights), max(heights)], 'steps': slopes[:3]})
+    # Worldgen leaves the arrival pad to the live battle manager. In the raw
+    # store both chunks must be empty there, even with a random island nearby.
+    obstructed = []
+    for x in range(98, 103):
+        for z in range(-2, 3):
+            ensure(x, z)
+            for y in range(49, 70):
+                if name_at(x, y, z) != 'air':
+                    obstructed.append((x, y, z))
+    checks.check('dimensions.end_entry_platform_clear', not obstructed, obstructed[:5])
+
+    landing_bad = []
+    for i in range(20):
+        a = 2 * (-math.pi + math.pi / 20 * i)
+        gx, gz = math.floor(1024 * math.cos(a)), math.floor(1024 * math.sin(a))
+        for x in range(gx - 1, gx + 5):
+            for z in range(gz - 1, gz + 2):
+                ensure(x, z)
+                for y in range(61, 68):
+                    want = 'end_stone' if y <= 62 else 'air'
+                    if name_at(x, y, z) != want and len(landing_bad) < 5:
+                        landing_bad.append((i, x, y, z, want))
+    checks.check('dimensions.end_outer_gateway_landings', not landing_bad,
+                 {'islands': 20, 'errors': landing_bad})
+    return chunks
+
+
+def check_nether_fortress(b, store, checks):
+    """Check both wings on the protocol 774 chunk wire and in the block store."""
+    packets = {}
+    errors = []
+    counts = collections.Counter()
+
+    def expect(x, y, z, name, **props):
+        chunk = x >> 4, z >> 4
+        if chunk not in packets:
+            rc, err = b.load_chunk(store, *chunk)
+            if rc:
+                raise AssertionError(('nether.fortress.load', chunk, rc, err))
+            rc, raw = b.encode(store, *chunk)
+            if rc:
+                raise AssertionError(('nether.fortress.encode', chunk, rc))
+            packets[chunk] = parse_chunk_payload(raw, section_count=16)
+        wire = section_state(packets[chunk], y >> 4, y & 15, z & 15, x & 15)
+        block = b.get(store, x, y, z)
+        counts[name] += 1
+        matches = b.block_name(block) == name and wire == block
+        if props:
+            actual = dict(re.findall(r'(\w+)=(\w+)', b.state_string(block)))
+            matches &= all(actual.get(key) == value for key, value in props.items())
+        if not matches and len(errors) < 8:
+            errors.append(((x, y, z), name, props, b.state_string(block), wire))
+
+    # Continuous central lane, including both entrances. Neither plant
+    # decorations nor a high terrain sample should seal the approach.
+    for x in range(-96, 97):
+        for y in range(65, 69):
+            expect(x, y, 8, 'air')
+    open_floor = 0
+    for side in (-1, 1):
+        centre, face = side * 48, 'north' if side < 0 else 'south'
+        for dx in range(-1, 2):
+            for distance in range(1, 28):
+                x, z = centre + dx, 8 + side * distance
+                floor = 65 if distance == 1 else 66
+                if distance <= 2:
+                    expect(x, floor, z, 'nether_brick_stairs', facing=face, half='bottom',
+                           shape='straight', waterlogged='false')
+                else:
+                    expect(x, floor, z, 'nether_bricks')
+                for y in range(floor + 1, floor + 4):
+                    expect(x, y, z, 'spawner' if (dx, distance, y) == (0, 21, 67) else 'air')
+        for dx in (-2, 2):
+            for distance in range(2, 14):
+                expect(centre + dx, 67, 8 + side * distance, 'nether_brick_fence',
+                       north='true', south='true', east='false', west='false')
+        for dx in range(-7, 8):
+            for distance in range(15, 28):
+                x, z = centre + dx, 8 + side * distance
+                if abs(dx) in (5, 6) and 18 <= distance <= 24:
+                    expect(x, 66, z, 'soul_sand')
+                    expect(x, 67, z, 'nether_wart', age='3')
+                elif dx == 0 and distance == 21:
+                    expect(x, 66, z, 'nether_bricks')
+                    expect(x, 67, z, 'spawner')
+                else:
+                    expect(x, 66, z, 'nether_bricks')
+                    expect(x, 67, z, 'air')
+                    open_floor += 1
+                for y in range(68, 72):
+                    expect(x, y, z, 'air')
+                expect(x, 72, z, 'glowstone' if abs(dx) == 5 and distance in (16, 26)
+                       else 'nether_bricks')
+                if 5 <= abs(dx) <= 7 and distance in (15, 16, 17, 25, 26, 27):
+                    for y in range(20, 64):
+                        expect(x, y, z, 'nether_bricks')
+    cages = {p: row for packet in packets.values() for p, row in packet['spawners'].items()}
+    expected = {p: {'Delay': 20, 'SpawnData': {'entity': {'id': 'minecraft:blaze'}}}
+                for p in ((-48, 67, -13), (48, 67, 29))}
+    checks.check('dimensions.nether_fortress_spawners', cages == expected, cages)
+    checks.check('dimensions.nether_fortress_wings',
+                 not errors and open_floor == 332 and counts['nether_wart'] == 56 and
+                 counts['glowstone'] == 8 and counts['nether_brick_stairs'] == 12,
+                 {'wire_chunks': len(packets), 'clear_hall_floors': open_floor,
+                  'expected': dict(counts), 'errors': errors})
+
+
 def run_dimension_checks(b, fixture, tmp, checks):
     """第 117 轮：下界/末地世界生成（真实 store 维度 1/2，空 DIM region 目录从零生成）。
 
     - 下界：y=0/127 基岩、下界岩地形、熔岩海、石英/下界金/古残骸/岩浆块/萤石/灵魂沙，
       无末地石；5 群系（wastes/soul_sand_valley/crimson_forest/warped_forest/
       basalt_deltas）表面与 0x2C 线缆 biome cells 一致；菌类/根植被；
-    - 末地：末地石主岛、4 根黑曜石柱（±22,±22）、紫颂植株/花，无线缆下界岩；
+    - 末地：末地石主岛、10 根按种子洗牌的黑曜石柱、双铁笼、外岛落点和紫颂植株/花；
       0x2C 线缆 biome cells = 真实 minecraft:the_end；确定性。
     """
     dim_world = stage_world(Path(tmp) / 'noise-dim', fixture, patch_noise=True)
@@ -1880,6 +2095,9 @@ def run_dimension_checks(b, fixture, tmp, checks):
                 if top is not None:
                     n_biome_top[cid][top[1]] += 1
                     allowed = allowed_top.get(cid, set())
+                    if any(abs(wx - sign * 48) <= 1 and wz in (8 + sign, 8 + sign * 2)
+                           for sign in (-1, 1)):
+                        allowed = allowed | {'nether_brick_stairs'}
                     if ((cx, cz) == BASTION_CHUNK and 1 <= lx <= 13
                             and 1 <= lz <= 13):
                         allowed = allowed | BASTION_TOPS
@@ -1893,7 +2111,7 @@ def run_dimension_checks(b, fixture, tmp, checks):
                               'blackstone', 'gravel', 'bedrock', 'crimson_nylium',
                               'warped_nylium', 'basalt', 'crimson_fungus',
                               'warped_fungus', 'crimson_roots', 'warped_roots',
-                              'nether_bricks', 'nether_brick_fence',
+                              'nether_bricks', 'nether_brick_fence', 'nether_brick_stairs', 'nether_wart',
                               'crimson_stem', 'warped_stem', 'nether_wart_block',
                               'warped_wart_block', 'shroomlight',
                               'polished_blackstone', 'polished_blackstone_bricks',
@@ -2089,6 +2307,7 @@ def run_dimension_checks(b, fixture, tmp, checks):
                  and b_pier == 25 * 5 * 24 and b_bad == 0 and b_outside == 0,
                  {'deck': b_deck, 'fence': b_fence, 'pier': b_pier, 'bad': b_bad,
                   'outside_range': b_outside, 'span_x': [-96, 96], 'z': [6, 10]})
+    check_nether_fortress(b, ns, checks)
     # ---- 第 162 轮（round 117）：下界堡垒遗迹（固定区块 (5,5)；13×13 桥式前哨） ----
     #   by = 足迹内最大地面 h + 1（确定性派生；由最小金块 y - 1 反推）；黑石填基；by 平台：
     #   边黑石砖/内磨制黑石 + 4 镀金角饰；外墙 by+1..+3（4 角雕纹、南门 3×2 x6..8 z13 空气 +
@@ -2226,6 +2445,9 @@ def run_dimension_checks(b, fixture, tmp, checks):
                 # 第 119 轮：末地外岛/末地城（区块中心距原点 >=96；城市固定在 (6,6)）。
                 (6, 6), (7, 6), (-7, 6), (6, -7), (-7, -7), (8, 8), (-8, 8),
                 (8, -8), (-8, -8), (0, 8), (8, 0), (-8, 0), (0, -8)]
+    outer_chunks = e_chunks[9:]
+    e_chunks.extend(sorted({(x >> 4, z >> 4) for sx, sz, r, _, _ in end_spikes()
+                            for x in (sx - r, sx + r) for z in (sz - r, sz + r)} - set(e_chunks)))
     e_loads = {c: b.load_chunk(es, *c)[0] for c in e_chunks}
     ecnt = collections.Counter()
     for (cx, cz) in e_chunks:
@@ -2237,15 +2459,13 @@ def run_dimension_checks(b, fixture, tmp, checks):
                 for y in range(20, 100):
                     nm = b.block_name(b.get(es, wx, y, wz))
                     if nm in ('end_stone', 'obsidian', 'chorus_plant', 'chorus_flower',
-                              'purpur_block', 'end_rod',
+                              'purpur_block', 'end_rod', 'iron_bars', 'bedrock', 'fire',
                               # 第 157 轮：末地船方块（端石砖饰带/舱顶 + 白羊毛帆）
                               'end_stone_bricks', 'white_wool'):
                         ecnt[nm] += 1
                     elif nm != 'air':
                         ecnt['other:' + nm] += 1
     e_other = sum(v for k, v in ecnt.items() if k.startswith('other:'))
-    pillar_ok = all(b.block_name(b.get(es, px, 70, pz)) == 'obsidian'
-                    for px in (-22, 22) for pz in (-22, 22))
     e_expected = b.lib.mc_worldgen_biome_wire_id(b'minecraft:the_end')
     _rc_e, raw_e = b.encode(es, 0, 0)
     pe = parse_chunk_payload(raw_e, decode_blocks=False, section_count=16)
@@ -2257,12 +2477,10 @@ def run_dimension_checks(b, fixture, tmp, checks):
                  and ecnt['end_stone'] > 5000 and e_other == 0,
                  f'rc_load_region={rc_e} loads={e_loads} end_stone={ecnt["end_stone"]} '
                  f'other={e_other}')
-    checks.check('dimensions.end_obsidian_pillars',
-                 ecnt['obsidian'] > 1000 and pillar_ok,
-                 {'obsidian': ecnt['obsidian'], 'pillars_at_70': pillar_ok})
+    spike_chunks = check_end_layout(b, es, checks)
     # 第 119 轮：外岛（外层区块中至少 2 个含末地石岛）+ 末地城（(6,6) 紫珀塔 + 末地烛）。
     outer_with_land = 0
-    for (ocx, ocz) in e_chunks[9:]:
+    for (ocx, ocz) in outer_chunks:
         ccx, ccz = ocx * 16 + 8, ocz * 16 + 8
         if ccx * ccx + ccz * ccz < 96 * 96:
             continue
@@ -2290,7 +2508,7 @@ def run_dimension_checks(b, fixture, tmp, checks):
     checks.check('dimensions.end_outer_islands',
                  outer_with_land >= 2 and city_land and ecnt['end_stone'] > 5000,
                  {'outer_chunks_with_land': outer_with_land,
-                  'outer_chunks_scanned': len(e_chunks[9:]),
+                  'outer_chunks_scanned': len(outer_chunks),
                   'city_chunk_land': city_land, 'end_stone_total': ecnt['end_stone']})
     checks.check('dimensions.end_city',
                  city_purpur > 150 and city_rod >= 8 and ecnt['purpur_block'] > 150
@@ -2423,6 +2641,11 @@ def run_dimension_checks(b, fixture, tmp, checks):
                                0, 0, 1, 1, None)
     b.load_chunk(es2, 6, 6)
     b.load_chunk(es2, 7, 6)
+    for chunk in reversed(spike_chunks):
+        b.load_chunk(es2, *chunk)
+    checks.check('dimensions.end_spikes_reverse_generation',
+                 all(b.digest(es2, *chunk) == b.digest(es, *chunk) for chunk in spike_chunks),
+                 f'{len(spike_chunks)} complete chunk digests, reverse generation order')
     checks.check('dimensions.end_deterministic',
                  b.digest(es2, 6, 6) == b.digest(es, 6, 6)
                  and b.digest(es2, 7, 6) == b.digest(es, 7, 6),

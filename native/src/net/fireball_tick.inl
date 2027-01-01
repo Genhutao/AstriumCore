@@ -1,0 +1,367 @@
+// Included in the host tick namespace. The pool is the authoritative owner
+// during callbacks, even before a launch is approved. Slot addresses stay
+// stable until the final publication pass, including on plugin removal.
+namespace fireball_tick {
+using mc::fireballs::Ball;
+using mc::fireballs::Vec;
+using Slots = std::vector<PlaySlotPtr>;
+std::vector<Ball> balls;
+
+Ball* find(int wire) {
+    for (auto& b : balls) if (b.wire==wire && !b.removed) return &b;
+    return nullptr;
+}
+bool active(int wire) { return find(wire)!=nullptr; }
+
+bool known(const PlaySlotPtr& player, int dim, int wire) {
+    if (!player || !player->player_ready || player->closed || player->respawning ||
+        player->dimension!=dim || player->portal_travel_pending) return false;
+    std::lock_guard guard(player->mob_publish_mutex);
+    const auto& ids=player->published_fireballs;
+    return std::find(ids.begin(),ids.end(),wire)!=ids.end();
+}
+
+void launch(const mc_mob_attack_event& ev, int dim, const PlaySlotPtr& target) {
+    if (balls.size()>=mc::fireballs::kLimit || !available_for_combat(target) ||
+        !target->player_ready || combat_has_pending_teleport(target->entity_id) ||
+        !sees_mob(target,dim,static_cast<int>(ev.wire_id))) return;
+    mc_mob_view actor{};
+    int world=-1;
+    if (!mc::mobs::lookup(ev.wire_id,world,actor) || world!=dim ||
+        actor.net_type!=mc::mobs::kGhastType || actor.pool_slot!=ev.pool_slot ||
+        actor.health<=0 || actor.pool_slot<0) return;
+    const auto p=play_slot_position(target);
+    const Vec origin{actor.x,actor.y,actor.z}, feet{p.x,p.y,p.z};
+    if ((feet-origin).length2()>=4096.) return;
+    auto* store=mc_store_dimension_store(dim);
+    const mc::collision::Ray sight(actor.x,actor.y+2.6,actor.z,p.x,p.y+p.eye_height,p.z);
+    if (!store || !sight.clear(128,[&](int x,int y,int z) {
+        return mc_store_chunk_is_loaded(store,x>>4,z>>4) &&
+               sight.clip(mc_store_get(store,x,y,z),x,y,z)>=1.;
+    })) return;
+    auto row=mc::fireballs::launch(static_cast<int>(mc_entity_alloc_id()),dim,static_cast<int>(ev.wire_id),
+                                   origin,{p.x,p.y+p.eye_height*(.9/1.62),p.z});
+    if (!row.valid()) return;
+    if (!balls.capacity()) balls.reserve(mc::fireballs::kLimit);
+    auto& b=balls.emplace_back(row);
+    HostActionCall call;
+    if (call.env && call.jni.fireball_launch) {
+        const bool ok=call.env->CallStaticBooleanMethod(call.jni.bootstrap_cls,call.jni.fireball_launch,
+                                                        dim,b.wire)!=JNI_FALSE;
+        if (call.failed("networkFireballLaunch") || !ok || !b.valid() ||
+            mc_mobs_pool_slot_of_wire(ev.wire_id)!=ev.pool_slot) {
+            b.removed=true;
+            return;
+        }
+    }
+    end_world::effect({static_cast<int>(std::floor(actor.x)),static_cast<int>(std::floor(actor.y)),
+                       static_cast<int>(std::floor(actor.z))},1016,0,dim);
+}
+
+bool deflect(const PlaySlotPtr& player, int wire) {
+    auto* b=find(wire);
+    if (!b) return false;
+    const auto tick=mcchajian::bridge::hot::host_tick(mc_bridge_current());
+    const int actor=player->entity_id;
+    const auto generation=b->generation;
+    auto valid=[&] {
+        if (b->removed || b->generation!=generation || b->last_deflection==tick ||
+            !known(player,b->dimension,b->wire) || !available_for_combat(player) ||
+            combat_has_pending_teleport(actor)) return false;
+        const auto p=play_slot_position(player);
+        return mc::combat::player_melee_in_reach(mc_store_dimension_store(b->dimension),
+            p.x,p.y,p.z,p.eye_height,b->position.x,b->position.y,b->position.z,1.,1.,kPlayerAttackMaxDistanceSq);
+    };
+    if (!valid()) return true;
+    HostActionCall call;
+    if (call.env && call.jni.fireball_deflect) {
+        const bool ok=call.env->CallStaticBooleanMethod(call.jni.bootstrap_cls,call.jni.fireball_deflect,
+                                                        b->dimension,wire,actor)!=JNI_FALSE;
+        if (call.failed("networkFireballDeflect") || !ok || !valid()) return true;
+    }
+    const auto p=play_slot_position(player);
+    b->reflect(actor,p.yaw,p.pitch,tick);
+    return true;
+}
+
+void publish(const PlaySlotPtr& player) {
+    if (!player || !player->player_ready || player->closed) return;
+    std::lock_guard guard(player->mob_publish_mutex);
+    if (player->portal_travel_pending || player->respawning || player->mob_scope.radius<=0) return;
+    auto& before=player->published_fireballs;
+    static thread_local WriteBuffer frame;
+    static thread_local std::vector<std::int32_t> next,removed;
+    frame.clear(); next.clear(); removed.clear();
+    for (const auto& b : balls) {
+        const auto p=b.position, v=b.velocity;
+        if (b.removed || b.dimension!=player->dimension ||
+            !player->mob_scope.contains(static_cast<int>(std::floor(p.x))>>4,
+                                        static_cast<int>(std::floor(p.z))>>4)) continue;
+        if (std::find(before.begin(),before.end(),b.wire)==before.end()) {
+            std::uint8_t uuid[16]{};
+            mob_views::mob_entity_uuid(static_cast<std::uint32_t>(b.wire),uuid);
+            uuid[2]='F'; uuid[3]='I'; uuid[4]='R'; uuid[5]='E';
+            WriteBuffer data;
+            data.append_varint(b.wire);
+            data.append(uuid,sizeof(uuid));
+            data.append_varint(mc::fireballs::kType);
+            end_world::write_number(data,p.x); end_world::write_number(data,p.y); end_world::write_number(data,p.z);
+            append_play_lp_vec3(data,v.x,v.y,v.z);
+            data.append_u8(0); data.append_u8(0); data.append_u8(0);
+            data.append_varint(b.owner);
+            packet_append(frame,kPlayClientboundAddEntity,data.raw());
+        }
+        append_play_sync_entity_position(frame,b.wire,p.x,p.y,p.z,v.x,v.y,v.z,0,0,false);
+        next.push_back(b.wire);
+    }
+    for (const auto wire : before)
+        if (std::find(next.begin(),next.end(),wire)==next.end()) removed.push_back(wire);
+    append_play_remove_entities(frame,removed.data(),removed.size());
+    if (!frame.size() || play_slot_send_frame(player,frame)) before.swap(next);
+}
+
+int owner(int wire) {
+    const auto* ball=find(wire);
+    return ball ? ball->owner : 0;
+}
+
+struct Cause {
+    int dimension;
+    int wire;
+    int kind; // 0 crystal, 1 large fireball
+    int owner;
+    bool player;
+    bool valid() const {
+        if (kind==1) return active(wire);
+        return !wire || mc::mobs::end::arena(dimension).find(wire)!=nullptr;
+    }
+    PlaySlotPtr credit() const {
+        const auto p=player && owner ? play_slot_by_entity(owner) : PlaySlotPtr{};
+        return p && !p->closed && p->dimension==dimension && !p->respawning ? p : PlaySlotPtr{};
+    }
+    int pool() const {
+        if (!owner) return -1;
+        if (player) return credit() ? host_player_slot(owner) : -1;
+        int dim=-1;
+        mc_mob_view mob{};
+        return mc::mobs::lookup(static_cast<std::uint32_t>(owner),dim,mob) && dim==dimension ?
+            mob.pool_slot : -1;
+    }
+};
+
+void damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount,
+                double impulse, Vec direction) {
+    // Bound dragons have separate crystal-link damage and a durable death
+    // record. A general explosion must not commit their reward twice.
+    if (m.net_type==mc::mobs::kDragonType || !cause.valid() || m.health<=0 || m.pool_slot<0 ||
+        mc_combat_hurt_time(m.pool_slot)>0 || !(amount>0) ||
+        mc_mobs_pool_slot_of_wire(m.wire_id)!=m.pool_slot) return;
+    const int target=static_cast<int>(m.wire_id), dim=cause.dimension;
+    HostActionCall call;
+    const bool events=call.env && call.jni.fireball_damage && cause.wire;
+    if (events) {
+        amount=call.env->CallStaticDoubleMethod(call.jni.bootstrap_cls,call.jni.fireball_damage,
+                                                dim,cause.wire,target,type,amount);
+        if (call.failed("networkFireballDamage") || !std::isfinite(amount) || !(amount>0) ||
+            !cause.valid() || mc_mobs_pool_slot_of_wire(m.wire_id)!=m.pool_slot) return;
+    }
+    MobDeathOutput death;
+    mc::experience::RewardTicket reward;
+    const auto player=cause.credit();
+    const bool lethal=events && amount>=m.health && call.jni.fireball_death && call.jni.fireball_death_applied;
+    const auto applied=[&](bool committed) {
+        call.env->CallStaticVoidMethod(call.jni.bootstrap_cls,call.jni.fireball_death_applied,
+                                       dim,cause.wire,target,committed?JNI_TRUE:JNI_FALSE);
+        call.failed("networkFireballDeathApplied");
+    };
+    if (lethal) {
+        const bool capacity=player && reward.reserve(dim,player->uuid,m.x,m.y+.3,m.z);
+        if (!prepare_mob_death(call,nullptr,m,dim,0,capacity,death,cause.wire,type) || !cause.valid()) {
+            applied(false);
+            return;
+        }
+    }
+    const int rc=mc::mobs::impact_hit(mc_bridge_current(),dim,m,cause.pool(),amount,impulse,
+                                      direction.x,direction.z,death.handled,death.revive);
+    if (lethal) applied(rc==2);
+    if (rc<=0) return;
+    if (rc==2 && death.xp>0) {
+        std::uint8_t uuid[16]{};
+        mob_views::mob_entity_uuid(m.wire_id,uuid);
+        if (!reward.commit_mob(death.xp,uuid)) log_net("projectile XP delivery failed target=%d",target);
+    }
+    WriteBuffer frame;
+    append_play_entity_status(frame,target,rc==2 ? 3 : 2);
+    if (rc==2 && death.handled) {
+        if (death.sound>=0) append_play_sound_effect(frame,death.sound,m.x,m.y,m.z,
+                                                      death.volume,death.pitch,death.category);
+    } else append_play_sound_effect(frame,rc==2 ? kPlaySoundRegistryGenericDeath : kPlaySoundRegistryGenericHurt,
+                                    m.x,m.y,m.z,1.f,1.f,kPlaySoundSourceHostile);
+    (void)broadcast_visible_mob(frame,dim,target);
+}
+
+using MobList=std::vector<mc_mob_view>;
+void collect(int dim, MobList& rows) {
+    rows.resize(mc::mobs::kCapacity);
+    const int count=mc::mobs::snapshot(dim,rows.data(),mc::mobs::kCapacity);
+    rows.resize(static_cast<std::size_t>((std::max)(0,count)));
+}
+
+double exposure(const mc_chunk_store* store,Vec from,Vec pos,double w,double h) {
+    // Sample the target's bounding volume. A blocked or unloaded ray cannot
+    // contribute damage, even close to a chunk edge or through partial cover.
+    const double dx=1./(w*2.+1.),dy=1./(h*2.+1.);
+    const double correction=(1.-std::floor(1./dx)*dx)*.5;
+    int hits=0,total=0;
+    for (double x=0;x<=1.;x+=dx) for (double z=0;z<=1.;z+=dx) for (double y=0;y<=1.;y+=dy) {
+        ++total;
+        const mc::collision::Ray ray(pos.x+(x-.5)*w+correction,pos.y+y*h,pos.z+(z-.5)*w+correction,
+                                      from.x,from.y,from.z);
+        if (ray.clear(128,[&](int bx,int by,int bz) {
+            return mc_store_chunk_is_loaded(store,bx>>4,bz>>4) &&
+                   ray.clip(mc_store_get(store,bx,by,bz),bx,by,bz)>=1.;
+        })) ++hits;
+    }
+    return total ? static_cast<double>(hits)/total : 0;
+}
+
+void explode(int dim, int wire, int kind, int actor, bool player, Vec center,
+             double radius, bool fire) {
+    const Cause cause{dim,wire,kind,actor,player};
+    auto* store=mc_store_dimension_store(dim);
+    if (!store || !(radius>0 && radius<=mc::fireballs::kMaxPower) || !cause.valid()) return;
+    const int type=player ? 35 : 9;
+    const double range=2.*radius;
+    const auto damage=[&](double impact) { return std::floor((impact*impact+impact)*3.5*range+1.); };
+    for (const auto& p : play_slots_snapshot_all()) {
+        if (!available_for_combat(p) || !p->player_ready || p->dimension!=dim ||
+            p->gamemode==1 || !cause.valid()) continue;
+        const auto at=play_slot_position(p);
+        const Vec feet{at.x,at.y,at.z};
+        const auto dist=std::sqrt((feet-center).length2());
+        if (dist>=range) continue;
+        const double impact=(1.-dist/range)*exposure(store,center,feet,.6,(std::max)(.2,at.eye_height+.18));
+        if (!(impact>0)) continue;
+        const auto push=(feet+Vec{0,at.eye_height,0}-center).unit()*impact;
+        const CombatMotion motion{push.x,push.y,push.z};
+        (void)end_world::hurt(p,type,wire,damage(impact),kind ? "fireball_explosion" : "end_crystal",&motion);
+    }
+    if (wire && cause.valid()) {
+        static thread_local MobList affected;
+        collect(dim,affected);
+        for (const auto& m : affected) {
+            if (m.net_type==mc::mobs::kDragonType || m.health<=0) continue;
+            const Vec feet{m.x,m.y,m.z};
+            const auto delta=feet-center;
+            const double dist=std::sqrt(delta.length2());
+            if (dist>=range) continue;
+            mc::mobs::HitBox box;
+            if (!mc::mobs::hit_box(m,0,box)) continue;
+            const double impact=(1.-dist/range)*exposure(store,center,feet,box.width,box.height);
+            if (impact>0) damage_mob(cause,m,type,damage(impact),impact,delta);
+        }
+    }
+    if (!cause.valid()) return;
+    const auto x=static_cast<int>(std::floor(center.x)), z=static_cast<int>(std::floor(center.z));
+    const int broken=blast_blocks::explode({dim,wire,kind,center},store,static_cast<float>(radius),fire);
+    WriteBuffer frame;
+    end_world::explosion_frame(frame,center.x,center.y,center.z,radius,broken);
+    end_world::send_near(frame,dim,x,z);
+}
+
+void step(Ball& b,const Slots& players,const MobList& mobs) {
+    if (!b.valid()) { b.removed=true; return; }
+    if (b.fresh) { b.fresh=false; return; }
+    auto* store=mc_store_dimension_store(b.dimension);
+    projectiles::Arrow ray{};
+    ray.id=b.wire;
+    ray.dimension=b.dimension;
+    ray.x=b.position.x; ray.y=b.position.y; ray.z=b.position.z;
+    ray.vx=b.velocity.x; ray.vy=b.velocity.y; ray.vz=b.velocity.z;
+    projectiles::Impact wall{};
+    if (!store || !projectiles::sweep(ray,store,wall)) {
+        // Do not load or damage an unseen chunk. Pause for a later observer.
+        if (++b.age>=mc::fireballs::kMaxAge) b.removed=true;
+        return;
+    }
+    double t=wall.t;
+    PlaySlotPtr victim;
+    const mc_mob_view* mob=nullptr;
+    for (const auto& p : players) {
+        if (!available_for_combat(p) || !p->player_ready || p->dimension!=b.dimension ||
+            p->gamemode==1 || (b.player && p->entity_id==b.owner) ||
+            combat_has_pending_teleport(p->entity_id)) continue;
+        const double contact=arrow_player_contact(ray,p);
+        if (contact<t) { victim=p; t=contact; }
+    }
+    for (const auto& m : mobs) {
+        if ((!b.player && static_cast<int>(m.wire_id)==b.owner) || m.health<=0 ||
+            std::abs(m.x-ray.x)>18 || std::abs(m.z-ray.z)>18 || std::abs(m.y-ray.y)>24) continue;
+        mc::mobs::HitBox box;
+        if (!mc::mobs::hit_box(m,0,box)) continue;
+        const auto contact=projectiles::contact(ray,box.x,box.y,box.z,box.width,box.height);
+        if (contact<t) { victim.reset(); mob=&m; t=contact; }
+    }
+    if (t>=1.) {
+        const auto state=mc_store_get(store,static_cast<int>(std::floor(ray.x)),
+            static_cast<int>(std::floor(ray.y)),static_cast<int>(std::floor(ray.z)));
+        b.advance(survival_is_water(survival_block_name(state)));
+        return;
+    }
+    const auto before=b.generation;
+    const int target=victim ? victim->entity_id : mob ? static_cast<int>(mob->wire_id) : 0;
+    // Keep the blast just outside a struck face, including its positive
+    // coordinate boundary. Starting inside stone would shield the entire sky.
+    b.position=b.position+b.velocity*(target ? t : (std::max)(0.,t-1.e-6));
+    HostActionCall call;
+    if (call.env && call.jni.fireball_hit) {
+        const bool ok=call.env->CallStaticBooleanMethod(call.jni.bootstrap_cls,call.jni.fireball_hit,
+            b.dimension,b.wire,target,wall.x,wall.y,wall.z,target ? -1 : wall.face)!=JNI_FALSE;
+        if (call.failed("networkFireballHit") || !ok || b.removed) { b.removed=true; return; }
+        if (before!=b.generation) return; // The plugin redirected a live projectile.
+    }
+    const Cause cause{b.dimension,b.wire,1,b.owner,b.player};
+    const int type=cause.pool()>=0 ? 14 : 46;
+    if (victim) {
+        if (!available_for_combat(victim) || victim->dimension!=b.dimension ||
+            combat_has_pending_teleport(victim->entity_id) || arrow_player_contact(ray,victim)>=wall.t) {
+            b.removed=true;
+            return;
+        }
+        (void)end_world::hurt(victim,type,b.wire,6.,"fireball");
+    } else if (mob) {
+        const bool returned=b.player && mob->net_type==mc::mobs::kGhastType;
+        damage_mob(cause,*mob,type,returned ? 1000. : 6.,0.,b.velocity);
+    } else if (mc_store_get(store,wall.x,wall.y,wall.z)!=static_cast<std::uint32_t>(wall.state)) {
+        b.removed=true;
+        return;
+    }
+    if (b.removed || before!=b.generation) return;
+    double radius=b.power;
+    bool fire=b.fire;
+    if (call.env && call.jni.fireball_prime) {
+        const auto result=call.env->CallStaticLongMethod(call.jni.bootstrap_cls,call.jni.fireball_prime,
+                                                         b.dimension,b.wire);
+        if (call.failed("networkFireballPrime") || result<0 || b.removed) { b.removed=true; return; }
+        radius=std::bit_cast<float>(static_cast<std::uint32_t>(result));
+        fire=(result>>32)&1;
+    }
+    explode(b.dimension,b.wire,1,b.owner,b.player,b.position,radius,fire);
+    b.removed=true;
+}
+
+void tick() {
+    if (balls.empty()) return;
+    const auto players=play_slots_snapshot_all();
+    static thread_local std::array<MobList,3> targets;
+    bool ready[3]{};
+    for (auto& b : balls) {
+        if (b.removed) continue;
+        const int dim=b.dimension;
+        if (!ready[dim]) { collect(dim,targets[dim]); ready[dim]=true; }
+        step(b,players,targets[dim]);
+    }
+    for (const auto& p : players) publish(p);
+    std::erase_if(balls,[](const Ball& b){ return b.removed; });
+}
+} // namespace fireball_tick

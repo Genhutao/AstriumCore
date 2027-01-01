@@ -16,7 +16,7 @@ import net.minecraft.world.level.block.Block;
 /**
  * Dump real 1.21.11 harvest data for correct-tool drop gating & mining speed:
  *  - per block: requiresCorrectToolForDrops + destroySpeed (hardness);
- *  - per vanilla tool item (TOOL component): default speed + ordered rules
+ *  - per vanilla tool item (TOOL component): default speed, damage per block and ordered rules
  *    (tag id or expanded direct block ids, speed, correctForDrops).
  *
  * Build/run (JDK 21; classpath = paper-1.21.11.jar + _testserver/libraries/**\/*.jar):
@@ -53,6 +53,7 @@ public final class DumpHarvest {
                 if (!first) w.print(",");
                 first = false;
                 w.print("\"" + name + "\":{\"defaultSpeed\":" + tool.defaultMiningSpeed()
+                        + ",\"damagePerBlock\":" + tool.damagePerBlock()
                         + ",\"rules\":[");
                 boolean firstRule = true;
                 for (final Tool.Rule rule : tool.rules()) {

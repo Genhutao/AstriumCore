@@ -68,6 +68,11 @@
 #include "anvil.h"
 #include "leveldat.h"
 #include "worldsave.h"
+#include "dragon_egg.h"
+#include "end_gateway.h"
+#include "blaze_spawner.h"
+#include "nether_fortress.h"
+#include "nether_portal.h"
 #include "forceload.h"
 #include "mcchajian/bridge/abi.h"
 #include "mcchajian/bridge/impl/bridge_impl.h"
@@ -149,6 +154,10 @@ struct store_overlay_record {
 //   在保持“真实 acquire（全架构正确）”的同时把 /Od 的额外开销压到最小。
 struct store_chunk {
     std::atomic<std::uint16_t*> sections[kSections]{}; // nullptr = 全 air（未分配）
+    // Sticky, per section. Store writers can skip gravity probes in every
+    // chunk that has never contained a dragon egg.
+    std::atomic<std::uint32_t> egg_sections{0};
+    std::atomic<std::uint32_t> portal_sections{0};
     std::atomic<mc::flat::Completion> flat_completion{mc::flat::Completion::none};
     // P0：该区块是否由 worldgen 生成（仅生成区块为 true；发布前写、发布后只读）。
     // chunk_packet 的群系钩子据此只在生成区块上写真实群系，存档区块字节不变。
@@ -160,6 +169,7 @@ struct store_chunk {
     bool has_saved_record = false;
     // The owning metadata mutex guards these fields after publication.
     mc::chunkdata::Snapshot extras;
+    bool has_spawners = false; // immutable once the chunk is published
     std::uint64_t last_inhabited_step = 0;
     bool activity_pending = false;
     bool activity_saved = false;
@@ -247,6 +257,8 @@ struct mc_chunk_store {
     // flat 世界永不生成（保持既有 flat/missing/negative-cache 行为）。
     bool                    worldgen_enabled = false;
     std::int64_t            worldgen_seed = mc::worldgen::kDefaultSeed;
+    std::atomic<bool>       has_dragon_eggs{false};
+    std::atomic<bool>       has_spawners{false};
     // B2：维度（0=overworld / 1=nether / 2=end）；装载前由 mc_store_set_dimension 设置。
     int                     dimension = 0;
 };
@@ -280,6 +292,10 @@ void store_clear(mc_chunk_store* s) noexcept {
     if (s == nullptr) {
         return;
     }
+    mc::dragon_egg::forget(s);
+    mc::nether_portal::forget(s);
+    s->has_dragon_eggs.store(false, std::memory_order_relaxed);
+    s->has_spawners.store(false, std::memory_order_relaxed);
     // R3（P0，审查 B1/B2）：**释放前先失效** —— v2 指针表是 Java 直读入口，段被
     // delete[] 后表里仍是旧 VA 即悬垂。顺序：清空全部指针槽 + epoch++（读者此后读不到
     // 旧指针），再把段挂进 retire 列表（epoch 宽限期后才真正 free）。
@@ -338,6 +354,8 @@ struct load_ctx {
     std::uint64_t* unresolved      = nullptr;
     std::uint64_t* blocks_written  = nullptr;
     std::uint32_t  section_mask    = 0;
+    std::uint32_t  egg_sections    = 0;
+    std::uint32_t  portal_sections = 0;
 };
 
 // 每个方块回调：把非 air 状态写入对应段（段按需分配）。
@@ -360,6 +378,14 @@ void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry
         state = mc_reg_state_of(block_index, entry.keys, entry.vals, entry.n_props);
         if (state == 0) state = mc_reg_block_default_state(block_index);
         entry.cached_state = state;
+        // Palette entries are section-local. Inspect each resolved entry
+        // once, not every decoded cell or every chunk on each player join.
+        static const auto egg = mc::dragon_egg::state();
+        if (state == egg && static_cast<unsigned>(y) < 384u)
+            ctx->egg_sections |= 1u << (y >> kChunkShift);
+        static const auto gate = static_cast<unsigned>(mc_reg_find_block("nether_portal"));
+        if (block_index == gate && static_cast<unsigned>(y) < 384u)
+            ctx->portal_sections |= 1u << (y >> kChunkShift);
     }
     if (state == 0 || state > 0xFFFFU) {
         return; // air（或不可表示）不写入
@@ -507,6 +533,21 @@ int generate_worldgen_chunk(int dimension, std::int64_t seed, int cx, int cz, lo
             extra.structures = mc::structures::generate(cx, cz, pieces);
             extra.replace_structures = true;
         }
+        if (dimension == 1 && emit.chunk) {
+            for (const auto& wing : mc::worldgen::fortress::wings) {
+                const int x = wing.x, z = wing.cage_z();
+                if ((x >> 4) != cx || (z >> 4) != cz) continue;
+                constexpr int y = 67;
+                const auto* section = emit.chunk->sections[(y+64)>>4].load(std::memory_order_relaxed);
+                if (!section || !mc::spawners::state() ||
+                    section[((y&15)<<8) | ((z&15)<<4) | (x&15)] != mc::spawners::state()) continue;
+                if (!mc::spawners::initial({x,y,z},emit.chunk->extras)) {
+                    destroy_chunk(emit.chunk, false);
+                    if (error && error_n) std::snprintf(error,error_n,"cannot encode fortress spawner");
+                    return 1;
+                }
+            }
+        }
         // The End contains true void. Publish an empty chunk with no sections,
         // not an out-of-world bedrock block to get a non-null callback.
         if (!emit.chunk && dimension == static_cast<int>(mc::worldgen::Dim::End)) {
@@ -577,6 +618,17 @@ void store_load_one_chunk(void* user, int index) {
         modblocks_apply_chunk(t->s, cx, cz, ctx.chunk);
     }
     t->s->grid[li] = ctx.chunk;
+    if (ctx.chunk && ctx.chunk->extras.spawners && !ctx.chunk->extras.invalid_spawners) {
+        ctx.chunk->has_spawners = true;
+        t->s->has_spawners.store(true, std::memory_order_relaxed);
+    }
+    if (ctx.chunk && ctx.portal_sections)
+        ctx.chunk->portal_sections.store(ctx.portal_sections, std::memory_order_relaxed);
+    if (ctx.chunk && ctx.egg_sections) {
+        t->s->has_dragon_eggs.store(true, std::memory_order_relaxed);
+        ctx.chunk->egg_sections.store(ctx.egg_sections, std::memory_order_relaxed);
+        mc::dragon_egg::loaded(t->s, cx, cz, ctx.egg_sections);
+    }
 }
 
 // 定位世界方块数组（world-layout-v1 只读视图）；失败返回 nullptr。
@@ -1040,6 +1092,64 @@ std::uint16_t* store_section_alloc(mc_chunk_store* s, store_chunk* ch, int si,
     return expected; // 失败时 expected 已被写成槽内实际值
 }
 
+std::shared_ptr<const mc::chunkdata::Gateways> update_gateways(
+        const mc::chunkdata::Snapshot&, mc::gateways::Pos, mc::chunkdata::Bytes);
+
+void note_gateway_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, int z,
+                         std::uint32_t after) {
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.invalid_gateways || mc_store_get(store, x, y, z) != after) return;
+    mc::chunkdata::Bytes bytes;
+    if (after == mc::gateways::state() &&
+        !mc::gateways::initial(mc_store_dimension(store), {x, y, z}, bytes)) return;
+    extra.gateways = update_gateways(extra, {x, y, z}, std::move(bytes));
+    extra.replace_gateways = true;
+}
+
+inline bool portal_block(std::uint32_t state) noexcept {
+    static const auto gate=static_cast<unsigned>(mc_reg_find_block("nether_portal"));
+    return state && mc_reg_block_of_state_exact(state)==gate;
+}
+
+inline bool portal_support(std::uint32_t before) noexcept {
+    if (!before) return false;
+    static const auto obsidian=mc_reg_block_default_state(static_cast<unsigned>(mc_reg_find_block("obsidian")));
+    return before==obsidian || portal_block(before);
+}
+
+void note_special_cell_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, int z,
+                     std::uint32_t before, std::uint32_t after) {
+    if (portal_block(after))
+        chunk->portal_sections.fetch_or(1u << ((y + 64) >> kChunkShift), std::memory_order_release);
+    if (portal_support(before)) mc::nether_portal::changed(store,{x,y,z});
+    if (before == mc::gateways::state() || after == mc::gateways::state())
+        note_gateway_change(store, chunk, x, y, z, after);
+    if (before && before != after && before == mc::spawners::state()) {
+        std::unique_lock guard(store->metadata.mutex);
+        auto& extra = chunk->extras;
+        if (!extra.invalid_spawners && extra.spawners) {
+            auto next = std::make_shared<mc::chunkdata::Spawners>(*extra.spawners);
+            auto iter = mc::spawners::locate(*next,{x,y,z});
+            if (iter != next->end() && iter->data) {
+                iter->data.reset();
+                iter->delay = -2;
+                iter->changed = true;
+                extra.replace_spawners = true;
+                extra.spawners = std::move(next);
+            }
+        }
+    }
+    static const auto egg = mc::dragon_egg::state();
+    const auto here = 1u << ((y + 64) >> kChunkShift);
+    const auto above = 1u << ((y + 65) >> kChunkShift);
+    if (after == egg) {
+        store->has_dragon_eggs.store(true, std::memory_order_relaxed);
+        chunk->egg_sections.fetch_or(here, std::memory_order_relaxed);
+    } else if (before != egg && !(chunk->egg_sections.load(std::memory_order_relaxed) & above)) return;
+    mc::dragon_egg::changed(store, x, y, z, before, after);
+}
+
 // Compare and replace one state. Section allocation publishes the first value atomically.
 int store_apply_block_ex(mc_chunk_store* s, int x, int y, int z, std::uint32_t state,
                          std::uint32_t expected) {
@@ -1082,13 +1192,17 @@ int store_apply_block_ex(mc_chunk_store* s, int x, int y, int z, std::uint32_t s
         if (sec == nullptr) return 0;
         if (wrote_early) {
             ch->light_revision.fetch_add(1, std::memory_order_release);
+            note_special_cell_change(s, ch, x, y, z, expected, state);
             return 1;
         }
     }
     auto previous = static_cast<std::uint16_t>(expected);
     if (!std::atomic_ref<std::uint16_t>(sec[idx]).compare_exchange_strong(
             previous, v, std::memory_order_relaxed)) return 0;
-    if (expected != state) ch->light_revision.fetch_add(1, std::memory_order_release);
+    if (expected != state) {
+        ch->light_revision.fetch_add(1, std::memory_order_release);
+        note_special_cell_change(s, ch, x, y, z, expected, state);
+    }
     return 1;
 }
 
@@ -1770,6 +1884,17 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
         // Synchronous fallback can drain earlier writes before the next save or tick.
         // Register them while their ring slots still belong to this consumer.
         (void)mc_world_dirty_mark_block(xi, yi, zi);
+        // Java's direct store view publishes the cell before this ring entry,
+        // bypassing store_apply_block_ex. Include support edits even when
+        // the event ring is full. No chunk lookup in an egg-free store.
+        static const auto egg = mc::dragon_egg::state();
+        if (old_state != new_state && yi >= kMinY && yi <= kMaxY &&
+            (portal_support(old_state) || portal_block(new_state) || new_state == mc::gateways::state() || old_state == mc::gateways::state() ||
+             old_state == mc::spawners::state() || new_state == egg || old_state == egg ||
+             s->has_dragon_eggs.load(std::memory_order_relaxed))) {
+            if (auto* ch = lookup_chunk(s, xi >> kChunkShift, zi >> kChunkShift))
+                note_special_cell_change(s, ch, xi, yi, zi, old_state, new_state);
+        }
         const auto before = mc::containers::kind_of_state(old_state);
         const auto after = mc::containers::kind_of_state(new_state);
         const bool notify = before != after || (old_state != new_state && has_furnace_timer(after));
@@ -1923,6 +2048,141 @@ bool mc::chunkdata::read(const mc_chunk_store* store, int cx, int cz, Snapshot& 
     if (!chunk) return false;
     std::shared_lock guard(store->metadata.mutex);
     result = chunk->extras;
+    return true;
+}
+
+std::uint32_t mc::gateways::state() noexcept {
+    static const auto block = mc_reg_find_block("end_gateway");
+    static const auto id = block < 0 ? UINT32_MAX : mc_reg_block_default_state(static_cast<std::uint32_t>(block));
+    return id;
+}
+
+namespace {
+bool gateway_snapshot(int dim, mc::gateways::Pos p, const mc::chunkdata::Snapshot& extra,
+                      mc::chunkdata::Bytes& bytes) {
+    if (extra.invalid_gateways) return false;
+    if (const auto& rows = extra.gateways) {
+        const auto iter = mc::gateways::locate(*rows, p);
+        if (iter != rows->end() && !iter->nbt.empty()) {
+            bytes = iter->nbt;
+            return true;
+        }
+    }
+    // Pre-migration worlds may have the block but no saved tile.
+    return mc::gateways::initial(dim, p, bytes);
+}
+
+std::shared_ptr<const mc::chunkdata::Gateways> update_gateways(
+        const mc::chunkdata::Snapshot& extra, mc::gateways::Pos p, mc::chunkdata::Bytes bytes) {
+    using namespace mc::chunkdata;
+    auto rows = std::make_shared<Gateways>();
+    if (extra.gateways) *rows = *extra.gateways;
+    auto iter = mc::gateways::locate(*rows, p);
+    if (iter != rows->end()) {
+        iter->nbt = std::move(bytes);
+        iter->changed = true;
+    } else rows->push_back({p.x, p.y, p.z, std::move(bytes), true});
+    return rows;
+}
+}
+
+bool mc::gateways::read(const mc_chunk_store* store, Pos at, Bytes& result) {
+    chunkdata::Snapshot extra;
+    if (!store || !valid(at) || mc_store_get(store, at.x, at.y, at.z) != state() ||
+        !chunkdata::read(store, at.x >> 4, at.z >> 4, extra) ||
+        !gateway_snapshot(mc_store_dimension(store), at, extra, result)) return false;
+    Target decoded;
+    return decode(result, at, decoded);
+}
+
+bool mc::chunkdata::set_gateway(mc_chunk_store* store, int x, int y, int z, const Bytes& expected,
+                                Bytes proposal) {
+    const gateways::Pos p{x, y, z};
+    auto* chunk = store ? lookup_chunk(store, x >> 4, z >> 4) : nullptr;
+    gateways::Target decoded;
+    if (!chunk || !gateways::valid(p) || !gateways::decode(proposal, p, decoded)) return false;
+    const auto dim = mc_store_dimension(store);
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    Bytes before;
+    if (mc_store_get(store, x, y, z) != gateways::state() ||
+        !gateway_snapshot(dim, p, extra, before) || before != expected) return false;
+    if (proposal == before) return true;
+    auto replacement = update_gateways(extra, p, std::move(proposal));
+    std::size_t total = 32;
+    for (const auto& row : *replacement) {
+        total += row.nbt.size();
+        if (total > gateways::kLimit) return false;
+    }
+    if (mc_world_dirty_mark_chunk_dim(dim, x >> 4, z >> 4) != MC_WS_OK) return false;
+    extra.gateways = std::move(replacement);
+    extra.replace_gateways = true;
+    return true;
+}
+
+bool mc::spawners::read(const mc_chunk_store* store, Pos p, Bytes& out) {
+    chunkdata::Snapshot extra;
+    if (!store || !valid(p) || !chunkdata::read(store,p.x>>4,p.z>>4,extra) ||
+        !extra.spawners || extra.invalid_spawners || mc_store_get(store,p.x,p.y,p.z) != state()) return false;
+    const auto iter = locate(*extra.spawners,p);
+    return iter != extra.spawners->end() && iter->delay >= -1 && bytes(*iter,out);
+}
+
+bool mc::spawners::write(mc_chunk_store* store, Pos p, const Bytes& expected, const Bytes& proposal) {
+    if (!store || !valid(p) || expected.empty() || proposal.empty()) return false;
+    auto* chunk = lookup_chunk(store,p.x>>4,p.z>>4);
+    if (!chunk) return false;
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.invalid_spawners || !extra.spawners || mc_store_get(store,p.x,p.y,p.z) != state()) return false;
+    const auto it = locate(*extra.spawners,p);
+    Bytes before;
+    if (it == extra.spawners->end() || it->delay < -1 || !bytes(*it,before) || expected != before) return false;
+    if (proposal == before) return true;
+    auto next = std::make_shared<Spawners>(*extra.spawners);
+    if (!put(*next,p,proposal)) return false;
+    std::size_t total = 32;
+    for (const auto& entry : *next) {
+        if (entry.data) total += entry.data->size();
+        if (total > chunkdata::kMaxBytes) return false;
+    }
+    if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store),p.x>>4,p.z>>4) != MC_WS_OK) return false;
+    extra.spawners = std::move(next);
+    extra.replace_spawners = true;
+    return true;
+}
+
+bool mc::chunkdata::has_spawners(const mc_chunk_store* store) noexcept {
+    return store && store->has_spawners.load(std::memory_order_relaxed);
+}
+
+std::shared_ptr<const mc::chunkdata::Spawners> mc::chunkdata::spawners_in(
+        const mc_chunk_store* store, int cx, int cz) {
+    const auto* chunk = store ? lookup_chunk(store,cx,cz) : nullptr;
+    if (!chunk || !chunk->has_spawners || !mc_store_chunk_is_loaded(store,cx,cz)) return {};
+    std::shared_lock guard(store->metadata.mutex);
+    return chunk->extras.spawners;
+}
+
+bool mc::chunkdata::set_spawner_delay(mc_chunk_store* store, const Spawner& expected, int delay) {
+    const spawners::Pos p{expected.x,expected.y,expected.z};
+    if (!store || !spawners::valid(p) || !expected.data || delay < 0 || delay > 32767) return false;
+    auto* chunk = lookup_chunk(store,p.x>>4,p.z>>4);
+    if (!chunk) return false;
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.invalid_spawners || !extra.spawners ||
+        mc_store_get(store,p.x,p.y,p.z) != spawners::state()) return false;
+    const auto it = spawners::locate(*extra.spawners,p);
+    if (it == extra.spawners->end() || it->data != expected.data || it->delay != expected.delay) return false;
+    if (it->delay == delay) return true;
+    auto next = std::make_shared<Spawners>(*extra.spawners);
+    auto& row = (*next)[static_cast<std::size_t>(it - extra.spawners->begin())];
+    row.delay = delay;
+    row.changed = true;
+    if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store),p.x>>4,p.z>>4) != MC_WS_OK) return false;
+    extra.spawners = std::move(next);
+    extra.replace_spawners = true;
     return true;
 }
 
@@ -2124,6 +2384,16 @@ static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
         }
         node->chunk = ctx.chunk;
     }
+    if (ctx.chunk && ctx.portal_sections)
+        ctx.chunk->portal_sections.store(ctx.portal_sections, std::memory_order_relaxed);
+    if (ctx.egg_sections) {
+        s->has_dragon_eggs.store(true, std::memory_order_relaxed);
+        ctx.chunk->egg_sections.store(ctx.egg_sections, std::memory_order_relaxed);
+    }
+    if (ctx.chunk->extras.spawners && !ctx.chunk->extras.invalid_spawners) {
+        ctx.chunk->has_spawners = true;
+        s->has_spawners.store(true, std::memory_order_relaxed);
+    }
     if (ctx.chunk->flat_completion.load(std::memory_order_relaxed) != mc::flat::Completion::none) {
         struct Publication { std::atomic<lazy_chunk*>& bucket; lazy_chunk* node; } publication{bucket, node};
         try {
@@ -2141,6 +2411,7 @@ static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
         bucket.store(node, std::memory_order_release);
     }
     reservation.store = nullptr;
+    if (ctx.egg_sections) mc::dragon_egg::loaded(s, cx, cz, ctx.egg_sections);
     const auto sections = static_cast<std::uint64_t>(std::popcount(ctx.section_mask));
     s->sections_allocated.fetch_add(sections, std::memory_order_relaxed);
     s->saved_unresolved.fetch_add(unresolved, std::memory_order_release);
@@ -2238,6 +2509,25 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
 extern "C" int mc_store_load_saved_chunk(mc_chunk_store* s, int cx, int cz,
                                           char* error, std::size_t error_n) {
     return load_requested_chunk(s, cx, cz, error, error_n, false);
+}
+
+// Skip portal-free sections, including in the return search (up to 17x17
+// chunks). A saved portal pins only its own chunk. Searching for a destination
+// must never generate or publish all the intervening terrain.
+std::uint32_t mc::store_detail::portal_sections(mc_chunk_store* s, int cx, int cz, bool saved) {
+    if (!s || !chunk_coord_valid(cx, cz)) return 0;
+    const auto mask = [&] {
+        const auto* chunk = lookup_chunk(s, cx, cz);
+        return chunk ? chunk->portal_sections.load(std::memory_order_acquire) : 0u;
+    };
+    if (!saved || lookup_chunk(s, cx, cz) || s->source_dir.empty()) return mask();
+    load_ctx ctx;
+    mc_anvil_stats stats{};
+    const auto rc = decode_chunk(s->source_dir.c_str(), cx, cz, ctx, stats, nullptr, false);
+    destroy_chunk(ctx.chunk, false);
+    if (rc == 0 && ctx.portal_sections)
+        (void)mc_store_load_saved_chunk(s, cx, cz, nullptr, 0);
+    return mask();
 }
 
 extern "C" int mc_store_chunk_exists(const mc_chunk_store* s, int cx, int cz) {

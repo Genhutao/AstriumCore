@@ -20,7 +20,8 @@ final class EntityNbtFilter {
             "foodExhaustionLevel", "XpLevel", "XpP", "XpTotal", "SelectedItem", "SelectedItemSlot",
             "Inventory", "EnderItems", "Item", "Age", "PickupDelay", "Owner", "Thrower", "Value",
             "Count", "LeftOwner", "HasBeenShot", "life", "inGround", "pickup", "damage", "crit",
-            "PierceLevel", "item", "weapon", "Duration");
+            "PierceLevel", "item", "weapon", "Duration", "ExplosionPower", "ShowBottom",
+            "beam_target", "Invulnerable");
 
     private record Test(Nbt.CompoundTag filter, boolean negated) {}
 

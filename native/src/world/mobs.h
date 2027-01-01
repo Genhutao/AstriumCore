@@ -56,14 +56,15 @@ enum {
     MC_MOB_FLAG_BABY      = 1u << 5,
     MC_MOB_FLAG_COLD_CHICKEN = 1u << 6,
     MC_MOB_FLAG_WARM_CHICKEN = 1u << 7,
-    MC_MOB_DRAGON_PHASE_SHIFT = 8
+    MC_MOB_DRAGON_PHASE_SHIFT = 8,
+    MC_MOB_FLAG_CHARGING = 1u << 16 // Ghast preparing a fireball
 };
 
 typedef struct mc_mob_attack_event {
     uint32_t wire_id;                  // 攻击者 mob 的 wire id
     int32_t  pool_slot;                // 攻击者 mob 的实体池槽
     int32_t  target_player_entity_id;  // 被攻击玩家 wire id
-    double   damage;
+    double   damage;                  // >0 melee, 0 requests a ghast fireball (verify wire/slot/type)
     double   x, y, z;                  // mob 位置
 } mc_mob_attack_event;
 

@@ -20,6 +20,8 @@
 //  非 vanilla 逐 seed 复刻：这是自研的可玩程序化地形，非 Mojang 算法。
 // ============================================================================
 #include "worldgen.h"
+#include "end_layout.h"
+#include "nether_fortress.h"
 #include "worldgen_sites.h"
 #include "structure_starts.h"
 #include "nearest_site.h"
@@ -383,6 +385,8 @@ struct BlockPalette {
     std::uint16_t blackstone = 0;
     std::uint16_t end_stone = 0;
     std::uint16_t obsidian = 0;
+    std::uint16_t spike_fire = 0;
+    std::uint16_t spike_bars[16]{};
     // 第 117 轮：下界古残骸/下界金矿/下界石英/灵魂火；末地紫颂。
     std::uint16_t ancient_debris = 0;
     std::uint16_t nether_gold_ore = 0;
@@ -405,6 +409,7 @@ struct BlockPalette {
     // 第 120 轮：下界要塞桥（下界砖 + 下界砖栅栏）。
     std::uint16_t nether_bricks = 0;
     std::uint16_t nether_brick_fence = 0;
+    fortress::Materials fortress_blocks{};
     // 第 162 轮（round 117）：下界堡垒遗迹（磨制黑石/黑石砖/雕纹黑石/镀金黑石；黑石/金块/菌光体复用）。
     std::uint16_t polished_blackstone = 0;
     std::uint16_t polished_blackstone_bricks = 0;
@@ -623,6 +628,11 @@ const BlockPalette& palette() {
         out.blackstone = default_state_of("blackstone");
         out.end_stone = default_state_of("end_stone");
         out.obsidian = default_state_of("obsidian");
+        out.spike_fire = default_state_of("fire");
+        for (unsigned mask = 0; mask < 16; ++mask) {
+            const auto values = end_layout::bar_values(mask);
+            out.spike_bars[mask] = state_with("iron_bars", end_layout::kBarKeys, values.data(), 5, 0);
+        }
         out.ancient_debris = default_state_of("ancient_debris");
         out.nether_gold_ore = default_state_of("nether_gold_ore");
         out.nether_quartz_ore = default_state_of("nether_quartz_ore");
@@ -640,6 +650,30 @@ const BlockPalette& palette() {
         out.warped_roots = default_state_of("warped_roots");
         out.nether_bricks = default_state_of("nether_bricks");
         out.nether_brick_fence = default_state_of("nether_brick_fence");
+        {
+            auto& materials = out.fortress_blocks;
+            materials.brick = out.nether_bricks;
+            const auto fence = [&](unsigned mask) {
+                const auto values = end_layout::bar_values(mask);
+                return state_with("nether_brick_fence", end_layout::kBarKeys, values.data(), 5,
+                                  out.nether_brick_fence ? out.nether_brick_fence : out.nether_bricks);
+            };
+            materials.rail_x = fence(12);
+            materials.rail_z = fence(3);
+            const auto stairs = [&](const char* face) {
+                const char* keys[]{"facing","half","shape","waterlogged"};
+                const char* values[]{face,"bottom","straight","false"};
+                return state_with("nether_brick_stairs",keys,values,4,out.nether_bricks);
+            };
+            materials.north_stairs = stairs("north");
+            materials.south_stairs = stairs("south");
+            materials.lamp = out.glowstone;
+            materials.sand = out.soul_sand;
+            materials.spawner = default_state_of("spawner");
+            const char* keys[]{"age"};
+            const char* values[]{"3"};
+            materials.wart = state_with("nether_wart",keys,values,1,0);
+        }
         out.crying_obsidian = default_state_of("crying_obsidian");
         out.gold_block = default_state_of("gold_block");
         out.crimson_stem = default_state_of("crimson_stem");
@@ -3433,9 +3467,9 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
     if (cz == 0 && cx >= -6 && cx <= 6 && context.supports(Kind::Fortress)) {
         // All thirteen chunks refer to the same bridge. Its supports are
         // separate boxes, so the space between them is not inside a piece.
-        const int fortress = static_cast<int>(Kind::Fortress);
+        const int fortress_kind = static_cast<int>(Kind::Fortress);
         if (sink.pieces) {
-            sink.pieces->push_back({fortress, 0, 0, {-96, 64, 6, 96, p.nether_brick_fence ? 65 : 64, 10}});
+            sink.pieces->push_back({fortress_kind, 0, 0, {-96, 64, 6, 96, p.nether_brick_fence ? 65 : 64, 10}});
         }
         auto emit_w = [&](int wx, int y, int wz, std::uint16_t st) {
             if (st == 0) return;
@@ -3446,14 +3480,17 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
         };
         for (int wx = std::max(-96, base_x); wx <= std::min(96, base_x + 15); ++wx) {
             for (int wz = 6; wz <= 10; ++wz) emit_w(wx, 64, wz, p.nether_bricks);
+            // Giant fungi and high ground must not seal the walkway.
+            for (int wz = 7; wz <= 9; ++wz)
+                for (int y = 65; y <= 68; ++y) emit_w(wx, y, wz, fortress::carve);
             if (p.nether_brick_fence != 0) {
-                emit_w(wx, 65, 6, p.nether_brick_fence);
-                emit_w(wx, 65, 10, p.nether_brick_fence);
+                emit_w(wx, 65, 6, p.fortress_blocks.rail_x);
+                emit_w(wx, 65, 10, p.fortress_blocks.rail_x);
             }
         }
         for (int wx = -96; wx <= 96; wx += 24) {
             if (sink.pieces && cx == 0) {
-                sink.pieces->push_back({fortress, 0, 0,
+                sink.pieces->push_back({fortress_kind, 0, 0,
                     {std::max(-96, wx - 1), 40, 6, std::min(96, wx + 1), 63, 10}});
             }
             for (int dx = -1; dx <= 1; ++dx) {
@@ -3466,6 +3503,17 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                 }
             }
         }
+    }
+    if (cx >= -4 && cx <= 3 && cz >= -2 && cz <= 2 && context.supports(Kind::Fortress)) {
+        if (sink.pieces) {
+            fortress::pieces(base_x, base_z, [&](const fortress::Bounds& bounds) {
+                sink.pieces->push_back({static_cast<int>(Kind::Fortress), 0, 0, bounds});
+            });
+        }
+        fortress::generate(base_x, base_z, p.fortress_blocks,
+            [&](int x, int y, int z, std::uint16_t state) {
+                sink.emit(sink.ctx, x-base_x, y, z-base_z, state);
+            });
     }
     // ---- 第 162 轮（round 117）：下界堡垒遗迹（bastion remnant：桥式前哨，固定区块 (5,5)） ----
     //   位置：区块 (5,5)（世界 x80..95,z80..95，远离 x 轴要塞桥 z6..10）；足迹本地 x∈[1,13],
@@ -3622,6 +3670,9 @@ struct EndOuterIsland {
 
 EndOuterIsland end_outer_island(std::uint64_t s, int cx, int cz) noexcept {
     EndOuterIsland out{};
+    // The arrival platform straddles the z=-1/0 chunk boundary. No random
+    // island, tree or overhang may occupy the platform or the space above it.
+    if (cx == 6 && (cz == -1 || cz == 0)) return out;
     const double ccx = static_cast<double>(cx * 16 + 8);
     const double ccz = static_cast<double>(cz * 16 + 8);
     if (ccx * ccx + ccz * ccz < 96.0 * 96.0) return out;
@@ -3638,11 +3689,26 @@ EndOuterIsland end_outer_island(std::uint64_t s, int cx, int cz) noexcept {
     return out;
 }
 
+// Only the narrow belt near r=1024 can have a gateway island. Reserve the
+// whole intersected chunk so a random island cannot intrude on a landing.
+int end_gateway_island(int cx, int cz) noexcept {
+    if (cx < -65 || cx > 64 || cz < -65 || cz > 64 ||
+        (cx >= -44 && cx < 44 && cz >= -44 && cz < 44)) return -1;
+    const int x = cx * 16, z = cz * 16, r = end_layout::kOuterRadius;
+    for (int i = 0; i < 20; ++i) {
+        const auto p = end_layout::outer_gateway(i);
+        if (p.x + r >= x && p.x - r < x + 16 && p.z + r >= z && p.z - r < z + 16)
+            return i;
+    }
+    return -1;
+}
+
 // An empty End chunk is valid. The store records successful generation
 // independently of whether the sink ever received a block.
 int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
                        const BlockPalette& p, char* err, std::size_t err_n) {
-    if (p.end_stone == 0 || p.obsidian == 0 || p.bedrock == 0) {
+    if (p.end_stone == 0 || p.obsidian == 0 || p.bedrock == 0 ||
+        p.spike_fire == 0 || p.spike_bars[15] == 0) {
         if (err != nullptr && err_n != 0) {
             std::snprintf(err, err_n, "worldgen(end): required block missing in registry");
         }
@@ -3652,34 +3718,67 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
     const int base_z = cz * 16;
     // The central island is entirely inside this box. Reuse its actual
     // surface for chorus and never square large world coordinates in int32.
-    const bool central = cx >= -5 && cx < 5 && cz >= -5 && cz < 5;
+    const bool central = cx >= -6 && cx < 6 && cz >= -6 && cz < 6;
     std::uint8_t chorus_top[16][16]{};
     if (central) {
+        // Higher terrain never crosses the y=65 corner clearance. Mark the
+        // solid columns only, with no carve pass and no neighbor chunk IO.
+        bool pillar[16][16]{};
+        if (cx >= -3 && cx < 3 && cz >= -3 && cz < 3) {
+            for (const auto& spike : end_layout::spikes(static_cast<std::int64_t>(s))) {
+                end_layout::spike_cells(spike, base_x, base_z, base_x + 15, base_z + 15,
+                    [&](int x, int y, int z, end_layout::Cell cell, unsigned bits) {
+                        const int lx = x - base_x, lz = z - base_z;
+                        using enum end_layout::Cell;
+                        if (cell == Air) return true;
+                        if (y == 0) pillar[lz][lx] = true;
+                        const auto state = cell == Obsidian ? p.obsidian : cell == Bedrock ?
+                            p.bedrock : cell == Fire ? p.spike_fire : p.spike_bars[bits];
+                        sink.emit(sink.ctx, lx, y, lz, state);
+                        return true;
+                    });
+            }
+        }
+        // A flat, unobstructed altar apron blends into low hills. Vary the
+        // coast in world space and taper the underside toward the rim. Each
+        // lattice point is sampled once per tile, independent of load order.
+        const noise::Field<3, 401, 34>::Tile hills(s, base_x, base_z);
+        const noise::Field<2, 402, 27>::Tile underside(s, base_x, base_z);
+        const noise::Field<3, 403, 39>::Tile coast(s, base_x, base_z);
         for (int lz = 0; lz < 16; ++lz) {
             for (int lx = 0; lx < 16; ++lx) {
-                const int wx = base_x + lx;
-                const int wz = base_z + lz;
-                const double x = static_cast<double>(wx);
-                const double z = static_cast<double>(wz);
+                if (pillar[lz][lx]) continue;
+                const double x = base_x + lx, z = base_z + lz;
                 const double r = std::sqrt(x * x + z * z);
-                if (r >= 78.0) continue;
-                const double n = fbm2(s, x / 34.0, z / 34.0, 3, 401);
-                const double edge = r > 54.0 ? (r - 54.0) * 0.65 : 0.0;
-                int top = static_cast<int>(std::floor(63.0 + n * 6.0 - edge + 0.5));
-                if (top < 40) top = 40;
-                if (top > 76) top = 76;
-                const double thick = 13.0 + fbm2(s, x / 27.0, z / 27.0, 2, 402) * 5.0;
-                int bottom = static_cast<int>(std::floor(top - thick - edge * 1.4));
-                if (bottom < 28) bottom = 28;
+                const double radius = 78.0 + 6.5 * coast(lx, lz);
+                if (r >= radius) continue;
+                const double hills_scale = smoothstep(std::clamp((r - 8.0) / 18.0, 0.0, 1.0));
+                const double edge = r > 48.0 ? smoothstep((r - 48.0) / (radius - 48.0)) : 0.0;
+                const double n = hills(lx, lz);
+                const int top = static_cast<int>(std::floor(
+                    63.5 + (n > 0.0 ? 2.45 : 4.0) * hills_scale * n - 9.0 * edge));
+                const double f = r / radius;
+                const int bottom = top - 1 - static_cast<int>(
+                    (28.0 + 6.0 * underside(lx, lz)) * (1.0 - f * f));
                 for (int y = bottom; y <= top; ++y) {
                     sink.emit(sink.ctx, lx, y, lz, p.end_stone);
                 }
-                if (r < 40.0) chorus_top[lz][lx] = static_cast<std::uint8_t>(top);
+                if (r > 10.0 && r < 33.0) chorus_top[lz][lx] = static_cast<std::uint8_t>(top);
             }
         }
     }
     // ---- 第 119 轮：末地外岛 + 末地城 ----
     {
+        if (const int index = end_gateway_island(cx, cz); index >= 0) {
+            const int floor = end_layout::outer_gateway(index).y - 3;
+            end_layout::for_outer_island(index,
+                [&](int x, int y, int z, const char*, const char* const*, const char* const*, int) {
+                    if (y <= floor && x >= base_x && x < base_x + 16 && z >= base_z && z < base_z + 16)
+                        sink.emit(sink.ctx, x - base_x, y, z - base_z, p.end_stone);
+                    return true;
+                });
+            return 0; // no city or ship sites at this distance
+        }
         const EndOuterIsland isl = end_outer_island(s, cx, cz);
         if (isl.exists) {
             for (int lz = 0; lz < 16; ++lz) {
@@ -3851,30 +3950,6 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
         // 8) by+8 桅杆；by+9 桅杆顶末地烛。
         ship_at(8, by + 8, 8, p.purpur_block);
         ship_at(8, by + 9, 8, p.end_rod);
-    }
-    // 4 根黑曜石柱（世界坐标 ±22,±22，半径 2，顶部 y=78）。
-    for (int px = -1; px <= 1; px += 2) {
-        for (int pz = -1; pz <= 1; pz += 2) {
-            const int pillar_x = 22 * px;
-            const int pillar_z = 22 * pz;
-            if (pillar_x < base_x || pillar_x >= base_x + 16 || pillar_z < base_z ||
-                pillar_z >= base_z + 16) {
-                continue;
-            }
-            const int lx0 = pillar_x - base_x;
-            const int lz0 = pillar_z - base_z;
-            for (int dx = -2; dx <= 2; ++dx) {
-                for (int dz = -2; dz <= 2; ++dz) {
-                    if (dx * dx + dz * dz > 5) continue;
-                    const int lx = lx0 + dx;
-                    const int lz = lz0 + dz;
-                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15) continue;
-                    for (int y = 58; y <= 78 + ((dx == 0 && dz == 0) ? 2 : 0); ++y) {
-                        sink.emit(sink.ctx, lx, y, lz, p.obsidian);
-                    }
-                }
-            }
-        }
     }
     // 第 117 轮：末地紫颂植株（主岛陆地，稀疏；每株 2~4 节 + 顶部花）。
     if (central && p.chorus_plant != 0 && p.chorus_flower != 0) {

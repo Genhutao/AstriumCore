@@ -283,7 +283,19 @@ public final class WorldQueryProbe extends JavaPlugin {
             case NETHER -> {
                 adjacent = one(w, 4, 0, Structure.FORTRESS);
                 start = one(w, 0, 0, Structure.FORTRESS);
-                check(start.getPieces().size() == 10, "bridge and nine supports");
+                check(start.getPieces().size() == 22, "bridge, nine piers, two ramps, two halls and eight supports");
+                for (int side : new int[]{-1, 1}) {
+                    int x = side * 48, z = 8 + 21 * side;
+                    check(one(w, x >> 4, z >> 4, Structure.FORTRESS) == start, "hall start identity");
+                    check(w.hasStructureAt(Position.block(x, 66, 8 + 8 * side), Structure.FORTRESS),
+                            "bridge ramp");
+                    check(w.hasStructureAt(Position.block(x + 5, 67, z), Structure.FORTRESS)
+                            && w.hasStructureAt(Position.block(x - 6, 20, z - 5 * side), Structure.FORTRESS),
+                            "wart beds and supports");
+                    check(!w.hasStructureAt(Position.block(x, 48, z), Structure.FORTRESS)
+                            && !w.hasStructureAt(Position.block(x + 5, 66, 8 + 8 * side), Structure.FORTRESS),
+                            "gaps between fortress pieces");
+                }
                 check(start.getBoundingBox().getMinX() == -96 && start.getBoundingBox().getMaxX() == 96, "bridge span");
                 check(w.hasStructureAt(Position.block(65, 64, 8), Structure.FORTRESS)
                         && w.hasStructureAt(Position.block(-96, 40, 9), Structure.FORTRESS), "bridge structure");

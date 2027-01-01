@@ -200,6 +200,8 @@ namespace mc::flat { struct Preset; enum class Completion; }
 namespace mc::store_detail {
 // Internal lifecycle hooks. No owner metadata is stored in the shared view.
 void forget_view_owner(mc_chunk_store* store);
+// Sticky bits are hints only. Recheck both feet and head against live blocks.
+std::uint32_t portal_sections(mc_chunk_store* store, int cx, int cz, bool saved);
 
 // One lighting build can keep up to nine of these. A resident view borrows
 // store sections. A disk view owns only the sections emitted by the decoder.

@@ -31,8 +31,9 @@ from run_native773 import TABLES, TARGET, profile_for
 from viaproxy import LOOPBACK
 
 # Independent registry IDs from the release reports: arrow, crossbow, pearl,
-# pearl entity, charged_projectiles and intangible_projectile. Protocol 765 sends NBT, no component IDs.
+# pearl entity, charged_projectiles and intangible_projectile. Through 765 items use NBT.
 IDS = {
+    764: (761, 1143, 952, 28, None, None),
     765: (798, 1182, 990, 29, None, None),
     766: (801, 1189, 993, 32, 29, 19), 767: (802, 1192, 993, 32, 29, 19),
     768: (824, 1233, 1033, 43, 39, 20), 769: (833, 1243, 1042, 42, 39, 20),
@@ -46,6 +47,7 @@ IDS = {
 
 # The item registry and entity type registry use independent numbers.
 SPECTRAL = {
+    764: (1113, 94),
     765: (1152, 95),
     766: (1159, 99), 767: (1159, 99), 768: (1201, 117), 769: (1211, 116),
     770: (1222, 117), 771: (1240, 118), 772: (1240, 118), 773: (1287, 120),
@@ -56,6 +58,7 @@ SPECTRAL = {
 # Experience bottle item, thrown entity, orb entity. Protocols before
 # 1.21.5 carry the orb value in a dedicated spawn instead of entity data.
 BOTTLE = {
+    764: (1044, 33, 34),
     765: (1083, 34, 35),
     766: (1088, 37, 38), 767: (1088, 37, 38), 768: (1129, 47, 48), 769: (1138, 46, 47),
     770: (1149, 46, 47), 771: (1167, 46, 47), 772: (1167, 46, 47), 773: (1213, 47, 48),
@@ -67,6 +70,7 @@ BOTTLE = {
 # Snowball item, egg item, snowball, thrown egg, chicken, chicken variant serializer.
 # From 770 onward the two egg colours follow the ordinary egg in the registry.
 HATCH = {
+    764: (872, 887, 92, 24, 15, None),
     765: (909, 924, 93, 25, 16, None), 766: (912, 927, 97, 28, 19, None),
     767: (912, 927, 97, 28, 19, None), 768: (936, 951, 114, 38, 25, None),
     769: (945, 960, 113, 37, 25, None), 770: (954, 969, 114, 37, 25, 28),
@@ -89,7 +93,7 @@ def install_hatch_listener(out):
 
 
 def simple_stack(p, item, count):
-    if p == 765:
+    if p <= 765:
         return b'\1' + fp.vi(item) + bytes((count,0))
     return fp.vi(count) + fp.vi(item) + b'\0\0'
 
@@ -101,10 +105,22 @@ def legacy_charge(spectral):
     return b'\x09\0\x12ChargedProjectiles\x0a\0\0\0\3' + 3 * carrier + b'\1\0\7Charged\1'
 
 
+def lp_vec3(row):
+    first, = row.unpack('>B')
+    if not first:
+        return 0., 0., 0.
+    bits = first | row.unpack('>B')[0] << 8 | row.unpack('>I')[0] << 16
+    scale = bits & 3
+    if bits & 4:
+        scale |= row.varint() << 2
+    assert scale > 0
+    return tuple(scale * (((bits >> n) & 32767) / 16383. - 1.) for n in (3, 18, 33))
+
+
 class Client:
     def __init__(self, stack, out, port, profile, reference=None):
         self.p = profile.protocol
-        self.arrow = 3 if self.p == 765 else 4 if self.p < 768 else 6
+        self.arrow = 3 if self.p <= 765 else 4 if self.p < 768 else 6
         _, _, self.snowball, self.egg, self.chicken, _ = HATCH[self.p]
         self.breaks, self.data, self.chicks = [], {}, {}
         self.spectral_item, self.spectral = SPECTRAL[self.p]
@@ -128,6 +144,7 @@ class Client:
         self.pose = None
         self.acks, self.stuck, self.removed = set(), set(), set()
         self.ground_pose, self.stopped, self.initial = set(), set(), set()
+        self.motion_pending = None
         self.shots, self.inventory, self.health = [], [], []
         self.wait(lambda: self.loaded and self.entity and self.pose, 'initial PLAY')
 
@@ -150,6 +167,19 @@ class Client:
     def pump(self):
         pid, row = self.wire.receive()
         cb, p = self.cb, self.p
+        if self.motion_pending is not None:
+            assert pid == cb['SET_ENTITY_MOTION'], (p, self.motion_pending, pid)
+            entity = row.varint()
+            assert entity == self.motion_pending
+            self.motion_pending = None
+            velocity = lp_vec3(row)
+            row.finish()
+            if entity in self.ground_pose:
+                assert velocity == (0., 0., 0.)
+                self.stopped.add(entity)
+            else:
+                assert all(map(math.isfinite, velocity)) and any(velocity)
+            return
         if pid == cb['DISCONNECT']:
             raise ValueError(f'disconnected: {bytes(row.data[row.offset:])[:140]!r}')
         if pid == cb['LOGIN']:
@@ -202,9 +232,16 @@ class Client:
             entity = row.varint()
             if not any(s[0] == entity and s[2] in (self.arrow, self.spectral) for s in self.shots):
                 return
+            if p >= 777:
+                assert row.varint() == 0, 'expected PositionPath.LINEAR'
+                self.motion_pending = entity
             x, y, z = row.unpack('>ddd')
             if p < 768:
                 _, _, ground = row.unpack('>bbB')
+            elif p >= 777:
+                angles = row.unpack('>fff' if p >= 778 else '>ff')
+                assert all(map(math.isfinite, angles))
+                ground, = row.unpack('>B')
             else:
                 vx, vy, vz, _, _, ground = row.unpack('>dddffB')
                 if ground:
@@ -268,15 +305,7 @@ class Client:
                 return
             pos = row.unpack('>ddd')
             if p >= 773:
-                first = row.unpack('>B')[0]
-                if first:
-                    bits = first | row.unpack('>B')[0] << 8 | row.unpack('>I')[0] << 16
-                    scale = bits & 3
-                    if bits & 4:
-                        scale |= row.varint() << 2
-                    velocity = tuple(scale * (((bits >> n) & 32767) / 16383. - 1.) for n in (3, 18, 33))
-                else:
-                    velocity = (0., 0., 0.)
+                velocity = lp_vec3(row)
             row.read(3)
             owner = row.varint()
             if p < 773:
@@ -351,7 +380,7 @@ class Client:
             if admin and kind == self.spectral:
                 expect(admin, f'/give {self.name} spectral_arrow 2', 'Gave')
             self.use()
-            if p == 765:
+            if p <= 765:
                 signature = legacy_charge(kind == self.spectral)
                 outer = b'\1' + fp.vi(bow) + b'\1\x0a'
             else:

@@ -34,7 +34,7 @@ def state(admin, operation='state'):
     response = command(admin, '/naturalprobe ' + operation, 'ND ').decode('utf8', 'replace')
     row = dict(item.split('=', 1) for item in response.split('ND ', 1)[1].split(' done', 1)[0].split())
     check(row.get('fault') == '-', 'Paper probe', row)
-    for field in ('root', 'nether', 'end', 'admitted', 'rejected'):
+    for field in ('root', 'nether', 'end', 'admitted', 'rejected', 'ghasts'):
         row[field] = int(row[field])
     for field in ('actors', 'births'):
         records = [item.split('/') for item in row[field].split(',') if item]
@@ -257,6 +257,67 @@ def normal_range(out, args):
     return dict(directory=normal.name, ticks=ticks, state=row)
 
 
+def ghast(out, args):
+    """A room tall enough for piglins, then one for floating 4x4 targets."""
+    hunt = stage(args, 'natural-ghast', ADMIN)
+    shutil.copytree(out / 'plugins', hunt / 'plugins')
+    shutil.copyfile(out / 'tools/codegen/deps-cp.txt', hunt / 'tools/codegen/deps-cp.txt')
+    with server(hunt, args, 'ghast', ADMIN, **FAST) as (admin, join):
+        rule(admin, 'doMobSpawning', False)
+        bot = join(USERS['NETHER'])
+        fp.wait_initial_sync(bot)
+        enter(admin, bot, 'NETHER')
+        # Use the same solid exterior as the veto tests, widened for all
+        # rounded sample sites and the 4x4 body. The lower floor is stone.
+        fill(admin, 'NETHER', '-3 93 -3 19 113 19', 'stone hollow')
+        fill(admin, 'NETHER', '-2 94 -2 18 94 18', 'netherrack')
+        fill(admin, 'NETHER', '-2 100 -2 18 100 18', 'stone')
+        rule(admin, 'doMobSpawning', True)
+        low = await_state(admin, lambda r: r['nether'] >= 30, 'low ceiling samples')
+        check(low['ghasts'] == 0 and not low['admitted'] and not additions(bot), 'low ceiling', low)
+        fill(admin, 'NETHER', '-2 100 -2 18 100 18', 'air')
+        veto = await_state(admin, lambda r: r['ghasts'] > 0, 'cancelled ghast candidate')
+        check(not veto['actors'] and not additions(bot), 'cancelled ghast leaked', veto)
+        state(admin, 'ghast')
+        await_state(admin, lambda r: r['admitted'] == 1, 'natural ghast')
+        rule(admin, 'doMobSpawning', False)
+        row = state(admin)
+        wire, = row['actors']
+        check(row['actors'][wire] == ['NETHER', 'GHAST', 'NATURAL'], 'wrong species', row)
+        x, y, z = map(float, row['births'][wire][2:])
+        radius = math.hypot(x - 8.5, z - 8.5)
+        check(3 - math.sqrt(.5) <= radius <= 7 + math.sqrt(.5) and y == 97,
+              'ghast hover position', row)
+        deadline = time.monotonic() + 8
+        while not additions(bot):
+            check(time.monotonic() < deadline, 'missing ghast Add Entity', bot.error)
+            time.sleep(.05)
+        first, = additions(bot)
+        check((first['id'], first['type']) == (wire, 57) and
+              math.dist((first['x'], first['y'], first['z']), (x, y, z)) <= .10001,
+              'ghast first step', first, row)
+        moved = check(bot.wait_packet(lambda p: p[0] == 0x23 and fp.read_vi(p[1])[0] == wire, 8, 0),
+                      'missing ghast movement')
+        pos = struct.unpack_from('>ddd', moved[1], fp.read_vi(moved[1])[1])
+        check(math.dist((first['x'], first['y'], first['z']), pos) > 1e-6 and
+              0 <= pos[0] <= 17 and 95 <= pos[1] <= 109 and 0 <= pos[2] <= 17,
+              'invalid ghast movement', pos)
+        check(not additions(admin), 'nether ghast leaked to overworld')
+    with server(hunt, args, 'ghast-reload', ADMIN, MCCHAJIAN_MOBS_SPAWN_FAST='1') as (admin, join):
+        bot = join(USERS['NETHER'])
+        fp.wait_initial_sync(bot)
+        restored = await_state(admin, lambda r: len(r['actors']) == 1, 'restored ghast')
+        check(list(restored['actors'].values()) == [['NETHER', 'GHAST', 'NATURAL']] and
+              not restored['births'] and restored['nether'] == 0, 'restored identity', restored)
+        wire, = restored['actors']
+        check(bot.wait_packet(lambda p: p[0] == 1 and fp.read_vi(p[1])[0] == wire, 8, 0),
+              'no restored ghast frame', restored)
+        check([(r['id'], r['type']) for r in additions(bot)] == [(wire, 57)] and not additions(admin),
+              'restored ghast frame', additions(bot))
+    print('PASS natural ghast, low ceiling, veto, flight, dimensions and restart', row, flush=True)
+    return dict(initial=row, reloaded=restored, directory=hunt.name)
+
+
 def overworld(out, args):
     # Start in a fresh overworld and admit just one natural enderman. An End
     # visit must not be a prerequisite for obtaining a pearl.
@@ -293,7 +354,7 @@ def main():
     reloaded = reload_world(out, args)
     check_save(out)
     result = dict(protocol=774, initial=first, reloaded=reloaded, normal=normal_range(out, args),
-                  night=overworld(out, args))
+                  night=overworld(out, args), ghast=ghast(out, args))
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf8')
     print('PASS', out / 'result.json')
 

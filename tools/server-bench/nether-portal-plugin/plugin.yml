@@ -1,0 +1,11 @@
+name: NetherPortalProbe
+version: "1.0"
+main: probe.NetherPortalProbe
+api-version: "1.21"
+commands:
+  portalprobe:
+    description: Inspect and control real portal ignition callbacks in the test fixture
+    permission: portalprobe.admin
+permissions:
+  portalprobe.admin:
+    default: op

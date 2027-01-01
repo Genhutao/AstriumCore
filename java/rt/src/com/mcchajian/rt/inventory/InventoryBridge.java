@@ -2254,6 +2254,19 @@ public final class InventoryBridge {
      * 并带入破坏者主手工具上下文（shears / 时运 / 精准采集 / 工具类型）。
      */
     public static int[] evaluateBlockDrop(final int blockState, final int entityId) {
+        return evaluateBlockDrop(blockState, entityId, null);
+    }
+
+    /** Network thread: no world lookups, plugin callbacks or durability changes here. */
+    public static void captureBreakTool(int actor, int dimension, int x, int y, int z, int state) {
+        MiningBreak.capture(actor, dimension, x, y, z, state);
+    }
+
+    public static int[] evaluateBlockDrop(int state, int actor, int dimension, int x, int y, int z) {
+        return evaluateBlockDrop(state, actor, MiningBreak.forDrop(actor, dimension, x, y, z, state));
+    }
+
+    private static int[] evaluateBlockDrop(int blockState, int entityId, MiningBreak snapshot) {
         try {
             if (!BlockRegistry.hasTable()) {
                 return null;
@@ -2269,7 +2282,7 @@ public final class InventoryBridge {
             if (entityId > 0
                     && BlockHarvest.requiresCorrectTool(blockId, blockState)
                     && !BlockHarvest.isCorrectTool(blockId, blockState,
-                            BlockHarvest.heldOf(heldItemOf(entityId)))) {
+                            BlockHarvest.heldOf(snapshot == null ? heldItemOf(entityId) : snapshot.original()))) {
                 return new int[0];
             }
             final java.util.Map<String, String> props =
@@ -2277,7 +2290,8 @@ public final class InventoryBridge {
             final boolean propsKnown =
                     com.mcchajian.rt.command.builtin.BlockStates.statePropsKnown(blockState);
             final com.mcchajian.rt.command.LootTables.ToolInfo tool =
-                    entityId > 0 ? heldToolInfo(entityId) : null;
+                    snapshot != null ? com.mcchajian.rt.command.LootTables.ToolInfo.of(snapshot.original())
+                            : entityId > 0 ? heldToolInfo(entityId) : null;
             final java.util.List<ItemStack> loot = com.mcchajian.rt.command.LootTables
                     .evaluateBlock(blockId, props, tool, propsKnown);
             if (loot == null) {

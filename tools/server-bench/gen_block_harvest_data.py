@@ -3,7 +3,7 @@
 
 Inputs:
   --harvest  JSON from tools/server-bench/DumpHarvest.java (blocks: requiresTool + hardness;
-             tools: defaultSpeed + ordered rules with a tag or expanded direct blocks)
+             tools: defaultSpeed, damagePerBlock and ordered rules with a tag or expanded direct blocks)
   --jar      paper-1.21.11.jar (source of data/minecraft/tags/block/**.json, incl. generated
              incorrect_for_* / needs_* / mineable/* tags)
 Output:
@@ -98,7 +98,7 @@ def main():
                 bl = list(r['blocks'])
             total_refs += len(bl)
             rules.append((bl, r.get('speed'), r.get('correct')))
-        tool_entries.append((name, spec['defaultSpeed'], rules))
+        tool_entries.append((name, spec['defaultSpeed'], spec['damagePerBlock'], rules))
 
     L = []
     A = L.append
@@ -127,10 +127,11 @@ def main():
     A('')
     A('    static final class Tool {')
     A('        final float defaultSpeed;')
+    A('        final int damagePerBlock;')
     A('        final Rule[] rules;')
     A('')
-    A('        Tool(final float defaultSpeed, final Rule[] rules) {')
-    A('            this.defaultSpeed = defaultSpeed; this.rules = rules;')
+    A('        Tool(final float defaultSpeed, final int damagePerBlock, final Rule[] rules) {')
+    A('            this.defaultSpeed = defaultSpeed; this.damagePerBlock = damagePerBlock; this.rules = rules;')
     A('        }')
     A('    }')
     A('')
@@ -200,8 +201,8 @@ def main():
     A('        }')
     A('        putKindCsv(TOOL_KIND_CSV);')
     A('        putTierCsv(TOOL_TIER_CSV);')
-    for name, default, rules in tool_entries:
-        A(f'        TOOLS.put("{name}", new Tool({default:.6g}f, new Rule[]{{')
+    for name, default, damage, rules in tool_entries:
+        A(f'        TOOLS.put("{name}", new Tool({default:.6g}f, {damage}, new Rule[]{{')
         for bl, speed, correct in rules:
             if bl:
                 blockset = 'java.util.Set.of(' + ', '.join('"%s"' % b for b in bl) + ')'

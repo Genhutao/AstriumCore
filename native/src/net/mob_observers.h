@@ -52,6 +52,11 @@ inline void mob_entity_uuid(std::uint32_t wire_id, std::uint8_t uuid[16]) {
     uuid[15] = 0x01;
 }
 
+inline void append_ghast_charging(WriteBuffer& frame, std::int32_t wire, bool charging) {
+    // This type's slot 16 has the same Boolean serializer as AgeableMob.
+    append_play_mob_age(frame,wire,charging);
+}
+
 inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_view& v) {
     if (v.wire_id == 0U || v.wire_id > 0x7FFFFFFFU || v.net_type <= 0) {
         return false;
@@ -68,6 +73,8 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
         append_play_dragon(frame, static_cast<int>(v.wire_id), static_cast<float>(v.health),
                            static_cast<int>(v.flags >> MC_MOB_DRAGON_PHASE_SHIFT));
     }
+    if (v.net_type == 57 && (v.flags & MC_MOB_FLAG_CHARGING))
+        append_ghast_charging(frame,static_cast<int>(v.wire_id),true);
     if (v.flags & MC_MOB_FLAG_GLOWING) {
         append_play_entity_flags(frame,static_cast<std::int32_t>(v.wire_id),kPlayEntityFlagGlowing);
     }

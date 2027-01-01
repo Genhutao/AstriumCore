@@ -63,7 +63,7 @@ static const mc_mob_type_def kMobTypes[] = {
     {54, "fox", 0.6000f, 0.7000f, 10.0f, 0}, // vanilla
     {55, "frog", 0.5000f, 0.5000f, 10.0f, 0}, // vanilla
     {56, "furnace_minecart", 0.9800f, 0.7000f, 10.0f, 0}, // default
-    {57, "ghast", 4.0000f, 4.0000f, 10.0f, 0}, // vanilla
+    {57, "ghast", 4.0000f, 4.0000f, 10.0f, 1}, // vanilla
     {58, "happy_ghast", 4.0000f, 4.0000f, 20.0f, 0}, // vanilla
     {59, "giant", 3.6000f, 12.0000f, 100.0f, 1}, // vanilla
     {60, "glow_item_frame", 0.5000f, 0.5000f, 10.0f, 0}, // default

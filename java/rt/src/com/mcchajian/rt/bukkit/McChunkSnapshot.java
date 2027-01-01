@@ -188,8 +188,12 @@ final class McChunkSnapshot implements ChunkSnapshot {
             if (!states.get(id)) continue;
             Block block = chunk.getBlock(i & 15, minY + (i >>> 8), (i >>> 4) & 15);
             if (!filter.test(block)) continue;
-            values.add(snapshot ? new McBlockState(chunk.getWorld(), block.getX(), block.getY(), block.getZ(), id)
-                    : block.getState(false));
+            var kind = BukkitBridge.materialOfState(id);
+            if (!snapshot || kind == org.bukkit.Material.END_GATEWAY || kind == org.bukkit.Material.SPAWNER) {
+                values.add(block.getState(snapshot));
+            } else {
+                values.add(new McBlockState(chunk.getWorld(), block.getX(), block.getY(), block.getZ(), id));
+            }
         }
         return values;
     }

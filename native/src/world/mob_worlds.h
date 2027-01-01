@@ -12,6 +12,8 @@ namespace mc::mobs {
 
 // Internal host interfaces. The existing C functions retain overworld defaults.
 int summon(int dimension, const char* type, double x, double y, double z, SpawnGate gate = nullptr);
+// Valid only while the main thread is dispatching this specific pending mob.
+bool spawner_source(int dimension, int wire, int& x, int& y, int& z) noexcept;
 bool needs_tick(int dimension);
 inline double size_scale(const mc_mob_view& mob) noexcept {
     return (mob.flags & MC_MOB_FLAG_BABY) ? .5 : 1.;
@@ -52,6 +54,7 @@ void defer_breed(const Breed& row);
 // Damage targets exist only on the host thread. A vanilla dragon owns one
 // pool entry and eight additional client-side wire IDs, in packet order.
 inline constexpr int kDragonType = 43;
+inline constexpr int kGhastType = 57;
 inline constexpr int kDragonParts = 8;
 struct HitBox {
     double x = 0, y = 0, z = 0, width = 0, height = 0; // bottom centre
@@ -75,6 +78,11 @@ int player_hit(mc_bridge* bridge, std::uint32_t wire, int attacker, double damag
                double* out_health, int* out_killed, int* out_slot,
                bool handled_loot = false, double revive_health = 0.0, double eye_height = 1.62,
                const projectiles::Arrow* arrow = nullptr, int part = 0);
+// A ranged contact has already been swept on the host tick. Validate its
+// exact actor snapshot again after all synchronous damage/death listeners.
+int impact_hit(mc_bridge* bridge, int dimension, const mc_mob_view& expected, int source_slot,
+               double damage, double impulse, double dx, double dz, bool handled_loot,
+               double revive_health);
 // Raw (id, min, max) triples. Only used when the Java loot table is unavailable.
 std::vector<std::int32_t> fallback_drops(const char* name);
 bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out);

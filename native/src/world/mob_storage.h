@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include "mob_lifecycle.h"
+#include "end_arena.h"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -40,7 +41,9 @@ struct Record {
 };
 
 std::filesystem::path save_path(const char* world_directory, int dimension);
-bool load_records(const std::filesystem::path& path, int dimension, std::vector<Record>& records, bool* defeated = nullptr);
-bool save_records(const std::filesystem::path& path, int dimension, const std::vector<Record>& records, bool defeated = false);
+bool load_records(const std::filesystem::path& path, int dimension, std::vector<Record>& records, bool* defeated = nullptr,
+                  end::Arena* arena = nullptr);
+bool save_records(const std::filesystem::path& path, int dimension, const std::vector<Record>& records, bool defeated = false,
+                  const end::Arena* arena = nullptr);
 
 } // namespace mc::mobs

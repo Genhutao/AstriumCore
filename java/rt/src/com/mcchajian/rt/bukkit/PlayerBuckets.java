@@ -58,6 +58,10 @@ final class PlayerBuckets {
         var material = held.before().getType();
         boolean bottle = material == Material.GLASS_BOTTLE;
         boolean fill = bottle || material == Material.BUCKET;
+        // BottleItem resolves dragon breath before considering water. A listener
+        // invalidating this proposal must not turn a cloud click into a water fill.
+        final int actor = player.getNetworkEntityId();
+        final int cloud = bottle && world.dimensionId() == 2 ? dragonCloud(actor) : 0;
         double reach = PlayerProtection.attribute(player, Attribute.BLOCK_INTERACTION_RANGE);
         if (!Double.isFinite(reach) || reach <= 0.0) return "UNAVAILABLE";
         if (mode == GameMode.CREATIVE) reach += 0.5;
@@ -65,7 +69,8 @@ final class PlayerBuckets {
                 fill ? FluidCollisionMode.SOURCE_ONLY : FluidCollisionMode.NEVER, false);
         Block clicked = hit == null ? null : hit.getHitBlock();
         BlockFace face = hit == null ? BlockFace.SELF : hit.getHitBlockFace();
-        var plan = clicked == null || face == null ? null : plan(world, clicked, face, material, player.isSneaking());
+        var plan = cloud != 0 || clicked == null || face == null ? null
+                : plan(world, clicked, face, material, player.isSneaking());
         var plugins = BukkitBridge.pluginManager();
         boolean applied = false;
         try {
@@ -77,8 +82,18 @@ final class PlayerBuckets {
                 plugins.call(event);
                 if (event.useItemInHand() == Event.Result.DENY) return "UNAVAILABLE";
             }
-            if (plan == null || (mode != GameMode.SURVIVAL && mode != GameMode.CREATIVE)
+            if ((mode != GameMode.SURVIVAL && mode != GameMode.CREATIVE)
                     || !current(player, inventory, held, world, mode, eye)) return "UNAVAILABLE";
+            if (cloud != 0) {
+                if (cloud < 0 || player.isSleeping() || player.hasCooldown(Material.GLASS_BOTTLE)
+                        || !PlayerInventoryImpl.plainGlassBottle(held.before())) return "UNAVAILABLE";
+                applied = exchange(player, inventory, held, world, new ItemStack(Material.DRAGON_BREATH), mode, true,
+                        () -> NativeBridge.dragonBreath(actor, cloud) == cloud);
+                if (!applied) return "UNAVAILABLE";
+                world.playSound(player.getLocation(), Sound.ITEM_BOTTLE_FILL_DRAGONBREATH, SoundCategory.NEUTRAL, 1f, 1f);
+                return "BUCKET";
+            }
+            if (plan == null) return "UNAVAILABLE";
             ItemStack output;
             if (bottle) {
                 output = WaterBottles.filled();
@@ -107,6 +122,14 @@ final class PlayerBuckets {
         }
     }
 
+    private static int dragonCloud(int actor) {
+        try {
+            return NativeBridge.dragonBreath(actor, 0);
+        } catch (UnsatisfiedLinkError olderHost) {
+            return 0;
+        }
+    }
+
     static void correct(McPlayer player, Block block) {
         player.sendBlockChange(block.getLocation(), block.getBlockData());
     }
@@ -121,6 +144,12 @@ final class PlayerBuckets {
 
     static boolean finish(McPlayer player, PlayerInventoryImpl inventory, HandSlot held,
                                   McWorld world, Plan plan, ItemStack output, GameMode mode, boolean fill) {
+        return exchange(player, inventory, held, world, output, mode, fill, () -> plan.commit(world));
+    }
+
+    private static boolean exchange(McPlayer player, PlayerInventoryImpl inventory, HandSlot held,
+                                    McWorld world, ItemStack output, GameMode mode, boolean fill,
+                                    java.util.function.BooleanSupplier commit) {
         ItemStack result = output == null || output.isEmpty() ? null : output.clone();
         if (result != null && result.getAmount() > result.getMaxStackSize()) return false;
         var next = held.proposal();
@@ -133,16 +162,16 @@ final class PlayerBuckets {
             next.setAmount(next.getAmount() - 1);
             extra = result;
         }
-        int applied = inventory.commitBucket(held, next, extra, () -> plan.commit(world));
+        int applied = inventory.commitBucket(held, next, extra, commit);
         if (applied >= 0) return applied == 1;
         // Creative grants are best-effort. Survival must reserve the filled bucket first.
         final var replacement = next;
         if (mode == GameMode.CREATIVE) {
-            return inventory.commitBucket(held, replacement, null, () -> plan.commit(world)) == 1;
+            return inventory.commitBucket(held, replacement, null, commit) == 1;
         }
         return McItem.spawnPrepared(extra, player.getLocation(), world, 10, world.dimensionId(),
                 player.getUniqueId(), null,
-                () -> inventory.commitBucket(held, replacement, null, () -> plan.commit(world)) == 1) != null;
+                () -> inventory.commitBucket(held, replacement, null, commit) == 1) != null;
     }
 
     // Verified across the protocol-774 state palette by BucketProfileProbe.

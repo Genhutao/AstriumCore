@@ -1,0 +1,246 @@
+package com.mcchajian.rt.bukkit;
+
+import com.mcchajian.rt.entity.MobViews;
+import com.mcchajian.rt.entity.WireEntityUuid;
+import com.mcchajian.rt.player.PlayerRegistry;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import org.bukkit.ExplosionResult;
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.damage.DamageSource;
+import org.bukkit.damage.DamageType;
+import org.bukkit.entity.EnderDragon;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.LargeFireball;
+import org.bukkit.event.Event;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent.DamageCause;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.entity.ExplosionPrimeEvent;
+import org.bukkit.event.entity.ProjectileHitEvent;
+import org.bukkit.event.entity.ProjectileLaunchEvent;
+
+/** Host callbacks use registered entity IDs. No motion, health or block changes are applied twice. */
+public final class FireballEvents {
+    private FireballEvents() {}
+
+    private static McWorld level(int dimension) {
+        McWorld.requireEntityThread();
+        return dimension >= 0 && dimension <= 2 ? BukkitBridge.world(dimension) : null;
+    }
+
+    public static LargeFireball source(World world, int wire) {
+        return world instanceof McWorld level && wire > 0 ? FireballView.byId(level, wire) : null;
+    }
+
+    private static void call(Event event) {
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins != null) plugins.call(event);
+    }
+
+    public static boolean launch(int dimension, int wire) {
+        var shot = source(level(dimension), wire);
+        if (shot == null) return false;
+        var event = new ProjectileLaunchEvent(shot);
+        call(event);
+        return !event.isCancelled() && shot.isValid();
+    }
+
+    public static boolean hit(int dimension, int wire, int target, int x, int y, int z, BlockFace face) {
+        var world = level(dimension);
+        var shot = source(world, wire);
+        if (shot == null || target < 0) return false;
+        Entity victim = null;
+        Block block = null;
+        if (target == 0) {
+            if (!world.isChunkLoaded(x >> 4, z >> 4)) return false;
+            block = world.getBlockAt(x, y, z);
+        } else {
+            victim = PlayerRegistry.get(target);
+            if (victim == null) victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(target));
+            if (victim == null) victim = CrystalView.byId(world, target);
+            if (victim == null || victim.getWorld() != world || !victim.isValid()) return false;
+        }
+        var event = new ProjectileHitEvent(shot, victim, block, block == null ? null : face);
+        call(event);
+        return !event.isCancelled() && shot.isValid();
+    }
+
+    public static long prime(int dimension, int wire) {
+        var shot = source(level(dimension), wire);
+        if (shot == null) return -1;
+        var event = new ExplosionPrimeEvent(shot);
+        call(event);
+        return event.isCancelled() || !shot.isValid() ? -1 :
+                DragonEvents.explosion(event.getRadius(), event.getFire());
+    }
+
+    private static boolean canDeflect(McPlayer player, McWorld world) {
+        return player != null && player.isOnline() && !player.isDead() && player.getWorld() == world &&
+                player.getGameMode() != GameMode.SPECTATOR && !PlayerTeleports.transferring(player);
+    }
+
+    public static boolean deflect(int dimension, int wire, int actor) {
+        var world = level(dimension);
+        var player = PlayerRegistry.get(actor);
+        if (!canDeflect(player, world)) return false;
+        var shot = source(world, wire);
+        if (shot == null) return false;
+        var source = DamageSource.builder(DamageType.PLAYER_ATTACK)
+                .withDirectEntity(player).withCausingEntity(player).build();
+        var event = new EntityDamageByEntityEvent(player, shot, DamageCause.ENTITY_ATTACK, source, 1.);
+        call(event);
+        return !event.isCancelled() && event.getFinalDamage() > 0 && Double.isFinite(event.getFinalDamage()) &&
+                shot.isValid() && canDeflect(player, world);
+    }
+
+    // The host settles one victim at a time, including any lethal callback, on the world thread.
+    // Keep a single resolved hit, never an unbounded map of non-lethal attacks.
+    private record Strike(int dimension, int wire, int mob, int type, EntityDamageByEntityEvent event) {}
+    private record Pending(int dimension, int wire, int mob, MobDeath death) {}
+    private static Strike lastStrike;
+    private static Pending pending;
+
+    /** Death and publication are synchronous. Do not retain cancelled or non-lethal hits into a new tick. */
+    public static void reset() {
+        lastStrike = null;
+        pending = null;
+    }
+
+    /** Direct contact and the subsequent blast are distinct damage transactions. */
+    public static double damage(int dimension, int wire, int mob, int type, double amount) {
+        McWorld.requireEntityThread();
+        lastStrike = null;
+        if (mob <= 0 || !(amount > 0) || !Float.isFinite((float) amount)) return -1;
+        var damageType = switch (type) {
+            case 14 -> DamageType.FIREBALL;
+            case 46 -> DamageType.UNATTRIBUTED_FIREBALL;
+            case 9 -> DamageType.EXPLOSION;
+            case 35 -> DamageType.PLAYER_EXPLOSION;
+            default -> null;
+        };
+        if (damageType == null) return -1;
+        var world = level(dimension);
+        Entity direct = source(world, wire);
+        if (direct == null && (type == 9 || type == 35)) direct = DragonEvents.crystal(world, wire);
+        if (direct == null) return -1;
+        var victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(mob));
+        if (victim == null || victim.isDead()) return -1;
+        var builder = DamageSource.builder(damageType).withDirectEntity(direct);
+        if (direct instanceof LargeFireball shot) {
+            if (shot.getShooter() instanceof Entity owner) builder.withCausingEntity(owner);
+        } else {
+            builder.withCausingEntity(direct);
+        }
+        var cause = type == 9 || type == 35 ? DamageCause.ENTITY_EXPLOSION : DamageCause.PROJECTILE;
+        var strike = new PlayerProtection(victim, builder.build(), cause, amount, 0, false, 0, 0);
+        call(strike.event());
+        if (!strike.accept() || !direct.isValid() || !victim.isValid() || victim.isDead()) return -1;
+        lastStrike = new Strike(dimension, wire, mob, type, (EntityDamageByEntityEvent) strike.event());
+        return strike.event().getFinalDamage();
+    }
+
+    public static byte[] death(int dimension, int wire, int mob, int type, int lootContext, boolean loot,
+                               boolean hostile, boolean xpCapacity, int[] fallback) {
+        McWorld.requireEntityThread();
+        var hit = lastStrike;
+        if (hit == null || hit.dimension != dimension || hit.wire != wire || hit.mob != mob || hit.type != type ||
+                pending != null) return null;
+        lastStrike = null;
+        var death = new MobDeath(hit.event, dimension, lootContext, loot, hostile, xpCapacity, fallback);
+        pending = new Pending(dimension, wire, mob, death);
+        return death.resolution();
+    }
+
+    public static boolean applied(int dimension, int wire, int mob, boolean committed) {
+        McWorld.requireEntityThread();
+        var delivery = pending;
+        if (delivery == null || delivery.dimension != dimension || delivery.wire != wire || delivery.mob != mob)
+            return false;
+        pending = null;
+        if (!committed) return false;
+        delivery.death.publish();
+        return true;
+    }
+
+    private static Entity explosionSource(McWorld world, int wire, int kind) {
+        if (wire <= 0 || world == null) return null;
+        return switch (kind) {
+            case 0 -> CrystalView.byId(world, wire);
+            case 1 -> FireballView.byId(world, wire);
+            case 2 -> MobViews.byUuid(world, WireEntityUuid.MOB.encode(wire)) instanceof EnderDragon dragon
+                    ? dragon : null;
+            default -> null;
+        };
+    }
+
+    /** Post-blast fire is a separate proposal for each candidate, after entity damage and block removal. */
+    public static boolean ignite(int dimension, int wire, int kind, int x, int y, int z) {
+        var world = level(dimension);
+        if (world == null || wire <= 0 || kind < 0 || kind > 2) return false;
+        if (org.bukkit.event.block.BlockIgniteEvent.getHandlerList().getRegisteredListeners().length == 0) return true;
+        Entity source = explosionSource(world, wire, kind);
+        if (source == null || !world.isChunkLoaded(x >> 4, z >> 4)) return false;
+        var target = world.getBlockAt(x, y, z);
+        if (!target.isEmpty()) return false;
+        var event = new org.bukkit.event.block.BlockIgniteEvent(target,
+                org.bukkit.event.block.BlockIgniteEvent.IgniteCause.EXPLOSION, source);
+        call(event);
+        return !event.isCancelled() && source.isValid() && target.isEmpty();
+    }
+
+    /** The return value is a subset of the original indices, never arbitrary plugin-provided addresses. */
+    public static int[] blocks(int dimension, int wire, int kind, double x, double y, double z, float yield,
+                               int[] xyz) {
+        if (wire <= 0 || xyz == null || xyz.length % 3 != 0 || xyz.length > 3 * 65536 ||
+                !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) ||
+                !Float.isFinite(yield) || yield < 0 || kind < 0 || kind > 2) return null;
+        var world = level(dimension);
+        if (world == null) return null;
+        if (EntityExplodeEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            int[] all = new int[1 + xyz.length / 3];
+            all[0] = Float.floatToRawIntBits(yield);
+            for (int i = 1; i < all.length; i++) all[i] = i - 1;
+            return all;
+        }
+        Entity source = explosionSource(world, wire, kind);
+        if (source == null) return null;
+        var blocks = new ArrayList<Block>(xyz.length / 3);
+        for (int i = 0; i < xyz.length; i += 3) {
+            blocks.add(world.getBlockAt(xyz[i], xyz[i+1], xyz[i+2]));
+        }
+        var event = new EntityExplodeEvent(source, new Location(world, x, y, z), blocks, yield,
+                kind == 2 ? ExplosionResult.DESTROY : ExplosionResult.DESTROY_WITH_DECAY);
+        call(event);
+        return event.isCancelled() ? null : approved(world, xyz, event.blockList(), event.getYield());
+    }
+
+    static int[] approved(World world, int[] xyz, List<Block> retained, float yield) {
+        if (!Float.isFinite(yield) || yield < 0) return null;
+        int count = xyz.length / 3;
+        int[] result = new int[1 + Math.min(count, retained.size())];
+        result[0] = Float.floatToRawIntBits(yield);
+        if (result.length == 1) return result;
+        var candidates = HashMap.<Long, Integer>newHashMap(count);
+        for (int i = 0; i < xyz.length; i += 3) {
+            candidates.putIfAbsent(Block.getBlockKey(xyz[i], xyz[i+1], xyz[i+2]), i / 3);
+        }
+        int out = 1;
+        for (Block block : retained) {
+            if (block == null || block.getWorld() != world) continue;
+            int x = block.getX(), y = block.getY(), z = block.getZ();
+            long key = Block.getBlockKey(x, y, z);
+            Integer index = candidates.get(key);
+            if (index == null || xyz[3*index] != x || xyz[3*index+1] != y || xyz[3*index+2] != z) continue;
+            candidates.remove(key);
+            result[out++] = index;
+        }
+        return out == result.length ? result : Arrays.copyOf(result, out);
+    }
+}

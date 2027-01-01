@@ -45,11 +45,11 @@ HEALTH = {
     "tropical_fish": 3, "pufferfish": 3, "silverfish": 8,
 }
 
-# Vanilla hostile mobs whose entities.json `type` is not "hostile" (none in
-# 1.21.11 export) or additional aggro mobs: keep explicit set for clarity.
+# Aggressive species not classified as hostile in the source (e.g. the
+# ghast uses "mob" in the 1.21.11 export).
 EXTRA_HOSTILE = {"warden", "wither", "ender_dragon", "piglin_brute", "hoglin",
                  "zoglin", "phantom", "shulker", "guardian", "elder_guardian",
-                 "slime", "magma_cube"}
+                 "slime", "magma_cube", "ghast"}
 
 
 def main() -> int:

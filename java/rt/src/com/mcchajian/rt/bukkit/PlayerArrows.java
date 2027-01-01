@@ -167,7 +167,10 @@ public final class PlayerArrows {
     private static ProjectileHitEvent contactEvent(int id,int entity,int x,int y,int z,int face) {
         var arrow = ProjectileView.byId(id);
         if (arrow == null) return null;
-        var victim = target(arrow,entity);
+        org.bukkit.entity.Entity victim = target(arrow,entity);
+        if (entity > 0 && victim == null && arrow.getWorld() instanceof McWorld world) {
+            victim = CrystalView.byId(world, entity);
+        }
         if (entity > 0 && victim == null) return null;
         if (arrow instanceof AbstractArrow && victim instanceof McPlayer target && arrow.getShooter() instanceof McPlayer shooter
                 && !PlayerMelee.permitsFriendlyFire(target, shooter)) return null;

@@ -57,6 +57,8 @@
 #include "mcchajian/registry/state.h"
 #include "store.h"
 #include "chunk_extras.h"
+#include "end_gateway.h"
+#include "blaze_spawner.h"
 #include "structure_starts.h"
 
 namespace {
@@ -1665,6 +1667,10 @@ bool apply_chunk_extras(mc_nbt_tag* root, const mc::chunkdata::Snapshot& extra) 
         return doc->size() > prefix && w_set_child(root, mc_nbt_new_raw_compound(
             name, doc->data() + prefix, doc->size() - prefix));
     };
+    if (extra.replace_gateways && (extra.invalid_gateways || !extra.gateways ||
+        !mc::gateways::apply(chunk_data_node(root), *extra.gateways))) return false;
+    if (extra.replace_spawners && (extra.invalid_spawners || !extra.spawners ||
+        !mc::spawners::apply(chunk_data_node(root), *extra.spawners))) return false;
     return (!extra.replace_values || apply(kValues, extra.values)) &&
            (!extra.replace_structures || apply(mc::structures::kRoot, extra.structures));
 }

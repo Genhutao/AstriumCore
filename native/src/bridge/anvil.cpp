@@ -10,6 +10,8 @@
 // ============================================================================
 #include "anvil.h"
 #include "chunk_extras.h"
+#include "../world/end_gateway.h"
+#include "../world/blaze_spawner.h"
 #include "structure_starts.h"
 
 #include <algorithm>
@@ -1369,7 +1371,7 @@ bool walk_root(Reader& r, std::size_t& root_payload) {
 
 bool scan_root(Reader& r, root_scan& info, mc::chunkdata::Snapshot* extras = nullptr,
                std::size_t* time_offset = nullptr, bool structures_only = false) {
-    bool have_time = false;
+    bool have_time = false, have_entities = false;
     for (;;) {
         const std::uint8_t ct = r.u8();
         if (!r.ok()) {
@@ -1427,7 +1429,16 @@ bool scan_root(Reader& r, root_scan& info, mc::chunkdata::Snapshot* extras = nul
                 bytes = std::make_shared<const mc::chunkdata::Bytes>(r.data() + start, r.data() + r.pos());
             }
         };
-        if (!structures_only && klen == sizeof(mc::chunkdata::kValues) - 1 &&
+        if (!structures_only && klen == 14 && std::string_view(key, klen) == mc::gateways::kList) {
+            const auto start = off - (3U + klen);
+            if (have_entities || ct != TAG_LIST ||
+                !mc::gateways::capture({r.data() + start, r.pos() - start}, *extras))
+                extras->invalid_gateways = true;
+            if (have_entities || ct != TAG_LIST ||
+                !mc::spawners::capture({r.data() + start, r.pos() - start}, *extras))
+                extras->invalid_spawners = true;
+            have_entities = true;
+        } else if (!structures_only && klen == sizeof(mc::chunkdata::kValues) - 1 &&
             std::memcmp(key, mc::chunkdata::kValues, klen) == 0) {
             copy_document(extras->values, extras->invalid_values);
         } else if (klen == sizeof(mc::structures::kRoot) - 1 &&

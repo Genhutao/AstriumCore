@@ -117,7 +117,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
 
 // B2：维度地形生成。dimension 0 = overworld（等价 generate_chunk）；1 = nether
 // （y 0..127：基岩底/顶、下界岩地形、y<=31 岩浆海、灵魂沙/沙砾/下界石英/萤石/岩浆块）；
-// 2 = the_end（y 0..255：末地石主岛 + 4 根黑曜石柱）。空气不回调。
+// 下界要塞以 (0,64,8) 为起点，含主桥和两侧带成熟疣床的大厅，详见 nether_fortress.h。
+// 2 = the_end（y 0..255：末地石主岛、按种子排列的 10 根柱、外岛与末地城/船）。
+// 地形与战斗复用 end_layout.h；传送门、祭坛和入口平台由运行时按需建造。空气不回调。
 int generate_chunk_dim(std::int64_t seed, int dimension, int cx, int cz,
                        const ChunkSink& sink, char* err = nullptr,
                        std::size_t err_n = 0);

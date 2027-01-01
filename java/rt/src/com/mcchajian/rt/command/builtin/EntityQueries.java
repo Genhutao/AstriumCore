@@ -12,6 +12,9 @@ import org.bukkit.entity.ExperienceOrb;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.EnderCrystal;
+import org.bukkit.entity.Ghast;
+import org.bukkit.entity.LargeFireball;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.SpectralArrow;
 import org.bukkit.entity.ThrowableProjectile;
@@ -40,7 +43,8 @@ final class EntityQueries {
                 && type != EntityType.EXPERIENCE_ORB && type != EntityType.ARROW
                 && type != EntityType.SPECTRAL_ARROW && type != EntityType.ENDER_PEARL
                 && type != EntityType.EXPERIENCE_BOTTLE && type != EntityType.EGG
-                && type != EntityType.SNOWBALL && !type.isAlive()) {
+                && type != EntityType.SNOWBALL && type != EntityType.END_CRYSTAL
+                && type != EntityType.FIREBALL && !type.isAlive()) {
             throw new IllegalArgumentException("No runtime entity view for " + raw);
         }
         return key;
@@ -55,7 +59,8 @@ final class EntityQueries {
 
     private static boolean readable(Entity entity) {
         return entity instanceof Item || entity instanceof LivingEntity || entity instanceof ExperienceOrb
-                || entity instanceof AbstractArrow || entity instanceof ThrowableProjectile;
+                || entity instanceof AbstractArrow || entity instanceof ThrowableProjectile
+                || entity instanceof EnderCrystal || entity instanceof LargeFireball;
     }
 
     // Select one native pool before taking entity snapshots. Inverted-only
@@ -64,6 +69,8 @@ final class EntityQueries {
         return switch (type) {
             case "minecraft:item" -> Item.class;
             case "minecraft:experience_orb" -> ExperienceOrb.class;
+            case "minecraft:end_crystal" -> EnderCrystal.class;
+            case "minecraft:fireball" -> LargeFireball.class;
             case "minecraft:arrow", "minecraft:spectral_arrow" -> AbstractArrow.class;
             case "minecraft:ender_pearl", "minecraft:experience_bottle", "minecraft:egg", "minecraft:snowball"
                     -> ThrowableProjectile.class;
@@ -172,6 +179,19 @@ final class EntityQueries {
             if (entity instanceof LivingEntity mob && (key == null || "Health".equals(key))) {
                 root.put("Health", new Nbt.FloatTag((float) mob.getHealth()));
             }
+            if (entity instanceof EnderCrystal crystal) {
+                if (key == null || "ShowBottom".equals(key))
+                    root.putByte("ShowBottom", (byte) (crystal.isShowingBottom() ? 1 : 0));
+                if (key == null || "Invulnerable".equals(key))
+                    root.putByte("Invulnerable", (byte) (crystal.isInvulnerable() ? 1 : 0));
+                if (key == null || "beam_target".equals(key)) {
+                    var point = crystal.getBeamTarget();
+                    if (point != null) root.put("beam_target", new Nbt.IntArrayTag(new int[]{
+                            point.getBlockX(), point.getBlockY(), point.getBlockZ()}));
+                }
+            }
+            if (entity instanceof Ghast ghast && (key == null || "ExplosionPower".equals(key)))
+                root.putByte("ExplosionPower", (byte) ghast.getExplosionPower());
             if (entity instanceof Item dropped) itemTags(root, dropped, key);
             if (entity instanceof Projectile projectile) projectileTags(root, projectile, key);
             if (entity instanceof ExperienceOrb orb) {
@@ -209,6 +229,11 @@ final class EntityQueries {
         if (key == null || "Owner".equals(key)) {
             UUID owner = entity.getOwnerUniqueId();
             if (owner != null) root.put("Owner", uuid(owner));
+        }
+        if (entity instanceof LargeFireball shot) {
+            if (key == null || "ExplosionPower".equals(key)) root.putByte("ExplosionPower", (byte) shot.getYield());
+            if (key == null || "Item".equals(key)) root.put("Item", stackTag(shot.getDisplayItem()));
+            return;
         }
         if ((key == null || "LeftOwner".equals(key)) && entity.hasLeftShooter()) root.putByte("LeftOwner", (byte) 1);
         if (key == null || "HasBeenShot".equals(key)) root.putByte("HasBeenShot", (byte) (entity.hasBeenShot() ? 1 : 0));
