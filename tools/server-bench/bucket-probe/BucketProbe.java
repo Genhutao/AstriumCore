@@ -106,6 +106,19 @@ public final class BucketProbe extends JavaPlugin implements Listener {
             if (args[0].equals("arm")) {
                 setup(actor, args);
                 sender.sendMessage("BP arm " + world + " " + start.getType() + " " + mode);
+            } else if (args[0].equals("overflow") && "full".equals(mode)) {
+                // The next scenario clears the inventory. Remove only the
+                // verified overflow item before that creates a pickup slot.
+                var drops = actor.getWorld().getEntitiesByClass(org.bukkit.entity.Item.class).stream()
+                        .filter(item -> item.getLocation().distanceSquared(actor.getLocation()) <= 25)
+                        .filter(item -> item.getItemStack().getType() == result)
+                        .toList();
+                if (drops.size() != 1 || drops.getFirst().getItemStack().getAmount() != 1)
+                    throw new IllegalStateException("expected one overflow " + result);
+                var item = drops.getFirst();
+                int id = item.getEntityId();
+                item.remove();
+                sender.sendMessage("BP overflow " + result + " id=" + id);
             } else if (args[0].equals("status")) {
                 var inv = actor.getInventory();
                 int stored = 0;

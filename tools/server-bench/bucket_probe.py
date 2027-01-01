@@ -2,7 +2,10 @@
 """Real 774 bucket use, including 0x40 aim, block CAS, both hands, listeners and isolated dimensions."""
 from __future__ import annotations
 
+import re
 import struct
+
+from arrow_checks import removed
 
 from command_probe import decode_block_updates, fp, pids_since, wait_until
 from placement_support_probe import main, TARGET, state_of
@@ -130,6 +133,10 @@ def trial(p, expect, a):
             if drop:
                 p.check(tag + '.drop', wait_until(lambda: len(dropped(a, mark)) == 1, 2)
                         and dropped(a, mark) == [(1, fp.item_id(result))], dropped(a, mark))
+                reply = expect(tag + '.overflow', '/bucketprobe overflow', 'BP overflow ' + result + ' id=')
+                match = re.search(r'BP overflow \w+ id=(\d+)', reply)
+                p.check(tag + '.removed', bool(match and wait_until(
+                    lambda: removed(a, mark, int(match[1])), 3)), reply[:160])
             if initial != output:
                 material, amount = output.split('x')
                 wanted = (int(amount), fp.item_id(material))
