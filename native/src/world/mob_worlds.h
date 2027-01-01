@@ -92,6 +92,8 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
 // A listener may have removed the actor or changed its velocity in the meantime.
 bool replace_motion(const mc_mob_view& expected, double x, double y, double z);
 bool mark_glowing(const mc_mob_view& expected, int duration);
+bool apply_arrow_effect(const mc_mob_view& expected, int kind);
+std::uint64_t arrow_effects(std::uint32_t wire);
 // C++-only parallel data keeps mc_mob_player and the exported mc_mobs_tick ABI intact.
 struct TargetState {
     double eye_height;
@@ -100,7 +102,8 @@ struct TargetState {
 inline constexpr double kAttackReachSq = 2.2 * 2.2;
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const mc_mob_player* players, int player_count, std::int64_t day_time,
-          const TargetState* targets = nullptr, SpawnGate gate = nullptr, bool peaceful = false);
+          const TargetState* targets = nullptr, SpawnGate gate = nullptr, bool peaceful = false,
+          int difficulty = 2);
 int snapshot(int dimension, mc_mob_view* out, int max);
 int take_attacks(int dimension, mc_mob_attack_event* out, int max);
 

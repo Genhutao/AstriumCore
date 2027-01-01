@@ -153,7 +153,7 @@ public final class PlayerArrows {
         }
     }
 
-    private static LivingEntity target(Projectile arrow,int id) {
+    static LivingEntity target(Projectile arrow,int id) {
         if (id <= 0 || !(arrow.getWorld() instanceof McWorld world)) return null;
         var player = PlayerRegistry.get(id);
         if (player != null) return player.getWorld() == world ? player : null;
@@ -270,9 +270,15 @@ public final class PlayerArrows {
     // exact mob slot. Players use their existing potion store and expiry index.
     static boolean illuminate(SpectralArrow arrow, LivingEntity target) {
         int ticks = arrow.getGlowingTicks();
-        if (ticks <= 0 || target.isDead() || !target.isValid() || target.getWorld() != arrow.getWorld()) return false;
-        var previous = target.getPotionEffect(PotionEffectType.GLOWING);
-        var next = new PotionEffect(PotionEffectType.GLOWING,ticks,0);
+        if (ticks <= 0) return false;
+        return applyEffect(arrow, target, new PotionEffect(PotionEffectType.GLOWING,ticks,0))
+                && !(target instanceof McPlayer);
+    }
+
+    static boolean applyEffect(AbstractArrow arrow, LivingEntity target, PotionEffect next) {
+        if (target.isDead() || !target.isValid() || target.getWorld() != arrow.getWorld()) return false;
+        var previous = target.getPotionEffect(next.getType());
+        int ticks = next.getDuration();
         boolean improve = previous == null || (!previous.isInfinite() && previous.getAmplifier() == 0
                 && previous.getDuration() < ticks);
         var event = new EntityPotionEffectEvent(target,previous,next,EntityPotionEffectEvent.Cause.ARROW,
@@ -281,13 +287,11 @@ public final class PlayerArrows {
         var plugins = BukkitBridge.pluginManager();
         if (plugins != null) plugins.call(event);
         if (event.isCancelled() || (previous != null && !event.isOverride()) ||
-                !arrow.isValid() || arrow.getGlowingTicks() != ticks || target.isDead() || !target.isValid() ||
-                target.getWorld() != arrow.getWorld() ||
-                !java.util.Objects.equals(previous,target.getPotionEffect(PotionEffectType.GLOWING))) return false;
+                !arrow.isValid() || (arrow instanceof SpectralArrow spectral && spectral.getGlowingTicks() != ticks) ||
+                target.isDead() || !target.isValid() || target.getWorld() != arrow.getWorld() ||
+                !java.util.Objects.equals(previous,target.getPotionEffect(next.getType()))) return false;
         if (!(target instanceof McPlayer player)) return true;
-        if (ready(player,(McWorld)arrow.getWorld(),player.getGameMode()))
-            player.addPotionEffect(next,true);
-        return false;
+        return ready(player,(McWorld)arrow.getWorld(),player.getGameMode()) && player.addPotionEffect(next,true);
     }
 
     static void ignite(AbstractArrow arrow, McPlayer player) {

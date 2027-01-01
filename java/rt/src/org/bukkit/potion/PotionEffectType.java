@@ -60,10 +60,10 @@ public abstract class PotionEffectType implements org.bukkit.Keyed, org.bukkit.T
             PotionEffectTypeCategory.BENEFICIAL, false, 15, new Object[0][]);
     public static final PotionEffectType HUNGER = new Effect("hunger", "effect.minecraft.hunger", 0x587653,
             PotionEffectTypeCategory.HARMFUL, false, 16, new Object[0][]);
-    public static final PotionEffectType WEAKNESS = new Effect("weakness", "effect.minecraft.weakness", 0x000000,
+    public static final PotionEffectType WEAKNESS = new Effect("weakness", "effect.minecraft.weakness", 0x484D48,
             PotionEffectTypeCategory.HARMFUL, false, 17,
             new Object[] {"attack_damage", -4.0, org.bukkit.attribute.AttributeModifier.Operation.ADD_NUMBER});
-    public static final PotionEffectType POISON = new Effect("poison", "effect.minecraft.poison", 0x000000,
+    public static final PotionEffectType POISON = new Effect("poison", "effect.minecraft.poison", 0x87A363,
             PotionEffectTypeCategory.HARMFUL, false, 18, new Object[0][]);
     public static final PotionEffectType WITHER = new Effect("wither", "effect.minecraft.wither", 0x000000,
             PotionEffectTypeCategory.HARMFUL, false, 19, new Object[0][]);

@@ -125,9 +125,14 @@ public final class FireballEvents {
         McWorld.requireEntityThread();
         lastStrike = null;
         if (mob <= 0 || !(amount > 0) || !Float.isFinite((float) amount)) return -1;
-        boolean burning = wire == 0 && type == 31;
-        if (!burning && (wire <= 0 || type == 31)) return -1;
+        boolean burning = type == 31;
+        boolean poison = type == 27;
+        if (burning || poison) {
+            if (wire != 0) return -1;
+        } else if (wire <= 0) return -1;
         var damageType = switch (type) {
+            case 0 -> DamageType.ARROW;
+            case 27 -> DamageType.MAGIC;
             case 31 -> DamageType.ON_FIRE;
             case 14 -> DamageType.FIREBALL;
             case 46 -> DamageType.UNATTRIBUTED_FIREBALL;
@@ -138,20 +143,20 @@ public final class FireballEvents {
         if (damageType == null) return -1;
         var world = level(dimension);
         if (world == null) return -1;
-        Entity direct = source(world, wire);
+        Entity direct = type == 0 ? SkeletonArrows.source(world, wire) : source(world, wire);
         if (direct == null && (type == 9 || type == 35)) direct = DragonEvents.crystal(world, wire);
         if (direct == null && type == 9) direct = CreeperActions.source(world, wire);
-        if (direct == null && !burning) return -1;
+        if (direct == null && !burning && !poison) return -1;
         var victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(mob));
         if (victim == null || victim.isDead() || (burning || direct instanceof SmallFireball) &&
                 CombatMob.fireImmune(victim.getType())) return -1;
         var builder = DamageSource.builder(damageType);
         if (direct != null) builder.withDirectEntity(direct);
-        if (direct instanceof SizedFireball shot) {
+        if (direct instanceof org.bukkit.entity.Projectile shot) {
             if (shot instanceof SmallFireball && (type == 9 || type == 35)) return -1;
             if (shot.getShooter() instanceof Entity owner) builder.withCausingEntity(owner);
         } else if (direct != null) builder.withCausingEntity(direct);
-        var cause = burning ? DamageCause.FIRE_TICK :
+        var cause = poison ? DamageCause.POISON : burning ? DamageCause.FIRE_TICK :
                 type == 9 || type == 35 ? DamageCause.ENTITY_EXPLOSION : DamageCause.PROJECTILE;
         var strike = new PlayerProtection(victim, builder.build(), cause, amount, 0, false, 0, 0);
         call(strike.event());
@@ -192,15 +197,21 @@ public final class FireballEvents {
     public static int combust(int dimension, int wire, int target, int ticks) {
         var world = level(dimension);
         if (world == null || wire <= 0 || target <= 0 || ticks <= 0) return 0;
-        var shot = source(world, wire);
-        if (shot == null || !shot.isIncendiary()) return 0;
+        Entity shot = source(world, wire);
+        if (shot == null) shot = SkeletonArrows.source(world, wire);
+        if (!burning(shot)) return 0;
         LivingEntity victim = PlayerRegistry.get(target);
         if (victim == null) victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(target));
         if (!burnable(world, victim)) return 0;
         var event = new EntityCombustByEntityEvent(shot, victim, ticks / 20f);
         call(event);
-        return event.isCancelled() || !shot.isValid() || !shot.isIncendiary() || !burnable(world, victim)
+        return event.isCancelled() || !shot.isValid() || !burning(shot) || !burnable(world, victim)
                 ? 0 : fireTicks(event.getDuration());
+    }
+
+    private static boolean burning(Entity shot) {
+        return shot instanceof SizedFireball fireball ? fireball.isIncendiary() :
+                shot instanceof org.bukkit.entity.Arrow && shot.getFireTicks() > 0;
     }
 
     private static boolean burnable(McWorld world, LivingEntity target) {

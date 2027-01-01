@@ -43,6 +43,8 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 }
 #include "../world/experience_orbs.h"
 #include "../world/projectiles.h"
+#include "../world/mob_identity.h"
+#include "../world/skeleton.h"
 #include "../world/mob_worlds.h"
 #include "../world/creeper.h"
 #include "../world/end_battle.h"
@@ -3962,7 +3964,20 @@ jboolean JNICALL mc_jni_writeArrow(JNIEnv* env, jclass, jint id, jboolean launch
         env->GetLongArrayRegion(fields, 0, static_cast<jsize>(words.size()), words.data());
         if (env->ExceptionCheck()) return JNI_FALSE;
     }
-    const bool accepted = launch ? mc::projectiles::finish(id, fields ? &words : nullptr)
+    int archer=0;
+    if (launch && fields && (words[13] & mc::projectiles::kMobShot)) {
+        std::uint8_t uuid[16];
+        for (int i=0;i<16;++i)
+            uuid[i]=static_cast<std::uint8_t>(static_cast<std::uint64_t>(words[4+i/8]) >> (56-8*(i%8)));
+        const auto wire=mc::mobs::wire_from_uuid(uuid);
+        mc_mob_view mob{};
+        int dimension=-1;
+        if (wire && wire<=INT32_MAX && mc::mobs::lookup(wire,dimension,mob) && dimension==words[1] &&
+            mob.health>0 && mob.pool_slot>=0 && mc::mobs::skeleton::archer(mob.net_type))
+            archer=static_cast<int>(wire);
+        // finish consumes a pending ticket even on rejection.
+    }
+    const bool accepted = launch ? mc::projectiles::finish(id, fields ? &words : nullptr, archer)
                                  : mc::projectiles::update(id, fields ? &words : nullptr);
     return accepted ? JNI_TRUE : JNI_FALSE;
     MC_JNI_GUARD_END(env, "mc_jni_writeArrow", JNI_FALSE)
@@ -4155,6 +4170,13 @@ jboolean JNICALL mc_jni_worldIgnitePortal(JNIEnv* env, jclass, jint dim, jintArr
     mc::nether_portal::Rows edits(data.begin(),data.end());
     return mc::nether_portal::ignite(store,edits) ? JNI_TRUE : JNI_FALSE;
     MC_JNI_GUARD_END(env, "mc_jni_worldIgnitePortal", JNI_FALSE)
+}
+
+jlong JNICALL mc_jni_mobArrowEffects(JNIEnv* env,jclass,jint wire) {
+    MC_JNI_GUARD_BEGIN
+    if (wire<=0 || !world_data_for_java(env,"mobArrowEffects")) return 0;
+    return static_cast<jlong>(mc::mobs::arrow_effects(static_cast<std::uint32_t>(wire)));
+    MC_JNI_GUARD_END(env,"mc_jni_mobArrowEffects",0)
 }
 
 jintArray JNICALL mc_jni_creeperState(JNIEnv* env,jclass,jint dim,jint wire) {
@@ -5514,6 +5536,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_worldIgnitePortal)}
                     };
                     rc = env_->RegisterNatives(local,portal,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"mobArrowEffects","(I)J")) {
+                    JNINativeMethod effects={const_cast<char*>("mobArrowEffects"),const_cast<char*>("(I)J"),
+                                             to_jni_fn(&mc_jni_mobArrowEffects)};
+                    rc=env_->RegisterNatives(local,&effects,1);
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

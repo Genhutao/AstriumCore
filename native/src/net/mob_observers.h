@@ -12,6 +12,8 @@
 #include "play_chunk_scope.h"
 #include "play_state.h"
 #include "../world/mobs.h"
+#include "../world/mob_identity.h"
+#include "../world/skeleton.h"
 #include "../world/blaze.h"
 #include "../world/creeper.h"
 
@@ -40,19 +42,7 @@ inline bool contains(const Membership& ids, std::int32_t id) {
     return ids && std::binary_search(ids->begin(), ids->end(), id);
 }
 
-inline void mob_entity_uuid(std::uint32_t wire_id, std::uint8_t uuid[16]) {
-    uuid[0] = 0x4D; uuid[1] = 0x43; uuid[2] = 0x4D; uuid[3] = 0x4F;  // "MCMO"
-    uuid[4] = 0x42; uuid[5] = 0x53;                                   // "BS"
-    uuid[6] = static_cast<std::uint8_t>(((wire_id >> 24) & 0x0FU) | 0x40U);
-    uuid[7] = static_cast<std::uint8_t>((wire_id >> 16) & 0xFFU);
-    uuid[8] = static_cast<std::uint8_t>(((wire_id >> 8) & 0x3FU) | 0x80U);
-    uuid[9] = static_cast<std::uint8_t>(wire_id & 0xFFU);
-    uuid[10] = 0x6D; uuid[11] = 0x6F; uuid[12] = 0x62; uuid[13] = 0x73;
-    // Preserve small IDs' UUIDs, including all former MCMOBS prefixes. The
-    // high and variant-covered ID bits also belong in the unused byte.
-    uuid[14] = static_cast<std::uint8_t>(((wire_id >> 24) & 0xF0U) | ((wire_id >> 14) & 3U));
-    uuid[15] = 0x01;
-}
+using mc::mobs::mob_entity_uuid;
 
 inline void append_ghast_charging(WriteBuffer& frame, std::int32_t wire, bool charging) {
     // This type's slot 16 has the same Boolean serializer as AgeableMob.
@@ -72,6 +62,20 @@ inline void append_blaze_charging(WriteBuffer& frame, std::int32_t wire, bool ch
 inline std::uint8_t entity_flags(std::uint32_t flags) noexcept {
     return static_cast<std::uint8_t>(((flags & MC_MOB_FLAG_GLOWING) ? kPlayEntityFlagGlowing : 0) |
                                      ((flags & MC_MOB_FLAG_BURNING) ? kPlayEntityFlagOnFire : 0));
+}
+
+inline constexpr unsigned bow_flags=MC_MOB_FLAG_DRAWING | MC_MOB_FLAG_AGGRESSIVE;
+inline void append_bow_pose(WriteBuffer& frame,const mc_mob_view& v) {
+    WriteBuffer payload;
+    payload.append_varint(static_cast<std::int32_t>(v.wire_id));
+    payload.append_u8(8); // LivingEntity using main hand
+    payload.append_varint(0);
+    payload.append_u8((v.flags & MC_MOB_FLAG_DRAWING) ? 1 : 0);
+    payload.append_u8(15); // Mob.DATA_MOB_FLAGS_ID, aggressive
+    payload.append_varint(0);
+    payload.append_u8((v.flags & MC_MOB_FLAG_AGGRESSIVE) ? 4 : 0);
+    payload.append_u8(0xff);
+    packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
 }
 
 inline constexpr unsigned creeper_flags = MC_MOB_FLAG_SWELLING | MC_MOB_FLAG_POWERED | MC_MOB_FLAG_IGNITED;
@@ -106,6 +110,12 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
     if (v.net_type == 43) {
         append_play_dragon(frame, static_cast<int>(v.wire_id), static_cast<float>(v.health),
                            static_cast<int>(v.flags >> MC_MOB_DRAGON_PHASE_SHIFT));
+    }
+    if (mc::mobs::skeleton::archer(v.net_type)) {
+        constexpr PlayEquipmentItem bow{0,-1,1,894}; // main hand, registry 774
+        const auto id=static_cast<std::int32_t>(v.wire_id);
+        append_play_set_equipment_for(id,frame,id,&bow,1);
+        if (v.flags & bow_flags) append_bow_pose(frame,v);
     }
     if (v.net_type == mc::mobs::creeper::type && (v.flags & creeper_flags)) append_creeper(frame,v);
     if (v.net_type == 57 && (v.flags & MC_MOB_FLAG_CHARGING))

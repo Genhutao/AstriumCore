@@ -16,6 +16,8 @@ import org.bukkit.World;
 import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 import org.bukkit.util.BoundingBox;
 import org.bukkit.util.Vector;
 
@@ -25,6 +27,7 @@ import org.bukkit.util.Vector;
  */
 public final class CombatMob implements InvocationHandler {
     private static final ConcurrentHashMap<EntityType, Class<?>> TYPES = new ConcurrentHashMap<>();
+    private static boolean arrowEffectsAvailable = true;
     private final int id, slot;
     private final EntityType type;
     private final String name;
@@ -36,7 +39,9 @@ public final class CombatMob implements InvocationHandler {
     private long motionTick = Long.MIN_VALUE;
     private int age, targetId, glowTicks, growthTicks, hatchVariant;
     private int spawnOrigin, cooldown, loveTicks;
-    private boolean pendingSpawn, charging;
+    private boolean pendingSpawn, charging, aggressive;
+    private int drawTicks;
+    private org.bukkit.inventory.EntityEquipment equipment;
     private float yaw, pitch;
     private boolean onGround;
     private double width, height, eyeHeight, vx, vy, vz;
@@ -124,6 +129,8 @@ public final class CombatMob implements InvocationHandler {
         growthTicks = (int)traits & 0xffff;
         cooldown = (int)(traits >>> 32) & 0xffff;
         charging = (traits & (1L << 48)) != 0;
+        aggressive = (traits & (1L << 49)) != 0;
+        drawTicks = (int)(traits >>> 50) & 31;
         loveTicks = ((int)traits) >>> 22;
         double scale = growthTicks == 0 ? 1 : .5;
         width = spec.width() * scale;
@@ -148,6 +155,51 @@ public final class CombatMob implements InvocationHandler {
         } catch (UnsatisfiedLinkError olderHost) {
             return null;
         }
+    }
+
+    private int draw() {
+        return refresh() && SkeletonEquipment.supported(type) ? drawTicks : 0;
+    }
+
+    private long arrowEffects() {
+        if (!arrowEffectsAvailable || dying || !sample()) return 0L;
+        try {
+            return NativeBridge.mobArrowEffects(id);
+        } catch (UnsatisfiedLinkError olderHost) {
+            arrowEffectsAvailable = false;
+            return 0L;
+        }
+    }
+
+    private int effectTicks(PotionEffectType effect) {
+        if (effect == PotionEffectType.GLOWING) return refresh() ? glowTicks : 0;
+        if (effect != PotionEffectType.SLOWNESS && effect != PotionEffectType.POISON &&
+                effect != PotionEffectType.WEAKNESS) return 0;
+        return arrowTicks(arrowEffects(), effect);
+    }
+
+    static int arrowTicks(long packed, PotionEffectType type) {
+        if (type == PotionEffectType.SLOWNESS) return (int)packed & 0xffff;
+        if (type == PotionEffectType.POISON) return (int)(packed >>> 16) & 0xffff;
+        if (type == PotionEffectType.WEAKNESS) return (int)(packed >>> 32) & 0xffff;
+        return 0;
+    }
+
+    private static void addEffect(ArrayList<PotionEffect> effects, PotionEffectType type, int remaining) {
+        if (remaining > 0) effects.add(new PotionEffect(type, remaining, 0));
+    }
+
+    private java.util.List<PotionEffect> activeEffects() {
+        if (!refresh()) return java.util.List.of();
+        long arrows = arrowEffects();
+        if (arrows == 0) return glowTicks <= 0 ? java.util.List.of() :
+                java.util.List.of(new PotionEffect(PotionEffectType.GLOWING, glowTicks, 0));
+        var active = new ArrayList<PotionEffect>(4);
+        addEffect(active, PotionEffectType.GLOWING, glowTicks);
+        addEffect(active, PotionEffectType.SLOWNESS, arrowTicks(arrows, PotionEffectType.SLOWNESS));
+        addEffect(active, PotionEffectType.POISON, arrowTicks(arrows, PotionEffectType.POISON));
+        addEffect(active, PotionEffectType.WEAKNESS, arrowTicks(arrows, PotionEffectType.WEAKNESS));
+        return java.util.List.copyOf(active);
     }
 
     private org.bukkit.entity.Chicken.Variant chickenVariant() {
@@ -280,14 +332,31 @@ public final class CombatMob implements InvocationHandler {
             case "getTicksLived" -> { refresh(); yield age; }
             case "isOnGround" -> refresh() && onGround;
             case "isGlowing" -> refresh() && glowTicks > 0;
-            case "hasPotionEffect" -> args[0] == org.bukkit.potion.PotionEffectType.GLOWING &&
-                    refresh() && glowTicks > 0;
-            case "getPotionEffect" -> args[0] == org.bukkit.potion.PotionEffectType.GLOWING &&
-                    refresh() && glowTicks > 0 ? new org.bukkit.potion.PotionEffect(
-                    org.bukkit.potion.PotionEffectType.GLOWING,glowTicks,0) : null;
-            case "getActivePotionEffects" -> refresh() && glowTicks > 0 ? java.util.List.of(
-                    new org.bukkit.potion.PotionEffect(org.bukkit.potion.PotionEffectType.GLOWING,glowTicks,0))
-                    : java.util.List.of();
+            case "getEquipment" -> {
+                if (!SkeletonEquipment.supported(type)) throw new UnsupportedOperationException("Equipment for " + type);
+                if (equipment == null) equipment = SkeletonEquipment.view(api);
+                yield equipment;
+            }
+            case "isAggressive" -> {
+                if (!SkeletonEquipment.supported(type)) throw new UnsupportedOperationException("Aggression for " + type);
+                yield refresh() && aggressive;
+            }
+            case "isLeftHanded" -> false;
+            case "isHandRaised", "hasActiveItem" -> draw() > 0;
+            case "getItemInUse", "getActiveItem" -> SkeletonEquipment.item(draw() > 0);
+            case "getActiveItemUsedTime", "getHandRaisedTime" -> draw();
+            case "getActiveItemRemainingTime", "getItemInUseTicks" -> {
+                int held = draw();
+                yield held == 0 ? 0 : 72000 - held;
+            }
+            case "getActiveItemHand", "getHandRaised" -> org.bukkit.inventory.EquipmentSlot.HAND;
+            case "hasPotionEffect" -> effectTicks((PotionEffectType)args[0]) > 0;
+            case "getPotionEffect" -> {
+                var effect = (PotionEffectType)args[0];
+                int remaining = effectTicks(effect);
+                yield remaining > 0 ? new PotionEffect(effect, remaining, 0) : null;
+            }
+            case "getActivePotionEffects" -> activeEffects();
             case "getTrackedBy", "getTrackedPlayers" ->
                 refresh() && world instanceof McWorld level ? MobViews.trackers(level, id) : Set.of();
             case "getChunk" -> {

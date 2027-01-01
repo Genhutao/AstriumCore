@@ -41,6 +41,7 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
     static final int PICKUP = 1, CREATIVE = 2, CRITICAL = 4, FIRE = 8, PEARL = 128, CROSSBOW = 256;
     static final int PIERCE_SHIFT = 9, SPECTRAL = 1 << 23, BOTTLE = 1 << 24;
     static final int SNOWBALL = 1 << 25, EGG = 1 << 26, COLD = 1 << 27, WARM = 1 << 28;
+    static final int MOB_SHOT = 1 << 29;
     private static final int SMALL = PEARL | BOTTLE | SNOWBALL | EGG;
     private static final int DEFAULT_GLOW_TICKS = 200;
     private static final int GROUND = 16, NO_GRAVITY = 32, LEFT = 64;
@@ -97,6 +98,16 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
 
     static ProjectileView reserve(McPlayer shooter, Location start, Vector velocity, ItemStack bow,
                              double damage, int flags, int punch) {
+        return reserve(shooter, start, velocity, bow, damage, flags, punch, 0);
+    }
+
+    static ProjectileView reserveMob(LivingEntity shooter, Location start, Vector velocity,
+                                     ItemStack bow, double damage, int effect) {
+        return reserve(shooter, start, velocity, bow, damage, MOB_SHOT, 0, effect);
+    }
+
+    private static ProjectileView reserve(LivingEntity shooter, Location start, Vector velocity, ItemStack bow,
+                                          double damage, int flags, int punch, int effect) {
         McWorld.requireEntityThread();
         if (!(start.getWorld() instanceof McWorld world) || shooter.getWorld() != world ||
                 !world.isChunkLoaded(start.getBlockX() >> 4, start.getBlockZ() >> 4)) return null;
@@ -116,7 +127,7 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
             result.number(8,start.getZ());
             result.velocity(velocity);
             result.number(12,damage);
-            result.row[13] = flags | (result.spectral ? (long)DEFAULT_GLOW_TICKS << 32 : 0L);
+            result.row[13] = flags | ((long)(result.spectral ? DEFAULT_GLOW_TICKS : effect) << 32);
             result.row[14] = punch;
             prepared = true;
             return result;
@@ -173,6 +184,24 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         if (id <= 0) return null;
         var source = query(-1,id);
         return source == null || source.length != STRIDE ? null : restore(source,0).projectile;
+    }
+
+    static ProjectileView mobArrow(McWorld world, int wire) {
+        if (wire <= 0) return null;
+        int dimension = world == null ? -1 : world.dimensionId();
+        var source = query(dimension, wire);
+        if (source == null || source.length != STRIDE || source[0] != wire ||
+                (dimension >= 0 && source[1] != dimension) || (source[13] & (SMALL | MOB_SHOT | SPECTRAL)) != MOB_SHOT)
+            return null;
+        return restore(source, 0);
+    }
+
+    int tippedEffect() {
+        return tippedEffect(row[13]);
+    }
+
+    static int tippedEffect(long packed) {
+        return (packed & (SMALL | MOB_SHOT | SPECTRAL)) == MOB_SHOT ? (int)(packed >>> 32) : 0;
     }
 
     static Projectile byUuid(McWorld world, UUID uuid) {
@@ -247,7 +276,7 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
     private boolean bit(int mask) { return (row[13] & mask) != 0; }
     private boolean grounded() { return bit(GROUND); }
     private UUID shooterId() { return (row[4] | row[5]) == 0 ? null : new UUID(row[4],row[5]); }
-    private void shooter(McPlayer player) {
+    private void shooter(LivingEntity player) {
         if (player != null && player.getWorld() != world) throw new IllegalArgumentException("Shooter world");
         var key = player == null ? null : player.getUniqueId();
         row[4] = key == null ? 0 : key.getMostSignificantBits();
@@ -339,6 +368,11 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
             }
             case "setHasLeftShooter" -> bit(LEFT,(boolean)value);
             case "setShooter" -> {
+                if (bit(MOB_SHOT)) {
+                    if (value instanceof LivingEntity entity && entity.getWorld() == world &&
+                            entity.getUniqueId().equals(shooterId())) return;
+                    throw new IllegalArgumentException("Cannot replace a mob arrow's owner");
+                }
                 if (value != null && !(value instanceof McPlayer)) throw new IllegalArgumentException("Player owner required");
                 shooter((McPlayer)value);
             }
@@ -407,15 +441,32 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
             case "getPickupStatus" -> bit(PICKUP) ? PickupStatus.ALLOWED :
                     bit(CREATIVE) ? PickupStatus.CREATIVE_ONLY : PickupStatus.DISALLOWED;
             case "isShotFromCrossbow" -> bit(CROSSBOW);
-            case "hasCustomEffects","hasCustomEffect","doesBounce" -> false;
-            case "getCustomEffects" -> List.of();
+            case "doesBounce" -> false;
+            case "hasCustomEffects" -> SkeletonArrows.effect(tippedEffect()) != null;
+            case "hasCustomEffect" -> {
+                var effect = SkeletonArrows.effect(tippedEffect());
+                yield effect != null && effect.getType() == args[0];
+            }
+            case "getCustomEffects" -> {
+                var effect = SkeletonArrows.effect(tippedEffect());
+                yield effect == null ? List.of() : List.of(effect);
+            }
             case "getPierceLevel" -> (int)(row[13] >>> PIERCE_SHIFT) & 127;
-            case "getBasePotionType","getColor" -> null;
+            case "getBasePotionType" -> null;
+            case "getColor" -> {
+                var effect = SkeletonArrows.effect(tippedEffect());
+                yield effect == null ? null : effect.getType().getColor();
+            }
             case "getHitSound" -> bit(CROSSBOW) ? Sound.ITEM_CROSSBOW_HIT : Sound.ENTITY_ARROW_HIT;
             case "getItem","getItemStack" -> new ItemStack(itemType, 1);
-            case "getWeapon" -> weapon == null ? null : weapon.clone();
+            case "getWeapon" -> weapon != null ? weapon.clone() :
+                    bit(MOB_SHOT) ? new ItemStack(Material.BOW, 1) : null;
             case "getOwnerUniqueId" -> shooterId();
-            case "getShooter" -> shooterId() == null ? null : PlayerRegistry.byUuid(shooterId());
+            case "getShooter" -> {
+                var owner = shooterId();
+                yield owner == null ? null : bit(MOB_SHOT)
+                        ? com.mcchajian.rt.entity.MobViews.byUuid(world, owner) : PlayerRegistry.byUuid(owner);
+            }
             case "hasLeftShooter" -> bit(LEFT);
             case "hasBeenShot" -> !reserved;
             case "canHitEntity" -> args[0] instanceof LivingEntity target && target.isValid() &&

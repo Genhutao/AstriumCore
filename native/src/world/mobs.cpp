@@ -33,6 +33,7 @@
 #include "mob_collision.h"
 #include "ghast.h"
 #include "blaze.h"
+#include "skeleton.h"
 #include "mob_navigation.h"
 #include "melee_reach.h"
 #include "mob_worlds.h"
@@ -90,11 +91,13 @@ struct Mob : mc::mobs::State {
     std::shared_ptr<mc::mobs::dragon::Pose> dragon_parts;
     std::shared_ptr<mc::mobs::ghast::Flight> flight;
     mc::mobs::blaze::Volley volley;
+    mc::mobs::skeleton::Bow bow;
     mc::mobs::creeper::Fuse fuse;
     bool charging() const noexcept { return volley.charging() || (flight && flight->charging()); }
     std::uint64_t feed_revision = 0;
     bool hurt_this_tick = false;
     bool glow_added_this_tick = false;
+    bool poison_hit = false;
     bool pending_spawn = false;
 };
 
@@ -725,10 +728,10 @@ const char* cavern_spawn(MobWorld& world, mc_chunk_store* store, int x, int z, d
     return nullptr;
 }
 
-// Neutral endermen are not fireproof. Check the leading corners when a
-// wandering step first reaches another column. Entity physics still applies
+// Check the leading corners when a walking or strafing step first
+// reaches another column. Entity physics still applies
 // impulses and gravity, even when the chosen walking direction is unsafe.
-bool safe_enderman_column(mc_chunk_store* store, int x, int y, int z) {
+bool safe_ground_column(mc_chunk_store* store, int x, int y, int z) {
     if (!mc_store_has_chunk(store,x>>4,z>>4)) return false;
     for (int floor=y;floor>=y-2;--floor) {
         const auto state = mc_store_get(store,x,floor,z);
@@ -746,7 +749,7 @@ bool safe_enderman_column(mc_chunk_store* store, int x, int y, int z) {
     return false;
 }
 
-bool safe_enderman_step(mc_chunk_store* store, const Mob& m, double dx, double dz) {
+bool safe_ground_step(mc_chunk_store* store, const Mob& m, double dx, double dz) {
     const auto cell = [](double value) { return static_cast<int>(std::floor(value)); };
     // The walker's 0.6-wide box is centred on its feet. Probe only on
     // transitions, including diagonal motion across a corner.
@@ -756,7 +759,7 @@ bool safe_enderman_step(mc_chunk_store* store, const Mob& m, double dx, double d
         if (nx == x && nz == z) continue;
         if (nx == cell(m.x+ex) && nz == cell(m.z+ez) &&
                 cell(m.x+dx) == x && cell(m.z+dz) == z) continue;
-        if (!safe_enderman_column(store,nx,y,nz)) return false;
+        if (!safe_ground_column(store,nx,y,nz)) return false;
     }
     return true;
 }
@@ -2056,7 +2059,8 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
                     (static_cast<std::uint32_t>(m.love_ticks) << 22);
             // Bits 32..47 carry the unsigned breeding cooldown. No bits are
             // borrowed from the full-width glowing timer or hostile target ID.
-            const auto extra = m.charging() ? 1u << 16 : 0u;
+            const auto extra=(m.charging() ? 1u<<16 : 0u) | (m.bow.seen ? 1u<<17 : 0u) |
+                    (static_cast<std::uint32_t>(m.bow.draw)<<18);
             rows.push_back(pair(extra | m.cooldown, status));
         }
     };
@@ -2119,6 +2123,25 @@ void finish(int dimension,int wire,bool detonated) {
 }
 } // namespace creeper
 
+std::uint64_t arrow_effects(std::uint32_t wire) {
+    const auto* mob=locate(wire).mob();
+    return mob && mob->health>0 && !mob->pending_spawn ? mob->tipped.packed() : 0;
+}
+
+bool apply_arrow_effect(const mc_mob_view& expected,int kind) {
+    const auto found=locate(expected.wire_id);
+    if (!found.world) return false;
+    auto& m=found.world->mobs[found.index];
+    if (m.pool_slot!=expected.pool_slot || m.pending_spawn || m.health<=0.) return false;
+    switch (kind) {
+    case 1: m.tipped.slowness=600; break;
+    case 2: m.tipped.poison=100; break;
+    case 3: m.tipped.weakness=600; break;
+    default: return false;
+    }
+    return true;
+}
+
 bool mark_glowing(const mc_mob_view& expected, int duration) {
     const auto found = locate(expected.wire_id);
     if (!found.world || duration <= 0) return false;
@@ -2179,6 +2202,9 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.hatched == 2) v.flags |= MC_MOB_FLAG_COLD_CHICKEN;
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
         if (m.charging()) v.flags |= MC_MOB_FLAG_CHARGING;
+        if (m.poison_hit) v.flags |= MC_MOB_FLAG_POISON_HIT;
+        if (m.bow.draw) v.flags |= MC_MOB_FLAG_DRAWING;
+        if (m.bow.seen) v.flags |= MC_MOB_FLAG_AGGRESSIVE;
         if (v.net_type==creeper::type) {
             if (m.fuse.swelling) v.flags|=MC_MOB_FLAG_SWELLING;
             if (m.fuse.swelling && m.explosive.elapsed==1) v.flags|=MC_MOB_FLAG_PRIMED_NOW;
@@ -2205,7 +2231,7 @@ int take_attacks(int dimension, mc_mob_attack_event* out, int max) {
 
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const mc_mob_player* players, int player_count, std::int64_t day_time,
-          const TargetState* targets, SpawnGate gate, bool peaceful) {
+          const TargetState* targets, SpawnGate gate, bool peaceful, int difficulty) {
     if (!valid_dimension(dimension)) return;
     auto& world = worlds[dimension];
     if (store == nullptr) return;
@@ -2268,6 +2294,11 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (m.attack_cooldown > 0 && !m.flight) --m.attack_cooldown;
         if (m.glow_added_this_tick) m.glow_added_this_tick = false;
         else if (m.glow_ticks > 0) --m.glow_ticks;
+        const bool slowed=m.tipped.slowness>0, weak=m.tipped.weakness>0;
+        m.poison_hit=m.tipped.poison && m.tipped.poison%25==0 && m.health>1.;
+        if (slowed) --m.tipped.slowness;
+        if (weak) --m.tipped.weakness;
+        if (m.tipped.poison) --m.tipped.poison;
 
         if (m.origin == Origin::end_battle) {
             const auto next = end::path(m.age_ticks);
@@ -2359,6 +2390,14 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 target_dz = dz;
             }
         }
+        const bool archer=m.def && skeleton::archer(m.def->id);
+        if (archer) {
+            const bool seen=target_id && target_distance_sq<=skeleton::range_sq &&
+                ghast::sight(store,m,m.x+target_dx,target_y,m.z+target_dz,target_eye,skeleton::eye);
+            if (m.bow.advance(m.attack_cooldown,m.def->id,difficulty,seen,target_id!=m.target_player,
+                              target_distance_sq,[&] { return rng_unit(world); }))
+                world.attacks.push_back({m.wire_id,m.pool_slot,target_id,0.,m.x,m.y,m.z});
+        }
         const bool is_creeper=m.def && m.def->id==creeper::type;
         if (is_creeper) {
             const bool seen=target_id && target_distance_sq<=creeper::maintain_sq &&
@@ -2387,6 +2426,24 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (m.flight) {
             move_dx = target_id ? target_dx : m.vx;
             move_dz = target_id ? target_dz : m.vz;
+        } else if (archer && m.bow.seen) {
+            // Hold a stable aim through the initial draw. Once established,
+            // strafe at half pace, testing the leading corners for hazards.
+            if (m.bow.strafing(target_distance_sq)) {
+                const auto horizontal=std::hypot(target_dx,target_dz);
+                if (horizontal>1.e-6 && m.on_ground) {
+                    const auto side=m.bow.clockwise ? 1. : -1.;
+                    const auto forward=m.bow.backwards ? -1. : 1.;
+                    move_dx=(forward*target_dx-side*target_dz)/horizontal;
+                    move_dz=(forward*target_dz+side*target_dx)/horizontal;
+                    speed=.075;
+                    if (!safe_ground_step(store,m,move_dx*speed,move_dz*speed)) {
+                        m.bow.clockwise=!m.bow.clockwise;
+                        speed=0.;
+                    }
+                }
+            }
+            m.yaw=static_cast<float>(std::atan2(-target_dx,target_dz)*180./3.141592653589793);
         } else if (swelling) {
             move_dx = target_dx;
             move_dz = target_dz;
@@ -2417,7 +2474,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             move_dz = heading.z;
             speed = heading.speed;
 
-            if (!is_creeper && target_distance_sq <= kAttackReachSq && m.attack_cooldown <= 0 &&
+            if (!is_creeper && !archer && target_distance_sq <= kAttackReachSq && m.attack_cooldown <= 0 &&
                 mc::combat::melee_in_reach(store, m.x, m.y, m.z,
                     m.x + target_dx, target_y, m.z + target_dz, kAttackReachSq,
                     mc::combat::mob_eye_height(*m.def), target_eye)) {
@@ -2431,7 +2488,9 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 ev.x = m.x;
                 ev.y = m.y;
                 ev.z = m.z;
-                world.attacks.push_back(ev);
+                // A zero damage entry would otherwise be routed as a ranged attack.
+                if (weak) ev.damage=(std::max)(0.,ev.damage-4.);
+                if (ev.damage>0.) world.attacks.push_back(ev);
                 m.attack_cooldown = kAttackCooldown;
                 log_mob("mob attack wire=%u -> player=%d dmg=%.2f", m.wire_id, target_id, ev.damage);
             }
@@ -2448,18 +2507,19 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             move_dz = m.wander_dz;
             speed = 0.06;
             if (dimension == 1 && m.def->id == 41 && m.on_ground &&
-                    !safe_enderman_step(store,m,move_dx*speed,move_dz*speed)) {
+                    !safe_ground_step(store,m,move_dx*speed,move_dz*speed)) {
                 m.wander_ticks = 0;
                 speed = 0;
             }
         }
 
+        if (slowed) speed*=.85;
         const double old_x = m.x, old_z = m.z;
         if (is_blaze && !m.on_ground && m.vy < 0.) m.vy *= .6;
         if (!m.flight && !motion::move(store, size, m, move_dx * speed, move_dz * speed) &&
                 m.on_ground) m.wander_ticks = 0;
-        if (!m.flight && !volley && !swelling && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
-        if ((speed > 0.0 || m.flight || volley || swelling) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
+        if (!m.flight && !volley && !swelling && !m.bow.seen && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
+        if (!m.bow.seen && (speed > 0.0 || m.flight || volley || swelling) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
             m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);
         }
         if (m.y < -70.0) {

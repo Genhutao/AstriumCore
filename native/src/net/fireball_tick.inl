@@ -136,13 +136,17 @@ int owner(int wire) {
 struct Cause {
     int dimension;
     int wire;
-    int kind; // 0 crystal, 1 large fireball, 3 small fireball, 4 creeper, 5 burning
+    int kind; // 0 crystal, 1 large fireball, 3 small fireball, 4 creeper, 5 burning, 6 hostile arrow, 7 poison
     int owner;
     bool player;
     bool valid() const {
         if (kind==1 || kind==3) return active(wire);
         if (kind==4) return mc::mobs::creeper::active(dimension,wire);
-        if (kind==5) return wire==0;
+        if (kind==5 || kind==7) return wire==0;
+        if (kind==6) {
+            const auto* a=projectiles::by_id(wire);
+            return a && a->mob_shot() && a->dimension==dimension && a->mob_owner==owner;
+        }
         return !wire || mc::mobs::end::arena(dimension).find(wire)!=nullptr;
     }
     PlaySlotPtr credit() const {
@@ -167,13 +171,27 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
         mc_combat_hurt_time(m.pool_slot)>0 || !(amount>0) ||
         mc_mobs_pool_slot_of_wire(m.wire_id)!=m.pool_slot) return 0;
     const int target=static_cast<int>(m.wire_id), dim=cause.dimension;
+    const auto contact=[&] {
+        if (!cause.valid()) return false;
+        if (cause.kind!=6) return true;
+        const auto* a=projectiles::by_id(cause.wire);
+        const auto* def=mc_mobs_type_by_id(m.net_type);
+        const auto scale=mc::mobs::size_scale(m);
+        const auto* store=mc_store_dimension_store(dim);
+        return store && a && def && arrow_hits(*a,store,m.x,m.y,m.z,def->width*scale,def->height*scale);
+    };
+    if (!contact()) return 0;
     HostActionCall call;
-    const bool events=call.env && call.jni.fireball_damage && (cause.wire || type==31);
+    const bool events=call.env && call.jni.fireball_damage && (cause.wire || type==31 || cause.kind==7);
     if (events) {
         amount=call.env->CallStaticDoubleMethod(call.jni.bootstrap_cls,call.jni.fireball_damage,
                                                 dim,cause.wire,target,type,amount);
         if (call.failed("networkFireballDamage") || !std::isfinite(amount) || !(amount>0) ||
-            !cause.valid() || mc_mobs_pool_slot_of_wire(m.wire_id)!=m.pool_slot) return 0;
+            !contact() || mc_mobs_pool_slot_of_wire(m.wire_id)!=m.pool_slot) return 0;
+    }
+    if (cause.kind==7) {
+        amount=(std::min)(amount,m.health-1.);
+        if (!(amount>0.)) return 0;
     }
     MobDeathOutput death;
     mc::experience::RewardTicket reward;
@@ -186,7 +204,7 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
     };
     if (lethal) {
         const bool capacity=player && reward.reserve(dim,player->uuid,m.x,m.y+.3,m.z);
-        if (!prepare_mob_death(call,nullptr,m,dim,0,capacity,death,cause.wire,type) || !cause.valid()) {
+        if (!prepare_mob_death(call,nullptr,m,dim,0,capacity,death,cause.wire,type) || !contact()) {
             applied(false);
             return 0;
         }
@@ -331,6 +349,11 @@ void detonate(int dim,const mc_mob_view& m) {
     creeper::finish(dim,wire,true);
 }
 
+void poison(int dim,const mc_mob_view& mob) {
+    if ((mob.flags & MC_MOB_FLAG_POISON_HIT) && mob.health>1.)
+        (void)damage_mob({dim,0,7,0,false},mob,27,1.,0.,{});
+}
+
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now) {
     if (!(mob.flags & MC_MOB_FLAG_BURNING) || mob.pool_slot<0 ||
         mc_mobs_pool_slot_of_wire(mob.wire_id)!=mob.pool_slot) return;
@@ -339,14 +362,14 @@ void burn(int dim,const mc_mob_view& mob,std::uint64_t now) {
         (void)damage_mob({dim,0,5,0,false},mob,31,1.,0.,{});
 }
 
-void combust(Ball& b,const PlaySlotPtr& victim,const mc_mob_view* mob) {
-    const auto generation=b.generation;
+template<class Active>
+void combust_source(int dim,int wire,const PlaySlotPtr& victim,const mc_mob_view* mob,Active active_now) {
     const int target=victim ? victim->entity_id : static_cast<int>(mob->wire_id);
     const int slot=victim ? host_player_slot(target) : mob->pool_slot;
     const auto current=[&] {
-        if (b.removed || b.generation!=generation || !b.fire || slot<0 || slot>=MC_COMBAT_CAPACITY ||
+        if (!active_now() || slot<0 || slot>=MC_COMBAT_CAPACITY ||
             !(mc_entity_health(slot)>0)) return false;
-        if (victim) return available_for_combat(victim) && victim->dimension==b.dimension &&
+        if (victim) return available_for_combat(victim) && victim->dimension==dim &&
             !combat_has_pending_teleport(target) && host_player_slot(target)==slot;
         return mc_mobs_pool_slot_of_wire(mob->wire_id)==slot && !fire_immune(mob->net_type);
     };
@@ -355,12 +378,17 @@ void combust(Ball& b,const PlaySlotPtr& victim,const mc_mob_view* mob) {
     HostActionCall call;
     if (call.env && call.jni.fireball_combust) {
         duration=call.env->CallStaticIntMethod(call.jni.bootstrap_cls,call.jni.fireball_combust,
-                                               b.dimension,b.wire,target,duration);
+                                               dim,wire,target,duration);
         if (call.failed("networkFireballCombust") || !current() || duration<=0 || duration>1000000) return;
     }
     auto& until=mcchajian::bridge::hot::combat_state()->slots[slot].fire_until_tick;
     const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
     until=(std::max)(until,now+static_cast<std::uint64_t>(duration));
+}
+
+void combust(Ball& b,const PlaySlotPtr& victim,const mc_mob_view* mob) {
+    const auto generation=b.generation;
+    combust_source(b.dimension,b.wire,victim,mob,[&] { return !b.removed && b.generation==generation && b.fire; });
 }
 
 void ignite_face(Ball& b,mc_chunk_store* store,const projectiles::Impact& wall) {

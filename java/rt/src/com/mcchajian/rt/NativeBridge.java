@@ -795,6 +795,8 @@ public final class NativeBridge {
     public static native long[] mobSnapshot(int dimension, int entityId);
     /** Adds one packed lifecycle word while retaining the original seven-word endpoint. */
     public static native long[] mobSnapshotWithTraits(int dimension, int entityId);
+    /** Remaining slowness, poison and weakness ticks packed into three consecutive 16-bit words. */
+    public static native long mobArrowEffects(int wire);
     /** UUID of the original feeder for an active love period, even after logout. */
     public static native long[] mobBreedCause(int dimension, int entityId);
     /** Bound wire, previous kill, portal present, portal X/Y/Z, vanilla phase. Null outside a fight world. */

@@ -63,7 +63,10 @@ enum {
     MC_MOB_FLAG_POWERED = 1u << 19,
     MC_MOB_FLAG_IGNITED = 1u << 20,
     MC_MOB_FLAG_DETONATE = 1u << 21,
-    MC_MOB_FLAG_PRIMED_NOW = 1u << 22
+    MC_MOB_FLAG_PRIMED_NOW = 1u << 22,
+    MC_MOB_FLAG_DRAWING = 1u << 23,
+    MC_MOB_FLAG_AGGRESSIVE = 1u << 24,
+    MC_MOB_FLAG_POISON_HIT = 1u << 25
 };
 
 typedef struct mc_mob_attack_event {

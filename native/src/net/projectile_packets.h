@@ -32,6 +32,10 @@ inline void metadata(WriteBuffer& frame, const Arrow& a) {
             data.append_u8(9); data.append_u8(0); data.append_u8(static_cast<std::uint8_t>(a.pierce_level()));
         }
         data.append_u8(10); data.append_u8(8); data.append_u8(a.grounded() ? 1 : 0);
+        if (a.mob_effect>=1 && a.mob_effect<=3) {
+            constexpr int colors[]={0,9154528,8889187,4738376};
+            data.append_u8(11); data.append_varint(1); data.append_varint(colors[a.mob_effect]);
+        }
     }
     data.append_u8(0xff);
     packet_append(frame,kPlayClientboundSetEntityData,data.raw());

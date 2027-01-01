@@ -1,0 +1,11 @@
+name: SkeletonProbe
+version: "1.0"
+main: probe.SkeletonProbe
+api-version: "1.21"
+commands:
+  skeletonprobe:
+    description: Observe hostile archer events and adjust a pending shot
+    permission: skeletonprobe.admin
+permissions:
+  skeletonprobe.admin:
+    default: op

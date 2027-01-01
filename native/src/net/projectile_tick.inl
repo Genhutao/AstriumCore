@@ -6,7 +6,58 @@ using Slots = std::vector<PlaySlotPtr>;
 
 using projectiles::PlayerIndex;
 
+void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target) {
+    using namespace mc::mobs::skeleton;
+    const auto difficulty=play_difficulty_state().difficulty;
+    if (!difficulty || !available_for_combat(target) || target->gamemode==1 || !target->player_ready ||
+        target->dimension!=dim || combat_has_pending_teleport(target->entity_id) ||
+        !sees_mob(target,dim,static_cast<int>(ev.wire_id))) return;
+    mc_mob_view actor{};
+    int world=-1;
+    if (!mc::mobs::lookup(ev.wire_id,world,actor) || world!=dim || !archer(actor.net_type) ||
+        actor.pool_slot!=ev.pool_slot || actor.pool_slot<0 || actor.health<=0.) return;
+    const auto p=play_slot_position(target);
+    const auto dx=p.x-actor.x,dy=p.y-actor.y,dz=p.z-actor.z;
+    if (dx*dx+dy*dy+dz*dz>range_sq) return;
+    auto* store=mc_store_dimension_store(dim);
+    const mc::collision::Ray sight(actor.x,actor.y+eye,actor.z,p.x,p.y+p.eye_height,p.z);
+    if (!store || !sight.clear(128,[&](int x,int y,int z) {
+        return mc_store_chunk_is_loaded(store,x>>4,z>>4) &&
+               sight.clip(mc_store_get(store,x,y,z),x,y,z)>=1.;
+    })) return;
+    const double y=actor.y+eye-.1;
+    const auto shot=aim(dx,p.y+p.eye_height*(.6/1.62)-y,dz,difficulty,blast_blocks::random_unit);
+    const auto shooter=static_cast<int>(ev.wire_id);
+    HostActionCall call;
+    if (call.env && call.jni.skeleton_shoot) {
+        const auto wire=call.env->CallStaticIntMethod(call.jni.bootstrap_cls,call.jni.skeleton_shoot,
+            dim,shooter,actor.x,y,actor.z,shot.vx,shot.vy,shot.vz,shot.damage);
+        if (call.failed("networkSkeletonShoot") || wire<=0) return;
+        auto* arrow=projectiles::by_id(wire);
+        if (!arrow || arrow->mob_owner!=shooter || arrow->dimension!=dim) return;
+        if (mc_mobs_pool_slot_of_wire(ev.wire_id)!=ev.pool_slot) { arrow->removed=true; return; }
+    } else {
+        Arrow a;
+        a.id=projectiles::reserve();
+        if (a.id<=0) return;
+        a.dimension=dim;
+        a.x=actor.x; a.y=y; a.z=actor.z;
+        a.vx=shot.vx; a.vy=shot.vy; a.vz=shot.vz; a.damage=shot.damage;
+        a.flags=projectiles::kMobShot;
+        a.mob_effect=tipped(actor.net_type);
+        mob_views::mob_entity_uuid(ev.wire_id,a.shooter.data());
+        for (auto& byte:a.uuid) byte=static_cast<std::uint8_t>(blast_blocks::random_unit()*256.);
+        a.uuid[6]=(a.uuid[6]&15u)|0x40u;
+        a.uuid[8]=(a.uuid[8]&63u)|0x80u;
+        const auto row=a.encode();
+        if (!projectiles::finish(a.id,&row,shooter)) return;
+    }
+    (void)broadcast_play_sound_effect_at(1430,actor.x,actor.y,actor.z,1.f,
+        1.f/(blast_blocks::random_unit()*.4f+.8f),kPlaySoundSourceHostile,dim);
+}
+
 std::size_t owner(const Arrow& a, const Slots& slots, const PlayerIndex& players) {
+    if (a.mob_shot()) return PlayerIndex::none;
     return players.owner(a.shooter, [&](std::size_t index) {
         const auto& peer = slots[index];
         return peer && peer->dimension == a.dimension && !peer->closed &&
@@ -30,7 +81,7 @@ bool allows_arrow_target(int shooter, int target) {
 
 bool hit_event(const Arrow& a, int target, const projectiles::Impact& wall) {
     HostActionCall call;
-    if (!call.env || !call.jni.arrow_contact) return false;
+    if (!call.env || !call.jni.arrow_contact) return a.mob_shot();
     const bool accepted = call.env->CallStaticBooleanMethod(call.jni.bootstrap_cls,call.jni.arrow_contact,
         a.id, target, wall.x, wall.y, wall.z, target ? -1 : wall.face) != JNI_FALSE;
     return !call.failed("networkArrowContact") && accepted && !a.removed;
@@ -235,26 +286,71 @@ bool bottle_impact(Arrow& a, int target, double t, const projectiles::Impact& wa
     return true;
 }
 
+bool hostile_hit(Arrow& a,const PlaySlotPtr& victim,const mc_mob_view* mob) {
+    if (a.removed || a.grounded()) return false;
+    const double length=std::sqrt(a.vx*a.vx+a.vy*a.vy+a.vz*a.vz);
+    double damage=std::ceil(a.damage*length);
+    if (a.flags & projectiles::kCritical)
+        damage+=std::floor(blast_blocks::random_unit()*(std::floor(damage/2.)+2.));
+    const auto horizontal=std::hypot(a.vx,a.vz);
+    const double impulse=(std::min)(3.2,.4+.6*a.punch);
+    const int target=victim ? victim->entity_id : static_cast<int>(mob->wire_id);
+    const int slot=victim ? host_player_slot(target) : mob->pool_slot;
+    if (slot<0 || slot>=MC_COMBAT_CAPACITY) return false;
+    const auto before=mc_entity_health(slot);
+    if (victim) {
+        const CombatMotion push=horizontal>1.e-7 ? CombatMotion{a.vx*impulse/horizontal,.1,a.vz*impulse/horizontal}
+                                                : CombatMotion{};
+        if (!end_world::hurt(victim,0,a.id,scale_hostile_damage(damage),"skeleton_arrow",&push)) return false;
+    } else {
+        const fireball_tick::Cause cause{a.dimension,a.id,6,a.mob_owner,false};
+        if (!fireball_tick::damage_mob(cause,*mob,0,damage,impulse,{a.vx,a.vy,a.vz})) return false;
+    }
+    const auto living=[&] {
+        return !a.removed && mc_entity_health(slot)>0 && mc_entity_health(slot)<before &&
+            (victim ? host_player_slot(target)==slot && available_for_combat(victim) &&
+                victim->dimension==a.dimension && !combat_has_pending_teleport(target)
+                    : mc_mobs_pool_slot_of_wire(mob->wire_id)==slot);
+    };
+    if (!living()) return true;
+    if (a.flags & projectiles::kBurning)
+        fireball_tick::combust_source(a.dimension,a.id,victim,mob,[&] { return living() && (a.flags & projectiles::kBurning); });
+    if (a.mob_effect && living()) {
+        HostActionCall call;
+        if (call.env && call.jni.skeleton_effect) {
+            const auto effect=call.env->CallStaticIntMethod(call.jni.bootstrap_cls,call.jni.skeleton_effect,a.id,target);
+            if (!call.failed("networkSkeletonEffect") && mob && effect==a.mob_effect && living())
+                (void)mc::mobs::apply_arrow_effect(*mob,effect);
+        } else if (mob) (void)mc::mobs::apply_arrow_effect(*mob,a.mob_effect);
+    }
+    return true;
+}
+
 bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
              MobTargets& mobs, projectiles::Impact& wall, mc::experience::RewardTicket* reward) {
-    if (!available_for_combat(shooter)) return false;
-    const int source = host_player_slot(shooter->entity_id);
-    if (source < 0 || mc_entity_health(source) <= 0) return false;
+    const bool hostile=a.mob_shot();
+    if (!hostile && !available_for_combat(shooter)) return false;
+    const int source = hostile ? -1 : host_player_slot(shooter->entity_id);
+    if (!hostile && (source < 0 || mc_entity_health(source) <= 0)) return false;
     double nearest = wall.t;
     PlaySlotPtr victim;
     const mc_mob_view* target = nullptr;
     int hit_part = 0;
-    if (a.throwable() || g_pvp_enabled.load(std::memory_order_relaxed)) {
+    if (hostile || a.throwable() || g_pvp_enabled.load(std::memory_order_relaxed)) {
         for (const auto& peer : slots) {
             if (peer == shooter || !available_for_combat(peer) || peer->dimension != a.dimension ||
                 (!a.throwable() && peer->gamemode == 1)) continue;
             const double t = arrow_player_contact(a,peer);
-            if (t >= nearest || a.struck(peer->entity_id)) continue;
-            {
+            if (a.ignoring(peer->entity_id,t) || t >= nearest || a.struck(peer->entity_id)) continue;
+            if (hostile) {
+                if (!peer->player_ready || combat_has_pending_teleport(peer->entity_id)) continue;
+                std::lock_guard publish(peer->mob_publish_mutex);
+                if (!known(*peer,a.id)) continue;
+            } else {
                 std::lock_guard publish(shooter->mob_publish_mutex);
                 if (!player_pair_locked(*shooter,*peer)) continue;
             }
-            if (!a.throwable() && !allows_arrow_target(shooter->entity_id, peer->entity_id)) continue;
+            if (!hostile && !a.throwable() && !allows_arrow_target(shooter->entity_id, peer->entity_id)) continue;
             nearest = t;
             victim = peer;
         }
@@ -269,15 +365,19 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         const double t = mob.net_type == mc::mobs::kDragonType
             ? mc::mobs::dragon_contact(a, mob, part)
             : projectiles::contact(a,mob.x,mob.y,mob.z,type->width * scale,type->height * scale);
-        if (t >= nearest || a.struck(static_cast<int>(mob.wire_id)) ||
-            !sees_mob(shooter,a.dimension,static_cast<int>(mob.wire_id)) ||
+        if (hostile && a.mob_owner==static_cast<int>(mob.wire_id) && !(a.flags & projectiles::kLeftShooter)) {
+            if (t>=1.) a.flags |= projectiles::kLeftShooter;
+            continue;
+        }
+        if (a.ignoring(static_cast<int>(mob.wire_id),t) || t >= nearest || a.struck(static_cast<int>(mob.wire_id)) ||
+            (!hostile && !sees_mob(shooter,a.dimension,static_cast<int>(mob.wire_id))) ||
             mc_mobs_pool_slot_of_wire(mob.wire_id) != mob.pool_slot) continue;
         nearest = t;
         victim.reset();
         target = &mob;
         hit_part = part;
     }
-    const int crystal = end_world::projectile_contact(a,shooter,nearest);
+    const int crystal = hostile ? 0 : end_world::projectile_contact(a,shooter,nearest);
     if (!victim && !target && !crystal) return false;
     const auto id = crystal ? crystal : victim ? victim->entity_id : static_cast<int>(target->wire_id);
     const BreakPoint point(a,nearest);
@@ -287,6 +387,7 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
     if (a.breaks_on_impact()) start.apply(a); // damage rechecks the complete segment
     if (!accepted) {
         if (a.removed) return true;
+        if (!a.throwable() && !crystal) a.reject(id);
         // Re-check the complete new segment if a listener redirected the
         // arrow or built cover while cancelling the entity contact.
         wall = {};
@@ -316,9 +417,10 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         break_thrown(a,point,-1,mobs);
         return true;
     }
-    if (a.removed || !available_for_combat(shooter) || shooter->dimension != a.dimension ||
-        host_player_slot(shooter->entity_id) != source) return a.removed;
-    const bool hit = victim ? hit_player(a,shooter,source,victim,slots) : hit_mob(a,shooter,source,*target,hit_part);
+    if (a.removed || (!hostile && (!available_for_combat(shooter) || shooter->dimension != a.dimension ||
+        host_player_slot(shooter->entity_id) != source))) return a.removed;
+    const bool hit = hostile ? hostile_hit(a,victim,target) :
+                     victim ? hit_player(a,shooter,source,victim,slots) : hit_mob(a,shooter,source,*target,hit_part);
     if (hit) {
         if (!a.removed && a.penetrate(id)) return false;
         a.removed = true;
@@ -389,7 +491,7 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
         });
     }
     if (++a.age >= projectiles::kMaxAge) { a.removed = true; return; }
-    if (!(a.flags & projectiles::kLeftShooter) && (!source || arrow_player_contact(a,source) == 1))
+    if (!a.mob_shot() && !(a.flags & projectiles::kLeftShooter) && (!source || arrow_player_contact(a,source) == 1))
         a.flags |= projectiles::kLeftShooter;
     // Resolve all contacts on the same segment in distance order. Repeat only
     // after a successful penetration (bounded by the protocol's signed byte).
@@ -494,7 +596,8 @@ bool publish(const PlaySlotPtr& viewer, const Slots& slots, std::span<const Arro
         }
         next.push_back(a.id);
         if (!existing) {
-            arrow_packets::spawn(frame,a,actor ? actor->entity_id : 0);
+            const int mob=a.mob_owner && mob_views::contains(viewer->visible_mobs,a.mob_owner) ? a.mob_owner : 0;
+            arrow_packets::spawn(frame,a,actor ? actor->entity_id : mob);
         } else if (viewer->arrow_repair || a.changed) {
             if (viewer->arrow_repair || a.metadata_dirty || a.age % 2 == 0) arrow_packets::sync(frame,a);
             if (viewer->arrow_repair || a.metadata_dirty) arrow_packets::metadata(frame,a);

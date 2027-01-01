@@ -21,13 +21,18 @@ void note(WriteBuffer& output, std::uint8_t operation, std::int32_t id) {
 }
 }
 
-void WriteBuffer::append(const void* bytes, std::size_t count) {
-    auto* in = static_cast<const std::uint8_t*>(bytes);
-    for (std::size_t i = 0; i < count; ++i) append_u8(in[i]);
+void append_play_dragon(WriteBuffer& output,std::int32_t entity,float,int) {
+    note(output,91,entity);
 }
 
 void append_play_mob_age(WriteBuffer& output, std::int32_t id, bool baby, int variant) {
     note(output,static_cast<std::uint8_t>(80 + (baby ? 4 : 0) + variant),id);
+}
+void append_play_set_equipment_for(std::int32_t id,WriteBuffer& output,std::int32_t entity,
+                                   const PlayEquipmentItem* items,std::size_t count) {
+    assert(id==entity && items && count==1 && items->slot_ordinal==0 && items->local_slot==-1);
+    assert(items->count==1 && items->item_registry_id==894);
+    note(output,90,id);
 }
 void append_play_entity_flags(WriteBuffer& output, std::int32_t id, std::uint8_t flags) {
     assert(flags == kPlayEntityFlagGlowing);
@@ -143,6 +148,21 @@ void check_membership() {
     assert(append_mob_spawn_frame(frame,illuminated) && frame.size() == 6);
     assert(frame.data()[0] == spawn && frame.data()[3] == kPlayEntityFlagGlowing &&
            frame.data()[2] == 72 && frame.data()[5] == 72);
+    for (int type : {16,97,115,128,146}) {
+        illuminated.net_type=type;
+        illuminated.flags=0;
+        WriteBuffer armed;
+        assert(append_mob_spawn_frame(armed,illuminated));
+        assert(armed.size()==(type==146 ? 3u : 6u));
+        if (type!=146) {
+            assert(armed.data()[3]==90 && armed.data()[5]==72);
+            illuminated.flags=MC_MOB_FLAG_DRAWING | MC_MOB_FLAG_AGGRESSIVE;
+            WriteBuffer drawn;
+            assert(append_mob_spawn_frame(drawn,illuminated) && drawn.size()==16);
+            const std::uint8_t tail[]={9,kPlayClientboundSetEntityData,72,8,0,1,15,0,4,0xff};
+            assert(std::equal(std::begin(tail),std::end(tail),drawn.data()+6));
+        }
+    }
     illuminated.net_type = 26;
     illuminated.flags = MC_MOB_FLAG_BABY | MC_MOB_FLAG_WARM_CHICKEN;
     WriteBuffer chick;

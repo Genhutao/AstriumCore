@@ -2165,6 +2165,15 @@ public final class Bootstrap {
                 breederMost, breederLeast, item, experience);
     }
 
+    public static int networkSkeletonShoot(int dimension, int shooter, double x, double y, double z,
+                                           double vx, double vy, double vz, double damage) {
+        return com.mcchajian.rt.bukkit.SkeletonArrows.shoot(dimension, shooter, x, y, z, vx, vy, vz, damage);
+    }
+
+    public static int networkSkeletonEffect(int arrow, int target) {
+        return com.mcchajian.rt.bukkit.SkeletonArrows.apply(arrow, target);
+    }
+
     public static boolean networkArrowContact(int arrow, int entity, int x, int y, int z, int face) {
         return com.mcchajian.rt.bukkit.PlayerArrows.contact(arrow, entity, x, y, z, face);
     }
@@ -2351,7 +2360,10 @@ public final class Bootstrap {
                 || victim.getGameMode() == org.bukkit.GameMode.SPECTATOR || victim.isInvulnerable()) return null;
         final boolean byMob = actorId > 0;
         final org.bukkit.entity.Entity attacker;
-        if (byMob && actorSlot == -2) {
+        if (byMob && actorSlot == -3) {
+            if (type != 0) return null;
+            attacker = com.mcchajian.rt.bukkit.SkeletonArrows.source(victim.getWorld(), actorId);
+        } else if (byMob && actorSlot == -2) {
             attacker = com.mcchajian.rt.bukkit.FireballEvents.source(victim.getWorld(), actorId);
         } else if (byMob && actorSlot == -1 && (type == 9 || type == 35)) {
             attacker = com.mcchajian.rt.bukkit.DragonEvents.crystal(victim.getWorld(), actorId);

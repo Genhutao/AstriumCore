@@ -13,6 +13,14 @@ namespace mc::mobs {
 
 inline constexpr int kCapacity = 512;
 
+struct ArrowEffects {
+    std::uint16_t slowness{}, poison{}, weakness{};
+    bool valid() const noexcept { return slowness<=600 && poison<=100 && weakness<=600; }
+    std::uint64_t packed() const noexcept {
+        return slowness | (std::uint64_t{poison}<<16) | (std::uint64_t{weakness}<<32);
+    }
+};
+
 struct State {
     double x = 0, y = 0, z = 0;
     double vx = 0, vy = 0, vz = 0;
@@ -21,6 +29,7 @@ struct State {
     int age_ticks = 0, attack_cooldown = 0, out_of_range_ticks = 0;
     bool on_ground = false;
     int glow_ticks = 0;
+    ArrowEffects tipped;
     // Remaining time only while on disk or waiting for a chunk. The live
     // entity uses combat_state::fire_until_tick, shared with Bukkit.
     int fire_ticks = 0;

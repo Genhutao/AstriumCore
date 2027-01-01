@@ -1,4 +1,5 @@
 #include "projectiles.h"
+#include "mob_identity.h"
 
 #include <algorithm>
 #include <bit>
@@ -103,6 +104,14 @@ bool decode(const Words& fields, Arrow& a) {
     if ((packed >> 32) > INT32_MAX || static_cast<std::uint32_t>(packed) > INT32_MAX) return false;
     a.flags = static_cast<int>(packed & 0x7fffffff);
     a.glow_ticks = static_cast<int>(packed >> 32);
+    if (a.mob_shot()) {
+        if (a.throwable()) return false;
+        if (!a.spectral()) {
+            if (a.glow_ticks>3) return false;
+            a.mob_effect=a.glow_ticks;
+            a.glow_ticks=0;
+        }
+    }
     if (a.spectral() ? a.throwable() : a.glow_ticks != 0) return false;
     const auto kind = a.flags & kThrowableMask;
     const auto variant = a.flags & (kColdEgg | kWarmEgg);
@@ -155,6 +164,9 @@ int restore(const std::filesystem::path& path) {
     for (auto& row : restored) {
         row.id = new_id();
         if (row.id <= 0) return -1;
+        // A restored shot retains its hostile nature and payload, never
+        // an association with an unrelated mob that reused the wire.
+        if (row.mob_shot()) row.shooter={};
         row.fresh = false;
     }
     rows = std::move(restored);
@@ -164,6 +176,20 @@ int restore(const std::filesystem::path& path) {
 
 bool Arrow::struck(int target) const noexcept {
     return !pierced.empty() && std::find(pierced.begin(), pierced.end(), target) != pierced.end();
+}
+
+bool Arrow::ignoring(int target, double t) noexcept {
+    if (rejected.empty() || t>0.) return false;
+    for (auto& entry:rejected) if (entry.target==target && age-entry.tick<=1) {
+        entry.tick=age;
+        return true;
+    }
+    return false;
+}
+
+void Arrow::reject(int target) {
+    std::erase_if(rejected,[&](const Rejected& e) { return e.target==target || age-e.tick>1; });
+    rejected.push_back({target,age});
 }
 
 bool Arrow::penetrate(int target) {
@@ -177,7 +203,7 @@ Words Arrow::encode() const noexcept {
     return {id, dimension, uuid_word(uuid,0), uuid_word(uuid,8), uuid_word(shooter,0), uuid_word(shooter,8),
         std::bit_cast<std::int64_t>(x), std::bit_cast<std::int64_t>(y), std::bit_cast<std::int64_t>(z),
         std::bit_cast<std::int64_t>(vx), std::bit_cast<std::int64_t>(vy), std::bit_cast<std::int64_t>(vz),
-        std::bit_cast<std::int64_t>(damage), (std::int64_t{glow_ticks} << 32) | flags,
+        std::bit_cast<std::int64_t>(damage), (std::int64_t{mob_effect ? mob_effect : glow_ticks} << 32) | flags,
         punch, age, life, block_x, block_y, block_z, state, shake};
 }
 
@@ -239,14 +265,18 @@ int reserve() {
     return id;
 }
 
-bool finish(int id, const Words* proposed) {
+bool finish(int id, const Words* proposed, int archer) {
     const auto it = std::find(pending.begin(), pending.end(), id);
     if (it == pending.end()) return false;
     pending.erase(it);
     if (!proposed) return true;
     Arrow a;
     if (!decode(*proposed,a) || a.id != id || a.grounded() || a.age || a.life || a.penetrated() ||
-        lookup_uuid(a.uuid)) return false;
+        lookup_uuid(a.uuid) || a.mob_shot() != (archer>0)) return false;
+    if (a.mob_shot()) {
+        if (mc::mobs::wire_from_uuid(a.shooter.data())!=static_cast<std::uint32_t>(archer)) return false;
+        a.mob_owner=archer;
+    }
     rows.push_back(std::move(a));
     index_row(rows.size() - 1);
     dirty = true;
@@ -267,11 +297,14 @@ bool update(int id, const Words* fields) {
     if (fields) {
         Arrow a;
         if (!decode(*fields,a) || a.id != id || a.uuid != original->uuid ||
-            a.type() != original->type() || ((a.flags ^ original->flags) & (kColdEgg | kWarmEgg)) ||
+            a.type() != original->type() || ((a.flags ^ original->flags) & (kColdEgg | kWarmEgg | kMobShot)) ||
+            (a.mob_shot() && (a.shooter!=original->shooter || a.mob_effect!=original->mob_effect)) ||
             a.dimension != original->dimension || a.age != original->age) return false;
+        a.mob_owner=original->mob_owner;
         a.fresh = original->fresh;
         a.flags = (a.flags & ~kSpentMask) | (original->flags & kSpentMask);
         a.pierced = std::move(original->pierced);
+        a.rejected = std::move(original->rejected);
         a.clear_pierce = original->clear_pierce || (original->pierce_level() != 0 && !a.pierce_level());
         *original = std::move(a);
     } else {

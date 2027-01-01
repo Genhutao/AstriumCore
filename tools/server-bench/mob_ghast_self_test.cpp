@@ -18,6 +18,7 @@
 #include "furnace_data.h"
 #include "gameplay_rules.h"
 #include "ghast.h"
+#include "skeleton.h"
 #include "mob_worlds.h"
 #include "mob_spawn_fixture.h"
 
@@ -274,6 +275,54 @@ void cages(const char* dir) {
     CHECK(!candidates && only(14).wire_id!=spawned.wire_id);
 }
 
+void archers() {
+    CHECK(!skeleton::archer(146));
+    struct Variant { const char* name; int id,effect; };
+    for (const auto v : {Variant{"skeleton",115,0},Variant{"stray",128,1},
+                         Variant{"bogged",16,2},Variant{"parched",97,3}}) {
+        CHECK(skeleton::archer(v.id) && skeleton::tipped(v.id)==v.effect);
+        for (int difficulty : {1,2,3}) {
+            reset();
+            auto& w=worlds[1];
+            CHECK(summon(1,v.name,3.5,65.,8.)>0);
+            mc_mob_player players[]{{4,3.,65.,8.},{5,10.,65.,8.}};
+            TargetState states[]{{1.62,false},{1.62,true}};
+            mc_mob_attack_event shot{};
+            unsigned now=0;
+            const auto advance=[&](bool fire=false,double range=7.) {
+                const auto m=only(v.id);
+                players[1].x=m.x+range;
+                players[1].z=m.z;
+                tick(1,++now,&w,players,2,6000,states,nullptr,false,difficulty);
+                CHECK(take_attacks(1,&shot,1)==(fire?1:0));
+                if (fire) CHECK(!shot.damage && shot.wire_id==m.wire_id &&
+                               shot.pool_slot==m.pool_slot && shot.target_player_entity_id==players[1].entity_id);
+                return (only(v.id).flags&MC_MOB_FLAG_DRAWING)!=0;
+            };
+            for (int n=0;n<19;++n) CHECK(advance());
+            w.wall=true;
+            CHECK(!advance());
+            w.wall=false;
+            CHECK(advance());
+            states[1].attackable=false;
+            CHECK(!advance());
+            states[1].attackable=true;
+            for (int n=0;n<17;++n) CHECK(advance());
+            players[1].entity_id=6;
+            for (int n=0;n<20;++n) CHECK(advance(false,1.));
+            CHECK(!advance(true,1.)); // Close range still shoots, never a melee swing.
+            const int wait=(difficulty==3?20:40)+(v.effect>=2 ? 30 : 0);
+            for (int n=1;n<wait;++n) CHECK(!advance());
+            for (int n=0;n<20;++n) CHECK(advance());
+            CHECK(!advance(true));
+            const auto shotline=skeleton::aim(12.,-1.,0.,difficulty,[] {return .5;});
+            CHECK(std::abs(std::hypot(shotline.vx,shotline.vy)-1.6)<1.e-6 && !shotline.vz);
+            CHECK(shotline.vy>0. && std::abs(shotline.damage-(2.+.11*difficulty))<1.e-6);
+            for (int n=0;n<75;++n) CHECK(!advance(false,15.01));
+        }
+    }
+}
+
 void combat(const char* dir) {
     reset();
     auto& w = worlds[1];
@@ -445,6 +494,66 @@ void fuses(const char* dir) {
     CHECK(!load_records(path,1,rows) && rows.empty());
 }
 
+void tipped_arrows(const char* dir) {
+    reset();
+    auto& w=worlds[1];
+    CHECK(summon(1,"zombie",4.,65.,8.)>0);
+    const auto m=only(150);
+    const auto path=save_path(dir,1);
+    CHECK(!arrow_effects(m.wire_id) && !apply_arrow_effect(m,4));
+    CHECK(apply_arrow_effect(m,1) && apply_arrow_effect(m,2) && apply_arrow_effect(m,3));
+    CHECK(arrow_effects(m.wire_id)==(600ull|(100ull<<16)|(600ull<<32)));
+    auto wrong=m;
+    ++wrong.pool_slot;
+    CHECK(!apply_arrow_effect(wrong,2));
+    mc_mob_player p{10,4.,65.,8.5};
+    TargetState state{1.62,true};
+    mc_mob_attack_event attack{};
+    for (int i=0;i<4;++i) {
+        tick(1,i+1,&w,&p,1,6000,&state);
+        CHECK(!take_attacks(1,&attack,1));
+        CHECK(!!(only(150).flags&MC_MOB_FLAG_POISON_HIT)==(i==0));
+    }
+    CHECK(mc_mobs_save(dir)==1);
+    {
+        std::ifstream file(path,std::ios::binary);
+        std::string magic(8,' ');
+        file.read(magic.data(),8);
+        CHECK(magic=="MCMOBS9\n");
+    }
+    std::vector<Record> rows;
+    CHECK(load_records(path,1,rows) && rows.size()==1);
+    CHECK(rows[0].state.tipped.packed()==(596ull|(96ull<<16)|(596ull<<32)));
+    rows[0].state.tipped.poison=101;
+    CHECK(!save_records(path,1,rows));
+    rows[0].state.tipped={601,0,0};
+    CHECK(!save_records(path,1,rows));
+    reset();
+    CHECK(mc_mobs_load(dir)==1);
+    const auto restored=only(150);
+    CHECK(arrow_effects(restored.wire_id)==(596ull|(96ull<<16)|(596ull<<32)));
+    w.loaded=false;
+    tick(1,5,&w,&p,1,6000,&state);
+    CHECK(arrow_effects(restored.wire_id)==(596ull|(96ull<<16)|(596ull<<32)));
+    w.loaded=true;
+    for (int i=4;i<600;++i) {
+        tick(1,i+2,&w,&p,1,6000,&state);
+        CHECK(!take_attacks(1,&attack,1));
+        CHECK(!!(only(150).flags&MC_MOB_FLAG_POISON_HIT)==(i<100 && i%25==0));
+    }
+    CHECK(!arrow_effects(restored.wire_id));
+    int melee=0;
+    for (int i=0;i<25;++i) {
+        tick(1,i+602,&w,&p,1,6000,&state);
+        if (take_attacks(1,&attack,1)) { CHECK(attack.damage==3.); ++melee; }
+    }
+    CHECK(melee>0 && mc_mobs_save(dir)==1);
+    std::ifstream file(path,std::ios::binary);
+    std::string magic(8,' ');
+    file.read(magic.data(),8);
+    CHECK(magic!="MCMOBS9\n");
+}
+
 void drops() {
     reset();
     const int tear = furnace_item_id_by_name("minecraft:ghast_tear");
@@ -538,8 +647,10 @@ int main(int argc, char** argv) {
     packs();
     shorelines();
     cages(argv[1]);
+    archers();
     combat(argv[1]);
     fuses(argv[1]);
+    tipped_arrows(argv[1]);
     drops();
     mc_mobs_shutdown();
     std::printf("PASS ghast spawn, sight, flight, combat, storage and loot checks=%u\n",checks);

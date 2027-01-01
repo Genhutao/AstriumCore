@@ -24,9 +24,10 @@ constexpr int kPierceShift = 9, kPierceMask = 127 << kPierceShift;
 constexpr int kSpentShift = 16, kSpentMask = 127 << kSpentShift;
 constexpr int kSpectral = 1 << 23, kBottle = 1 << 24;
 constexpr int kSnowball = 1 << 25, kEgg = 1 << 26, kColdEgg = 1 << 27, kWarmEgg = 1 << 28;
+constexpr int kMobShot = 1 << 29;
 constexpr int kThrowableMask = kPearl | kBottle | kSnowball | kEgg;
 constexpr int kAllFlags = (kCrossbow * 2 - 1) | kPierceMask | kSpentMask | kSpectral |
-                          kBottle | kSnowball | kEgg | kColdEgg | kWarmEgg;
+                          kBottle | kSnowball | kEgg | kColdEgg | kWarmEgg | kMobShot;
 constexpr std::size_t kWords = 22;
 using Words = std::array<std::int64_t, kWords>;
 using Uuid = std::array<std::uint8_t, 16>;
@@ -36,8 +37,11 @@ struct Arrow {
     Uuid uuid{}, shooter{};
     double x{}, y{}, z{}, vx{}, vy{}, vz{}, damage{2};
     int flags{}, punch{}, age{}, life{}, block_x{}, block_y{}, block_z{}, state{}, shake{};
-    // Upper 32 bits of word 13, zero for legacy arrows and pearls.
-    int glow_ticks{};
+    // Upper 32 bits of word 13: spectral duration OR a mob arrow's
+    // effect kind. Distinct accessors keep the semantics unambiguous.
+    int glow_ticks{}, mob_effect{};
+    // The shooter wire is meaningful during one host session only.
+    int mob_owner{};
     // Publication state and removal are deliberately transient.
     bool removed{}, changed{true}, fresh{true}, metadata_dirty{true};
     bool bottle_effect{}, throw_effect{};
@@ -45,6 +49,12 @@ struct Arrow {
     // The remaining penetration budget survives restart. Wire IDs are specific
     // to a process, and only needed to avoid hitting one body several times.
     std::vector<int> pierced;
+    // A cancelled hit consumes no penetration. Ignore only that continuous
+    // overlap, allowing the same body to be hit after separation.
+    struct Rejected { int target, tick; };
+    std::vector<Rejected> rejected;
+    bool ignoring(int target, double contact_time) noexcept;
+    void reject(int target);
     bool clear_pierce{};
     int pierce_level() const noexcept { return (flags & kPierceMask) >> kPierceShift; }
     int penetrated() const noexcept { return (flags & kSpentMask) >> kSpentShift; }
@@ -58,6 +68,7 @@ struct Arrow {
     bool snowball() const noexcept { return (flags & kSnowball) != 0; }
     bool breaks_on_impact() const noexcept { return (flags & (kEgg | kSnowball)) != 0; }
     bool throwable() const noexcept { return (flags & kThrowableMask) != 0; }
+    bool mob_shot() const noexcept { return (flags & kMobShot) != 0; }
     bool spectral() const noexcept { return (flags & kSpectral) != 0; }
     int type() const noexcept {
         if (egg()) return kEggType;
@@ -75,7 +86,7 @@ struct Impact {
 // One reserve/finish pair covers the Bukkit event chain. Callbacks may launch
 // another projectile without relocating existing arrows or overbooking the pool.
 int reserve();
-bool finish(int id, const Words* proposed);
+bool finish(int id, const Words* proposed, int archer = 0);
 std::span<Arrow> active() noexcept;
 Arrow* by_id(int id) noexcept;
 bool update(int id, const Words* update);

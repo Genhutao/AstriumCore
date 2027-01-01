@@ -7590,9 +7590,13 @@ void entity_tracking_net_tick() {
 //  距离上限 6 格（vanilla 约 3 格，这里只做"明显作弊"拒绝）。
 // ===========================================================================
 void append_level_event(WriteBuffer& frame, mc::containers::Position p, int event_id, int data);
+namespace projectile_tick {
+void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
+}
 namespace fireball_tick {
 bool mark_fire(mc_mob_view& mob,mc_chunk_store* store,std::uint64_t now);
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now);
+void poison(int dim,const mc_mob_view& mob);
 void detonate(int dim,const mc_mob_view& mob);
 bool deflect(const PlaySlotPtr& player, int wire);
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
@@ -8299,7 +8303,9 @@ void settle_mob_attack_on_player(const mc_mob_attack_event& ev, int dimension) {
         return;
     }
     if (ev.damage == 0.) {
-        fireball_tick::launch(ev,dimension,victim);
+        if (mc::mobs::skeleton::archer(mc_mobs_net_type(ev.wire_id)))
+            projectile_tick::launch(ev,dimension,victim);
+        else fireball_tick::launch(ev,dimension,victim);
         return;
     }
     const int victim_slot = host_player_slot(ev.target_player_entity_id);
@@ -8411,14 +8417,14 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     mc::mobs::tick(dimension, static_cast<std::uint64_t>(ticks), store,
                  players.empty() ? nullptr : players.data(),
                  static_cast<int>(players.size()), day_time, targets.data(), approve_creature_spawn,
-                 play_difficulty_state().difficulty == kPlayDifficultyPeaceful);
+                 play_difficulty_state().difficulty == kPlayDifficultyPeaceful,play_difficulty_state().difficulty);
     settle_breeding(dimension);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
     static mc_mob_view buffer[mc::mobs::kCapacity+1];
     int vn = mc::mobs::snapshot(dimension, buffer, mc::mobs::kCapacity);
     const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
-    bool fire_damage=false, detonate=false;
+    bool fire_damage=false, detonate=false, poison=false;
     for (int i=0;i<vn;++i) fire_damage|=fireball_tick::mark_fire(buffer[i],store,now);
     if (dying) {
         // The dead dragon is visual only. It cannot be targeted again or
@@ -8462,6 +8468,9 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         } else if ((v.flags & MC_MOB_FLAG_HURT) != 0U && (tr.flags & MC_MOB_FLAG_HURT) == 0U) {
             mc::net::append_play_entity_status(changed, static_cast<std::int32_t>(v.wire_id), 2);
         }
+        if (!created && ((tr.flags ^ v.flags) & mob_views::bow_flags))
+            mob_views::append_bow_pose(changed,v);
+        if (v.flags & MC_MOB_FLAG_POISON_HIT) poison=true;
         if (v.net_type==mc::mobs::creeper::type) {
             if (!created && ((tr.flags ^ v.flags) & mob_views::creeper_flags)) mob_views::append_creeper(changed,v);
             if ((v.flags & MC_MOB_FLAG_PRIMED_NOW) && !(tr.flags & MC_MOB_FLAG_PRIMED_NOW))
@@ -8571,6 +8580,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     if (detonate) for (const auto& v : views)
         if (v.flags & MC_MOB_FLAG_DETONATE) fireball_tick::detonate(dimension,v);
     if (fire_damage) for (const auto& v : views) fireball_tick::burn(dimension,v,now);
+    if (poison) for (const auto& v : views) fireball_tick::poison(dimension,v);
 }
 
 thread_local const std::vector<std::int32_t>* dragon_viewers = nullptr;
@@ -10131,6 +10141,7 @@ struct ClientStateJni {
     jmethodID death_method = nullptr;
     jmethodID death_menu = nullptr;
     jmethodID arrow_target = nullptr;
+    jmethodID skeleton_shoot = nullptr, skeleton_effect = nullptr;
     jmethodID arrow_contact = nullptr;
     jmethodID egg_hatch = nullptr;
     jmethodID hatch_spawn = nullptr;
@@ -10562,6 +10573,8 @@ bool client_state_actions_ensure(std::string& why) {
         jni.death_method = optional("networkPlayerDeath", "(IIIDLjava/lang/String;Z)[B");
     }
     jni.arrow_target = optional("networkArrowTarget", "(II)Z");
+    jni.skeleton_shoot = optional("networkSkeletonShoot","(IIDDDDDDD)I");
+    jni.skeleton_effect = optional("networkSkeletonEffect","(II)I");
     jni.arrow_contact = optional("networkArrowContact", "(IIIIII)Z");
     jni.egg_hatch = optional("networkEggHatch", "(I)[B");
     jni.hatch_spawn = optional("networkHatchSpawn", "(II)Z");
@@ -11122,6 +11135,15 @@ double arrow_player_contact(const projectiles::Arrow& arrow, const PlaySlotPtr& 
     return projectiles::contact(arrow, pos.x, pos.y, pos.z, (pose & 8u) ? .2 : .6, height);
 }
 
+bool mob_arrow_reachable(const projectiles::Arrow& arrow,const PlaySlotPtr& victim) {
+    if (!arrow.mob_shot() || arrow.removed || arrow.grounded() || !available_for_combat(victim) ||
+        !victim->player_ready || victim->gamemode==1 || victim->gamemode==3 ||
+        victim->dimension!=arrow.dimension || combat_has_pending_teleport(victim->entity_id)) return false;
+    const auto* store=mc_store_dimension_store(arrow.dimension);
+    projectiles::Impact wall;
+    return store && projectiles::sweep(arrow,store,wall) && arrow_player_contact(arrow,victim)<wall.t;
+}
+
 bool arrow_player_reachable(const projectiles::Arrow& arrow, const PlaySlotPtr& owner,
                             const PlaySlotPtr& target) {
     if (arrow.removed || arrow.grounded() || target->gamemode == 1 ||
@@ -11258,7 +11280,9 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
                            unsigned* shield_feedback, const PlayerLanding* landing,
                            std::optional<CombatMotion>* push, int ranged_source, const CombatMotion* blast) {
     const auto saved = blast ? read_player_motion(slot) : CombatMotion{};
-    const bool fireball = ranged_source>0 && fireball_tick::active(ranged_source);
+    const auto* shot=type==0 && ranged_source>0 ? projectiles::by_id(ranged_source) : nullptr;
+    if (type==0 && ranged_source>0 && (!shot || !mob_arrow_reachable(*shot,victim))) return MC_COMBAT_INVALID;
+    const bool fireball = !shot && ranged_source>0 && fireball_tick::active(ranged_source);
     const bool creeper = type==9 && ranged_source>0 && mc::mobs::creeper::active(dimension,ranged_source);
     HostActionCall call;
     auto& jni = call.jni;
@@ -11286,7 +11310,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
                 victim->entity_id, type, damage, resistance,
                 actor ? static_cast<jint>(actor->wire_id) : ranged_source,
                 actor ? actor->pool_slot : (dragon || creeper) ? mc_mobs_pool_slot_of_wire(ranged_source) :
-                    (fireball ? -2 : -1),
+                    (shot ? -3 : fireball ? -2 : -1),
                 name, mob ? static_cast<jdouble>(mob->max_health) : 0.0);
         }
         if (name) env->DeleteLocalRef(name);
@@ -11309,6 +11333,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
     }
     if (!std::isfinite(damage) || !(damage > 0 || absorbed) || !available_for_combat(victim) ||
         victim->dimension != dimension || host_player_slot(victim->entity_id) != slot ||
+        (shot && !mob_arrow_reachable(*shot,victim)) ||
         (fireball && !fireball_tick::active(ranged_source)) ||
         (creeper && !mc::mobs::creeper::active(dimension,ranged_source)) ||
         (ranged_source && combat_has_pending_teleport(victim->entity_id))) return MC_COMBAT_INVALID;
@@ -21512,7 +21537,7 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
     // cancelled hits and fully blocked shots without arming a new timer.
     // A ghast blast is a separate area effect with its own plugin veto
     // and knockback, independent of the preceding projectile contact.
-    const bool ranged = ranged_source > 0 && (dtype==14 || dtype==46);
+    const bool ranged = ranged_source > 0 && (dtype==0 || dtype==14 || dtype==46);
     auto& status=mcchajian::bridge::hot::combat_state()->slots[pool_slot];
     const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
     const bool stronger=ranged && status.hurt_until_tick>now;
@@ -21548,7 +21573,9 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
         mc::net::append_play_set_health(frame, static_cast<float>(after), 20, 5.0f);
     }
     const int source = ranged_source > 0 ? ranged_source : -1;
-    const int owner = dtype==9 && mc::mobs::creeper::active(slot->dimension,source) ? source :
+    const auto* arrow=dtype==0 ? projectiles::by_id(source) : nullptr;
+    const int owner = arrow ? arrow->mob_owner :
+                      dtype==9 && mc::mobs::creeper::active(slot->dimension,source) ? source :
                       ranged_source>0 ? fireball_tick::owner(ranged_source) : 0;
     mc::net::append_play_damage_event(frame, slot->entity_id, dtype, owner>0 ? owner : source, source);
     mc::net::append_play_entity_status(frame, slot->entity_id, 2 /* hurt */);

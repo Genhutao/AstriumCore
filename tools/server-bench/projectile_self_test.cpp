@@ -1,6 +1,7 @@
 // Use melee_self_test.ps1. Only registry, storage, and the global wire-ID
 // counter are fixtures. Compile the production motion and save code directly.
 #include <algorithm>
+#include "../../native/src/world/mob_identity.h"
 #include <cassert>
 #include <bit>
 #include <chrono>
@@ -374,6 +375,17 @@ void storage(const fs::path& root, bool measure) {
     a.glow_ticks = 1007;
     b.dimension = 2;
     b.x = 17;
+    auto cancelled=make_arrow(first);
+    cancelled.reject(19);
+    ++cancelled.age;
+    assert(!cancelled.ignoring(20,0.) && cancelled.ignoring(19,0.));
+    cancelled.reject(20);
+    ++cancelled.age;
+    assert(cancelled.ignoring(20,0.) && cancelled.ignoring(19,0.));
+    ++cancelled.age;
+    assert(!cancelled.ignoring(19,.2) && cancelled.ignoring(20,0.));
+    ++cancelled.age;
+    assert(!cancelled.ignoring(19,0.) && !cancelled.penetrated());
     auto wa = a.encode(), wb = b.encode();
     assert(finish(nested,&wb));
     auto* original = by_id(nested);
@@ -507,6 +519,46 @@ void storage(const fs::path& root, bool measure) {
     for (auto& shot : active()) shot.removed = true;
     compact();
     assert(save(name.c_str()) == 0 && read(path).size() == 16 && load(name.c_str()) == 0);
+    for (std::uint32_t wire : {1u,0x4000u,0xc000u,0x1ffffffeu,0xfaddebfeu,0xffffffffu}) {
+        Uuid owner{};
+        mc::mobs::mob_entity_uuid(wire,owner.data());
+        assert(mc::mobs::wire_from_uuid(owner.data())==wire);
+        owner[10]^=1;
+        assert(mc::mobs::wire_from_uuid(owner.data())==0);
+    }
+    for (int effect=0;effect<=3;++effect) {
+        const int archer=0x1133c000+effect;
+        auto shot=make_arrow(reserve());
+        mc::mobs::mob_entity_uuid(archer,shot.shooter.data());
+        shot.flags=kMobShot;
+        shot.mob_effect=effect;
+        auto words=shot.encode();
+        assert(finish(shot.id,&words,archer));
+        assert(by_id(shot.id)->mob_owner==archer && by_id(shot.id)->mob_effect==effect);
+        words[10]=std::bit_cast<std::int64_t>(.5);
+        assert(update(shot.id,&words) && by_id(shot.id)->vy==.5 && by_id(shot.id)->mob_owner==archer);
+        words[13]^=kMobShot;
+        assert(!update(shot.id,&words));
+        words[13]^=kMobShot;
+        words[4]^=1;
+        assert(!update(shot.id,&words));
+        for (int bad=0;bad<5;++bad) {
+            shot.id=reserve();
+            words=shot.encode();
+            if (bad==0) words[4]^=1;
+            if (bad==1) words[13]|=kPearl;
+            if (bad==2) words[13]|=std::int64_t{4}<<32;
+            assert(!finish(shot.id,&words,bad==3 ? 0 : bad==4 ? archer+1 : archer));
+            assert(!by_id(shot.id));
+        }
+    }
+    assert(save(name.c_str())==4 && load(name.c_str())==4);
+    for (int i=0;i<4;++i) {
+        const auto& shot=active()[i];
+        assert(shot.mob_shot() && !shot.mob_owner && shot.shooter==Uuid{});
+        assert(shot.mob_effect==i && !shot.glow_ticks && (shot.encode()[13]>>32)==i);
+    }
+    std::puts("PASS hostile arrow ownership, potion variants, session detachment and invalid flags");
     assert(fs::remove(path) && fs::remove(root));
     std::puts("PASS 2048-arrow cap includes reservations, reclaimed slot and last-removal save");
 }
