@@ -95,6 +95,9 @@ bool replace_motion(const mc_mob_view& expected, double x, double y, double z);
 bool mark_glowing(const mc_mob_view& expected, int duration);
 bool apply_arrow_effect(const mc_mob_view& expected, int kind);
 std::uint64_t arrow_effects(std::uint32_t wire);
+bool potion_effect(const mc_mob_view& expected, int effect, int duration, int amplifier);
+bool potion_heal(const mc_mob_view& expected, double amount);
+int potion_snapshot(std::uint32_t wire, std::int32_t* result, int capacity);
 // C++-only parallel data keeps mc_mob_player and the exported mc_mobs_tick ABI intact.
 struct TargetState {
     double eye_height;

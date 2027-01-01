@@ -164,7 +164,7 @@ public final class PlayerArrows {
         BlockFace.DOWN,BlockFace.UP,BlockFace.NORTH,BlockFace.SOUTH,BlockFace.WEST,BlockFace.EAST
     };
 
-    private static ProjectileHitEvent contactEvent(int id,int entity,int x,int y,int z,int face) {
+    static ProjectileHitEvent contactEvent(int id,int entity,int x,int y,int z,int face) {
         var arrow = ProjectileView.byId(id);
         if (arrow == null) return null;
         org.bukkit.entity.Entity victim = target(arrow,entity);

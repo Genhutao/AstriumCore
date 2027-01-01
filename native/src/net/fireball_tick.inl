@@ -140,13 +140,17 @@ int owner(int wire) {
 struct Cause {
     int dimension;
     int wire;
-    int kind; // 0 crystal, 1 large fireball, 3 small fireball, 4 creeper, 5 burning, 6 hostile arrow, 7 poison, 8 water
+    int kind; // 0 crystal, 1 large fireball, 3 small fireball, 4 creeper, 5 burning, 6 hostile arrow, 7 poison, 8 water, 9 potion
     int owner;
     bool player;
     bool valid() const {
         if (kind==1 || kind==3) return active(wire);
         if (kind==4) return mc::mobs::creeper::active(dimension,wire);
         if (kind==5 || kind==7 || kind==8) return wire==0;
+        if (kind==9) {
+            const auto* a=projectiles::by_id(wire);
+            return a && !a->removed && a->potion() && a->dimension==dimension;
+        }
         if (kind==6) {
             const auto* a=projectiles::by_id(wire);
             return a && a->mob_shot() && a->dimension==dimension && a->mob_owner==owner;
@@ -358,9 +362,21 @@ void detonate(int dim,const mc_mob_view& m) {
     creeper::finish(dim,wire,true);
 }
 
-void poison(int dim,const mc_mob_view& mob) {
+void tick_potions(int dim,const mc_mob_view& mob) {
     if ((mob.flags & MC_MOB_FLAG_POISON_HIT) && mob.health>1.)
         (void)damage_mob({dim,0,7,0,false},mob,27,1.,0.,{});
+    if (!(mob.flags & MC_MOB_FLAG_REGEN_HIT)) return;
+    mc_mob_view current{};
+    int world = -1;
+    if (!mc::mobs::lookup(mob.wire_id,world,current) || world != dim || current.pool_slot != mob.pool_slot) return;
+    double amount=1.;
+    HostActionCall call;
+    if (call.env && call.jni.potion_regain) {
+        amount = call.env->CallStaticDoubleMethod(call.jni.bootstrap_cls,call.jni.potion_regain,
+            dim,static_cast<int>(mob.wire_id));
+        if (call.failed("networkPotionRegain")) return;
+    }
+    (void)mc::mobs::potion_heal(current,amount);
 }
 
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now) {

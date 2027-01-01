@@ -70,7 +70,8 @@ enum {
     MC_MOB_FLAG_SCREAMING = 1u << 26,
     MC_MOB_FLAG_STARED = 1u << 27,
     MC_MOB_FLAG_HEAD = 1u << 28,
-    MC_MOB_FLAG_SUN_SENSITIVE = 1u << 29
+    MC_MOB_FLAG_SUN_SENSITIVE = 1u << 29,
+    MC_MOB_FLAG_REGEN_HIT = 1u << 30
 };
 
 typedef struct mc_mob_attack_event {

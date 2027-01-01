@@ -41,6 +41,9 @@ final class WorldEntityQuery {
         if (type.isAssignableFrom(org.bukkit.entity.Arrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.SpectralArrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.ThrownExpBottle.class) ||
+                type.isAssignableFrom(org.bukkit.entity.SplashPotion.class) ||
+                type.isAssignableFrom(org.bukkit.entity.LingeringPotion.class) ||
+                type.isAssignableFrom(org.bukkit.entity.AreaEffectCloud.class) ||
                 type.isAssignableFrom(org.bukkit.entity.Snowball.class) ||
                 type.isAssignableFrom(org.bukkit.entity.Egg.class) ||
                 type.isAssignableFrom(org.bukkit.entity.EnderPearl.class) || type.isAssignableFrom(Proxy.class)

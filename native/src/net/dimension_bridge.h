@@ -65,6 +65,8 @@ int send_server_teleport(int entity, int id, double x, double y, double z,
                          float yaw, float pitch, int relatives);
 // Only the host thread stages line changes. Observer publication follows
 // player tracking so a fishing float never appears before its owner.
+bool potion_on_mob(int wire,int target,int effect,int duration,int amplifier,double amount);
+
 int fish_hook_publish(int owner,int wire,int dimension,double x,double y,double z,
                       double vx,double vy,double vz,int hooked,bool biting);
 bool fish_hook_pull(int owner,int target,double ax,double ay,double az);

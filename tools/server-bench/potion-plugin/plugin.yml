@@ -1,0 +1,11 @@
+name: PotionProbe
+version: "1.0"
+main: probe.PotionProbe
+api-version: "1.21"
+commands:
+  potionprobe:
+    description: Verify potion events for the ordinary player
+    permission: potionprobe.admin
+permissions:
+  potionprobe.admin:
+    default: op

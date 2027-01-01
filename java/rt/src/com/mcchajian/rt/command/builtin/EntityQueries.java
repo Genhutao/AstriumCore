@@ -45,6 +45,8 @@ final class EntityQueries {
                 && type != EntityType.EXPERIENCE_ORB && type != EntityType.ARROW
                 && type != EntityType.SPECTRAL_ARROW && type != EntityType.ENDER_PEARL
                 && type != EntityType.EXPERIENCE_BOTTLE && type != EntityType.EGG
+                && type != EntityType.SPLASH_POTION && type != EntityType.LINGERING_POTION
+                && type != EntityType.AREA_EFFECT_CLOUD
                 && type != EntityType.SNOWBALL && type != EntityType.END_CRYSTAL && type != EntityType.FISHING_BOBBER
                 && type != EntityType.FIREBALL && type != EntityType.SMALL_FIREBALL && !type.isAlive()) {
             throw new IllegalArgumentException("No runtime entity view for " + raw);

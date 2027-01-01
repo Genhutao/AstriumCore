@@ -511,6 +511,8 @@ public final class PlayerInventoryImpl implements PlayerInventory {
                                             java.util.function.BooleanSupplier publish) {
         if (!matchesEquipment(current) || (current.before.getType() != Material.ENDER_PEARL &&
                 current.before.getType() != Material.EXPERIENCE_BOTTLE &&
+                current.before.getType() != Material.SPLASH_POTION &&
+                current.before.getType() != Material.LINGERING_POTION &&
                 current.before.getType() != Material.SNOWBALL && current.before.getType() != Material.EGG &&
                 current.before.getType() != Material.BLUE_EGG && current.before.getType() != Material.BROWN_EGG) ||
                 (current.index != heldSlot && current.index != InventoryLayout.SLOT_OFFHAND)) return false;

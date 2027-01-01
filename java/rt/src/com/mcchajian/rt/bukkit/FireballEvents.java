@@ -130,6 +130,7 @@ public final class FireballEvents {
         var damageType = switch (type) {
             case 0 -> DamageType.ARROW;
             case 6 -> DamageType.DROWN;
+            case 23 -> DamageType.INDIRECT_MAGIC;
             case 27 -> DamageType.MAGIC;
             case 31 -> DamageType.ON_FIRE;
             case 14 -> DamageType.FIREBALL;
@@ -141,21 +142,26 @@ public final class FireballEvents {
         if (damageType == null) return -1;
         var world = level(dimension);
         if (world == null) return -1;
-        Entity direct = type == 0 ? SkeletonArrows.source(world, wire) : source(world, wire);
+        Entity direct = type == 0 ? SkeletonArrows.source(world, wire) :
+                type == 23 ? PotionImpacts.source(world, wire) : source(world, wire);
         if (direct == null && (type == 9 || type == 35)) direct = DragonEvents.crystal(world, wire);
         if (direct == null && type == 9) direct = CreeperActions.source(world, wire);
         if (direct == null && !environmental) return -1;
         var victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(mob));
         if (victim == null || victim.isDead() || (type == 31 || direct instanceof SmallFireball) &&
-                CombatMob.fireImmune(victim.getType())) return -1;
+                (CombatMob.fireImmune(victim.getType()) ||
+                        victim.hasPotionEffect(org.bukkit.potion.PotionEffectType.FIRE_RESISTANCE))) return -1;
         var builder = DamageSource.builder(damageType);
         if (direct != null) builder.withDirectEntity(direct);
         if (direct instanceof org.bukkit.entity.Projectile shot) {
             if (shot instanceof SmallFireball && (type == 9 || type == 35)) return -1;
             if (shot.getShooter() instanceof Entity owner) builder.withCausingEntity(owner);
+        } else if (direct instanceof org.bukkit.entity.AreaEffectCloud cloud) {
+            if (cloud.getSource() instanceof Entity owner) builder.withCausingEntity(owner);
         } else if (direct != null) builder.withCausingEntity(direct);
         var cause = switch (type) {
             case 6 -> DamageCause.DROWNING;
+            case 23 -> DamageCause.MAGIC;
             case 27 -> DamageCause.POISON;
             case 31 -> DamageCause.FIRE_TICK;
             case 9, 35 -> DamageCause.ENTITY_EXPLOSION;

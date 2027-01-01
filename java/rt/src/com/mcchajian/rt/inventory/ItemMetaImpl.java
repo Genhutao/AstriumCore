@@ -44,7 +44,7 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
  * legacy CustomItemTagContainer、本地化名、附魔冲突判定（exclusive_set 数据未接入）、
  * custom_model_data 的 flags/strings/colors 列表（只支持 legacy int）。
  */
-public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments, StewMeta, CrossbowMetaImpl {
+public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments, StewMeta, CrossbowMetaImpl, PotionMetaImpl {
 
     /** {@code custom_name}（显示名）。 */
     Component customName;
@@ -91,12 +91,16 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
     public ItemMetaImpl copy() {
         if (this instanceof CrossbowMetaImpl) return copyInto(new CrossbowMetaImpl());
         if (this instanceof StewMeta) return copyInto(new StewMeta());
+        if (this instanceof PotionMetaImpl) return copyInto(new PotionMetaImpl());
         return copyInto(this instanceof BookEnchantments ? new BookEnchantments() : new ItemMetaImpl());
     }
 
     public static ItemMetaImpl forType(final org.bukkit.Material type) {
         if (type == org.bukkit.Material.CROSSBOW) return new CrossbowMetaImpl();
         if (type == org.bukkit.Material.SUSPICIOUS_STEW) return new StewMeta();
+        if (type == org.bukkit.Material.POTION || type == org.bukkit.Material.SPLASH_POTION
+                || type == org.bukkit.Material.LINGERING_POTION || type == org.bukkit.Material.TIPPED_ARROW)
+            return new PotionMetaImpl();
         return type == org.bukkit.Material.ENCHANTED_BOOK ? new BookEnchantments() : new ItemMetaImpl();
     }
 

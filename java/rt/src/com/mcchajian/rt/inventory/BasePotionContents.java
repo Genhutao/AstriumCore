@@ -42,10 +42,16 @@ record BasePotionContents(PotionType potion) implements PotionContents {
         return value;
     }
 
-    byte[] wire() {
-        if (potion == null) return new byte[4];
+    int id() {
+        if (potion == null) return -1;
         int id = TYPES.indexOf(potion.getKey().getKey());
         if (id < 0) throw new IllegalArgumentException("unknown potion " + potion);
+        return id;
+    }
+
+    byte[] wire() {
+        int id = id();
+        if (id < 0) return new byte[4];
         return new byte[]{1, (byte) id, 0, 0, 0}; // base, no color, no custom effects, no custom name
     }
 

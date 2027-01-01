@@ -30,6 +30,10 @@ import org.bukkit.util.Vector;
 public final class CombatMob implements InvocationHandler {
     private static final ConcurrentHashMap<EntityType, Class<?>> TYPES = new ConcurrentHashMap<>();
     private static boolean arrowEffectsAvailable = true;
+    private static boolean potionEffectsAvailable = true;
+    private static final class Effects {
+        static final PotionEffectType[] TYPES = PotionEffectType.values();
+    }
     private final int id, slot;
     private final EntityType type;
     private final String name;
@@ -175,11 +179,35 @@ public final class CombatMob implements InvocationHandler {
         }
     }
 
-    private int effectTicks(PotionEffectType effect) {
-        if (effect == PotionEffectType.GLOWING) return refresh() ? glowTicks : 0;
-        if (effect != PotionEffectType.SLOWNESS && effect != PotionEffectType.POISON &&
-                effect != PotionEffectType.WEAKNESS) return 0;
-        return arrowTicks(arrowEffects(), effect);
+    private int[] potionEffects() {
+        if (!potionEffectsAvailable || dying) return null;
+        // The wire-indexed snapshot already rejects dead and uncommitted
+        // entities. Avoid a separate sample transaction on every attack.
+        MobViews.requirePrimary();
+        try {
+            return NativeBridge.mobPotionEffects(id);
+        } catch (UnsatisfiedLinkError olderHost) {
+            potionEffectsAvailable = false;
+            return null;
+        }
+    }
+
+    private static PotionEffectType typeOf(int row) {
+        int index = row >>> 24;
+        return index < Effects.TYPES.length ? Effects.TYPES[index] : null;
+    }
+
+    private PotionEffect effect(PotionEffectType type) {
+        if (type == null) return null;
+        if (type == PotionEffectType.GLOWING)
+            return refresh() && glowTicks > 0 ? new PotionEffect(type, glowTicks, 0) : null;
+        var all = potionEffects();
+        if (all != null) for (int row : all) {
+            if (typeOf(row) == type) return new PotionEffect(type, row & 0xffff, (row >>> 16) & 0xff);
+        }
+        if (potionEffectsAvailable) return null;
+        int ticks = arrowTicks(arrowEffects(), type);
+        return ticks > 0 ? new PotionEffect(type, ticks, 0) : null;
     }
 
     static int arrowTicks(long packed, PotionEffectType type) {
@@ -195,11 +223,16 @@ public final class CombatMob implements InvocationHandler {
 
     private java.util.List<PotionEffect> activeEffects() {
         if (!refresh()) return java.util.List.of();
-        long arrows = arrowEffects();
-        if (arrows == 0) return glowTicks <= 0 ? java.util.List.of() :
+        var all = potionEffects();
+        long arrows = potionEffectsAvailable ? 0L : arrowEffects();
+        if (arrows == 0 && all == null) return glowTicks <= 0 ? java.util.List.of() :
                 java.util.List.of(new PotionEffect(PotionEffectType.GLOWING, glowTicks, 0));
         var active = new ArrayList<PotionEffect>(4);
         addEffect(active, PotionEffectType.GLOWING, glowTicks);
+        if (all != null) for (int row : all) {
+            var type = typeOf(row);
+            if (type != null) active.add(new PotionEffect(type, row & 0xffff, (row >>> 16) & 0xff));
+        }
         addEffect(active, PotionEffectType.SLOWNESS, arrowTicks(arrows, PotionEffectType.SLOWNESS));
         addEffect(active, PotionEffectType.POISON, arrowTicks(arrows, PotionEffectType.POISON));
         addEffect(active, PotionEffectType.WEAKNESS, arrowTicks(arrows, PotionEffectType.WEAKNESS));
@@ -235,6 +268,13 @@ public final class CombatMob implements InvocationHandler {
         if (!(world instanceof McWorld level)) return true;
         long tick = NativeBridge.unsafeTicks();
         return tick == motionTick || MobViews.refresh(this, level, id, slot, tick);
+    }
+
+    public static int resistance(LivingEntity entity) {
+        if (!Proxy.isProxyClass(entity.getClass()) ||
+                !(Proxy.getInvocationHandler(entity) instanceof CombatMob mob)) return 0;
+        var buff = mob.effect(PotionEffectType.RESISTANCE);
+        return buff == null ? 0 : buff.getAmplifier() + 1;
     }
 
     /** Preserve the pre-hit velocity while both knockback callbacks inspect the same mob. */
@@ -382,12 +422,8 @@ public final class CombatMob implements InvocationHandler {
                 yield held == 0 ? 0 : 72000 - held;
             }
             case "getActiveItemHand", "getHandRaised" -> org.bukkit.inventory.EquipmentSlot.HAND;
-            case "hasPotionEffect" -> effectTicks((PotionEffectType)args[0]) > 0;
-            case "getPotionEffect" -> {
-                var effect = (PotionEffectType)args[0];
-                int remaining = effectTicks(effect);
-                yield remaining > 0 ? new PotionEffect(effect, remaining, 0) : null;
-            }
+            case "hasPotionEffect" -> effect((PotionEffectType)args[0]) != null;
+            case "getPotionEffect" -> effect((PotionEffectType)args[0]);
             case "getActivePotionEffects" -> activeEffects();
             case "getTrackedBy", "getTrackedPlayers" ->
                 refresh() && world instanceof McWorld level ? MobViews.trackers(level, id) : Set.of();

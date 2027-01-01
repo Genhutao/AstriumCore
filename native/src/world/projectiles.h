@@ -24,13 +24,23 @@ constexpr int kPierceShift = 9, kPierceMask = 127 << kPierceShift;
 constexpr int kSpentShift = 16, kSpentMask = 127 << kSpentShift;
 constexpr int kSpectral = 1 << 23, kBottle = 1 << 24;
 constexpr int kSnowball = 1 << 25, kEgg = 1 << 26, kColdEgg = 1 << 27, kWarmEgg = 1 << 28;
-constexpr int kMobShot = 1 << 29;
-constexpr int kThrowableMask = kPearl | kBottle | kSnowball | kEgg;
+constexpr int kMobShot = 1 << 29, kPotion = 1 << 30;
+constexpr int kSplashType = 105, kLingeringType = 106, kCloudType = 3;
+constexpr int kSplash = 0, kLingering = 1, kCloud = 2;
+constexpr int kThrowableMask = kPearl | kBottle | kSnowball | kEgg | kPotion;
 constexpr int kAllFlags = (kCrossbow * 2 - 1) | kPierceMask | kSpentMask | kSpectral |
-                          kBottle | kSnowball | kEgg | kColdEgg | kWarmEgg | kMobShot;
+                          kBottle | kSnowball | kEgg | kColdEgg | kWarmEgg | kMobShot | kPotion;
 constexpr std::size_t kWords = 22;
 using Words = std::array<std::int64_t, kWords>;
 using Uuid = std::array<std::uint8_t, 16>;
+
+// A cloud shares the projectile pool's stable IDs, visibility and persistent
+// 22-word record. It is stationary: velocity and arrow collision fields are
+// used for cloud settings on disk only, never passed to motion or clipping.
+struct PotionCloud {
+    float radius{}, radius_step{}, radius_on_use{}, duration_scale{};
+    int duration{}, wait_time{}, reapplication_delay{}, duration_on_use{};
+};
 
 struct Arrow {
     std::int32_t id{}, dimension{};
@@ -40,6 +50,10 @@ struct Arrow {
     // Upper 32 bits of word 13: spectral duration OR a mob arrow's
     // effect kind. Distinct accessors keep the semantics unambiguous.
     int glow_ticks{}, mob_effect{};
+    // Potion projection: base id + 1 in bits 0..5, RGB in 6..29, instant in 30.
+    // Word 14 discriminates splash bottles, lingering bottles and clouds.
+    int potion_data{}, potion_kind{};
+    PotionCloud cloud{};
     // The shooter wire is meaningful during one host session only.
     int mob_owner{};
     // Publication state and removal are deliberately transient.
@@ -64,6 +78,11 @@ struct Arrow {
     bool grounded() const noexcept { return (flags & kGround) != 0; }
     bool pearl() const noexcept { return (flags & kPearl) != 0; }
     bool bottle() const noexcept { return (flags & kBottle) != 0; }
+    bool potion() const noexcept { return (flags & kPotion) != 0; }
+    bool area_cloud() const noexcept { return potion() && potion_kind == kCloud; }
+    int potion_id() const noexcept { return (potion_data & 63) - 1; }
+    int potion_rgb() const noexcept { return (potion_data >> 6) & 0xffffff; }
+    bool instant_potion() const noexcept { return (potion_data & (1 << 30)) != 0; }
     bool egg() const noexcept { return (flags & kEgg) != 0; }
     bool snowball() const noexcept { return (flags & kSnowball) != 0; }
     bool breaks_on_impact() const noexcept { return (flags & (kEgg | kSnowball)) != 0; }
@@ -71,6 +90,7 @@ struct Arrow {
     bool mob_shot() const noexcept { return (flags & kMobShot) != 0; }
     bool spectral() const noexcept { return (flags & kSpectral) != 0; }
     int type() const noexcept {
+        if (potion()) return area_cloud() ? kCloudType : potion_kind == kLingering ? kLingeringType : kSplashType;
         if (egg()) return kEggType;
         if (snowball()) return kSnowballType;
         return pearl() ? kPearlType : bottle() ? kBottleType : spectral() ? kSpectralArrowType : kArrowType;

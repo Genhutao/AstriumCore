@@ -20,7 +20,22 @@ inline void metadata(WriteBuffer& frame, const Arrow& a) {
     WriteBuffer data;
     data.append_varint(a.id);
     data.append_u8(0); data.append_u8(0); data.append_u8((a.flags & projectiles::kBurning) ? 1 : 0);
-    if (a.egg() && (a.flags & (projectiles::kColdEgg | projectiles::kWarmEgg))) {
+    if (a.area_cloud()) {
+        data.append_u8(8); data.append_varint(3); data.append_i32(std::bit_cast<std::int32_t>(a.cloud.radius));
+        data.append_u8(9); data.append_varint(8); data.append_u8(a.age < a.cloud.wait_time ? 1 : 0);
+        data.append_u8(10); data.append_varint(16); data.append_varint(21); // minecraft:entity_effect
+        data.append_i32(std::bit_cast<std::int32_t>(0xff000000u | static_cast<unsigned>(a.potion_rgb())));
+    } else if (a.potion()) {
+        data.append_u8(8); data.append_varint(7); // ThrownItemProjectile.DATA_ITEM_STACK
+        data.append_varint(1);
+        data.append_varint(a.potion_kind == projectiles::kLingering ? 1294 : 1291);
+        data.append_varint(a.potion_id() >= 0 ? 1 : 0); data.append_varint(0);
+        if (a.potion_id() >= 0) {
+            data.append_varint(49); // minecraft:potion_contents
+            data.append_u8(1); data.append_varint(a.potion_id());
+            data.append_u8(0); data.append_varint(0); data.append_u8(0);
+        }
+    } else if (a.egg() && (a.flags & (projectiles::kColdEgg | projectiles::kWarmEgg))) {
         // ThrownItemProjectile.DATA_ITEM_STACK. Ordinary eggs use the prototype.
         data.append_u8(8); data.append_varint(7);
         data.append_varint(1);
@@ -41,7 +56,7 @@ inline void metadata(WriteBuffer& frame, const Arrow& a) {
     packet_append(frame,kPlayClientboundSetEntityData,data.raw());
 }
 
-// Water-coloured glass splash. Send together with removal to the viewers
+// Coloured glass splash. Send together with removal to the viewers
 // that actually saw this projectile, respecting world and plugin visibility.
 inline void bottle_splash(WriteBuffer& frame, const Arrow& a) {
     const auto coordinate = [](double x) {
@@ -50,9 +65,10 @@ inline void bottle_splash(WriteBuffer& frame, const Arrow& a) {
     const auto pos = ((coordinate(a.x) & 0x3ffffffULL) << 38)
                    | ((coordinate(a.z) & 0x3ffffffULL) << 12) | (coordinate(a.y) & 0xfffULL);
     WriteBuffer event;
-    event.append_i32(2002);
+    event.append_i32(a.potion() && a.instant_potion() ? 2007 : 2002);
     event.append_i64(std::bit_cast<std::int64_t>(pos));
-    event.append_i32(-13083194);
+    event.append_i32(a.potion() ?
+            std::bit_cast<std::int32_t>(0xff000000u | static_cast<unsigned>(a.potion_rgb())) : -13083194);
     event.append_u8(0);
     packet_append(frame, 0x2d, event.raw());
 }
@@ -70,7 +86,7 @@ inline void spawn(WriteBuffer& frame, const Arrow& a, int owner) {
     data.append_u8(static_cast<std::uint8_t>(play_pack_degrees(pitch(a))));
     data.append_u8(static_cast<std::uint8_t>(play_pack_degrees(yaw(a))));
     data.append_u8(static_cast<std::uint8_t>(play_pack_degrees(yaw(a))));
-    data.append_varint(owner);
+    data.append_varint(a.area_cloud() ? 0 : owner);
     packet_append(frame,kPlayClientboundAddEntity,data.raw());
     metadata(frame,a);
 }

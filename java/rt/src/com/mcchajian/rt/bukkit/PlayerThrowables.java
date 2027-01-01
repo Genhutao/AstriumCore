@@ -14,6 +14,7 @@ import org.bukkit.entity.Egg;
 import org.bukkit.entity.Snowball;
 import org.bukkit.entity.ThrownExpBottle;
 import org.bukkit.entity.Projectile;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.util.Vector;
 
 /** The item debit and publication are a single hand-checked transaction. */
@@ -21,6 +22,10 @@ enum PlayerThrowables {
     PEARL(Material.ENDER_PEARL, EnderPearl.class, ProjectileView.PEARL, Sound.ENTITY_ENDER_PEARL_THROW, 20),
     EXPERIENCE(Material.EXPERIENCE_BOTTLE, ThrownExpBottle.class, ProjectileView.BOTTLE,
             Sound.ENTITY_EXPERIENCE_BOTTLE_THROW, 0),
+    SPLASH(Material.SPLASH_POTION, org.bukkit.entity.SplashPotion.class, ProjectileView.POTION,
+            Sound.ENTITY_SPLASH_POTION_THROW, 0),
+    LINGERING(Material.LINGERING_POTION, org.bukkit.entity.LingeringPotion.class, ProjectileView.POTION,
+            Sound.ENTITY_LINGERING_POTION_THROW, 0),
     SNOWBALL(Material.SNOWBALL, Snowball.class, ProjectileView.SNOWBALL, Sound.ENTITY_SNOWBALL_THROW, 0),
     EGG(Material.EGG, Egg.class, ProjectileView.EGG, Sound.ENTITY_EGG_THROW, 0),
     BLUE_EGG(Material.BLUE_EGG, Egg.class, ProjectileView.EGG | ProjectileView.COLD, Sound.ENTITY_EGG_THROW, 0),
@@ -43,6 +48,8 @@ enum PlayerThrowables {
     static PlayerThrowables forItem(Material material) {
         if (material == Material.ENDER_PEARL) return PEARL;
         if (material == Material.EXPERIENCE_BOTTLE) return EXPERIENCE;
+        if (material == Material.SPLASH_POTION) return SPLASH;
+        if (material == Material.LINGERING_POTION) return LINGERING;
         if (material == Material.SNOWBALL) return SNOWBALL;
         if (material == Material.EGG) return EGG;
         if (material == Material.BLUE_EGG) return BLUE_EGG;
@@ -53,6 +60,8 @@ enum PlayerThrowables {
     static PlayerThrowables forType(Class<?> type) {
         if (type == PEARL.type) return PEARL;
         if (type == EXPERIENCE.type) return EXPERIENCE;
+        if (type == SPLASH.type || type == org.bukkit.entity.ThrownPotion.class) return SPLASH;
+        if (type == LINGERING.type) return LINGERING;
         if (type == SNOWBALL.type) return SNOWBALL;
         if (type == EGG.type) return EGG;
         return null;
@@ -65,10 +74,17 @@ enum PlayerThrowables {
     private Vector flight(Location origin) {
         var direction = origin.getDirection();
         if (this == PEARL) return direction.multiply(1.5);
-        // Only the vertical component uses the experience bottle's -20 degree offset.
-        if (this == EXPERIENCE) direction.setY(-Math.sin(Math.toRadians(origin.getPitch() - 20.0))).normalize();
+        // All glass projectiles use the -20 degree vertical offset.
+        boolean potion = this == SPLASH || this == LINGERING;
+        if (this == EXPERIENCE || potion) direction.setY(-Math.sin(Math.toRadians(origin.getPitch() - 20.0))).normalize();
         var random = ThreadLocalRandom.current();
-        return direction.add(new Vector(spread(random), spread(random), spread(random))).multiply(this == EXPERIENCE ? .7 : 1.5);
+        return direction.add(new Vector(spread(random), spread(random), spread(random))).multiply(potion ? .5 : this == EXPERIENCE ? .7 : 1.5);
+    }
+
+    private ProjectileView reserve(McPlayer owner, Location at, Vector speed, ItemStack item) {
+        return this == SPLASH || this == LINGERING
+                ? ProjectileView.reservePotion(owner, at, speed, item == null ? new ItemStack(material) : item)
+                : ProjectileView.reserve(owner, at, speed, null, 0, flag, 0);
     }
 
     private static boolean ready(McPlayer owner, McWorld world, GameMode mode) {
@@ -85,7 +101,7 @@ enum PlayerThrowables {
         }
         var inventory = PlayerProtection.inventory(owner);
         var plugins = BukkitBridge.pluginManager();
-        try (var ticket = ProjectileView.reserve(owner, origin, flight(origin), null, 0, flag, 0)) {
+        try (var ticket = reserve(owner, origin, flight(origin), item.before())) {
             if (ticket == null) return false;
             var projectile = ticket.handle();
             var event = new PlayerLaunchProjectileEvent(owner, item.before().clone(), projectile);
@@ -110,7 +126,7 @@ enum PlayerThrowables {
         if (!(owner.getWorld() instanceof McWorld world) || !ready(owner, world, mode)) return null;
         var start = owner.getEyeLocation().subtract(0, .1, 0);
         if (velocity == null) velocity = flight(start);
-        try (var ticket = ProjectileView.reserve(owner, start, velocity, null, 0, flag, 0)) {
+        try (var ticket = reserve(owner, start, velocity, null)) {
             if (ticket == null) return null;
             var projectile = ticket.handle();
             if (setup != null) setup.accept(projectile);

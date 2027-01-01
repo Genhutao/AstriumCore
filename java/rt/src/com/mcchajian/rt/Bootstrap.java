@@ -289,6 +289,7 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.PlayerTeleports.reset();
         com.mcchajian.rt.bukkit.Fishing.reset();
         com.mcchajian.rt.bukkit.FireballEvents.reset();
+        com.mcchajian.rt.bukkit.PotionImpacts.reset();
         com.mcchajian.rt.scheduler.McScheduler.reset();
         // P5b：复位 Bukkit 桥状态，创建 SimplePluginManager 与 Server 代理（先于插件实例化）
         bukkitDispatched = 0L;
@@ -2225,6 +2226,18 @@ public final class Bootstrap {
 
     public static long networkBottleImpact(int bottle, int entity, int x, int y, int z, int face) {
         return com.mcchajian.rt.bukkit.PlayerArrows.bottleImpact(bottle, entity, x, y, z, face);
+    }
+
+    public static int networkPotionImpact(int wire, int target, int x, int y, int z, int face) {
+        return com.mcchajian.rt.bukkit.PotionImpacts.contact(wire, target, x, y, z, face);
+    }
+
+    public static double networkPotionRegain(int dimension, int target) {
+        return com.mcchajian.rt.bukkit.PotionImpacts.regeneration(dimension, target);
+    }
+
+    public static void networkPotionCloud(int wire) {
+        com.mcchajian.rt.bukkit.PotionImpacts.cloud(wire);
     }
 
     public static boolean networkArrowPickup(int arrow, int picker) {

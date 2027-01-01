@@ -29,6 +29,9 @@ static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(double) == 8);
 // v9 extends the per-row flags with a sparse trio of tipped-arrow
 // timers. v10 adds an account UUID and remaining anger for neutral mobs.
 // Continue to select the oldest format capable of storing the active state.
+// v12 adds a sparse array only for effects that do not fit the v9 record.
+// Ordinary arrows still round trip through the original bounded v9 fields.
+constexpr char kPotions[] = "MCMOB12\n";
 constexpr char kHead[] = "MCMOB11\n";
 constexpr char kAngry[] = "MCMOB10\n";
 constexpr char kTipped[] = "MCMOBS9\n";
@@ -42,7 +45,7 @@ constexpr char kMagic[] = "MCMOBS2\n";
 constexpr char kLegacy[] = "MCMOBS1\n";
 constexpr std::size_t kMagicBytes = 8;
 constexpr std::size_t kNameLimit = 4096;
-constexpr std::size_t kMaxSize = 128 + (kNameLimit + 160 + max_head_bytes) * kCapacity + 26 * end::kMaxCrystals + 56 * end::kMaxBreaths;
+constexpr std::size_t kMaxSize = 128 + (kNameLimit + 164 + 4 * PotionTimers::count + max_head_bytes) * kCapacity + 26 * end::kMaxCrystals + 56 * end::kMaxBreaths;
 
 struct Reader {
     const std::uint8_t* current;
@@ -93,7 +96,7 @@ bool valid(const Record& record) {
         (s.love_ticks || (!s.love_item && s.breeder == std::array<std::uint8_t,16>{}));
 }
 
-bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits, bool combat, bool tipped, bool angry, bool gear, Record& record) {
+bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits, bool combat, bool tipped, bool angry, bool gear, bool potions, Record& record) {
     std::uint16_t length;
     if (!reader.next(length) || !length || length > kNameLimit || reader.remaining < length) return false;
     record.name.assign(reinterpret_cast<const char*>(reader.current), length);
@@ -115,7 +118,7 @@ bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits
     }
     if (combat) {
         std::uint8_t special{};
-        if (!reader.next(s.fire_ticks) || !reader.next(special) || special>(gear ? 15 : angry ? 7 : tipped ? 3 : 1)) return false;
+        if (!reader.next(s.fire_ticks) || !reader.next(special) || special>(potions ? 31 : gear ? 15 : angry ? 7 : tipped ? 3 : 1)) return false;
         if (special&1) {
             std::uint8_t flags{};
             auto& c=s.explosive;
@@ -124,8 +127,25 @@ bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits
             c.powered=(flags&1)!=0;
             c.ignited=(flags&2)!=0;
         }
-        if ((special&2) && (!reader.next(s.tipped.slowness) || !reader.next(s.tipped.poison) ||
-                            !reader.next(s.tipped.weakness) || !s.tipped.packed())) return false;
+        if (special & 2) {
+            if (special & 16) return false;
+            for (int id : {PotionTimers::slowness, PotionTimers::poison, PotionTimers::weakness}) {
+                std::uint16_t ticks{};
+                if (!reader.next(ticks) || (ticks && !s.tipped.put(id, ticks, 0))) return false;
+            }
+            if (!s.tipped.active || s.tipped.extended()) return false;
+        }
+        if (special & 16) {
+            std::uint8_t count{};
+            if (!reader.next(count) || !count || count > PotionTimers::count) return false;
+            for (int i = 0; i < count; ++i) {
+                std::uint8_t id{}, amplifier{};
+                std::uint16_t ticks{};
+                if (!reader.next(id) || !reader.next(amplifier) || !reader.next(ticks) ||
+                    id >= PotionTimers::count || s.tipped.ticks[id] ||
+                    !s.tipped.put(id, ticks, amplifier)) return false;
+            }
+        }
         if ((special&4) && (!reader.next(s.anger_ticks) || !s.anger_ticks ||
                             !reader.next(s.anger_target))) return false;
         if (special&8) {
@@ -234,7 +254,8 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::ifstream input(path, std::ios::binary);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool gear = !std::memcmp(bytes.data(), kHead, kMagicBytes);
+    const bool potions = !std::memcmp(bytes.data(), kPotions, kMagicBytes);
+    const bool gear = potions || !std::memcmp(bytes.data(), kHead, kMagicBytes);
     const bool angry = gear || !std::memcmp(bytes.data(), kAngry, kMagicBytes);
     const bool tipped = angry || !std::memcmp(bytes.data(), kTipped, kMagicBytes);
     const bool combat = tipped || !std::memcmp(bytes.data(), kCombat, kMagicBytes);
@@ -267,7 +288,7 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::vector<Record> staged;
     staged.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (!decode(reader, legacy, effects, hatches, traits, combat, tipped, angry, gear, staged.emplace_back())) return false;
+        if (!decode(reader, legacy, effects, hatches, traits, combat, tipped, angry, gear, potions, staged.emplace_back())) return false;
     }
     end::Arena staged_arena;
     if (extended && !decode_arena(reader, staged_arena)) return false;
@@ -307,7 +328,10 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     if (!battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool gear = std::any_of(records.begin(),records.end(),[](const Record& row) {
+    const bool potions = std::any_of(records.begin(), records.end(), [](const Record& row) {
+        return row.state.tipped.extended();
+    });
+    const bool gear = potions || std::any_of(records.begin(),records.end(),[](const Record& row) {
         return row.state.head.changed();
     });
     const bool angry = gear || std::any_of(records.begin(),records.end(),[](const Record& row) {
@@ -327,7 +351,7 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
     if (combat) append(bytes,static_cast<std::uint8_t>(extended ? 7 : battle ? 6 : 5));
@@ -352,7 +376,7 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             const auto& c=row.state.explosive;
             append(bytes,row.state.fire_ticks);
             const auto& effect=row.state.tipped;
-            append(bytes,static_cast<std::uint8_t>((c.changed()?1:0)|(effect.packed()?2:0)|
+            append(bytes,static_cast<std::uint8_t>((c.changed()?1:0)|(effect.extended()?16:effect.packed()?2:0)|
                                                    (row.state.anger_ticks?4:0)|(row.state.head.changed()?8:0)));
             if (c.changed()) {
                 append(bytes,c.length);
@@ -360,10 +384,18 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
                 append(bytes,c.radius);
                 append(bytes,static_cast<std::uint8_t>((c.powered ? 1 : 0)|(c.ignited ? 2 : 0)));
             }
-            if (effect.packed()) {
-                append(bytes,effect.slowness);
-                append(bytes,effect.poison);
-                append(bytes,effect.weakness);
+            if (effect.extended()) {
+                append(bytes, static_cast<std::uint8_t>(std::popcount(effect.active)));
+                for (auto bits = effect.active; bits; bits &= bits - 1) {
+                    const auto id = static_cast<std::uint8_t>(std::countr_zero(bits));
+                    append(bytes, id);
+                    append(bytes, effect.amplifier[id]);
+                    append(bytes, effect.ticks[id]);
+                }
+            } else if (effect.packed()) {
+                append(bytes, effect.ticks[PotionTimers::slowness]);
+                append(bytes, effect.ticks[PotionTimers::poison]);
+                append(bytes, effect.ticks[PotionTimers::weakness]);
             }
             if (row.state.anger_ticks) {
                 append(bytes,row.state.anger_ticks);

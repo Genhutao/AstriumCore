@@ -10,8 +10,8 @@ package org.bukkit.potion;
  *
  * <p>数据源：原版客户端 jar 的 {@code Potions} 静态注册表（每种药水的效果实例
  * = 效果类型 + 时长 + 等级），导出为 {@code reference/mcdata/potions.json}（46 项）。
- * {@code isUpgradeable/isExtendable/getMaxLevel} 由同组（同 potionName 的 strong_/long_ 变体）
- * 数据推导，与 vanilla 语义一致。
+ * {@code isUpgradeable/isExtendable/getMaxLevel} 通过查找以当前注册键为基础的
+ * {@code strong_}/{@code long_} 变种判断。药效本身的放大等级不代表可以继续升级。
  */
 public enum PotionType implements org.bukkit.Keyed,
         io.papermc.paper.world.flag.FeatureDependant {
@@ -65,19 +65,27 @@ public enum PotionType implements org.bukkit.Keyed,
 
     private final String keyString;
     private final Object[][] effectData;
-    private final int maxLevel;
-    private final boolean upgradeable;
-    private final boolean extendable;
-    private final int firstEffectValid;
+    private volatile java.util.List<PotionEffect> effects;
 
-    PotionType(final String keyString, final Object[][] effectData, final int maxLevel,
-               final boolean upgradeable, final boolean extendable, final int firstEffectValid) {
+    // Keep the generated registry rows intact. Their historical group flags
+    // are not Paper's key-based variant tests (notably strength and weakness).
+    PotionType(final String keyString, final Object[][] effectData, final int ignoredLevel,
+               final boolean ignoredUpgrade, final boolean ignoredExtend, final int ignoredFirst) {
         this.keyString = keyString;
         this.effectData = effectData;
-        this.maxLevel = maxLevel;
-        this.upgradeable = upgradeable;
-        this.extendable = extendable;
-        this.firstEffectValid = firstEffectValid;
+    }
+
+    private static final class Variants {
+        static final java.util.Set<PotionType> STRONG = bases("STRONG_");
+        static final java.util.Set<PotionType> LONG = bases("LONG_");
+
+        static java.util.Set<PotionType> bases(String prefix) {
+            var types = java.util.EnumSet.noneOf(PotionType.class);
+            for (var type : values()) {
+                if (type.name().startsWith(prefix)) types.add(valueOf(type.name().substring(prefix.length())));
+            }
+            return types;
+        }
     }
 
     /** 主效果类型（无效果药水返回 {@code null}）。 */
@@ -87,6 +95,8 @@ public enum PotionType implements org.bukkit.Keyed,
     }
 
     public java.util.List<PotionEffect> getPotionEffects() {
+        var existing = effects;
+        if (existing != null) return existing;
         final java.util.List<PotionEffect> list = new java.util.ArrayList<>(effectData.length);
         for (final Object[] e : effectData) {
             final PotionEffectType type = PotionEffectType.getByKey(
@@ -96,7 +106,7 @@ public enum PotionType implements org.bukkit.Keyed,
             }
             list.add(new PotionEffect(type, (Integer) e[1], (Integer) e[2], false, true, true));
         }
-        return list;
+        return effects = java.util.List.copyOf(list);
     }
 
     public boolean isInstant() {
@@ -105,15 +115,15 @@ public enum PotionType implements org.bukkit.Keyed,
     }
 
     public boolean isUpgradeable() {
-        return upgradeable;
+        return Variants.STRONG.contains(this);
     }
 
     public boolean isExtendable() {
-        return extendable;
+        return Variants.LONG.contains(this);
     }
 
     public int getMaxLevel() {
-        return maxLevel;
+        return isUpgradeable() ? 2 : 1;
     }
 
     public static PotionType getByEffect(final PotionEffectType effectType) {

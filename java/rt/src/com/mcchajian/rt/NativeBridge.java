@@ -791,6 +791,12 @@ public final class NativeBridge {
 
     /** Tick-thread admission. Every returned positive ID must be committed or cancelled. */
     public static native int reserveArrow();
+    /** Packed registry ID, amplifier, remaining ticks (8/8/16). No allocation for untreated mobs. */
+    public static native int[] mobPotionEffects(int wire);
+    /** A plugin explicitly shattered a live thrown potion. Emit once, before removal. */
+    public static native boolean splashPotion(int wire);
+    /** Nonnegative registry ID, -1 instant healing or -2 instant harm. Rechecks both handles. */
+    public static native boolean potionOnMob(int source, int target, int effect, int duration, int amplifier, double amount);
     /** Null cancels a reservation (launch=true) or removes a published arrow. */
     public static native boolean writeArrow(int id, boolean launch, long[] fields);
     /** 22 words per loaded arrow. ID 0 selects the dimension, dimension -1 selects all. */

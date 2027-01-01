@@ -117,6 +117,8 @@ public final class PlayerProtection {
         knockback = Math.clamp(impulse * Math.clamp(1 - resistanceToKnockback, 0, 1), 0, 3.2);
         final double points = damageArmor ? Math.clamp(armorPoints, 0, 30) : 0;
         final double hard = Math.clamp(toughness, 0, 20);
+        if (effects && victim == null && resistance == 0)
+            resistance = com.mcchajian.rt.entity.CombatMob.resistance(target);
         final int resist = effects ? Math.clamp(resistance, 0, 5) : 0;
         final int magic = effects && !"sonic_boom".equals(type) ? Math.clamp(protection, 0, 20) : 0;
         // /kill uses the current health as its base damage and bypasses defenses.

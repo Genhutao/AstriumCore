@@ -286,6 +286,8 @@ bool bottle_impact(Arrow& a, int target, double t, const projectiles::Impact& wa
     return true;
 }
 
+#include "projectile_potions.inl"
+
 bool hostile_hit(Arrow& a,const PlaySlotPtr& victim,const mc_mob_view* mob) {
     if (a.removed || a.grounded()) return false;
     const double length=std::sqrt(a.vx*a.vx+a.vy*a.vy+a.vz*a.vz);
@@ -329,9 +331,13 @@ bool hostile_hit(Arrow& a,const PlaySlotPtr& victim,const mc_mob_view* mob) {
 bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
              MobTargets& mobs, projectiles::Impact& wall, mc::experience::RewardTicket* reward) {
     const bool hostile=a.mob_shot();
-    if (!hostile && !available_for_combat(shooter)) return false;
-    const int source = hostile ? -1 : host_player_slot(shooter->entity_id);
-    if (!hostile && (source < 0 || mc_entity_health(source) <= 0)) return false;
+    // A potion keeps flying after the owner leaves or moves worlds.
+    // With no active shooter, require the prospective player victim to
+    // have received the projectile before accepting direct contact.
+    const bool tracked = !hostile && available_for_combat(shooter);
+    const int source = tracked ? host_player_slot(shooter->entity_id) : -1;
+    const bool detached = hostile || (a.potion() && (source < 0 || mc_entity_health(source) <= 0));
+    if (!detached && (source < 0 || mc_entity_health(source) <= 0)) return false;
     double nearest = wall.t;
     PlaySlotPtr victim;
     const mc_mob_view* target = nullptr;
@@ -342,7 +348,7 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
                 (!a.throwable() && peer->gamemode == 1)) continue;
             const double t = arrow_player_contact(a,peer);
             if (a.ignoring(peer->entity_id,t) || t >= nearest || a.struck(peer->entity_id)) continue;
-            if (hostile) {
+            if (detached) {
                 if (!peer->player_ready || combat_has_pending_teleport(peer->entity_id)) continue;
                 std::lock_guard publish(peer->mob_publish_mutex);
                 if (!known(*peer,a.id)) continue;
@@ -370,24 +376,25 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
             continue;
         }
         if (a.ignoring(static_cast<int>(mob.wire_id),t) || t >= nearest || a.struck(static_cast<int>(mob.wire_id)) ||
-            (!hostile && !sees_mob(shooter,a.dimension,static_cast<int>(mob.wire_id))) ||
+            (!detached && !sees_mob(shooter,a.dimension,static_cast<int>(mob.wire_id))) ||
             mc_mobs_pool_slot_of_wire(mob.wire_id) != mob.pool_slot) continue;
         nearest = t;
         victim.reset();
         target = &mob;
         hit_part = part;
     }
-    const int crystal = hostile ? 0 : end_world::projectile_contact(a,shooter,nearest);
+    const int crystal = detached ? 0 : end_world::projectile_contact(a,shooter,nearest);
     if (!victim && !target && !crystal) return false;
     const auto id = crystal ? crystal : victim ? victim->entity_id : static_cast<int>(target->wire_id);
     const BreakPoint point(a,nearest);
     const BreakPoint start(a,0);
     if (a.breaks_on_impact()) point.apply(a);
-    const bool accepted = reward ? bottle_impact(a,id,nearest,wall,*reward) : hit_event(a,id,wall);
+    const bool accepted = a.potion() ? potion_impact(a,id,nearest,wall) :
+            reward ? bottle_impact(a,id,nearest,wall,*reward) : hit_event(a,id,wall);
     if (a.breaks_on_impact()) start.apply(a); // damage rechecks the complete segment
     if (!accepted) {
         if (a.removed) return true;
-        if (!a.throwable() && !crystal) a.reject(id);
+        if ((!a.throwable() || a.potion()) && !crystal) a.reject(id);
         // Re-check the complete new segment if a listener redirected the
         // arrow or built cover while cancelling the entity contact.
         wall = {};
@@ -420,7 +427,7 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         wall={};
         return !store || !projectiles::sweep(a,store,wall);
     }
-    if (a.pearl() || a.bottle()) {
+    if (a.pearl() || a.bottle() || a.potion()) {
         a.removed = true;
         return true;
     }
@@ -473,6 +480,10 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
     const int x = static_cast<int>(std::floor(a.x)), y = static_cast<int>(std::floor(a.y));
     const int z = static_cast<int>(std::floor(a.z));
     if (!store || !mc_store_chunk_is_loaded(store,x >> 4,z >> 4)) return;
+    if (a.area_cloud()) {
+        advance_cloud(a);
+        return;
+    }
     if (a.grounded()) {
         if (!mc_store_chunk_is_loaded(store,a.block_x >> 4,a.block_z >> 4)) return;
         const auto state = mc_store_get(store,a.block_x,a.block_y,a.block_z);
@@ -493,7 +504,7 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
         bottle.emplace();
         if (!bottle->reserve(a.dimension,a.shooter.data(),a.x,a.y,a.z)) return;
     }
-    if (bottle || a.breaks_on_impact()) {
+    if (bottle || a.potion() || a.breaks_on_impact()) {
         water = survival_is_water(survival_block_name(mc_store_get(store,x,y,z)));
         if (!projectiles::throwable_sweep(a,store,wall,water)) return;
     } else if (!projectiles::sweep(a,store,wall)) return;
@@ -538,6 +549,11 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
         }
         // Cancelling a block contact suppresses its interaction. It must not
         // turn a solid block into an opening for a later entity hit.
+        if (a.potion()) {
+            (void)potion_impact(a,0,wall.t,wall);
+            a.removed = true;
+            return;
+        }
         if (bottle) {
             // Blocks always stop a bottle even when the listener removes it.
             (void)bottle_impact(a,0,wall.t,wall,*bottle);
@@ -563,7 +579,7 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
             return;
         }
     }
-    projectiles::fly(a,(bottle || a.breaks_on_impact()) ? water :
+    projectiles::fly(a,(bottle || a.potion() || a.breaks_on_impact()) ? water :
                      survival_is_water(survival_block_name(mc_store_get(store,x,y,z))));
 }
 
@@ -625,7 +641,8 @@ bool publish(const PlaySlotPtr& viewer, const Slots& slots, std::span<const Arro
             const int mob=a.mob_owner && mob_views::contains(viewer->visible_mobs,a.mob_owner) ? a.mob_owner : 0;
             arrow_packets::spawn(frame,a,actor ? actor->entity_id : mob);
         } else if (viewer->arrow_repair || a.changed) {
-            if (viewer->arrow_repair || a.metadata_dirty || a.age % 2 == 0) arrow_packets::sync(frame,a);
+            if (!a.area_cloud() && (viewer->arrow_repair || a.metadata_dirty || a.age % 2 == 0))
+                arrow_packets::sync(frame,a);
             if (viewer->arrow_repair || a.metadata_dirty) arrow_packets::metadata(frame,a);
         }
     }

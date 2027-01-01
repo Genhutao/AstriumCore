@@ -102,6 +102,7 @@ struct Mob : mc::mobs::State {
     bool hurt_this_tick = false;
     bool glow_added_this_tick = false;
     bool poison_hit = false;
+    bool regen_hit = false;
     bool pending_spawn = false;
 };
 
@@ -2181,12 +2182,43 @@ bool apply_arrow_effect(const mc_mob_view& expected,int kind) {
     auto& m=found.world->mobs[found.index];
     if (m.pool_slot!=expected.pool_slot || m.pending_spawn || m.health<=0.) return false;
     switch (kind) {
-    case 1: m.tipped.slowness=600; break;
-    case 2: m.tipped.poison=100; break;
-    case 3: m.tipped.weakness=600; break;
+    case 1: return m.tipped.put(PotionTimers::slowness, 600, 0);
+    case 2: return m.tipped.put(PotionTimers::poison, 100, 0);
+    case 3: return m.tipped.put(PotionTimers::weakness, 600, 0);
     default: return false;
     }
+}
+
+bool potion_effect(const mc_mob_view& expected, int effect, int duration, int amplifier) {
+    const auto found = locate(expected.wire_id);
+    if (!found.world) return false;
+    auto& mob = found.world->mobs[found.index];
+    return mob.pool_slot == expected.pool_slot && mob.health > 0 && !mob.pending_spawn &&
+           mob.tipped.put(effect, duration, amplifier);
+}
+
+bool potion_heal(const mc_mob_view& expected, double amount) {
+    const auto found = locate(expected.wire_id);
+    if (!found.world || !(amount > 0) || !std::isfinite(amount)) return false;
+    auto& mob = found.world->mobs[found.index];
+    if (!mob.def || mob.pool_slot != expected.pool_slot || mob.pending_spawn ||
+        mob.health != expected.health || mob.health <= 0 || mob.health >= mob.def->max_health ||
+        mc_entity_health(mob.pool_slot) != mob.health) return false;
+    mob.health = static_cast<float>((std::min)(static_cast<double>(mob.def->max_health), mob.health + amount));
+    mc_entity_set_health(mob.pool_slot, mob.health);
     return true;
+}
+
+int potion_snapshot(std::uint32_t wire, std::int32_t* result, int capacity) {
+    const auto* mob = locate(wire).mob();
+    if (!mob || !result || mob->pending_spawn || mob->health <= 0) return 0;
+    int n = 0;
+    const auto& effects = mob->tipped;
+    for (auto bits = effects.active; bits && n < capacity; bits &= bits - 1) {
+        const int id = std::countr_zero(bits);
+        result[n++] = (id << 24) | (effects.amplifier[id] << 16) | effects.ticks[id];
+    }
+    return n;
 }
 
 bool mark_glowing(const mc_mob_view& expected, int duration) {
@@ -2254,6 +2286,7 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
         if (m.charging()) v.flags |= MC_MOB_FLAG_CHARGING;
         if (m.poison_hit) v.flags |= MC_MOB_FLAG_POISON_HIT;
+        if (m.regen_hit) v.flags |= MC_MOB_FLAG_REGEN_HIT;
         if (m.focus.screaming) v.flags |= MC_MOB_FLAG_SCREAMING;
         if (m.focus.stared) v.flags |= MC_MOB_FLAG_STARED;
         if (m.bow.draw) v.flags |= MC_MOB_FLAG_DRAWING;
@@ -2360,11 +2393,17 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (m.attack_cooldown > 0 && !m.flight) --m.attack_cooldown;
         if (m.glow_added_this_tick) m.glow_added_this_tick = false;
         else if (m.glow_ticks > 0) --m.glow_ticks;
-        const bool slowed=m.tipped.slowness>0, weak=m.tipped.weakness>0;
-        m.poison_hit=m.tipped.poison && m.tipped.poison%25==0 && m.health>1.;
-        if (slowed) --m.tipped.slowness;
-        if (weak) --m.tipped.weakness;
-        if (m.tipped.poison) --m.tipped.poison;
+        int slowed=0, swiftness=0, weak=0, strength=0;
+        m.poison_hit = m.regen_hit = false;
+        if (m.tipped.active) {
+            slowed = m.tipped.level(PotionTimers::slowness);
+            swiftness = m.tipped.level(PotionTimers::speed);
+            weak = m.tipped.level(PotionTimers::weakness);
+            strength = m.tipped.level(PotionTimers::strength);
+            m.poison_hit = m.health > 1. && m.tipped.due(PotionTimers::poison,25);
+            m.regen_hit = m.health < m.def->max_health && m.tipped.due(PotionTimers::regeneration,50);
+            m.tipped.advance();
+        }
 
         if (m.origin == Origin::end_battle) {
             const auto next = end::path(m.age_ticks);
@@ -2623,7 +2662,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 ev.y = m.y;
                 ev.z = m.z;
                 // A zero damage entry would otherwise be routed as a ranged attack.
-                if (weak) ev.damage=(std::max)(0.,ev.damage-4.);
+                if (weak || strength) ev.damage=(std::max)(0.,ev.damage - 4. * weak + 3. * strength);
                 if (ev.damage>0.) world.attacks.push_back(ev);
                 m.attack_cooldown = kAttackCooldown;
                 log_mob("mob attack wire=%u -> player=%d dmg=%.2f", m.wire_id, target_id, ev.damage);
@@ -2647,7 +2686,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             }
         }
 
-        if (slowed) speed*=.85;
+        if (slowed || swiftness) speed *= (std::max)(0., (1. - .15 * slowed) * (1. + .2 * swiftness));
         const double old_x = m.x, old_z = m.z;
         if (is_blaze && !m.on_ground && m.vy < 0.) m.vy *= .6;
         if (!m.flight && !motion::move(store, size, m, move_dx * speed, move_dz * speed) &&

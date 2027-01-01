@@ -7578,7 +7578,7 @@ void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
 namespace fireball_tick {
 bool mark_fire(mc_mob_view& mob,mc_chunk_store* store,std::uint64_t now);
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now);
-void poison(int dim,const mc_mob_view& mob);
+void tick_potions(int dim,const mc_mob_view& mob);
 void detonate(int dim,const mc_mob_view& mob);
 bool deflect(const PlaySlotPtr& player, int wire);
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
@@ -8424,7 +8424,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     if (dimension==0 && world_time &&
         sunlight::apply(*world_time,store,{buffer,static_cast<std::size_t>(vn)},now))
         vn=mc::mobs::snapshot(dimension,buffer,mc::mobs::kCapacity);
-    bool fire_damage=false, detonate=false, poison=false;
+    bool fire_damage=false, detonate=false, potion_tick=false;
     for (int i=0;i<vn;++i) fire_damage|=fireball_tick::mark_fire(buffer[i],store,now);
     if (dying) {
         // The dead dragon is visual only. It cannot be targeted again or
@@ -8472,7 +8472,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
             mob_views::append_enderman(changed,v);
         if (!created && ((tr.flags ^ v.flags) & mob_views::bow_flags))
             mob_views::append_bow_pose(changed,v);
-        if (v.flags & MC_MOB_FLAG_POISON_HIT) poison=true;
+        if (v.flags & (MC_MOB_FLAG_POISON_HIT | MC_MOB_FLAG_REGEN_HIT)) potion_tick=true;
         if (v.net_type==mc::mobs::creeper::type) {
             if (!created && ((tr.flags ^ v.flags) & mob_views::creeper_flags)) mob_views::append_creeper(changed,v);
             if ((v.flags & MC_MOB_FLAG_PRIMED_NOW) && !(tr.flags & MC_MOB_FLAG_PRIMED_NOW))
@@ -8590,7 +8590,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     if (detonate) for (const auto& v : views)
         if (v.flags & MC_MOB_FLAG_DETONATE) fireball_tick::detonate(dimension,v);
     if (fire_damage) for (const auto& v : views) fireball_tick::burn(dimension,v,now);
-    if (poison) for (const auto& v : views) fireball_tick::poison(dimension,v);
+    if (potion_tick) for (const auto& v : views) fireball_tick::tick_potions(dimension,v);
 }
 
 thread_local const std::vector<std::int32_t>* dragon_viewers = nullptr;
@@ -9892,6 +9892,9 @@ struct ClientStateJni {
     jmethodID creature_spawn = nullptr;
     jmethodID spawner_spawn = nullptr;
     jmethodID bottle_impact = nullptr;
+    jmethodID potion_impact = nullptr;
+    jmethodID potion_cloud = nullptr;
+    jmethodID potion_regain = nullptr;
     jmethodID arrow_damage = nullptr;
     jmethodID arrow_pickup = nullptr;
     jmethodID xp_method = nullptr;
@@ -10339,6 +10342,9 @@ bool client_state_actions_ensure(std::string& why) {
     jni.creature_spawn = optional("networkCreatureSpawn", "(III)Z");
     jni.spawner_spawn = optional("networkSpawnerSpawn", "(IIIII)Z");
     jni.bottle_impact = optional("networkBottleImpact", "(IIIIII)J");
+    jni.potion_impact = optional("networkPotionImpact", "(IIIIII)I");
+    jni.potion_cloud = optional("networkPotionCloud", "(I)V");
+    jni.potion_regain = optional("networkPotionRegain", "(II)D");
     jni.arrow_damage = optional("networkArrowDamage", "(IIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.arrow_pickup = optional("networkArrowPickup", "(II)Z");
     jni.xp_method = optional("networkPlayerPickupExperience", "(IIIIDDDJJJJI)J");
@@ -22654,6 +22660,10 @@ int send_server_teleport(int entity, int id, double x, double y, double z,
             static_cast<unsigned long long>(slot->conn_index), x, y, z,
             static_cast<double>(yaw), static_cast<double>(pitch), entity, id);
     return 1;
+}
+
+bool potion_on_mob(int wire,int target,int effect,int duration,int amplifier,double amount) {
+    return projectile_tick::potion_on_mob(wire,target,effect,duration,amplifier,amount);
 }
 
 int fish_hook_publish(int owner,int wire,int dimension,double x,double y,double z,

@@ -112,6 +112,11 @@ bool decode(const Words& fields, Arrow& a) {
             a.glow_ticks=0;
         }
     }
+    if (a.potion()) {
+        a.potion_data = a.glow_ticks;
+        a.glow_ticks = 0;
+        if (a.potion_id() >= 46) return false;
+    }
     if (a.spectral() ? a.throwable() : a.glow_ticks != 0) return false;
     const auto kind = a.flags & kThrowableMask;
     const auto variant = a.flags & (kColdEgg | kWarmEgg);
@@ -120,6 +125,24 @@ bool decode(const Words& fields, Arrow& a) {
         const auto n = fields[index++];
         if (n < INT32_MIN || n > INT32_MAX) return false;
         *field = static_cast<int>(n);
+    }
+    if (a.potion()) {
+        a.potion_kind = a.punch;
+        a.punch = 0;
+        if (a.potion_kind < kSplash || a.potion_kind > kCloud) return false;
+        if (a.area_cloud()) {
+            if (a.flags != kPotion || !valid_location(a.x,a.y,a.z) || a.age < 0 || a.age >= kMaxAge ||
+                !(a.damage >= 0 && a.damage <= 32) || !(std::abs(a.vx) <= 32) ||
+                !(std::abs(a.vy) <= 32) || !(a.vz >= 0 && a.vz <= 16) ||
+                a.life < 0 || a.life > kMaxAge || a.block_x < 0 || a.block_x > kMaxAge ||
+                a.block_y < 0 || a.block_y > kMaxAge || a.block_z < -kMaxAge ||
+                a.block_z > kMaxAge || a.state || a.shake) return false;
+            a.cloud = {static_cast<float>(a.damage), static_cast<float>(a.vx),
+                       static_cast<float>(a.vy), static_cast<float>(a.vz),
+                       a.life,a.block_x,a.block_y,a.block_z};
+            a.vx = a.vy = a.vz = a.damage = 0;
+            a.life = a.block_x = a.block_y = a.block_z = 0;
+        }
     }
     return valid_location(a.x, a.y, a.z) && std::abs(a.vx) <= 16 && std::abs(a.vy) <= 16 &&
         std::abs(a.vz) <= 16 && a.damage >= 0 && a.damage <= 1000000 &&
@@ -200,11 +223,24 @@ bool Arrow::penetrate(int target) {
 }
 
 Words Arrow::encode() const noexcept {
-    return {id, dimension, uuid_word(uuid,0), uuid_word(uuid,8), uuid_word(shooter,0), uuid_word(shooter,8),
+    const int payload = potion() ? potion_data : mob_effect ? mob_effect : glow_ticks;
+    Words fields{id, dimension, uuid_word(uuid,0), uuid_word(uuid,8), uuid_word(shooter,0), uuid_word(shooter,8),
         std::bit_cast<std::int64_t>(x), std::bit_cast<std::int64_t>(y), std::bit_cast<std::int64_t>(z),
         std::bit_cast<std::int64_t>(vx), std::bit_cast<std::int64_t>(vy), std::bit_cast<std::int64_t>(vz),
-        std::bit_cast<std::int64_t>(damage), (std::int64_t{mob_effect ? mob_effect : glow_ticks} << 32) | flags,
-        punch, age, life, block_x, block_y, block_z, state, shake};
+        std::bit_cast<std::int64_t>(damage), (std::int64_t{payload} << 32) | flags,
+        potion() ? potion_kind : punch, age, life, block_x, block_y, block_z, state, shake};
+    if (area_cloud()) {
+        const auto bytes = [](double n) { return std::bit_cast<std::int64_t>(n); };
+        fields[9] = bytes(cloud.radius_step);
+        fields[10] = bytes(cloud.radius_on_use);
+        fields[11] = bytes(cloud.duration_scale);
+        fields[12] = bytes(cloud.radius);
+        fields[16] = cloud.duration;
+        fields[17] = cloud.wait_time;
+        fields[18] = cloud.reapplication_delay;
+        fields[19] = cloud.duration_on_use;
+    }
+    return fields;
 }
 
 int load(const char* world_dir) {
@@ -316,9 +352,10 @@ bool update(int id, const Words* fields) {
 
 bool QueryBox::includes(const Arrow& a) const noexcept {
     if (anchors) return x0 <= a.x && a.x < x1 && z0 <= a.z && a.z < z1;
-    const double radius = a.throwable() ? .125 : .25;
+    const double radius = a.area_cloud() ? a.cloud.radius : a.throwable() ? .125 : .25;
+    const double height = a.area_cloud() ? .5 : radius * 2;
     return a.x + radius > x0 && a.x - radius < x1 &&
-           a.y + radius * 2 > y0 && a.y < y1 &&
+           a.y + height > y0 && a.y < y1 &&
            a.z + radius > z0 && a.z - radius < z1;
 }
 
@@ -438,7 +475,7 @@ bool throwable_sweep(Arrow& a, const mc_chunk_store* store, Impact& hit, bool wa
     const double drag = water ? .8 : .99;
     a.vx = x * drag;
     a.vz = z * drag;
-    const double gravity = a.bottle() ? .07 : .03;
+    const double gravity = a.bottle() ? .07 : a.potion() ? .05 : .03;
     a.vy = (y - ((a.flags & kNoGravity) ? 0 : gravity)) * drag;
     if (sweep(a, store, hit)) return true;
     a.vx = x; a.vy = y; a.vz = z;

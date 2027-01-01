@@ -1,0 +1,86 @@
+"""Read/write old tipped effects and validate sparse mob timers through the public native ABI."""
+from __future__ import annotations
+
+import argparse
+import ctypes as ct
+from pathlib import Path
+import struct
+import tempfile
+import zlib
+
+
+def world_file(version, *states):
+    data = bytearray(version + struct.pack('<iBI', 0, 5, len(states)))
+    for state in states:
+        # Fixed living cow well outside loaded chunks: the tick cannot alter the test record.
+        data.extend(struct.pack('<H3si7d2fiiBiiHBB3H16si', 3, b'cow', 30, 97.5, 172., 61.5,
+                                0., 0., 0., 10., 0., 0., 450, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, bytes(16), 0))
+        data.extend(state)
+    return bytes(data) + struct.pack('<I', zlib.crc32(data))
+
+
+def effect(key, amplifier, ticks):
+    return struct.pack('<BBH', key, amplifier, ticks)
+
+
+def storage(library: Path, out: Path):
+    host = ct.CDLL(str(library.resolve(strict=True)))
+    host.mc_store_create.argtypes, host.mc_store_create.restype = [], ct.c_void_p
+    host.mc_store_destroy.argtypes, host.mc_store_destroy.restype = [ct.c_void_p], None
+    host.mc_mobs_init.argtypes, host.mc_mobs_init.restype = [ct.c_void_p], ct.c_int
+    host.mc_mobs_shutdown.argtypes, host.mc_mobs_shutdown.restype = [], None
+    for action in (host.mc_mobs_load, host.mc_mobs_save):
+        action.argtypes, action.restype = [ct.c_char_p], ct.c_int
+    legacy, latest = b'MCMOBS9\n', b'MCMOB12\n'
+    arrow = struct.pack('<BHHH', 2, 600, 100, 599)
+    fast = effect(0, 1, 1800)
+    stronger = b'\x10\x03' + fast + effect(1, 3, 400) + effect(18, 1, 433)
+    good = {
+        'tipped': (1, world_file(legacy, arrow)),
+        'combined': (3, world_file(latest, arrow, stronger, b'\x00')),
+        'long': (1, world_file(latest, b'\x10\x01' + effect(11, 0, 9600))),
+    }
+    # CRC-correct malformed inputs must fail before publication. Failure
+    # also disables saves to that dimension until a valid file is loaded.
+    bad = {
+        'not_supported_by_old_loader': world_file(legacy, stronger),
+        'old_overflow': world_file(legacy, struct.pack('<BHHH', 2, 601, 1, 1)),
+        'duplicate_form': world_file(latest, bytes([18]) + arrow[1:] + stronger[1:]),
+        'duplicate_key': world_file(latest, b'\x10\x02' + fast * 2),
+        'partial': world_file(latest, stronger[:-1]),
+        'oversized': world_file(latest, b'\x10\xff'),
+        'empty': world_file(latest, b'\x10\x00'),
+        'zero_ticks': world_file(latest, b'\x10\x01' + effect(1, 0, 0)),
+        'long_ticks': world_file(latest, b'\x10\x01' + effect(1, 0, 9601)),
+        'high_amp': world_file(latest, b'\x10\x01' + effect(1, 255, 250)),
+        'unknown': world_file(latest, b'\x10\x01' + effect(255, 1, 10)),
+        'instant': world_file(latest, b'\x10\x01' + effect(6, 0, 1)),
+        'trailing': world_file(latest, stronger + b'\x00'),
+    }
+    out.mkdir(exist_ok=True, parents=True)
+    world = host.mc_store_create()
+    assert world, 'store'
+    try:
+        with tempfile.TemporaryDirectory(prefix='potion-storage-', dir=out.resolve()) as folder:
+            root = folder.encode('utf-8')
+            path = Path(folder) / 'mobs.dat'
+            for name, (count, expected) in [*good.items(), *((key, (-1, val)) for key, val in bad.items())]:
+                assert host.mc_mobs_init(world) == 0
+                path.write_bytes(expected)
+                loaded = host.mc_mobs_load(root)
+                assert loaded == count, (name, 'read', loaded, count)
+                saved = host.mc_mobs_save(root)
+                assert saved == count and path.read_bytes() == expected, (name, 'save', count, saved)
+    finally:
+        host.mc_mobs_shutdown()
+        host.mc_store_destroy(world)
+    print('PASS', len(good), 'exact old + new round trips,', len(bad), 'reject and preserve', flush=True)
+    return {'round_trips': sorted(good), 'rejections': sorted(bad)}
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--library', type=Path, required=True)
+    parser.add_argument('--out', type=Path, default=Path('build'))
+    args = parser.parse_args()
+    storage(args.library, args.out)

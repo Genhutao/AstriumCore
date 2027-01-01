@@ -111,7 +111,7 @@ final class PlayerConsumables {
     private static void effects(McPlayer p, ItemStack used) {
         switch (used.getType()) {
             case POTION -> {
-                for (var effect : InventoryBridge.potionEffects(used)) apply(p, effect);
+                for (var effect : InventoryBridge.potionEffects(used)) PotionImpacts.drink(p, effect);
             }
             case SUSPICIOUS_STEW -> {
                 if (used.getItemMeta() instanceof org.bukkit.inventory.meta.SuspiciousStewMeta stew) {

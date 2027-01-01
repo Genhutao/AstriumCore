@@ -3932,6 +3932,40 @@ jintArray JNICALL mc_jni_itemDropTrackers(JNIEnv* env, jclass, jint dimension, j
     MC_JNI_GUARD_END(env, "mc_jni_itemDropTrackers", nullptr)
 }
 
+jboolean JNICALL mc_jni_splashPotion(JNIEnv* env,jclass,jint wire) {
+    MC_JNI_GUARD_BEGIN
+    if (wire<=0 || !world_data_for_java(env,"splashPotion")) return JNI_FALSE;
+    auto* shot=mc::projectiles::by_id(wire);
+    if (!shot || !shot->potion() || shot->area_cloud()) return JNI_FALSE;
+    shot->bottle_effect=true;
+    return mc::projectiles::update(wire,nullptr) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env,"mc_jni_splashPotion",JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_potionOnMob(JNIEnv* env,jclass,jint wire,jint target,jint effect,jint duration,
+                                      jint amplifier,jdouble amount) {
+    MC_JNI_GUARD_BEGIN
+    return world_data_for_java(env,"potionOnMob") &&
+        mc::net::potion_on_mob(wire,target,effect,duration,amplifier,amount) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env,"mc_jni_potionOnMob",JNI_FALSE)
+}
+
+jintArray JNICALL mc_jni_mobPotionEffects(JNIEnv* env,jclass,jint wire) {
+    MC_JNI_GUARD_BEGIN
+    if (wire<=0 || !world_data_for_java(env,"mobPotionEffects")) return nullptr;
+    std::int32_t data[40]{};
+    int n=mc::mobs::potion_snapshot(static_cast<std::uint32_t>(wire),data,static_cast<int>(std::size(data)));
+    if (n<=0) return nullptr;
+    auto result=env->NewIntArray(n);
+    if (result) {
+        jint elements[std::size(data)]{};
+        std::copy_n(data,n,elements);
+        env->SetIntArrayRegion(result,0,n,elements);
+    }
+    return result;
+    MC_JNI_GUARD_END(env,"mc_jni_mobPotionEffects",nullptr)
+}
+
 jint JNICALL mc_jni_reserveArrow(JNIEnv* env, jclass) {
     MC_JNI_GUARD_BEGIN
     return world_data_for_java(env, "reserveArrow") ? mc::projectiles::reserve() : 0;
@@ -5506,6 +5540,27 @@ bool JvmHost::bind_bridge(std::string& error) {
             rc = env_->RegisterNatives(local, tracker, static_cast<jint>(std::size(tracker)));
         } else {
             env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local,"splashPotion","(I)Z")) {
+            JNINativeMethod method={const_cast<char*>("splashPotion"),const_cast<char*>("(I)Z"),
+                                    to_jni_fn(&mc_jni_splashPotion)};
+            rc=env_->RegisterNatives(local,&method,1);
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local,"potionOnMob","(IIIIID)Z") &&
+            env_->GetStaticMethodID(local,"mobPotionEffects","(I)[I")) {
+            JNINativeMethod potions[] = {
+                {const_cast<char*>("potionOnMob"),const_cast<char*>("(IIIIID)Z"),to_jni_fn(&mc_jni_potionOnMob)},
+                {const_cast<char*>("mobPotionEffects"),const_cast<char*>("(I)[I"),to_jni_fn(&mc_jni_mobPotionEffects)},
+            };
+            rc=env_->RegisterNatives(local,potions,static_cast<jint>(std::size(potions)));
+        } else {
+            env_->ExceptionClear(); // Older runtime with tipped arrows only.
         }
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {

@@ -23,6 +23,8 @@ import org.bukkit.entity.Arrow;
 import org.bukkit.entity.SpectralArrow;
 import org.bukkit.entity.EnderPearl;
 import org.bukkit.entity.ThrownExpBottle;
+import org.bukkit.entity.ThrownPotion;
+import com.mcchajian.rt.inventory.PotionMetaImpl;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
@@ -41,8 +43,8 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
     static final int PICKUP = 1, CREATIVE = 2, CRITICAL = 4, FIRE = 8, PEARL = 128, CROSSBOW = 256;
     static final int PIERCE_SHIFT = 9, SPECTRAL = 1 << 23, BOTTLE = 1 << 24;
     static final int SNOWBALL = 1 << 25, EGG = 1 << 26, COLD = 1 << 27, WARM = 1 << 28;
-    static final int MOB_SHOT = 1 << 29;
-    private static final int SMALL = PEARL | BOTTLE | SNOWBALL | EGG;
+    static final int MOB_SHOT = 1 << 29, POTION = 1 << 30;
+    private static final int SMALL = PEARL | BOTTLE | SNOWBALL | EGG | POTION;
     private static final int DEFAULT_GLOW_TICKS = 200;
     private static final int GROUND = 16, NO_GRAVITY = 32, LEFT = 64;
     private static final int STRIDE = 22;
@@ -61,7 +63,7 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
     private long observed = -1;
     private ItemStack weapon;
 
-    private ProjectileView(McWorld world, int id, UUID uuid, int flags) {
+    private ProjectileView(McWorld world, int id, UUID uuid, int flags, int variant) {
         this.world = world;
         this.id = id;
         this.uuid = uuid;
@@ -80,6 +82,11 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
             contract = ThrownExpBottle.class;
             type = EntityType.EXPERIENCE_BOTTLE;
             itemType = Material.EXPERIENCE_BOTTLE;
+        } else if ((flags & POTION) != 0) {
+            boolean lingering = variant == PotionCloudView.LINGERING;
+            contract = lingering ? org.bukkit.entity.LingeringPotion.class : org.bukkit.entity.SplashPotion.class;
+            type = lingering ? EntityType.LINGERING_POTION : EntityType.SPLASH_POTION;
+            itemType = lingering ? Material.LINGERING_POTION : Material.SPLASH_POTION;
         } else if ((flags & SNOWBALL) != 0) {
             contract = org.bukkit.entity.Snowball.class;
             type = EntityType.SNOWBALL;
@@ -101,6 +108,11 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         return reserve(shooter, start, velocity, bow, damage, flags, punch, 0);
     }
 
+    static ProjectileView reservePotion(McPlayer shooter, Location start, Vector velocity, ItemStack item) {
+        int kind = item.getType() == Material.LINGERING_POTION ? PotionCloudView.LINGERING : 0;
+        return reserve(shooter, start, velocity, null, 0, POTION, kind, PotionMetaImpl.encode(item));
+    }
+
     static ProjectileView reserveMob(LivingEntity shooter, Location start, Vector velocity,
                                      ItemStack bow, double damage, int effect) {
         return reserve(shooter, start, velocity, bow, damage, MOB_SHOT, 0, effect);
@@ -118,7 +130,7 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         if (id <= 0) return null;
         boolean prepared = false;
         try {
-            ProjectileView result = new ProjectileView(world,id,UUID.randomUUID(),flags);
+            ProjectileView result = new ProjectileView(world,id,UUID.randomUUID(),flags,punch);
             result.reserved = true;
             result.shooter(shooter);
             result.weapon = bow == null ? null : bow.clone();
@@ -172,7 +184,7 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         var reference = CACHE.get(uuid);
         ProjectileView view = reference == null ? null : reference.get();
         if (view == null || view.id != id || view.world != world) {
-            view = new ProjectileView(world,id,uuid,(int)source[first+13]);
+            view = new ProjectileView(world,id,uuid,(int)source[first+13],(int) source[first+14]);
             CACHE.put(uuid,new WeakReference<>(view));
         }
         System.arraycopy(source,first,view.row,0,STRIDE);
@@ -180,10 +192,16 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         return view;
     }
 
+    private static Entity restoreAny(long[] source, int first) {
+        return PotionCloudView.matches(source, first) ? PotionCloudView.view(source, first)
+                : restore(source, first).projectile;
+    }
+
     static Projectile byId(int id) {
         if (id <= 0) return null;
         var source = query(-1,id);
-        return source == null || source.length != STRIDE ? null : restore(source,0).projectile;
+        return source == null || source.length != STRIDE || PotionCloudView.matches(source, 0)
+                ? null : restore(source,0).projectile;
     }
 
     static ProjectileView mobArrow(McWorld world, int wire) {
@@ -204,13 +222,13 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         return (packed & (SMALL | MOB_SHOT | SPECTRAL)) == MOB_SHOT ? (int)(packed >>> 32) : 0;
     }
 
-    static Projectile byUuid(McWorld world, UUID uuid) {
+    static Entity byUuid(McWorld world, UUID uuid) {
         if (uuid == null || !attached()) return null;
         if (indexed) {
             try {
                 var source = NativeBridge.projectileByUuid(world.dimensionId(),
                         uuid.getMostSignificantBits(),uuid.getLeastSignificantBits());
-                return source == null || source.length != STRIDE ? null : restore(source,0).projectile;
+                return source == null || source.length != STRIDE ? null : restoreAny(source,0);
             } catch (UnsatisfiedLinkError olderHost) { indexed = false; }
         }
         var reference = CACHE.get(uuid);
@@ -219,13 +237,13 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         var source = query(world.dimensionId(),0);
         if (source != null) for (int i=0;i+STRIDE<=source.length;i+=STRIDE) {
             if (source[i+2] == uuid.getMostSignificantBits() && source[i+3] == uuid.getLeastSignificantBits()) {
-                return restore(source,i).projectile;
+                return restoreAny(source,i);
             }
         }
         return null;
     }
 
-    static List<Projectile> snapshot(McWorld world, BoundingBox box, boolean anchors) {
+    static List<Entity> snapshot(McWorld world, BoundingBox box, boolean anchors) {
         if (box != null && indexed && attached()) {
             try {
                 var filtered = NativeBridge.projectilesInBox(world.dimensionId(),box.getMinX(),box.getMinY(),
@@ -236,25 +254,27 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         return decode(query(world.dimensionId(),0),box,anchors);
     }
 
-    private static List<Projectile> decode(long[] source, BoundingBox box, boolean anchors) {
+    private static List<Entity> decode(long[] source, BoundingBox box, boolean anchors) {
         if (source == null) return List.of();
-        List<Projectile> result = new ArrayList<>(source.length / STRIDE);
+        List<Entity> result = new ArrayList<>(source.length / STRIDE);
         for (int i=0;i+STRIDE<=source.length;i+=STRIDE) {
             if (box != null) {
                 double x = Double.longBitsToDouble(source[i+6]);
                 double y = Double.longBitsToDouble(source[i+7]);
                 double z = Double.longBitsToDouble(source[i+8]);
                 boolean small = (source[i+13] & SMALL) != 0;
-                double radius = small ? .125 : .25;
+                boolean cloud = PotionCloudView.matches(source, i);
+                double radius = cloud ? Double.longBitsToDouble(source[i+12]) : small ? .125 : .25;
+                double height = cloud ? .5 : 2*radius;
                 // Chunk queries supply an XZ footprint with zero height. Use
                 // the projectile's own chunk even if its box crosses a seam.
                 if (anchors ? x < box.getMinX() || x >= box.getMaxX() ||
                         z < box.getMinZ() || z >= box.getMaxZ() :
                         x+radius <= box.getMinX() || x-radius >= box.getMaxX() ||
-                        y+2*radius <= box.getMinY() || y >= box.getMaxY() ||
+                        y+height <= box.getMinY() || y >= box.getMaxY() ||
                         z+radius <= box.getMinZ() || z-radius >= box.getMaxZ()) continue;
             }
-            result.add(restore(source,i).projectile);
+            result.add(restoreAny(source,i));
         }
         return result;
     }
@@ -332,6 +352,17 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
         if (!refresh(true)) throw new IllegalStateException("Projectile is no longer loaded");
         switch (name) {
             case "setVelocity" -> velocity((Vector)value);
+            case "setItem", "setPotionMeta" -> {
+                if (!bit(POTION)) throw new UnsupportedOperationException("Projectile: " + name);
+                ItemStack stack;
+                if (value instanceof ItemStack supplied && supplied.getType() == itemType && supplied.getAmount() > 0) {
+                    stack = supplied;
+                } else if (value instanceof org.bukkit.inventory.meta.PotionMeta meta) {
+                    stack = new ItemStack(itemType);
+                    stack.setItemMeta(meta);
+                } else throw new IllegalArgumentException("Expected " + itemType);
+                row[13] = (row[13] & 0xffffffffL) | (long) PotionMetaImpl.encode(stack) << 32;
+            }
             case "setKnockbackStrength" -> {
                 int knockback = (int)value;
                 if (knockback < 0 || knockback > 255) throw new IllegalArgumentException("Invalid punch level");
@@ -464,7 +495,19 @@ final class ProjectileView implements InvocationHandler, AutoCloseable {
                 yield effect == null ? null : effect.getType().getColor();
             }
             case "getHitSound" -> bit(CROSSBOW) ? Sound.ITEM_CROSSBOW_HIT : Sound.ENTITY_ARROW_HIT;
-            case "getItem","getItemStack" -> new ItemStack(itemType, 1);
+            case "getItem","getItemStack" -> bit(POTION)
+                    ? PotionMetaImpl.stack(itemType, (int) (row[13] >>> 32)) : new ItemStack(itemType, 1);
+            case "getPotionMeta" -> PotionMetaImpl.stack(itemType, (int) (row[13] >>> 32)).getItemMeta();
+            case "getEffects" -> {
+                var base = PotionMetaImpl.decode((int) (row[13] >>> 32));
+                yield base == null ? List.of() : List.copyOf(base.getPotionEffects());
+            }
+            case "splash" -> {
+                McWorld.requireEntityThread();
+                if (reserved) throw new IllegalStateException("Potion not yet launched");
+                if (refresh(true)) PotionImpacts.splash((ThrownPotion) projectile);
+                yield null;
+            }
             case "getWeapon" -> weapon != null ? weapon.clone() :
                     bit(MOB_SHOT) ? new ItemStack(Material.BOW, 1) : null;
             case "getOwnerUniqueId" -> shooterId();
