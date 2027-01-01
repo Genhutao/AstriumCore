@@ -244,7 +244,7 @@ void explode(int dim, int wire, int kind, int actor, bool player, Vec center,
         if (!(impact>0)) continue;
         const auto push=(feet+Vec{0,at.eye_height,0}-center).unit()*impact;
         const CombatMotion motion{push.x,push.y,push.z};
-        (void)end_world::hurt(p,type,wire,damage(impact),kind ? "fireball_explosion" : "end_crystal",&motion);
+        (void)end_world::hurt(p,type,wire,scale_hostile_damage(damage(impact)),kind ? "fireball_explosion" : "end_crystal",&motion);
     }
     if (wire && cause.valid()) {
         static thread_local MobList affected;
@@ -328,7 +328,7 @@ void step(Ball& b,const Slots& players,const MobList& mobs) {
             b.removed=true;
             return;
         }
-        (void)end_world::hurt(victim,type,b.wire,6.,"fireball");
+        (void)end_world::hurt(victim,type,b.wire,!b.player && b.owner ? scale_hostile_damage(6.) : 6.,"fireball");
     } else if (mob) {
         const bool returned=b.player && mob->net_type==mc::mobs::kGhastType;
         damage_mob(cause,*mob,type,returned ? 1000. : 6.,0.,b.velocity);

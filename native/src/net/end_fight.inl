@@ -62,7 +62,7 @@ void heal(const Battle& b) {
 
 bool hurt(const PlaySlotPtr& victim, int type, int source, double amount, const char* reason,
           const CombatMotion* blast = nullptr) {
-    if (!available_for_combat(victim) || !victim->player_ready || victim->gamemode == 1 ||
+    if (!(amount > 0.) || !available_for_combat(victim) || !victim->player_ready || victim->gamemode == 1 ||
         combat_has_pending_teleport(victim->entity_id)) return false;
     const int slot = host_player_slot(victim->entity_id);
     if (slot < 0 || mc_entity_health(slot) <= 0) return false;

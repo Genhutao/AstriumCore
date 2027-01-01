@@ -2763,7 +2763,8 @@ int main(int argc, char** argv) {
             if (!level_dat_path.empty()) {
                 if (have_level && (ld.has_difficulty || ld.has_difficulty_locked)) {
                     auto state = mc::net::play_difficulty_state();
-                    if (ld.has_difficulty) {
+                    // Explicit dedicated-server configuration wins over an imported world.
+                    if (ld.has_difficulty && !server_props.has_difficulty) {
                         state.difficulty = ld.difficulty;
                     }
                     if (ld.has_difficulty_locked) {

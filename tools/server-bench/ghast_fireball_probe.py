@@ -237,7 +237,8 @@ def main():
     args = parser.parse_args()
     out = stage(args, 'ghast-fireball', ADMIN)
     install(out)
-    with server(out, args, 'fireball', ADMIN, MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
+    with server(out, args, 'fireball', ADMIN, properties={'difficulty': 'normal'},
+                MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
         bot = setup(admin, join)
         rows = {}
         if not args.blocks_only:

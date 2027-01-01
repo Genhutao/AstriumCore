@@ -159,7 +159,7 @@ void tick_breath(const Battle& battle,const std::vector<PlaySlotPtr>& slots,bool
                 const auto pos=play_slot_position(p);
                 const double dx=pos.x-b.x, dz=pos.z-b.z;
                 if (pos.y>b.y+.5 || pos.y+pos.eye_height+.18<b.y || dx*dx+dz*dz>b.radius*b.radius) continue;
-                hurt(p,5,battle.wire,6.,"dragon_breath");
+                hurt(p,5,battle.wire,scale_hostile_damage(6.),"dragon_breath");
             }
         }
         if (battle.phase!=a.last_phase) {

@@ -29,6 +29,7 @@
 #include "mcchajian/bridge/abi.h"
 #include "mcchajian/registry/api.h"
 #include "mob_types.h"
+#include "../../gen/mob_attributes.gen.h"
 #include "mob_collision.h"
 #include "ghast.h"
 #include "mob_navigation.h"
@@ -78,7 +79,7 @@ struct Mob : mc::mobs::State {
     int pool_slot = -1;
     const mc_mob_type_def* def = nullptr;
     int hurt_ticks = 0;
-    float attack_damage = 3.0f;  // 第 51 轮：运行时模组类型取真实 attack_damage；原版 3.0
+    float attack_damage = 3.0f;  // Runtime override or generated per-species base value.
     int wander_ticks = 0;
     double wander_dx = 0.0, wander_dz = 0.0;
     std::int32_t target_player = 0;
@@ -1092,6 +1093,7 @@ float runtime_attack_damage_for(const mc_mob_type_def* def) {
     for (const auto& r : g_runtime_types) {
         if (&r.def == def || r.name == def->name) return r.attack_damage;
     }
+    if (const auto* base = mc::mobs::defaults(def->id); base && base->attack > 0.f) return base->attack;
     return static_cast<float>(kAttackDamageMilli) / 1000.0f;
 }
 
@@ -2040,24 +2042,35 @@ int take_attacks(int dimension, mc_mob_attack_event* out, int max) {
 
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const mc_mob_player* players, int player_count, std::int64_t day_time,
-          const TargetState* targets, SpawnGate gate) {
+          const TargetState* targets, SpawnGate gate, bool peaceful) {
     if (!valid_dimension(dimension)) return;
     auto& world = worlds[dimension];
     if (store == nullptr) return;
     world.store = store;
     world.attacks.clear();
     if (!world.pending.empty() && tick_index % 10 == 0) activate_pending(world);
+    if (peaceful) {
+        // Peaceful removes only species disallowed in that difficulty. This
+        // is a despawn, so never invoke death, XP or loot handlers. Rows in
+        // unloaded chunks are evaluated when they actually resume ticking.
+        for (int i = world.count - 1; i >= 0; --i) {
+            const Mob& m = world.mobs[i];
+            if (!m.active || m.pending_spawn || !m.def) continue;
+            const auto* base = defaults(m.def->id);
+            if (base && !base->peaceful && loaded(world,m.x,m.z)) remove_mob_at(world,i);
+        }
+    }
     if (world.count == 0 && (players == nullptr || player_count <= 0)) {
         return;  // 无玩家、无 mob：零成本
     }
 
-    if (dimension == 1) tick_spawners(world,players,player_count,gate);
+    if (!peaceful && dimension == 1) tick_spawners(world,players,player_count,gate);
     // 1) 自然刷怪（受上限约束；默认 20 tick 一次；fast 模式每 tick）。
     if (g_natural_spawning && players != nullptr && player_count > 0 && world.count < kTotalCap &&
         (g_spawn_fast || (tick_index % 20u) == 0u)) {
         for (int pi = 0; pi < player_count; ++pi) {
             const mc_mob_player& p = players[pi];
-            int hostile_near = 0, passive_near = 0;
+            int hostile_near = peaceful ? kTotalCap : 0, passive_near = 0;
             for (int i = 0; i < world.count; ++i) {
                 if (!world.mobs[i].active) continue;
                 const double dx = world.mobs[i].x - p.x;
@@ -2142,7 +2155,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
 
         // Neutral mobs only acquire players after being hurt. This does not
         // model group anger, eye contact or a persistent anger target.
-        const bool hostile = m.def && m.def->hostile && (m.anger_ticks > 0 ||
+        const bool hostile = !peaceful && m.def && m.def->hostile && (m.anger_ticks > 0 ||
             (std::strcmp(m.def->name, "zombified_piglin") != 0 && std::strcmp(m.def->name, "enderman") != 0));
         if (m.anger_ticks > 0) --m.anger_ticks;
         // 目标：最近的在 16 格内的玩家（仅 hostile）。

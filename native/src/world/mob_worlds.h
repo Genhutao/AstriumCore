@@ -100,7 +100,7 @@ struct TargetState {
 inline constexpr double kAttackReachSq = 2.2 * 2.2;
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const mc_mob_player* players, int player_count, std::int64_t day_time,
-          const TargetState* targets = nullptr, SpawnGate gate = nullptr);
+          const TargetState* targets = nullptr, SpawnGate gate = nullptr, bool peaceful = false);
 int snapshot(int dimension, mc_mob_view* out, int max);
 int take_attacks(int dimension, mc_mob_attack_event* out, int max);
 

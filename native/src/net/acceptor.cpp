@@ -8290,7 +8290,8 @@ void settle_mob_attack_on_player(const mc_mob_attack_event& ev, int dimension) {
         mcchajian::bridge::hot::combat_state()->slots[victim_slot].invulnerable) return;
     const auto effects = survival_collect_effects(mcchajian::bridge::hot::ext_state(),
         mcchajian::bridge::hot::host_tick(bridge), ev.target_player_entity_id);
-    double damage = ev.damage;
+    double damage = scale_hostile_damage(ev.damage);
+    if (!(damage > 0.)) return;
     double impulse = 0.4;
     bool synchronous = false;
     unsigned shield = 0;
@@ -8389,7 +8390,8 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         world_time != nullptr ? mc_worldtime_day_time(world_time) : -1;
     mc::mobs::tick(dimension, static_cast<std::uint64_t>(ticks), store,
                  players.empty() ? nullptr : players.data(),
-                 static_cast<int>(players.size()), day_time, targets.data(), approve_creature_spawn);
+                 static_cast<int>(players.size()), day_time, targets.data(), approve_creature_spawn,
+                 play_difficulty_state().difficulty == kPlayDifficultyPeaceful);
     settle_breeding(dimension);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。

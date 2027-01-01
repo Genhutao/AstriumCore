@@ -310,6 +310,18 @@ struct PlayDifficultyState {
 
 PlayDifficultyState play_difficulty_state() noexcept;
 
+// Apply once, before armour, enchantments and mutable damage callbacks.
+// The caller selects damage types with "always" scaling and attacks caused
+// by a non-player living entity. Environmental and PvP damage stay unchanged.
+constexpr double scale_hostile_damage(double amount, int difficulty) noexcept {
+    if (!(amount > 0.) || difficulty == kPlayDifficultyPeaceful) return 0.;
+    if (difficulty == kPlayDifficultyEasy) return amount > 2. ? amount * .5 + 1. : amount;
+    return difficulty == kPlayDifficultyHard ? amount * 1.5 : amount;
+}
+inline double scale_hostile_damage(double amount) noexcept {
+    return scale_hostile_damage(amount, play_difficulty_state().difficulty);
+}
+
 // Acceptor internals: publish a complete snapshot under the difficulty
 // broadcast mutex so readers never see a mixed difficulty/lock pair.
 void play_store_difficulty_state(PlayDifficultyState state) noexcept;
