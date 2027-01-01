@@ -39,7 +39,7 @@ public final class CombatMob implements InvocationHandler {
     private long motionTick = Long.MIN_VALUE;
     private int age, targetId, glowTicks, growthTicks, hatchVariant;
     private int spawnOrigin, cooldown, loveTicks;
-    private boolean pendingSpawn, charging, aggressive;
+    private boolean pendingSpawn, charging, aggressive, screaming, stared;
     private int drawTicks;
     private org.bukkit.inventory.EntityEquipment equipment;
     private float yaw, pitch;
@@ -131,6 +131,8 @@ public final class CombatMob implements InvocationHandler {
         charging = (traits & (1L << 48)) != 0;
         aggressive = (traits & (1L << 49)) != 0;
         drawTicks = (int)(traits >>> 50) & 31;
+        screaming = (traits & (1L << 55)) != 0;
+        stared = (traits & (1L << 56)) != 0;
         loveTicks = ((int)traits) >>> 22;
         double scale = growthTicks == 0 ? 1 : .5;
         width = spec.width() * scale;
@@ -295,6 +297,26 @@ public final class CombatMob implements InvocationHandler {
                 if (!(api instanceof org.bukkit.entity.Creeper creeper))
                     throw new UnsupportedOperationException(type + "." + operation);
                 yield com.mcchajian.rt.bukkit.CreeperActions.invoke(creeper, operation, args);
+            }
+            case "isScreaming", "hasBeenStaredAt", "setScreaming", "setHasBeenStaredAt",
+                    "teleport", "teleportRandomly", "teleportTowards", "getCarriedBlock" -> {
+                if (!(api instanceof org.bukkit.entity.Enderman mob) ||
+                        operation.equals("teleport") && method.getParameterCount() != 0)
+                    throw new UnsupportedOperationException(type + "." + operation);
+                if (operation.equals("getCarriedBlock")) yield null;
+                if (operation.equals("isScreaming")) yield refresh() && screaming;
+                if (operation.equals("hasBeenStaredAt")) yield refresh() && stared;
+                int op = switch (operation) {
+                    case "setScreaming" -> 0;
+                    case "setHasBeenStaredAt" -> 1;
+                    case "teleportTowards" -> 3;
+                    default -> 2;
+                };
+                boolean ok = com.mcchajian.rt.bukkit.EndermanActions.perform(mob, op, args == null ? null : args[0]);
+                if (ok) motionTick = Long.MIN_VALUE;
+                if (op >= 2) yield ok;
+                if (!ok) throw new IllegalStateException("Enderman state is unavailable");
+                yield null;
             }
             case "getExplosionPower" -> {
                 if (type != EntityType.GHAST) throw new UnsupportedOperationException(type + ".getExplosionPower");

@@ -394,6 +394,32 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         const auto* store = a.dimension == 0 ? mc_store_current() : mc_store_dimension_store(a.dimension);
         return !projectiles::sweep(a,store,wall);
     }
+    if (target && target->net_type==mc::mobs::enderman::type && !a.throwable()) {
+        // An indirect attack can trigger one escape decision. It must not
+        // enter the damage or tipped-effect pipeline, even when no safe
+        // landing exists. A successful dodge leaves the arrow in flight.
+        const auto* store=mc_store_dimension_store(a.dimension);
+        const auto* type=mc_mobs_type_by_id(target->net_type);
+        mc_mob_view current{};
+        int dim=-1;
+        if (!a.removed && store && type && enderman_tick::actor(id,dim,current) && dim==a.dimension &&
+            arrow_hits(a,store,current.x,current.y,current.z,type->width,type->height)) {
+            const bool escaped=enderman_tick::teleport(dim,current,mc::mobs::enderman::Reason::projectile);
+            mobs.count=-1;
+            if (a.removed) return true;
+            if (!escaped) {
+                a.vx*=-.1; a.vy*=-.1; a.vz*=-.1;
+                a.flags&=~projectiles::kCritical;
+                a.changed=a.metadata_dirty=true;
+                a.reject(id);
+                return true;
+            }
+        }
+        if (a.removed) return true;
+        a.reject(id);
+        wall={};
+        return !store || !projectiles::sweep(a,store,wall);
+    }
     if (a.pearl() || a.bottle()) {
         a.removed = true;
         return true;

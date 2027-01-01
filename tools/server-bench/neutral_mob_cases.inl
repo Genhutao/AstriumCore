@@ -1,0 +1,121 @@
+// Shared synthetic chunk fixture and real entity pool from mob_ghast_self_test.
+void neutral_mobs(const char* dir) {
+    namespace en=mc::mobs::enderman;
+    CHECK(en::looking(en::look(0,0),0.,0.,6.));
+    CHECK(!en::looking(en::look(180,0),0.,0.,6.));
+    CHECK(en::looking(en::look(0,0),.25,0.,5.));
+    CHECK(!en::looking(en::look(0,0),.75,0.,5.));
+    CHECK(en::looking(en::look(-90,0),20.,.5,0.));
+    CHECK(!en::looking({},1.,0.,0.));
+    reset();
+    auto& w=worlds[1];
+    CHECK(summon(1,"enderman",4.5,65.,8.5)>0);
+    mc_mob_player p[]{{17,0.,65.,0.},{19,0.,65.,0.}};
+    TargetState t[]{{1.62,true},{1.62,true}};
+    t[0].uuid[15]=1;
+    t[1].uuid[15]=2;
+    const auto gaze=en::look(90.f,0.f);
+    t[1].look=gaze;
+    int now=0;
+    en::Request requests[2]{};
+    mc_mob_attack_event events[4]{};
+    const auto advance=[&](double range=8.) {
+        const auto before=only(41);
+        p[0]={17,before.x-.8,before.y,before.z};
+        p[1]={p[1].entity_id,before.x+range,before.y+.93,before.z};
+        tick(1,++now,&w,p,2,6000,t);
+        CHECK(take_attacks(1,events,4)==0);
+        return en::take_requests(1,requests,2);
+    };
+    w.wall=true;
+    for (int i=0;i<12;++i) CHECK(!advance());
+    w.wall=false;
+    for (int i=0;i<4;++i) CHECK(!advance());
+    t[1].attackable=false;
+    CHECK(!advance());
+    t[1].attackable=true;
+    for (int i=0;i<4;++i) CHECK(!advance());
+    CHECK(advance()==1 && requests[0].reason==en::Reason::acquire && requests[0].player==19);
+    const auto alert=only(41);
+    CHECK(!en::accept(alert,17,17,t[0].uuid.data()));
+    CHECK(en::accept(alert,19,19,t[1].uuid.data()));
+    CHECK(!en::accept(alert,19,17,t[0].uuid.data()));
+    CHECK((only(41).flags&MC_MOB_FLAG_STARED) && (only(41).flags&MC_MOB_FLAG_SCREAMING));
+    CHECK(advance(2.)==1 && requests[0].reason==en::Reason::stare);
+    t[1].look={};
+    for (int i=0;i<29;++i) CHECK(!advance(23.));
+    CHECK(advance(23.)==1 && requests[0].reason==en::Reason::toward);
+    const auto m=only(41);
+    en::Point to{};
+    CHECK(en::choose(m,en::Reason::projectile,nullptr,to) && to.y==65.);
+    CHECK(!en::move(m,{4.,69.,5.}));
+    CHECK(!en::move(m,{4.,64.,5.}));
+    CHECK(!en::move(m,{4.,NAN,5.}));
+    w.missing_x=1;
+    CHECK(!en::move(m,{15.95,65.,8.}));
+    w.missing_x=999;
+    w.water=true;
+    CHECK(en::wet(m) && !en::move(m,{4.,65.,5.}));
+    w.water=false;
+    CHECK(!en::wet(m) && en::move(m,{4.,65.,5.}));
+    CHECK(!en::move(m,to)); // A stale snapshot cannot issue a second commit.
+    CHECK(only(41).x==4. && only(41).z==5.);
+    CHECK(mc_mobs_save(dir)==1);
+    const auto path=save_path(dir,1);
+    std::vector<Record> rows;
+    CHECK(load_records(path,1,rows) && rows.size()==1);
+    CHECK(rows[0].state.anger_ticks>=400 && rows[0].state.anger_ticks<=780);
+    CHECK(rows[0].state.anger_target==t[1].uuid);
+    rows[0].state.anger_ticks=781;
+    CHECK(!save_records(path,1,rows));
+    rows[0].state.anger_ticks=0;
+    CHECK(!save_records(path,1,rows));
+    rows[0].state.anger_ticks=400;
+    rows[0].name="cow";
+    CHECK(!save_records(path,1,rows));
+    reset();
+    CHECK(mc_mobs_load(dir)==1);
+    p[1].entity_id=29; // Same UUID on a new connection, closer bystander remains safe.
+    CHECK(!advance());
+    const auto target=[](std::uint32_t id) {
+        std::vector<std::int64_t> row;
+        plugin_snapshot(1,id,row,true);
+        CHECK(row.size()==8);
+        return static_cast<std::uint32_t>(row[2]);
+    };
+    const auto restored=only(41);
+    CHECK(target(restored.wire_id)==29 && (restored.flags&MC_MOB_FLAG_SCREAMING));
+    en::forgive(1,t[0].uuid.data());
+    CHECK(target(restored.wire_id)==29);
+    forgive=false;
+    en::forgive(1,t[1].uuid.data());
+    CHECK(target(restored.wire_id)==29);
+    forgive=true;
+    en::forgive(1,t[1].uuid.data());
+    CHECK(!advance() && !target(restored.wire_id));
+    CHECK(!(only(41).flags&MC_MOB_FLAG_SCREAMING));
+
+    for (bool all : {false,true}) {
+        reset();
+        universal=all;
+        const auto first=summon(1,"zombified_piglin",4.,65.,5.);
+        const auto close=summon(1,"zombified_piglin",7.,65.,5.);
+        const auto far=summon(1,"zombified_piglin",44.,65.,5.);
+        CHECK(first>0 && close>0 && far>0);
+        const int attacker=mc_entity_spawn(0,4.,65.,6.,20.);
+        CHECK(attacker>=0);
+        CHECK(player_hit(nullptr,first,attacker,1.,4.,65.,6.,-1.,0,0,nullptr,nullptr,nullptr,
+                         false,0.,1.62,nullptr,0,29,t[1].uuid.data())==1);
+        p[0]={17,5.,65.,5.};
+        p[1]={29,14.,65.,5.};
+        tick(1,1,&w,p,2,6000,t);
+        CHECK(target(first)==(all?17u:29u) && target(close)==target(first) && !target(far));
+        CHECK(mc_mobs_save(dir)==3);
+        rows.clear();
+        CHECK(load_records(path,1,rows) && rows.size()==3);
+        CHECK(rows[0].state.anger_ticks && rows[1].state.anger_ticks && !rows[2].state.anger_ticks);
+        CHECK((rows[1].state.anger_target==t[1].uuid)==!all);
+        mc_entity_despawn(attacker);
+    }
+    universal=false;
+}

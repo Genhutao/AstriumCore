@@ -7590,6 +7590,7 @@ void entity_tracking_net_tick() {
 //  距离上限 6 格（vanilla 约 3 格，这里只做"明显作弊"拒绝）。
 // ===========================================================================
 void append_level_event(WriteBuffer& frame, mc::containers::Position p, int event_id, int data);
+namespace enderman_tick { void settle(int dim); }
 namespace projectile_tick {
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
 }
@@ -8409,7 +8410,11 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         p.z = pos.z;
         players.push_back(p);
         const auto mode = slot->gamemode.load(std::memory_order_acquire);
-        targets.push_back({pos.eye_height, mode == 0 || mode == 2});
+        auto& state=targets.emplace_back(mc::mobs::TargetState{pos.eye_height,mode==0 || mode==2});
+        if (state.attackable) {
+            state.look=mc::mobs::enderman::look(pos.yaw,pos.pitch);
+            std::copy_n(slot->uuid,state.uuid.size(),state.uuid.begin());
+        }
     }
     const std::int64_t ticks = world_time != nullptr ? mc_worldtime_ticks(world_time) : 0;
     const std::int64_t day_time =
@@ -8468,6 +8473,8 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         } else if ((v.flags & MC_MOB_FLAG_HURT) != 0U && (tr.flags & MC_MOB_FLAG_HURT) == 0U) {
             mc::net::append_play_entity_status(changed, static_cast<std::int32_t>(v.wire_id), 2);
         }
+        if (!created && ((tr.flags ^ v.flags) & mob_views::enderman_flags))
+            mob_views::append_enderman(changed,v);
         if (!created && ((tr.flags ^ v.flags) & mob_views::bow_flags))
             mob_views::append_bow_pose(changed,v);
         if (v.flags & MC_MOB_FLAG_POISON_HIT) poison=true;
@@ -8573,6 +8580,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         slot->visible_mobs = std::move(current);
     }
 
+    enderman_tick::settle(dimension);
     // A newly summoned attacker must be announced before its first Damage Event.
     static mc_mob_attack_event attacks[mc::mobs::kCapacity];
     const int n = mc::mobs::take_attacks(dimension, attacks, mc::mobs::kCapacity);
@@ -10141,6 +10149,7 @@ struct ClientStateJni {
     jmethodID death_method = nullptr;
     jmethodID death_menu = nullptr;
     jmethodID arrow_target = nullptr;
+    jmethodID enderman_stare = nullptr, enderman_teleport = nullptr;
     jmethodID skeleton_shoot = nullptr, skeleton_effect = nullptr;
     jmethodID arrow_contact = nullptr;
     jmethodID egg_hatch = nullptr;
@@ -10573,6 +10582,8 @@ bool client_state_actions_ensure(std::string& why) {
         jni.death_method = optional("networkPlayerDeath", "(IIIDLjava/lang/String;Z)[B");
     }
     jni.arrow_target = optional("networkArrowTarget", "(II)Z");
+    jni.enderman_stare = optional("networkEndermanStare","(III)I");
+    jni.enderman_teleport = optional("networkEndermanTeleport","(IIIDDD)[D");
     jni.skeleton_shoot = optional("networkSkeletonShoot","(IIDDDDDDD)I");
     jni.skeleton_effect = optional("networkSkeletonEffect","(II)I");
     jni.arrow_contact = optional("networkArrowContact", "(IIIIII)Z");
@@ -11079,7 +11090,7 @@ bool prepare_mob_death(HostActionCall& call, jobject hit, const mc_mob_view& mob
             }
         }
     }
-    const auto result = static_cast<jbyteArray>((ranged_source || damage_type==31) ? env->CallStaticObjectMethod(
+    const auto result = static_cast<jbyteArray>((ranged_source || damage_type==31 || damage_type==6) ? env->CallStaticObjectMethod(
         call.jni.bootstrap_cls, call.jni.fireball_death, dimension, ranged_source,
         static_cast<jint>(mob.wire_id), damage_type, loot, static_cast<jboolean>(drops),
         static_cast<jboolean>(type->hostile != 0), static_cast<jboolean>(xp_capacity), fallback) :
@@ -11247,7 +11258,7 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
     }
     const int rc = mc::mobs::player_hit(bridge, mob.wire_id, attacker_slot, damage,
         ax, ay, az, impulse, loot & 0xff, (loot & 0x100) ? 1 : 0, &health, &killed, &out_slot,
-        death.handled, death.revive, eye(), arrow, part);
+        death.handled, death.revive, eye(), arrow, part,attacker->entity_id,attacker->uuid);
     if (rc > 0 && killed && death.xp > 0) {
         std::uint8_t source[16]{};
         mob_views::mob_entity_uuid(mob.wire_id, source);
@@ -22158,6 +22169,7 @@ void player_death_watch_tick() {
             survival_sync_health(slot, "death cancelled");
             continue;
         }
+        if (!resumed) mc::mobs::enderman::forgive(dim,slot->uuid);
         if (!resumed && mc::rules::enabled(mc::rules::Id::EnderPearlsVanishOnDeath)) {
             projectiles::discard_pearls(slot->uuid);
         }
@@ -22435,6 +22447,7 @@ void experience_net_tick() {
 #include "blast_blocks.inl"
 #include "end_fight.inl"
 #include "fireball_tick.inl"
+#include "enderman_tick.inl"
 #include "projectile_tick.inl"
 #include "ender_eye_tick.inl"
 }  // namespace
@@ -22800,6 +22813,15 @@ void fireball_snapshots(int dim, int wire, std::vector<double>& out) {
             b.velocity.x,b.velocity.y,b.velocity.z,b.power,static_cast<double>(b.age),b.fire?1.:0.,
             static_cast<double>(b.type())});
     }
+}
+
+bool enderman_action(int wire,int op,int target) {
+    if (wire<=0 || op<0 || op>3) return false;
+    if (op<2) return (target==0 || target==1) && mc::mobs::enderman::pose(wire,op,target!=0);
+    int dim=-1;
+    mc_mob_view m{};
+    if (!enderman_tick::actor(wire,dim,m) || (op==3 && target<=0)) return false;
+    return enderman_tick::teleport(dim,m,mc::mobs::enderman::Reason::toward,op==3 ? target : 0);
 }
 
 bool creeper_action(int dimension,int wire,int op,int value,int revision) {

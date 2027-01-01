@@ -30,6 +30,9 @@ struct State {
     bool on_ground = false;
     int glow_ticks = 0;
     ArrowEffects tipped;
+    // Neutral monsters remember an account, never a player wire or pool slot.
+    std::array<std::uint8_t,16> anger_target{};
+    int anger_ticks{};
     // Remaining time only while on disk or waiting for a chunk. The live
     // entity uses combat_state::fire_until_tick, shared with Bukkit.
     int fire_ticks = 0;

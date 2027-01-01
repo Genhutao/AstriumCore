@@ -19,13 +19,14 @@
 #include "gameplay_rules.h"
 #include "ghast.h"
 #include "skeleton.h"
+#include "enderman.h"
 #include "mob_worlds.h"
 #include "mob_spawn_fixture.h"
 
 struct mc_chunk_store {
     bool loaded = true, wall = false, short_room = false, fluid = false, bricks = false;
     int missing_x = 999;
-    bool tunnel = false;
+    bool tunnel = false, water = false;
     int shore = 0;
 };
 
@@ -35,7 +36,7 @@ namespace hot = mcchajian::bridge::hot;
 mc_chunk_store worlds[3];
 std::array<std::uint16_t,4096> floor_cells{}, wall_cells{};
 unsigned checks = 0, candidates = 0, rejected = 0;
-bool can_spawn = true;
+bool can_spawn = true, forgive = true, universal = false;
 int admit = 0;
 
 void check(bool ok, const char* text, int line) {
@@ -554,6 +555,8 @@ void tipped_arrows(const char* dir) {
     CHECK(magic!="MCMOBS9\n");
 }
 
+#include "neutral_mob_cases.inl"
+
 void drops() {
     reset();
     const int tear = furnace_item_id_by_name("minecraft:ghast_tear");
@@ -617,6 +620,7 @@ extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s,int x,int y,int z)
         if (s->shore==1) return 0;
         if (y==65) return 3;
     }
+    if (s->water && y==65) return 4;
     if (s->tunnel && y>=67) return 1;
     if (s->short_room && y==70) return 1;
     if (s->fluid && x==10 && y==68 && z==6) return 3;
@@ -624,13 +628,17 @@ extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s,int x,int y,int z)
     if (s->wall && x==8 && y>=64) return 1;
     return y==64 ? 1u : 0u;
 }
-extern "C" std::uint32_t mc_reg_state_count() { return 4; }
+extern "C" std::uint32_t mc_reg_state_count() { return 5; }
 extern "C" std::uint32_t mc_reg_block_of_state(std::uint32_t state) { return state; }
 extern "C" const char* mc_reg_block_name(std::uint32_t block) {
-    return block==1 ? "netherrack" : block==2 ? "nether_bricks" : block==3 ? "lava" : "air";
+    return block==1 ? "netherrack" : block==2 ? "nether_bricks" : block==3 ? "lava" : block==4 ? "water" : "air";
 }
 extern "C" std::uint32_t mc_reg_flags(std::uint32_t block) { return block ? MC_REG_FLAG_SOLID : 0u; }
-int mc::rules::get(Id id) noexcept { return id==Id::SpawnMonsters ? can_spawn : 1; }
+int mc::rules::get(Id id) noexcept {
+    if (id==Id::UniversalAnger) return universal;
+    if (id==Id::ForgiveDeadPlayers) return forgive;
+    return id==Id::SpawnMonsters ? can_spawn : 1;
+}
 extern "C" void mc_itemdrop_ensure_init() { hot::g_itemdrop_block.header.magic = MC_ITEMDROP_MAGIC; }
 extern "C" mc_bridge* mc_bridge_create(std::size_t,std::size_t) { std::abort(); }
 extern "C" void mc_bridge_destroy(mc_bridge*) { std::abort(); }
@@ -651,6 +659,7 @@ int main(int argc, char** argv) {
     combat(argv[1]);
     fuses(argv[1]);
     tipped_arrows(argv[1]);
+    neutral_mobs(argv[1]);
     drops();
     mc_mobs_shutdown();
     std::printf("PASS ghast spawn, sight, flight, combat, storage and loot checks=%u\n",checks);

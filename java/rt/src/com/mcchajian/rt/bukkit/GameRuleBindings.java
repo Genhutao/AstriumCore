@@ -17,7 +17,8 @@ public final class GameRuleBindings {
             "players_nether_portal_creative_delay", "water_source_conversion",
             "lava_source_conversion", "spawn_monsters", "players_sleeping_percentage",
             "ender_pearls_vanish_on_death", "entity_drops", "mob_griefing",
-            "block_explosion_drop_decay", "mob_explosion_drop_decay");
+            "block_explosion_drop_decay", "mob_explosion_drop_decay",
+            "forgive_dead_players", "universal_anger");
     private static final Set<String> WRITABLE = Set.of(
             "advance_time", "advance_weather", "spawn_mobs", "mob_drops", "block_drops",
             "fire_spread_radius_around_player", "random_tick_speed", "pvp", "keep_inventory",

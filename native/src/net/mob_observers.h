@@ -14,6 +14,7 @@
 #include "../world/mobs.h"
 #include "../world/mob_identity.h"
 #include "../world/skeleton.h"
+#include "../world/enderman.h"
 #include "../world/blaze.h"
 #include "../world/creeper.h"
 
@@ -64,6 +65,20 @@ inline std::uint8_t entity_flags(std::uint32_t flags) noexcept {
                                      ((flags & MC_MOB_FLAG_BURNING) ? kPlayEntityFlagOnFire : 0));
 }
 
+inline constexpr unsigned enderman_flags=MC_MOB_FLAG_SCREAMING | MC_MOB_FLAG_STARED;
+inline void append_enderman(WriteBuffer& frame,const mc_mob_view& v) {
+    WriteBuffer payload;
+    payload.append_varint(static_cast<std::int32_t>(v.wire_id));
+    payload.append_u8(17); // DATA_CREEPY
+    payload.append_varint(8);
+    payload.append_u8((v.flags & MC_MOB_FLAG_SCREAMING) ? 1 : 0);
+    payload.append_u8(18); // DATA_STARED_AT
+    payload.append_varint(8);
+    payload.append_u8((v.flags & MC_MOB_FLAG_STARED) ? 1 : 0);
+    payload.append_u8(0xff);
+    packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
+}
+
 inline constexpr unsigned bow_flags=MC_MOB_FLAG_DRAWING | MC_MOB_FLAG_AGGRESSIVE;
 inline void append_bow_pose(WriteBuffer& frame,const mc_mob_view& v) {
     WriteBuffer payload;
@@ -111,6 +126,8 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
         append_play_dragon(frame, static_cast<int>(v.wire_id), static_cast<float>(v.health),
                            static_cast<int>(v.flags >> MC_MOB_DRAGON_PHASE_SHIFT));
     }
+    if (v.net_type==mc::mobs::enderman::type && (v.flags & enderman_flags))
+        append_enderman(frame,v);
     if (mc::mobs::skeleton::archer(v.net_type)) {
         constexpr PlayEquipmentItem bow{0,-1,1,894}; // main hand, registry 774
         const auto id=static_cast<std::int32_t>(v.wire_id);

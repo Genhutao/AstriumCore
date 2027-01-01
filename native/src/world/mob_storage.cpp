@@ -27,7 +27,9 @@ static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(double) == 8);
 // v8 carries remaining fire, plus creeper settings when non-default.
 // The header distinguishes v5, v6 and v7 payloads without an empty arena.
 // v9 extends the per-row flags with a sparse trio of tipped-arrow
-// timers. Continue to write v1-v8-compatible records when all expire.
+// timers. v10 adds an account UUID and remaining anger for neutral mobs.
+// Continue to select the oldest format capable of storing the active state.
+constexpr char kAngry[] = "MCMOB10\n";
 constexpr char kTipped[] = "MCMOBS9\n";
 constexpr char kCombat[] = "MCMOBS8\n";
 constexpr char kArena[] = "MCMOBS7\n";
@@ -70,6 +72,10 @@ bool valid(const Record& record) {
         std::fabs(s.x) <= 30000000 && std::fabs(s.z) <= 30000000 && std::fabs(s.y) <= 4096 &&
         std::isfinite(s.vx) && std::isfinite(s.vy) && std::isfinite(s.vz) &&
         std::isfinite(s.yaw) && std::isfinite(s.pitch) && std::isfinite(s.health) && s.health > 0 &&
+        s.anger_ticks>=0 && s.anger_ticks<=780 &&
+        (!s.anger_ticks || record.name=="enderman" || record.name=="zombified_piglin") &&
+        // A live timer without a UUID records universal anger.
+        (s.anger_ticks || s.anger_target==std::array<std::uint8_t,16>{}) &&
         s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
         s.fire_ticks >= 0 && s.tipped.valid() && s.explosive.valid() && (!s.explosive.changed() || record.name=="creeper") &&
         s.growth_ticks <= breeding::growth && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
@@ -86,7 +92,7 @@ bool valid(const Record& record) {
         (s.love_ticks || (!s.love_item && s.breeder == std::array<std::uint8_t,16>{}));
 }
 
-bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits, bool combat, bool tipped, Record& record) {
+bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits, bool combat, bool tipped, bool angry, Record& record) {
     std::uint16_t length;
     if (!reader.next(length) || !length || length > kNameLimit || reader.remaining < length) return false;
     record.name.assign(reinterpret_cast<const char*>(reader.current), length);
@@ -108,7 +114,7 @@ bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits
     }
     if (combat) {
         std::uint8_t special{};
-        if (!reader.next(s.fire_ticks) || !reader.next(special) || special>(tipped ? 3 : 1)) return false;
+        if (!reader.next(s.fire_ticks) || !reader.next(special) || special>(angry ? 7 : tipped ? 3 : 1)) return false;
         if (special&1) {
             std::uint8_t flags{};
             auto& c=s.explosive;
@@ -119,6 +125,8 @@ bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits
         }
         if ((special&2) && (!reader.next(s.tipped.slowness) || !reader.next(s.tipped.poison) ||
                             !reader.next(s.tipped.weakness) || !s.tipped.packed())) return false;
+        if ((special&4) && (!reader.next(s.anger_ticks) || !s.anger_ticks ||
+                            !reader.next(s.anger_target))) return false;
     }
     s.on_ground = grounded != 0;
     return valid(record);
@@ -215,7 +223,8 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::ifstream input(path, std::ios::binary);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool tipped = !std::memcmp(bytes.data(), kTipped, kMagicBytes);
+    const bool angry = !std::memcmp(bytes.data(), kAngry, kMagicBytes);
+    const bool tipped = angry || !std::memcmp(bytes.data(), kTipped, kMagicBytes);
     const bool combat = tipped || !std::memcmp(bytes.data(), kCombat, kMagicBytes);
     bool extended = !std::memcmp(bytes.data(), kArena, kMagicBytes);
     bool battle = extended || !std::memcmp(bytes.data(), kBattle, kMagicBytes);
@@ -246,7 +255,7 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::vector<Record> staged;
     staged.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (!decode(reader, legacy, effects, hatches, traits, combat, tipped, staged.emplace_back())) return false;
+        if (!decode(reader, legacy, effects, hatches, traits, combat, tipped, angry, staged.emplace_back())) return false;
     }
     end::Arena staged_arena;
     if (extended && !decode_arena(reader, staged_arena)) return false;
@@ -286,7 +295,10 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     if (!battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool tipped = std::any_of(records.begin(),records.end(),[](const Record& row) {
+    const bool angry = std::any_of(records.begin(),records.end(),[](const Record& row) {
+        return row.state.anger_ticks!=0;
+    });
+    const bool tipped = angry || std::any_of(records.begin(),records.end(),[](const Record& row) {
         return row.state.tipped.packed()!=0;
     });
     const bool combat = tipped || std::any_of(records.begin(), records.end(), [](const Record& row) {
@@ -300,7 +312,7 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
     if (combat) append(bytes,static_cast<std::uint8_t>(extended ? 7 : battle ? 6 : 5));
@@ -325,7 +337,8 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             const auto& c=row.state.explosive;
             append(bytes,row.state.fire_ticks);
             const auto& effect=row.state.tipped;
-            append(bytes,static_cast<std::uint8_t>((c.changed()?1:0)|(effect.packed()?2:0)));
+            append(bytes,static_cast<std::uint8_t>((c.changed()?1:0)|(effect.packed()?2:0)|
+                                                   (row.state.anger_ticks?4:0)));
             if (c.changed()) {
                 append(bytes,c.length);
                 append(bytes,c.elapsed);
@@ -336,6 +349,10 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
                 append(bytes,effect.slowness);
                 append(bytes,effect.poison);
                 append(bytes,effect.weakness);
+            }
+            if (row.state.anger_ticks) {
+                append(bytes,row.state.anger_ticks);
+                append(bytes,row.state.anger_target);
             }
         }
     }

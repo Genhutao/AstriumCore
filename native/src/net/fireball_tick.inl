@@ -136,13 +136,13 @@ int owner(int wire) {
 struct Cause {
     int dimension;
     int wire;
-    int kind; // 0 crystal, 1 large fireball, 3 small fireball, 4 creeper, 5 burning, 6 hostile arrow, 7 poison
+    int kind; // 0 crystal, 1 large fireball, 3 small fireball, 4 creeper, 5 burning, 6 hostile arrow, 7 poison, 8 water
     int owner;
     bool player;
     bool valid() const {
         if (kind==1 || kind==3) return active(wire);
         if (kind==4) return mc::mobs::creeper::active(dimension,wire);
-        if (kind==5 || kind==7) return wire==0;
+        if (kind==5 || kind==7 || kind==8) return wire==0;
         if (kind==6) {
             const auto* a=projectiles::by_id(wire);
             return a && a->mob_shot() && a->dimension==dimension && a->mob_owner==owner;
@@ -173,6 +173,7 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
     const int target=static_cast<int>(m.wire_id), dim=cause.dimension;
     const auto contact=[&] {
         if (!cause.valid()) return false;
+        if (cause.kind==8) return mc::mobs::enderman::wet(m);
         if (cause.kind!=6) return true;
         const auto* a=projectiles::by_id(cause.wire);
         const auto* def=mc_mobs_type_by_id(m.net_type);
@@ -182,7 +183,7 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
     };
     if (!contact()) return 0;
     HostActionCall call;
-    const bool events=call.env && call.jni.fireball_damage && (cause.wire || type==31 || cause.kind==7);
+    const bool events=call.env && call.jni.fireball_damage && (cause.wire || type==31 || cause.kind==7 || cause.kind==8);
     if (events) {
         amount=call.env->CallStaticDoubleMethod(call.jni.bootstrap_cls,call.jni.fireball_damage,
                                                 dim,cause.wire,target,type,amount);

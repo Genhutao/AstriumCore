@@ -1,0 +1,11 @@
+name: EndermanProbe
+version: "1.0"
+main: probe.EndermanProbe
+api-version: "1.21"
+commands:
+  enderprobe:
+    description: Observe gaze, targets, escape and teleport events
+    permission: enderprobe.admin
+permissions:
+  enderprobe.admin:
+    default: op

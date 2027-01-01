@@ -2060,6 +2060,14 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
     }
 
+    public static int networkEndermanStare(int dimension, int wire, int player) {
+        return com.mcchajian.rt.bukkit.EndermanActions.stare(dimension, wire, player);
+    }
+
+    public static double[] networkEndermanTeleport(int dimension, int wire, int reason, double x, double y, double z) {
+        return com.mcchajian.rt.bukkit.EndermanActions.teleport(dimension, wire, reason, x, y, z);
+    }
+
     public static int networkCreeperUse(int dimension, int wire, int actor, int hand) {
         return com.mcchajian.rt.bukkit.CreeperActions.use(dimension, wire, actor, hand);
     }

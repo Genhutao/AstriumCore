@@ -125,13 +125,11 @@ public final class FireballEvents {
         McWorld.requireEntityThread();
         lastStrike = null;
         if (mob <= 0 || !(amount > 0) || !Float.isFinite((float) amount)) return -1;
-        boolean burning = type == 31;
-        boolean poison = type == 27;
-        if (burning || poison) {
-            if (wire != 0) return -1;
-        } else if (wire <= 0) return -1;
+        boolean environmental = type == 6 || type == 27 || type == 31;
+        if (environmental ? wire != 0 : wire <= 0) return -1;
         var damageType = switch (type) {
             case 0 -> DamageType.ARROW;
+            case 6 -> DamageType.DROWN;
             case 27 -> DamageType.MAGIC;
             case 31 -> DamageType.ON_FIRE;
             case 14 -> DamageType.FIREBALL;
@@ -146,9 +144,9 @@ public final class FireballEvents {
         Entity direct = type == 0 ? SkeletonArrows.source(world, wire) : source(world, wire);
         if (direct == null && (type == 9 || type == 35)) direct = DragonEvents.crystal(world, wire);
         if (direct == null && type == 9) direct = CreeperActions.source(world, wire);
-        if (direct == null && !burning && !poison) return -1;
+        if (direct == null && !environmental) return -1;
         var victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(mob));
-        if (victim == null || victim.isDead() || (burning || direct instanceof SmallFireball) &&
+        if (victim == null || victim.isDead() || (type == 31 || direct instanceof SmallFireball) &&
                 CombatMob.fireImmune(victim.getType())) return -1;
         var builder = DamageSource.builder(damageType);
         if (direct != null) builder.withDirectEntity(direct);
@@ -156,8 +154,13 @@ public final class FireballEvents {
             if (shot instanceof SmallFireball && (type == 9 || type == 35)) return -1;
             if (shot.getShooter() instanceof Entity owner) builder.withCausingEntity(owner);
         } else if (direct != null) builder.withCausingEntity(direct);
-        var cause = poison ? DamageCause.POISON : burning ? DamageCause.FIRE_TICK :
-                type == 9 || type == 35 ? DamageCause.ENTITY_EXPLOSION : DamageCause.PROJECTILE;
+        var cause = switch (type) {
+            case 6 -> DamageCause.DROWNING;
+            case 27 -> DamageCause.POISON;
+            case 31 -> DamageCause.FIRE_TICK;
+            case 9, 35 -> DamageCause.ENTITY_EXPLOSION;
+            default -> DamageCause.PROJECTILE;
+        };
         var strike = new PlayerProtection(victim, builder.build(), cause, amount, 0, false, 0, 0);
         call(strike.event());
         if (!strike.accept() || direct != null && !direct.isValid() || !victim.isValid() || victim.isDead()) return -1;

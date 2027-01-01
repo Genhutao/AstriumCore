@@ -4172,6 +4172,13 @@ jboolean JNICALL mc_jni_worldIgnitePortal(JNIEnv* env, jclass, jint dim, jintArr
     MC_JNI_GUARD_END(env, "mc_jni_worldIgnitePortal", JNI_FALSE)
 }
 
+jboolean JNICALL mc_jni_endermanAction(JNIEnv* env,jclass,jint wire,jint op,jint target) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"endermanAction")) return JNI_FALSE;
+    return mc::net::enderman_action(wire,op,target) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env,"mc_jni_endermanAction",JNI_FALSE)
+}
+
 jlong JNICALL mc_jni_mobArrowEffects(JNIEnv* env,jclass,jint wire) {
     MC_JNI_GUARD_BEGIN
     if (wire<=0 || !world_data_for_java(env,"mobArrowEffects")) return 0;
@@ -5536,6 +5543,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_worldIgnitePortal)}
                     };
                     rc = env_->RegisterNatives(local,portal,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"endermanAction","(III)Z")) {
+                    JNINativeMethod action={const_cast<char*>("endermanAction"),const_cast<char*>("(III)Z"),
+                                            to_jni_fn(&mc_jni_endermanAction)};
+                    rc=env_->RegisterNatives(local,&action,1);
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

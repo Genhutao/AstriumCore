@@ -34,6 +34,7 @@
 #include "ghast.h"
 #include "blaze.h"
 #include "skeleton.h"
+#include "enderman.h"
 #include "mob_navigation.h"
 #include "melee_reach.h"
 #include "mob_worlds.h"
@@ -85,7 +86,7 @@ struct Mob : mc::mobs::State {
     int wander_ticks = 0;
     double wander_dx = 0.0, wander_dz = 0.0;
     std::int32_t target_player = 0;
-    int anger_ticks = 0;
+    mc::mobs::enderman::Focus focus;
     mc::mobs::navigation::Route route;
     mc::mobs::breeding::Courtship court;
     std::shared_ptr<mc::mobs::dragon::Pose> dragon_parts;
@@ -109,6 +110,7 @@ struct MobWorld {
     mc_chunk_store* store = nullptr;
     std::uint64_t rng = 0;
     std::vector<mc_mob_attack_event> attacks;
+    std::vector<mc::mobs::enderman::Request> attention;
     std::vector<mc::mobs::Record> pending;
     std::vector<std::pair<std::uint32_t,std::uint32_t>> births;
     mc::mobs::Breed breeding;
@@ -1880,7 +1882,6 @@ static int finish_hit(MobWorld& world, int idx, int rc, double impulse, int loot
     if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) {
         return -1;
     }
-    if (rc == MC_COMBAT_HIT) m.anger_ticks = 400;
     if (m.love_ticks) {
         breeding::reset(m);
         stop_courtship(m);
@@ -1934,11 +1935,13 @@ static int finish_hit(MobWorld& world, int idx, int rc, double impulse, int loot
     return 1;
 }
 
+#include "enderman_ai.inl"
+
 int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_pool_slot,
                double damage, double ax, double ay, double az, double impulse,
                int loot_looting, int loot_smelts, double* out_health, int* out_killed, int* out_slot,
                bool handled_loot, double revive_health, double eye_height, const projectiles::Arrow* arrow,
-               int part) {
+               int part,int attacker_wire,const std::uint8_t* attacker_uuid) {
     const auto found = locate(target_wire_id);
     if (!found.world) return 0;
     auto& world = *found.world;
@@ -1962,6 +1965,7 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
         mcchajian::bridge::hot::combat_attack_resolved(bridge, attacker_pool_slot, m.pool_slot,
             static_cast<float>(damage), false, impulse, m.on_ground, revive_health,
             arrow ? arrow->vx : 0., arrow ? arrow->vz : 0.);
+    if (rc==MC_COMBAT_HIT) enderman::retaliate(world,m,attacker_wire,attacker_uuid);
     return finish_hit(world,idx,rc,impulse,loot_looting,loot_smelts,handled_loot,out_health,out_killed);
 }
 
@@ -2023,6 +2027,8 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     out.flags = mob->on_ground ? MC_MOB_FLAG_ON_GROUND : 0u;
     if (mob->growth_ticks) out.flags |= MC_MOB_FLAG_BABY;
     if (mob->charging()) out.flags |= MC_MOB_FLAG_CHARGING;
+    if (mob->focus.screaming) out.flags |= MC_MOB_FLAG_SCREAMING;
+    if (mob->focus.stared) out.flags |= MC_MOB_FLAG_STARED;
     return true;
 }
 
@@ -2060,7 +2066,8 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
             // Bits 32..47 carry the unsigned breeding cooldown. No bits are
             // borrowed from the full-width glowing timer or hostile target ID.
             const auto extra=(m.charging() ? 1u<<16 : 0u) | (m.bow.seen ? 1u<<17 : 0u) |
-                    (static_cast<std::uint32_t>(m.bow.draw)<<18);
+                    (static_cast<std::uint32_t>(m.bow.draw)<<18) |
+                    (m.focus.screaming ? 1u<<23 : 0u) | (m.focus.stared ? 1u<<24 : 0u);
             rows.push_back(pair(extra | m.cooldown, status));
         }
     };
@@ -2203,6 +2210,8 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
         if (m.charging()) v.flags |= MC_MOB_FLAG_CHARGING;
         if (m.poison_hit) v.flags |= MC_MOB_FLAG_POISON_HIT;
+        if (m.focus.screaming) v.flags |= MC_MOB_FLAG_SCREAMING;
+        if (m.focus.stared) v.flags |= MC_MOB_FLAG_STARED;
         if (m.bow.draw) v.flags |= MC_MOB_FLAG_DRAWING;
         if (m.bow.seen) v.flags |= MC_MOB_FLAG_AGGRESSIVE;
         if (v.net_type==creeper::type) {
@@ -2237,6 +2246,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     if (store == nullptr) return;
     world.store = store;
     world.attacks.clear();
+    world.attention.clear();
     if (!world.pending.empty() && tick_index % 10 == 0) activate_pending(world);
     if (peaceful) {
         // Peaceful removes only species disallowed in that difficulty. This
@@ -2347,11 +2357,12 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
 
         if (m.flight) ghast::move(store, dimension, m, *m.flight, [&] { return rng_unit(world); });
 
-        // Neutral mobs only acquire players after being hurt. This does not
-        // model group anger, eye contact or a persistent anger target.
-        const bool hostile = !peaceful && m.def && m.def->hostile && (m.anger_ticks > 0 ||
-            (std::strcmp(m.def->name, "zombified_piglin") != 0 && std::strcmp(m.def->name, "enderman") != 0));
-        if (m.anger_ticks > 0) --m.anger_ticks;
+        const bool is_enderman=m.def && m.def->id==enderman::type;
+        const bool is_piglin=m.def && m.def->id==enderman::piglin;
+        const bool neutral=is_enderman || is_piglin;
+        const bool hostile=!peaceful && m.def && m.def->hostile && (!neutral || m.anger_ticks);
+        int watching=0;
+        double observer_sq=enderman::follow_sq, observer_dx=0., observer_dz=0.;
         const bool is_blaze = m.def && m.def->id == blaze::type;
         // Ranged attackers require a clear, loaded ray to the victim's eyes.
         std::int32_t target_id = 0;
@@ -2369,8 +2380,24 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 // Creative observers keep the world active without diverting
                 // aggro. A mode change also invalidates the former route below.
                 if (targets && !targets[pi].attackable) continue;
+                if (neutral && m.anger_ticks) {
+                    if (m.anger_target==std::array<std::uint8_t,16>{}) {
+                        if (!mc::rules::enabled(mc::rules::Id::UniversalAnger)) continue;
+                    } else if (!targets || targets[pi].uuid!=m.anger_target) continue;
+                }
+                if (is_enderman && !peaceful && targets && d2<observer_sq &&
+                    enderman::looking(targets[pi].look,-dx,enderman::eye-dy-targets[pi].eye_height,-dz) &&
+                    ghast::sight(store,m,players[pi].x,players[pi].y,players[pi].z,
+                                  targets[pi].eye_height,enderman::eye)) {
+                    watching=players[pi].entity_id;
+                    observer_sq=d2;
+                    observer_dx=dx;
+                    observer_dz=dz;
+                }
                 if (!hostile || d2 >= target_distance_sq) continue;
-                if (m.flight) {
+                if (neutral) {
+                    if (d2>(is_enderman ? enderman::follow_sq : 35.*35.)) continue;
+                } else if (m.flight) {
                     if (!(d2 < ghast::range_sq)) continue;
                     const bool retained = m.target_player == players[pi].entity_id;
                     if (retained) former_in_range = true;
@@ -2388,6 +2415,37 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 target_y = players[pi].y;
                 if (targets) target_eye = targets[pi].eye_height;
                 target_dz = dz;
+            }
+        }
+        if (m.anger_ticks && is_enderman && target_id!=m.target_player)
+            m.focus.screaming=target_id!=0;
+        if (m.anger_ticks && (!target_id || m.anger_target==std::array<std::uint8_t,16>{}) && --m.anger_ticks==0) {
+            target_id=0;
+            m.anger_target={};
+            m.focus={};
+        }
+        bool freeze=false;
+        if (is_enderman) {
+            auto& focus=m.focus;
+            if (focus.teleport_delay>0) --focus.teleport_delay;
+            const bool wet=!peaceful && m.age_ticks%10==0 && enderman::soaked(world,m);
+            if (wet) world.attention.push_back({m.wire_id,0,enderman::Reason::water});
+            if (!m.anger_ticks) {
+                if (focus.observe(watching) && !wet)
+                    world.attention.push_back({m.wire_id,watching,enderman::Reason::acquire});
+                freeze=watching && focus.ticks<=enderman::attention && !focus.retry;
+            } else {
+                freeze=watching && watching==target_id && target_distance_sq<=256.;
+                if (!wet && !focus.teleport_delay && freeze && target_distance_sq<16.) {
+                    world.attention.push_back({m.wire_id,target_id,enderman::Reason::stare});
+                    focus.teleport_delay=10;
+                }
+                if (!wet && target_id && !watching && target_distance_sq>256.) {
+                    if (++focus.distant>=30 && !focus.teleport_delay) {
+                        world.attention.push_back({m.wire_id,target_id,enderman::Reason::toward});
+                        focus.distant=0;
+                    }
+                } else focus.distant=0;
             }
         }
         const bool archer=m.def && skeleton::archer(m.def->id);
@@ -2426,6 +2484,10 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (m.flight) {
             move_dx = target_id ? target_dx : m.vx;
             move_dz = target_id ? target_dz : m.vz;
+        } else if (freeze) {
+            m.route.cancel();
+            move_dx=observer_dx;
+            move_dz=observer_dz;
         } else if (archer && m.bow.seen) {
             // Hold a stable aim through the initial draw. Once established,
             // strafe at half pace, testing the leading corners for hazards.
@@ -2518,8 +2580,8 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (is_blaze && !m.on_ground && m.vy < 0.) m.vy *= .6;
         if (!m.flight && !motion::move(store, size, m, move_dx * speed, move_dz * speed) &&
                 m.on_ground) m.wander_ticks = 0;
-        if (!m.flight && !volley && !swelling && !m.bow.seen && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
-        if (!m.bow.seen && (speed > 0.0 || m.flight || volley || swelling) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
+        if (!m.flight && !volley && !swelling && !m.bow.seen && !freeze && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
+        if (!m.bow.seen && (speed > 0.0 || m.flight || volley || swelling || freeze) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
             m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);
         }
         if (m.y < -70.0) {

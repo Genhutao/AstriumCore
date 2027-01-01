@@ -77,7 +77,8 @@ int player_hit(mc_bridge* bridge, std::uint32_t wire, int attacker, double damag
                double ax, double ay, double az, double impulse, int looting, int smelts,
                double* out_health, int* out_killed, int* out_slot,
                bool handled_loot = false, double revive_health = 0.0, double eye_height = 1.62,
-               const projectiles::Arrow* arrow = nullptr, int part = 0);
+               const projectiles::Arrow* arrow = nullptr, int part = 0,
+               int attacker_wire = 0, const std::uint8_t* attacker_uuid = nullptr);
 // A ranged contact has already been swept on the host tick. Validate its
 // exact actor snapshot again after all synchronous damage/death listeners.
 int impact_hit(mc_bridge* bridge, int dimension, const mc_mob_view& expected, int source_slot,
@@ -98,6 +99,8 @@ std::uint64_t arrow_effects(std::uint32_t wire);
 struct TargetState {
     double eye_height;
     bool attackable;
+    std::array<double,3> look{};
+    std::array<std::uint8_t,16> uuid{};
 };
 inline constexpr double kAttackReachSq = 2.2 * 2.2;
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,

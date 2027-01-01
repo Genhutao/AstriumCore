@@ -831,6 +831,8 @@ public final class NativeBridge {
     public static native int[] creeperState(int dimension, int entityId);
     /** Compare-and-apply a power, fuse, radius, ignition or forced explosion request on the world thread. */
     public static native boolean creeperAction(int dimension, int entityId, int operation, int value, int revision);
+    /** Enderman flags (0 scream, 1 stared) or movement (2 random, 3 toward target wire). */
+    public static native boolean endermanAction(int wire, int operation, int value);
     /** Server-thread transaction on the End fight or a specific crystal. */
     public static native boolean endAction(int action, int[] arguments);
     /** 0 reserve an unpublished wire ID, 1 revalidate and publish, 2 abandon the reservation. */
