@@ -1535,6 +1535,18 @@ public:
             }
             if (modern_) {
                 if (id == 0x00) return acknowledgement();
+                if (id == 0x3b && tables_.format().since_26_3()) {
+                    // SignTextSlot is the final VarInt in 26.3+, after a
+                    // fixed-size list of four lines. 774 puts a boolean first.
+                    if (!bytes(8)) return false;
+                    const auto front = out_.size();
+                    out_.append_u8(0);
+                    for (int i = 0; i < 4; ++i) if (!text()) return false;
+                    std::int32_t slot{};
+                    if (in_.read_varint(slot) != ok || slot < 0 || slot > 1 || !in_.empty()) return false;
+                    out_.raw()[front] = static_cast<std::uint8_t>(slot);
+                    return true;
+                }
                 if (source == 0x01) {  // 26.x Attack -> 774 Interact(ATTACK)
                     std::int32_t target{};
                     if (!number(target) || !in_.empty()) return false;

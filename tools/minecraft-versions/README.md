@@ -94,19 +94,22 @@ $world = "$batch/translated-340-02/astrium/backend/world"
 $common = @('--java', $java, '--java25', $java25, '--references', "$batch/references")
 $run = "$batch/direct-matrix"
 python -u -B "$tools/run_native_matrix.py" @common --host $exe --classes java/rt/build/classes `
-    --demo java/demo/build/classes --world $world --out $run --minimum 764 --full
-python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 764 --full
+    --demo java/demo/build/classes --world $world --out $run --minimum 762 --full
+python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 762 --full
 ```
 
-- `--minimum 764` 选择 1.20.2 到 26.4，共 23 个发行版。`--minimum 765` 选择 1.20.3 到 26.4，共 22 个发行版。`--minimum 766` 选择 1.20.5 到 26.4，共 20 个发行版。`--minimum 767` 选择 1.21 到 26.4，共 18 个发行版。`--minimum 768` 可复现 16 版报告，`--minimum 769` 可复现 14 版报告，`--minimum 773` 可复现最先接入的九个版本。省略该参数会覆盖当前所有可写适配器。
+- `--minimum 762` 选择 1.19.4 到 26.4 的 26 个发行版，横跨 17 个协议。`--minimum 763` 从 1.20 开始，共 25 版。省略该参数会覆盖当前所有可写适配器。
+- `--minimum 764` 选择 1.20.2 到 26.4，共 23 个发行版。`--minimum 765` 选择 1.20.3 到 26.4，共 22 个发行版。`--minimum 766` 选择 1.20.5 到 26.4，共 20 个发行版。`--minimum 767` 选择 1.21 到 26.4，共 18 个发行版。`--minimum 768` 可复现 16 版报告，`--minimum 769` 可复现 14 版报告，`--minimum 773` 可复现最先接入的九个版本。
 - 初次运行生成 `$run/tables/native<协议>-tables`。之后可用 `--tables "$run/tables"` 复用。每次使用新输出目录。脚本串行运行 JVM，先验证拒绝危险存档，再做两轮各版本背包合成、停服、切换协议和重登。第二轮还检查可疑炖菜组件在存档和网络中的效果与持续时间。
 - `--full` 追加工作台和共享箱实测、各协议的启动拒绝、三轮世界读写与三人同时在线。`--replay` 不启动宿主，只读取已完成的 PLAY 转录和存档，复核原始 JAR 的包编解码。每个适配发行版独立读取对应原版类库，普通 774 对照使用协议脚本复核。现场拒绝启动用例只在实机阶段执行。
 - 如使用不同构建目录，可增加 `--deps-cp <依赖清单>`，并替换示例中的宿主、Java 类目录和未改动测试世界。切勿把先前运行的 `server/world` 副本用作下一次的输入。
 
-## 1.20.2 至 1.21.10 原生接入可写的 1.21.11 世界
+## 1.19.4 至 1.21.10 原生接入可写的 1.21.11 世界
 
 | 普通宿主参数 | 可接入版本 | 动态注册表 | 主要差异 |
 |---|---|---:|---|
+| `--compat-762 <表目录>` | 1.19.4 | 6 张 116 项 | 登录直接进入 PLAY，单面告示牌，区块光照与多方块更新含边界标记，无传送门冷却字段 |
+| `--compat-763 <表目录>` | 1.20、1.20.1 | 6 张 145 项 | 登录直接进入 PLAY，Join 内嵌注册表，双面告示牌，无区块批次回执 |
 | `--compat-764 <表目录>` | 1.20.2 | 6 张 145 项 | JSON 文本、旧 NBT 物品、1,174 条具名配方，工作台菜单编号 11 |
 | `--compat-765 <表目录>` | 1.20.3、1.20.4 | 6 张 145 项 | 单包注册表、旧 NBT 物品、1,174 条具名配方，无已知数据包协商 |
 | `--compat-766 <表目录>` | 1.20.5、1.20.6 | 8 张 196 项 | 旧属性修饰符 UUID、静态附魔编号、1,175 条具名配方，屏蔽实验内容 |
@@ -119,6 +122,17 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 | `--compat-773 <表目录>` | 1.21.9、1.21.10 | 21 张 363 项 | 方块状态与 774 一致，仍需转换物品和部分实体编号 |
 
 单协议脚本均接受 `--protocol <协议号>`。示例使用 773，改成其他版本时为四条命令加相同的参数，使用不同的表目录和新的报告目录。直连早期版本须使用 `online-mode=false`，无法表达的真实物品、区块状态和未支持的组件会中止对应连接。1.20.5 至 1.21.4 的窗口点击目前只接收无组件的预测栈，服务端仍可下发和持久化已支持的组件。
+
+762 的原版默认数据包有 1,089 条具名配方，其中 1,031 个键可对应 774。适配器双向映射 21,798 个方块状态，排除仅由实验特性开启的 72 种物品、65 种方块（1,927 个状态）及两种实体，也不转换槽位布局不同的旧锻造台。763 的两份发行版都用自己的原版 JAR 校验，24,135 个状态可双向映射，1,174 条配方中可对应 1,160 个键。缺失的注册项不会以任意相近方块覆盖存档。
+
+以下是 762 接入后的独立回环验收记录。证据文件保存在本机 `build/tmp/continuation/versions/acceptance-762/`，不随仓库分发。每项均由协议客户端直连宿主，原版 JAR 用于复读录制的帧。此处不声称测试过图形客户端或对外监听。
+
+| 验收范围 | 实测结果与本机证据 |
+|---|---|
+| 启动与三次读写 | [12 个拒绝用例](../../build/tmp/continuation/versions/acceptance-762/guard762-arena16a.json)，[10 次会话](../../build/tmp/continuation/versions/acceptance-762/762-arena16ba.json)含两次重启、移动、放置、破坏、箱子存取和重读。[1.19.4 原版](../../build/tmp/continuation/versions/acceptance-762/762-arena16ba-stock1.json)复读 1,000 帧、702 个区块。 |
+| 762、774、778 同场 | [混合会话](../../build/tmp/continuation/versions/acceptance-762/mix762-arena16ba.json)核对实体移动、姿态、聊天、建造、物品和同 UUID 重登。[两端原版](../../build/tmp/continuation/versions/acceptance-762/mix762-arena16ba-stock1.json)复读 357 帧和 245 帧。 |
+| 26 个发行版切换协议 | [背包](../../build/tmp/continuation/versions/acceptance-762/wood762-arena16ba.json)、[炖菜](../../build/tmp/continuation/versions/acceptance-762/stew762-arena16ba.json)与[工作站](../../build/tmp/continuation/versions/acceptance-762/stations762-arena16ba.json)各 26 个账户，重启后切换版本，共 156 次登录。25 个适配版的原版 JAR 合计复读 [19,364 帧](../../build/tmp/continuation/versions/acceptance-762/wood762-arena16ba-stock1.json)与 [10,273 帧](../../build/tmp/continuation/versions/acceptance-762/stations762-arena16ba-stock1.json)，共 800 次背包内容。 |
+| 17 个协议跨维度 | [18 个观察会话](../../build/tmp/continuation/versions/acceptance-762/end-compat-pw4_10ms.json)含 774 选择 core 和不选择两种配置，覆盖恶魂爆炸、下界返程、末地十晶、龙战及折跃门。[原版复读](../../build/tmp/continuation/versions/acceptance-762/end-compat-pw4_10ms-stock1.json)合计 44,233 帧。 |
 
 764 使用 1.20.2 和 1.21.11 两份原版服务端 JAR 生成独立适配表。它将后端文本转换成旧版 JSON，支持文本、翻译、按键、追加内容与基础样式。未覆盖的交互事件和无法转写的文本会拒绝发送。仅允许正常的 20 Hz 计时及零步进。普通服的在线认证和非回环监听仍不能启用适配。详见[1.20.2 实服与 23 版重登](../../docs/audits/2026-12-29-version-coverage.md#q189-原生-764-和-23-版重登)。
 

@@ -202,6 +202,14 @@ void check_end(int p, const std::filesystem::path& directory) {
     Client client(tables);
     const auto mapped = [&](int id) { return p == 773 ? id : tables->client(Registry::clientbound, id); };
     check_sign(client, p, mapped(0x06), p == 773 ? 7 : tables->client(Registry::block_entity, 7));
+    if (p >= 777) {
+        for (int front : {0, 1}) {
+            auto update = fields({0,0,0,0,0,0,0,0,1,'a',0,0,2,'b','c',front});
+            inbound(client, 0x3e, update, 0x3b, fields({0,0,0,0,0,0,0,0,front,1,'a',0,0,2,'b','c'}));
+            update.back() = 2;
+            inbound(client, 0x3e, update, -1);
+        }
+    }
     const auto join = [](Bytes a, const Bytes& b) {
         a.insert(a.end(), b.begin(), b.end());
         return a;
