@@ -51,9 +51,14 @@ public final class BlazeFireballProbe extends JavaPlugin implements Listener {
     private void validate(SmallFireball shot) {
         check(Bukkit.isPrimaryThread() && shot.getType() == EntityType.SMALL_FIREBALL &&
                 shot.getDisplayItem().getType() == Material.FIRE_CHARGE, "type");
+        // Subtracting rounded world-space endpoints need not recover the
+        // exact local width. Compare all six endpoints to the physical box.
+        var at = shot.getLocation();
+        var box = shot.getBoundingBox();
         check(shot.getWidth() == .3125 && shot.getHeight() == .3125 &&
-                shot.getBoundingBox().getWidthX() == .3125 && shot.getBoundingBox().getHeight() == .3125,
-                "size");
+                box.getMinX() == at.getX() - .15625 && box.getMaxX() == at.getX() + .15625 &&
+                box.getMinY() == at.getY() && box.getMaxY() == at.getY() + .3125 &&
+                box.getMinZ() == at.getZ() - .15625 && box.getMaxZ() == at.getZ() + .15625, "size");
         check(shot.isValid() && !shot.isDead() && shot.getWorld().getEntity(shot.getUniqueId()) == shot &&
                 Bukkit.getEntity(shot.getUniqueId()) == shot &&
                 shot.getWorld().getNearbyEntities(shot.getBoundingBox()).contains(shot) &&
