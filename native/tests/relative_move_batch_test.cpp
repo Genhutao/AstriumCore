@@ -1,4 +1,5 @@
 #include "../src/net/relative_move_batch.h"
+#include "../src/net/play_chunk_scope.h"
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -6,7 +7,40 @@
 using Batch = mc::net::RelativeMoveBatch;
 using Bytes = std::vector<std::uint8_t>;
 
+static void overlapping_views() {
+    using Scope = mc::net::PlayChunkScope;
+    constexpr Scope center{0, 0, 6}, moved{1, 0, 6};
+    static_assert(!moved.retained_from({}).contains(0, 0));
+    static_assert(!Scope{}.retained_from(center).contains(0, 0));
+    static_assert(!moved.retained_from(center).contains(8, 0));
+    static_assert(moved.retained_from(center).covers(8, 0));
+    static_assert(!moved.retained_from(center).covers(-7, 0));
+    static_assert(moved.retained_from(center).contains(0, 0));
+    static_assert(!Scope{INT32_MIN, 0, 32}.contains(INT32_MAX, 0));
+    std::size_t checked = 0;
+    for (const auto r : {1, 2, 3, 6, 10, 32}) {
+        const Scope old{-11, 3, r};
+        for (const auto next : {1, r, r + 2}) {
+            for (const int dx : {-75, -2, -1, 0, 1, 75}) {
+                for (const int dz : {-3, 0, 2}) {
+                    const Scope dest{old.cx + dx, old.cz + dz, next};
+                    const auto in_flight = dest.retained_from(old);
+                    for (int x = dest.cx - next - 3; x <= dest.cx + next + 3; ++x) {
+                        for (int z = dest.cz - next - 3; z <= dest.cz + next + 3; ++z) {
+                            assert(in_flight.covers(x, z) == dest.contains(x, z));
+                            assert(in_flight.contains(x, z) == (old.contains(x, z) && dest.contains(x, z)));
+                            ++checked;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("PASS %zu checks of streaming views, additions, removals and overlap\n", checked);
+}
+
 int main() {
+    overlapping_views();
     Batch b;
     constexpr Batch::Position p{0, 0, 0};
     assert(Batch::in_range(p, {64, 300, 0}, 64));

@@ -6635,12 +6635,12 @@ void apply_mod_block_shape_followups(mc_chunk_store* store, int old_state, int n
 //    · 线缆 ClientboundBlockDestructionPacket(breakerId, pos, progress)。
 //  仅发给同一维度跟踪目标区块的其余观察者。
 // ---------------------------------------------------------------------------
-// Keep the final visibility check and enqueue ordered with Respawn. While a
-// view delta is in flight a radius of zero means no *stable* footprint yet:
-// preserve updates to chunks already serialized during that transition.
+// Preserve block changes to chunks serialized earlier in the current
+// batch. Entity publication uses contains() instead, which during streaming
+// admits only chunks shared with the previous view.
 bool receives_chunk_locked(const PlaySlot& slot, int dimension, int cx, int cz) noexcept {
     return !slot.closed && slot.dimension.load(std::memory_order_acquire) == dimension &&
-        (slot.mob_scope.radius == 0 || slot.mob_scope.contains(cx, cz));
+        (slot.mob_scope.radius == 0 || slot.mob_scope.covers(cx, cz));
 }
 
 bool send_in_view(const PlaySlotPtr& slot, const WriteBuffer& frame, int dimension, int cx, int cz) {
@@ -7164,7 +7164,7 @@ std::uint64_t sync_player_pose(const PlaySlotPtr& subject, const std::vector<Pla
         std::lock_guard publish(viewer->mob_publish_mutex);
         const auto pairing = player_pair_locked(*viewer, *subject);
         const bool visible = pairing && viewer->mob_scope.radius > 0 &&
-                receives_chunk_locked(*viewer, dimension, cx, cz);
+                viewer->dimension == dimension && viewer->mob_scope.contains(cx, cz);
         if (views.visit(viewer->entity_id, visible, pose, [&] {
             if (frame.size() == 0) write_pose();
             return play_slot_send_frame(viewer, frame);
@@ -9088,7 +9088,7 @@ void equipment_net_tick(const std::vector<PlaySlotPtr>& slots = play_slots_snaps
                     !actor->closed && !actor->respawning && !actor->portal_travel_pending &&
                     actor->player_epoch == subject.epoch && actor->dimension == subject.dimension &&
                     distance2 <= kPlayTrackRangeBlocks * kPlayTrackRangeBlocks &&
-                    receives_chunk_locked(*viewer, subject.dimension, subject.cx, subject.cz) &&
+                    viewer->dimension == subject.dimension && viewer->mob_scope.contains(subject.cx, subject.cz) &&
                     !view.hides(actor->uuid);
             if (previous && (!visible || previous->epoch != subject.epoch)) {
                 append_play_remove_entities(updates, &id, 1);
@@ -9251,7 +9251,7 @@ void passengers_net_tick(const std::vector<PlaySlotPtr>& slots = {}) {
                     subject.epoch == subject.slot->dimension_epoch.load(std::memory_order_acquire) &&
                     subject.dimension == subject.slot->dimension.load(std::memory_order_acquire) &&
                     dx * dx + dz * dz <= kPlayTrackRangeBlocks * kPlayTrackRangeBlocks &&
-                    receives_chunk_locked(*viewer, subject.dimension, subject.cx, subject.cz);
+                    viewer->dimension == subject.dimension && viewer->mob_scope.contains(subject.cx, subject.cz);
         };
         std::size_t count = 0;
         for (std::size_t i = 0; i < total; ++i) {
@@ -12695,46 +12695,29 @@ bool send_play_chunk_delta(std::uint64_t conn_index, PlayRuntime& runtime,
     {
         std::lock_guard publish(runtime.slot->mob_publish_mutex);
         scope_changed = scope != runtime.slot->mob_scope;
-        if (scope_changed) runtime.slot->mob_scope = {};
+        if (scope_changed) {
+            runtime.slot->mob_scope = scope.retained_from(runtime.slot->mob_scope);
+            runtime.slot->mob_generation = 0;
+            runtime.slot->item_generation = 0;
+            g_pose_view_revision.fetch_add(1, std::memory_order_release);
+        }
     }
     // B2：区块数据来自本连接当前维度的 store（overworld 用全局/TLS 当前 store）。
     mc_chunk_store* store = mc_store_dimension_store(runtime.dimension);
     if (store == nullptr) store = mc_store_current();
     mc::net::WriteBuffer frame;
-    if (!delta.added.empty()) {
-        frame.reserve(mc::net::kPlayChunkPayloadMaxBytes + 64);
-    }
-
+    // Control packets are already framed. Publish them as a single ordered
+    // prefix and keep streaming the large chunk bodies independently.
+    frame.reserve(24 + delta.removed.size() * 10);
     if (center_changed) {
-        frame.clear();
         mc::net::append_play_set_center_chunk_coords(frame, runtime.chunk_view.center_cx,
                                                      runtime.chunk_view.center_cz);
-        if (!play_slot_send_frame(runtime.slot, frame)) {
-            err = "play: send Set Center Chunk failed";
-            return false;
-        }
         ++runtime.chunk_center_updates;
     }
-
-    // 有新区块时先开一批（vanilla：Chunk Batch Start -> Chunk Data… -> Finished）。
-    // Forget 不属于任何批，夹在 Batch Start 与 Chunk Data 之间（顺序不影响语义）。
-    // MCCHAJIAN_CHUNK_BATCH=0 时与首屏一样整对不发（对齐 Paper 抓包）。
-    if (chunk_batch_enabled() && !delta.added.empty()) {
-        frame.clear();
+    if (chunk_batch_enabled() && !delta.added.empty())
         mc::net::append_play_chunk_batch_start(frame);
-        if (!play_slot_send_frame(runtime.slot, frame)) {
-            err = "play: send Chunk Batch Start failed";
-            return false;
-        }
-    }
-
     for (const auto& coord : delta.removed) {
-        frame.clear();
         mc::net::append_play_forget_level_chunk(frame, coord.first, coord.second);
-        if (!play_slot_send_frame(runtime.slot, frame)) {
-            err = "play: send Forget Level Chunk failed";
-            return false;
-        }
         ++runtime.chunk_forgets;
         if (runtime.chunk_detail_logs < kPlayChunkDetailLogLimit) {
             ++runtime.chunk_detail_logs;
@@ -12745,7 +12728,13 @@ bool send_play_chunk_delta(std::uint64_t conn_index, PlayRuntime& runtime,
         }
     }
 
+    if (!frame.empty() && !play_slot_send_frame(runtime.slot, frame)) {
+        err = "play: send chunk view prefix failed";
+        return false;
+    }
     if (!delta.added.empty()) {
+        frame.clear();
+        frame.reserve(65536);
         std::int32_t batch_size = 0;
         for (const auto& coord : delta.added) {
             frame.clear();
@@ -20439,7 +20428,7 @@ bool play_view_snapshot(std::int32_t entity_id, PublishedView& out) {
     if (!slot) return false;
     std::lock_guard publish(slot->mob_publish_mutex);
     const auto& scope = slot->mob_scope;
-    if (slot->closed || scope.radius <= 0) return false;
+    if (slot->closed || scope.radius <= 0 || scope.prior_radius) return false;
     out = {slot->dimension.load(std::memory_order_acquire), scope.cx, scope.cz, scope.radius,
            slot->requested_view.load(std::memory_order_relaxed)};
     return true;
