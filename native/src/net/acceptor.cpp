@@ -1331,6 +1331,7 @@ struct InventoryJni {
     jmethodID network_item_id = nullptr;
     jmethodID network_item_id_of_state = nullptr;  // (I)I state → 网络 item id（掉落物实体用）
     jmethodID capture_break_tool = nullptr;
+    jmethodID has_block_action = nullptr;
     jmethodID evaluate_block_drop_at = nullptr;
     jmethodID evaluate_block_drop = nullptr;       // (II)[I 破块真实方块战利品表（第 31/34 轮 entity）
     jmethodID break_ticks_context = nullptr;
@@ -2076,6 +2077,7 @@ bool inventory_jni_ensure() {
         return method;
     };
     jni.capture_break_tool = optional_menu_method("captureBreakTool", "(IIIIII)V");
+    jni.has_block_action = optional_menu_method("hasBlockAction", "(II)Z");
     jni.evaluate_block_drop_at = optional_menu_method("evaluateBlockDrop", "(IIIIII)[I");
     jni.menu_click = optional_menu_method("beforeMenuClick", "(IIIIII)J");
     if (jni.menu_click) {
@@ -10098,6 +10100,7 @@ struct ClientStateJni {
     jmethodID dragon_heal = nullptr;
     jmethodID crystal_hit = nullptr;
     jmethodID end_gateway = nullptr;
+    jmethodID player_portal = nullptr, portal_create = nullptr, portal_exit = nullptr;
     jmethodID fireball_launch = nullptr, fireball_hit = nullptr, fireball_prime = nullptr;
     jmethodID fireball_deflect = nullptr, fireball_damage = nullptr, fireball_death = nullptr;
     jmethodID fireball_death_applied = nullptr, block_explosion = nullptr, blast_ignite = nullptr;
@@ -10535,6 +10538,9 @@ bool client_state_actions_ensure(std::string& why) {
     jni.blast_ignite = optional("networkBlastIgnite","(IIIIII)Z");
     jni.block_explosion = optional("networkBlockExplosion","(IIIDDDF[I)[I");
     jni.end_gateway = optional("networkEndGateway","(IIIIIDDD)[D");
+    jni.player_portal = optional("networkPlayerPortal","(IIIDDD)[D");
+    jni.portal_create = optional("networkPortalCreate","(III[I)Z");
+    jni.portal_exit = optional("networkPortalExit","(IIIDDDFF)[D");
     jni.dragon_egg = optional("networkDragonEgg","(IIIIIIIIIIZ)Z");
     jni.dragon_crystal = optional("networkDragonCrystalDamage","(IIID)D");
     jni.dragon_melee = optional("networkPlayerMeleeMobPart",
@@ -10633,7 +10639,12 @@ int play_use_respawn_block(int entity_id, int dim, const mc::net::PlayUseItemOn&
 }
 
 // Return 0 to pass through to ordinary block placement, 1 for a veto, 2 on commit.
-int play_use_block_item(int entity_id, int dimension, const mc::net::PlayUseItemOn& hit, std::uint32_t state) {
+int play_use_block_item(int entity_id, int dimension, const mc::net::PlayUseItemOn& hit,
+                        std::uint32_t state, bool special_block) {
+    // The inventory lookup and the host dispatch reuse one attached JNI
+    // environment. Ordinary block placement never queues a synchronous
+    // tick-thread callback just to find out what the player holds.
+    if (!special_block && (!inventory_jni_ensure() || !inventory_jni().has_block_action)) return 0;
     std::string why;
     if (!client_state_actions_ensure(why)) return 0;
     auto& jni = client_state_jni();
@@ -10641,6 +10652,17 @@ int play_use_block_item(int entity_id, int dimension, const mc::net::PlayUseItem
     bool attached = false;
     auto* env = client_state_attach(jni, attached);
     if (!env) return 1;
+    if (!special_block) {
+        const auto& inventory=inventory_jni();
+        const bool use=env->CallStaticBooleanMethod(inventory.cls,inventory.has_block_action,
+                                                   entity_id,hit.hand)==JNI_TRUE;
+        const bool failed=env->ExceptionCheck()!=JNI_FALSE;
+        if (failed) inventory_jni_note_exception(env,"hasBlockAction");
+        if (failed || !use) {
+            client_state_detach(jni,attached);
+            return failed ? 1 : 0;
+        }
+    }
     auto result = env->CallStaticIntMethod(jni.bootstrap_cls, jni.use_block_item,
         static_cast<jint>(entity_id), static_cast<jint>(dimension), static_cast<jint>(hit.x),
         static_cast<jint>(hit.y), static_cast<jint>(hit.z), static_cast<jint>(hit.hand),
@@ -17845,18 +17867,7 @@ bool dim_load_chunk(mc_chunk_store* s, int cx, int cz) {
 bool dim_is_air_name(const std::string& n) {
     return n.empty() || n == "air" || n == "cave_air" || n == "void_air";
 }
-// The destination search and the complete gate transaction live in
-// world/nether_travel.inl. Return the bottom portal cell in either dimension.
-bool ensure_portal_in_store(mc_chunk_store* store,int dim,int tx,int y_hint,int tz,
-                            double* ox,double* oy,double* oz) {
-    mc::nether_portal::Pos result{};
-    if (!store || mc_store_dimension(store)!=dim || !ox || !oy || !oz ||
-        !mc::nether_portal::destination(store,{tx,y_hint,tz},result)) return false;
-    *ox=result.x+.5;
-    *oy=static_cast<double>(result.y);
-    *oz=result.z+.5;
-    return true;
-}
+#include "nether_events.inl"
 
 // The End entrance opens when all twelve eyes face the interior. The
 // separate arrival platform and dragon fight are managed by end_world.
@@ -18003,12 +18014,16 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
                 ack_player_action_sequence(runtime,use.sequence);
                 return true;
             }
-            if (frame_name && runtime.slot && (
+            if (frame_name && runtime.slot) {
+                const bool special_block =
                     std::strcmp(frame_name,"obsidian") == 0 || std::strcmp(frame_name,"bedrock") == 0 ||
                     (!runtime.sneaking &&
                     (std::strcmp(frame_name, "cauldron") == 0 || std::string_view(frame_name).ends_with("_cauldron") ||
-                     std::strcmp(frame_name, "beehive") == 0 || std::strcmp(frame_name, "bee_nest") == 0)))) {
-                const int result = play_use_block_item(runtime.slot->entity_id, runtime.dimension, use, frame_state);
+                     std::strcmp(frame_name, "sweet_berry_bush") == 0 ||
+                     std::strcmp(frame_name, "cave_vines") == 0 || std::strcmp(frame_name, "cave_vines_plant") == 0 ||
+                     std::strcmp(frame_name, "beehive") == 0 || std::strcmp(frame_name, "bee_nest") == 0));
+                const int result = (special_block || action_gamemode < 2)
+                    ? play_use_block_item(runtime.slot->entity_id,runtime.dimension,use,frame_state,special_block) : 0;
                 if (result != 0) {
                     mc::net::WriteBuffer ack;
                     mc::net::append_play_block_changed_ack(ack, use.sequence);
@@ -21674,34 +21689,11 @@ void survival_tick() {
                 if (t.portal_ticks < delay) {
                     ++t.portal_ticks;
                 } else {
-                    const int dest_dim = pdim == 0 ? 1 : 0;
-                    mc_chunk_store* dstore = mc_store_dimension_store(dest_dim);
-                    if (dstore != nullptr) {
-                        double tx = pdim == 0 ? pos.x / 8.0 : pos.x * 8.0;
-                        double ty = pos.y;
-                        double tz = pdim == 0 ? pos.z / 8.0 : pos.z * 8.0;
-                        double ox = 0.0, oy = 0.0, oz = 0.0;
-                        mc_store_set_thread_current(dstore);
-                        const bool ok = ensure_portal_in_store(
-                            dstore, dest_dim, static_cast<int>(std::floor(tx)),
-                            static_cast<int>(std::floor(ty)),
-                            static_cast<int>(std::floor(tz)), &ox, &oy, &oz);
-                        mc_store_set_thread_current(nullptr);
-                        if (ok) {
-                            slot->queue_portal_target({dest_dim, ox, oy, oz},
-                                    static_cast<std::int32_t>(now + 200));
-                            log_net_hot("play portal travel requested: player=%d %s -> %s "
-                                        "pos=(%.2f,%.2f,%.2f) -> (%.2f,%.2f,%.2f) [%d ticks]",
-                                        entity_id, pdim == 0 ? "overworld" : "the_nether",
-                                        dest_dim == 1 ? "the_nether" : "overworld", pos.x,
-                                        pos.y, pos.z, ox, oy, oz, delay);
-                        } else {
-                            log_net("play portal travel failed: player=%d no safe portal in "
-                                    "destination %s", entity_id,
-                                    dest_dim == 1 ? "the_nether" : "overworld");
-                        }
-                        t.portal_ticks = 0;
-                    }
+                    const bool ok=portal_events::cross(slot,pdim,
+                        {bx,feet=="nether_portal"?by:eye_y,bz},static_cast<int>(now));
+                    if (!ok && !slot->portal_travel_pending && slot->dimension==pdim)
+                        slot->portal_cooldown_until.store(static_cast<std::int32_t>(now+20),std::memory_order_release);
+                    t.portal_ticks=0;
                 }
             } else if (in_end_portal && !in_nether_portal && (pdim == 0 || pdim == 2) && ready) {
                 handled = true;

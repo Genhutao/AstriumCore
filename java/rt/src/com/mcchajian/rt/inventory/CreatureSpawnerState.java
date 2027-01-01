@@ -108,7 +108,7 @@ final class CreatureSpawnerState extends NbtTileState implements CreatureSpawner
         var center = new Location(getWorld(), getX() + .5, getY() + .5, getZ() + .5);
         for (var player : getWorld().getPlayers()) {
             if (player.isOnline() && !player.isDead() && player.getGameMode() != GameMode.SPECTATOR &&
-                    player.getLocation().distanceSquared(center) <= range * range) return true;
+                    player.getLocation().distanceSquared(center) < range * range) return true;
         }
         return false;
     }

@@ -728,7 +728,7 @@ def run_gui_protocol(host, region, out, args, ck):
                    '"bypassesPlayerLimit": false}]'
                    % __import__('uuid').UUID(bytes=offline_uuid('ProbeA')),
                    encoding='utf8')
-    classes = f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
+    classes = args.classes
     STONE = item_id('STONE')
     DIAMOND = item_id('DIAMOND')
     result = {'checks': {}}
@@ -737,7 +737,7 @@ def run_gui_protocol(host, region, out, args, ck):
     # ---------------- host 1: hopper GUI + click transactions + tick sync ----
     # B1a：新增 barrel/shulker 测试段使 host1/host2 各多约 8-10s，放宽保持时间余量。
     host1_seconds = args.seconds + 28
-    host2_seconds = args.seconds + 30
+    host2_seconds = args.seconds + 46  # allow real mining time after each START
     port = free_port()
     proc = start_host(host, out, world, port, host1_seconds, ops, classes, 'host1.log')
     bot = None
@@ -1000,11 +1000,15 @@ def run_gui_protocol(host, region, out, args, ck):
             time.sleep(0.3)
 
         # ---- survival break: hopper drops its 2 stacks as item entities ---------
+        bot.command('item replace entity @s weapon.mainhand with diamond_pickaxe')
+        bot.command('tp 2.5 -59 2.5')
+        time.sleep(.4)
+        bot.move(2.5, -59, 2.5)
         bot.command('gamemode survival')
         time.sleep(0.5)
         st_brk = len(bot.packets)
         bot.player_action(0, x, y, z, 1, 20)   # START_DESTROY_BLOCK
-        time.sleep(0.15)
+        time.sleep(.85)
         bot.player_action(2, x, y, z, 1, 21)   # STOP_DESTROY_BLOCK (completes in runtime)
         end = time.time() + 3.0
         broke = False
@@ -1123,7 +1127,7 @@ def run_gui_protocol(host, region, out, args, ck):
         def break_and_count(bx, by, bz, seq):
             st = len(bot.packets)
             bot.player_action(0, bx, by, bz, 1, seq)
-            time.sleep(0.15)
+            time.sleep(3.9)  # barrel and shulker box take 75 ticks by hand
             bot.player_action(2, bx, by, bz, 1, seq + 1)
             end = time.time() + 3.0
             broke = False
@@ -1150,12 +1154,13 @@ def run_gui_protocol(host, region, out, args, ck):
         # brewing stand block break drop (managed break path): place via /setblock,
         # break in survival, expect the brewing_stand item entity.
         bot.command('setblock 3 -59 0 brewing_stand')
+        bot.command('item replace entity @s weapon.mainhand with diamond_pickaxe')
         time.sleep(0.7)
         bot.command('gamemode survival')
         time.sleep(0.5)
         st_bw = len(bot.packets)
         bot.player_action(0, 3, -59, 0, 1, 40)
-        time.sleep(0.15)
+        time.sleep(.3)
         bot.player_action(2, 3, -59, 0, 1, 41)
         end = time.time() + 3.0
         bw_broke = False
@@ -1188,6 +1193,8 @@ def main():
     ap.add_argument('--region', type=Path, default=None)
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'container-round2-probe')
     ap.add_argument('--seconds', type=int, default=10)
+    ap.add_argument('--classes', default=os.pathsep.join(str(ROOT / 'java' / part / 'build' / 'classes')
+                                                         for part in ('rt', 'demo')))
     ap.add_argument('--skip-ctypes', action='store_true')
     ap.add_argument('--skip-gui', action='store_true')
     args = ap.parse_args()

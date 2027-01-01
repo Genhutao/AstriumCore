@@ -247,7 +247,13 @@ public final class InventorySelfTest {
         final String saved = System.getProperty(InventoryDefaults.PROPERTY);
         try {
             System.clearProperty(InventoryDefaults.PROPERTY);
-            InventoryDefaults.apply(inventory);
+            if (InventoryDefaults.configuredValue().isEmpty()) {
+                InventoryDefaults.apply(inventory, true);
+                t.check("survival without a kit starts empty",
+                        inventory.isEmpty() && InventoryDefaults.lastGrantedCount() == 0, "");
+            }
+            System.setProperty(InventoryDefaults.PROPERTY, "default");
+            InventoryDefaults.apply(inventory, true);
             t.check("defaults: default preset granted",
                     InventoryDefaults.lastGrantedCount() == 2, "granted="
                             + InventoryDefaults.lastGrantedCount());
@@ -265,7 +271,7 @@ public final class InventorySelfTest {
                     inventory.isEmpty() && InventoryDefaults.lastGrantedCount() == 0, "");
 
             System.setProperty(InventoryDefaults.PROPERTY, "0=DIRT:3;39=IRON_HELMET:1");
-            InventoryDefaults.apply(inventory);
+            InventoryDefaults.apply(inventory, true);
             t.check("defaults: explicit spec", inventory.getItem(0) != null
                     && inventory.getItem(0).getType() == Material.DIRT
                     && inventory.getItem(0).getAmount() == 3

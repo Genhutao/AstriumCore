@@ -554,7 +554,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         this(world, 0, "McPlayer", null, PLAYER_X, PLAYER_Y, PLAYER_Z,
                 com.mcchajian.rt.entity.McEntity.spawn(
                         org.bukkit.entity.EntityType.PLAYER,
-                        PLAYER_X, PLAYER_Y, PLAYER_Z, FULL_HEALTH));
+                        PLAYER_X, PLAYER_Y, PLAYER_Z, FULL_HEALTH), false);
     }
 
     /**
@@ -570,17 +570,24 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      */
     public McPlayer(final McWorld world, final int networkEntityId, final String name,
                     final java.util.UUID uuid, final double x, final double y, final double z) {
+        this(world, networkEntityId, name, uuid, x, y, z, false);
+    }
+
+    /** Resolve the initial kit before publishing the inventory to a connection. */
+    public McPlayer(final McWorld world, final int networkEntityId, final String name,
+                    final java.util.UUID uuid, final double x, final double y, final double z,
+                    final boolean survivalStart) {
         // 每玩家各自占一个 C++ 实体池槽（位置/血量/死亡独立，0 JNI 读）。
         this(world, networkEntityId, (name != null && !name.isEmpty()) ? name : "McPlayer",
                 uuid, x, y, z,
                 com.mcchajian.rt.entity.McEntity.spawn(
-                        org.bukkit.entity.EntityType.PLAYER, x, y, z, FULL_HEALTH));
+                        org.bukkit.entity.EntityType.PLAYER, x, y, z, FULL_HEALTH), survivalStart);
     }
 
     /** 池槽已由 {@link com.mcchajian.rt.entity.McEntity#spawn} 占好的构造器。 */
     private McPlayer(final McWorld world, final int networkEntityId, final String name,
                      final java.util.UUID uuid, final double x, final double y,
-                     final double z, final int slot) {
+                     final double z, final int slot, final boolean survivalStart) {
         super(name, org.bukkit.entity.EntityType.PLAYER,
                 x, y, z,
                 // P9-2：玩家也是池里的实体（1 次 JNI spawn），血量/死亡状态在 C++ 侧。
@@ -609,7 +616,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         this.inventory = new com.mcchajian.rt.inventory.PlayerInventoryImpl(this);
         final com.mcchajian.rt.inventory.PlayerInventoryImpl realInventory =
                 (com.mcchajian.rt.inventory.PlayerInventoryImpl) this.inventory;
-        com.mcchajian.rt.inventory.InventoryDefaults.apply(realInventory);
+        com.mcchajian.rt.inventory.InventoryDefaults.apply(realInventory, survivalStart);
         if (this.networkEntityId > 0) {
             com.mcchajian.rt.inventory.InventoryBridge.registerForPlayer(this.networkEntityId,
                     realInventory);

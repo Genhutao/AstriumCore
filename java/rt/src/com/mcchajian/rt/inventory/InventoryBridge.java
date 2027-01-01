@@ -2257,6 +2257,18 @@ public final class InventoryBridge {
         return evaluateBlockDrop(blockState, entityId, null);
     }
 
+    /** Fast gate for use-on-block packets. Never clone component payloads for unrelated items. */
+    public static boolean hasBlockAction(int actor, int hand) {
+        var inventory = actor > 0 ? inventoryOf(actor) : null;
+        if (inventory == null || hand < 0 || hand > 1) return false;
+        synchronized (inventory) {
+            int slot = hand == 0 ? inventory.getHeldItemSlot() : InventoryLayout.SLOT_OFFHAND;
+            var stack = inventory.internalItem(slot);
+            return stack != null && !stack.isEmpty() && !stack.isModItem() &&
+                    com.mcchajian.rt.bukkit.PlayerFieldItems.accepts(stack.getType());
+        }
+    }
+
     /** Network thread: no world lookups, plugin callbacks or durability changes here. */
     public static void captureBreakTool(int actor, int dimension, int x, int y, int z, int state) {
         MiningBreak.capture(actor, dimension, x, y, z, state);

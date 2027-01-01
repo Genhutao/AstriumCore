@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import struct
+import time
 
 from command_probe import decode_add_entities, decode_block_updates, fp, pids_since, wait_until
 from placement_support_probe import main, hand_updates, TARGET
@@ -115,7 +116,12 @@ def trial(p, expect, a):
             mark, peer = len(a.packets), len(b.packets)
             pos = ABOVE if top else TARGET
             a.player_action(0, *pos, 1, seq)
-            a.player_action(2, *pos, 1, seq + 1)
+            # Plants and creative blocks complete on START alone. Let the
+            # selected hand finish mining the other half of each real door.
+            if not creative and tag in ('deny', 'top', 'iron.by.hand', 'copper.with.pick',
+                                         'orphan.break', 'nether.break'):
+                time.sleep({'iron.by.hand': 7.65, 'copper.with.pick': 1.55}.get(tag, 4.65))
+                a.player_action(2, *pos, 1, seq + 1)
             if cancelled:
                 expected = cancelled
             else:

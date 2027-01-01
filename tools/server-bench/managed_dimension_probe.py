@@ -43,6 +43,7 @@ def travel(bot, dim, x=4.5):
     check(bot.wait_packet(lambda p: p[0] == 0x2c and p[1][:8] == struct.pack('>ii', int(x // 16), 0), TIMEOUT, start),
           'missing target chunk', name)
     command(bot, '/execute if dimension ' + name, 'Test passed')
+    bot.move(x, 221, 4.5)
 
 
 def updates(bot, start):
@@ -71,6 +72,8 @@ def action(bot, world, sequence, x, item, decision, placing, after, amount):
         bot.use_item_on(x, 220, 2, 1, sequence)
     else:
         bot.player_action(0, *pos, 1, sequence)
+        # Chest and dirt with no harvesting tool take 75 and 15 ticks.
+        time.sleep(3.85 if item == 'CHEST' else .85)
         bot.player_action(2, *pos, 1, sequence + 1)
     deadline = time.monotonic() + TIMEOUT
     while True:

@@ -2116,6 +2116,19 @@ public final class Bootstrap {
         return com.mcchajian.rt.bukkit.DragonEvents.crystalDamage(wire, crystal, player, amount);
     }
 
+    public static double[] networkPlayerPortal(int actor, int from, int to, double x, double y, double z) {
+        return com.mcchajian.rt.bukkit.PlayerNetherPortals.search(actor, from, to, x, y, z);
+    }
+
+    public static boolean networkPortalCreate(int actor, int from, int to, int[] rows) {
+        return com.mcchajian.rt.bukkit.PlayerNetherPortals.create(actor, from, to, rows);
+    }
+
+    public static double[] networkPortalExit(int actor, int from, int to, double x, double y, double z,
+                                            float yaw, float pitch) {
+        return com.mcchajian.rt.bukkit.PlayerNetherPortals.exit(actor, from, to, x, y, z, yaw, pitch);
+    }
+
     /** Shared preflight for player and ender pearl contacts. Host owns cooldown and movement. */
     public static double[] networkEndGateway(int actor, int dimension, int x, int y, int z,
                                              double toX, double toY, double toZ) {
@@ -2472,6 +2485,23 @@ public final class Bootstrap {
                                                           final int face, final int remaining) {
         return buildBlockPlaceEvent(x, y, z, newState, oldState, entityId, itemId, face,
                 remaining, null, bukkitWorld);
+    }
+
+    /** Paper's UseOn path exposes the proposed state during the listener, before the final CAS. */
+    public static boolean allowItemBlockChange(McWorld world, Block block, int previous, int proposed,
+                                                Block clicked, ItemStack item, Player player,
+                                                org.bukkit.inventory.EquipmentSlot hand) {
+        final var pm = bukkitPluginManager;
+        if (pm == null) return true;
+        final var preview = new BlockPreview(world, block.getX(), block.getY(), block.getZ(), proposed);
+        final var old = new McBlockState(world, block.getX(), block.getY(), block.getZ(), previous);
+        final var event = new org.bukkit.event.block.BlockPlaceEvent(preview, old, clicked, item, player, true, hand);
+        try {
+            pm.call(event);
+            return !event.isCancelled() && event.canBuild();
+        } finally {
+            preview.active = false;
+        }
     }
 
     private static final class BlockPreview extends com.mcchajian.rt.bukkit.McBlock {

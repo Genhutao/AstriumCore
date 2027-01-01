@@ -883,7 +883,7 @@ public final class PlayerRegistry {
         final McPlayer player;
         try {
             player = new McPlayer(world, pending.entityId, pending.name, pending.uuid,
-                    pending.x, pending.y, pending.z);
+                    pending.x, pending.y, pending.z, pending.gameMode == 0);
         } catch (Throwable failure) {
             if (!failureLogged) {
                 failureLogged = true;

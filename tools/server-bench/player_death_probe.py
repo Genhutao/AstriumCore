@@ -613,6 +613,7 @@ def check_bed_placement(out, args):
         before = len(victim.packets)
         expect(admin, '/tp ' + VICTIM + ' 0.5 -59 14.5', 'Teleported')
         receive(victim, 0x46, before)
+        victim.move(.5, -59, 14.5)
         creative_mainhand(victim, 'BLUE_BED', 881, (0, -60, 14))
         state(admin, VICTIM, 'main=BLUE_BED/1/')
         expect(admin, '/gamemode survival ' + VICTIM, 'Survival')
@@ -628,6 +629,7 @@ def check_bed_placement(out, args):
         def dig(part, seq):
             before = len(victim.packets)
             victim.player_action(0, *part, 1, seq)
+            time.sleep(.4)  # 0.2 hardness, six hand-mining ticks
             victim.player_action(2, *part, 1, seq + 1)
             return before
 

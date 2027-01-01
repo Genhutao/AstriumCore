@@ -131,7 +131,6 @@ def run(args):
         fp.wait_initial_sync(bot)
         command(admin, '/gamerule doMobSpawning false', 'is now set to: false')
         command(admin, '/gamemode survival ' + RUNNER, 'Survival')
-        command(admin, '/clear ' + RUNNER, 'Cleared')
         tp(admin, bot, (15.5, -59., 7.5))
         tp(admin, admin, (17.5, -59., 8.5))
         border, cells = frame(admin)

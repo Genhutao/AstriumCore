@@ -199,7 +199,7 @@ def restart(bot):
     time.sleep(0.6)
     off = len(bot.packets)
     bot.player_action(0, *POS, 1, 8)
-    time.sleep(0.18)
+    time.sleep(2.65)  # brewing stand mined without a pickaxe
     bot.player_action(2, *POS, 1, 9)
     assert wait_for_drop(bot, off, 'survival break drops component 49') != dropped
 

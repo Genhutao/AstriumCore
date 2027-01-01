@@ -41,7 +41,14 @@ public final class PlayerBlockItems {
         var inventory = PlayerProtection.inventory(player);
         var hand = handId == 0 ? EquipmentSlot.HAND : EquipmentSlot.OFF_HAND;
         var source = inventory.handSlot(hand);
-        if (source == null || source.before() == null || source.before().isModItem()) return 0;
+        if (source == null) return 0;
+        var clicked = BukkitBridge.materialOfState(expected);
+        if (PlayerFieldItems.harvestable(clicked) && !player.isSneaking()) {
+            int result = PlayerFieldItems.use(player, world, inventory, source, hand,
+                    x, y, z, expected, face, cx, cy, cz);
+            if (result != 0) return result;
+        }
+        if (source.before() == null || source.before().isModItem()) return 0;
         if (source.before().getType() == Material.END_CRYSTAL) {
             return PlayerCrystals.use(player, world, inventory, source, hand, x, y, z, expected, face, cx, cy, cz);
         }
@@ -49,6 +56,11 @@ public final class PlayerBlockItems {
                 source.before().getType() == Material.FIRE_CHARGE) &&
                 BukkitBridge.materialOfState(expected) == Material.OBSIDIAN) {
             return PlayerPortalIgnition.use(player, world, inventory, source, hand, x, y, z, expected, face, cx, cy, cz);
+        }
+        if (PlayerFieldItems.accepts(source.before().getType())) {
+            if (PlayerFieldItems.harvestable(clicked) && !player.isSneaking()) return 0;
+            return PlayerFieldItems.use(player, world, inventory, source, hand,
+                    x, y, z, expected, face, cx, cy, cz);
         }
         if (player.isSneaking()) return 0;
         var block = world.getBlockAt(x, y, z);

@@ -6,9 +6,8 @@ int distance2(Pos a,Pos b) {
     return dx*dx+dy*dy+dz*dz;
 }
 
-bool existing(Read& read, Pos target, Pos& destination) {
+bool existing(Read& read, Pos target, int radius, Pos& destination) {
     const auto& s=states();
-    const int radius=read.dim?16:128;
     int best=INT32_MAX;
     // Loaded cells take priority over disk reads of the very same chunk.
     // Visit residents first so a nearby match prunes distant disk lookups.
@@ -111,19 +110,22 @@ struct Site {
     }
 };
 
-bool create(Read& read,Pos target,Pos& destination,Rows& edits) {
+bool create(Read& read,Pos target,int radius,Pos& destination,Rows& edits) {
     const int floor=read.dim ? 2 : -63;
     const int top=read.dim ? 123 : 316;
-    const int center_x=target.x>>4,center_z=target.z>>4;
-    for (int cx=center_x-1;cx<=center_x+1;++cx) for (int cz=center_z-1;cz<=center_z+1;++cz) {
-        char error[128]{};
-        if (mc_store_load_chunk(read.store,cx,cz,error,sizeof(error))==MC_STORE_CHUNK_ERROR) return false;
-    }
+    // Include the two cells on either side of the frame. Never reinterpret
+    // an unloaded neighbour as air or create a partial frame at a chunk edge.
+    const int margin=radius+2;
+    for (int cx=(target.x-margin)>>4;cx<=((target.x+margin)>>4);++cx)
+        for (int cz=(target.z-margin)>>4;cz<=((target.z+margin)>>4);++cz) {
+            char error[128]{};
+            if (mc_store_load_chunk(read.store,cx,cz,error,sizeof(error))==MC_STORE_CHUNK_ERROR) return false;
+        }
     for (const bool fallback : {false,true}) {
         Site best{};
         int score=INT32_MAX;
         const Pos hint{target.x,std::clamp(target.y,fallback ? (read.dim?36:64) : floor,top),target.z};
-        for (int dx=-14;dx<=14;++dx) for (int dz=-14;dz<=14;++dz) {
+        for (int dx=-radius;dx<=radius;++dx) for (int dz=-radius;dz<=radius;++dz) {
             const int horizontal=dx*dx+dz*dz;
             if (horizontal>=score) continue;
             const int x=target.x+dx,z=target.z+dz;
@@ -152,7 +154,10 @@ bool create(Read& read,Pos target,Pos& destination,Rows& edits) {
 }
 } // namespace
 
-bool destination(mc_chunk_store* store,Pos target,Pos& result) {
+bool plan_destination(mc_chunk_store* store,Pos target,Search options,Pos& result,Rows& edits) {
+    edits.clear();
+    if (options.radius<0 || options.radius>128 ||
+        options.creation_radius<0 || options.creation_radius>32) return false;
     if (!store || target.x < -29999000 || target.x > 29999000 ||
         target.z < -29999000 || target.z > 29999000) return false;
     Read read{store,mc_store_dimension(store)};
@@ -160,9 +165,14 @@ bool destination(mc_chunk_store* store,Pos target,Pos& result) {
     if (read.dim<0 || read.dim>1 || !s.obsidian || s.obsidian>65535 ||
         !s.axis_x || !s.axis_z || s.axis_x>65535 || s.axis_z>65535) return false;
     target.y=std::clamp(target.y,-64,319);
-    if (existing(read,target,result)) return true;
-    Rows edits;
-    if (!create(read,target,result,edits)) return false;
+    if (existing(read,target,options.radius,result)) return true;
+    return options.can_create && create(read,target,options.creation_radius,result,edits);
+}
+
+bool install_destination(mc_chunk_store* store,const Rows& edits) {
+    if (!store || edits.empty()) return false;
+    Read read{store,mc_store_dimension(store)};
+    if (read.dim<0 || read.dim>1) return false;
     {
         std::lock_guard guard(net::play_store_write_mutex());
         if (!write_locked(read,edits)) return false;

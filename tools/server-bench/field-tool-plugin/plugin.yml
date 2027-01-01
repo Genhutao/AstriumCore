@@ -1,0 +1,11 @@
+name: FieldToolProbe
+version: "1.0"
+main: probe.FieldToolProbe
+api-version: "1.21"
+commands:
+  fieldprobe:
+    description: Verify a survival player's use of hand tools and crops
+    permission: fieldprobe.admin
+permissions:
+  fieldprobe.admin:
+    default: op

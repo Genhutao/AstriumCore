@@ -127,6 +127,10 @@ def trial(p, expect, a):
         check('together.first', c, start, [(a.entity_id, TARGET, 0)])
         send(b, 0)
         check('together.both', c, start, [(a.entity_id, TARGET, 0), (b.entity_id, TARGET, 0)])
+        # Both actors are empty-handed. Wait for the second actor's
+        # actual stone-mining animation instead of finishing at stage zero.
+        p.check('together.ready', wait_until(lambda: (b.entity_id, TARGET, 9) in
+                progress(c, start[c]), 12), progress(c, start[c]))
         send(b, 2)
         check('together.reset', c, start, [(a.entity_id, TARGET, -1), (b.entity_id, TARGET, -1)])
         for observer, name in ((a, 'a'), (b, 'b')):

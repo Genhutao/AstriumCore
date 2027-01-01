@@ -11,10 +11,8 @@ import org.bukkit.inventory.ItemStack;
 /**
  * 新玩家默认起始物品（可配置）。
  *
- * <p><b>为什么需要</b>：网络层放块现在<b>真实读取</b>主手物品（不再默认 stone）。
- * 如果新玩家背包为空，第一次放块会被明确拒绝。因此进服时给一套最小默认物品：
- * 热键栏第 1 格 {@code STONE × 64}（可放块）、第 2 格 {@code IRON_PICKAXE × 1}
- * （证明"非方块物品不能放置"这条分支是真实可达的）。
+ * <p>首次生存登录默认空背包。显式配置的物品清单优先，已有玩家的存档在注册后恢复。
+ * 其他模式和测试用的合成玩家保留原预设，热键栏第 1 格为 64 块石头，第 2 格为铁镐。
  *
  * <p><b>配置</b>（优先级：系统属性 &gt; 环境变量）：
  * <pre>
@@ -22,7 +20,7 @@ import org.bukkit.inventory.ItemStack;
  *   MCCHAJIAN_INVENTORY_DEFAULT=&lt;value&gt;
  *
  *   &lt;value&gt;:
- *     default            默认预设（STONE x64 @0 + IRON_PICKAXE x1 @1）  ← 未设置时
+ *     default            默认预设（STONE x64 @0 + IRON_PICKAXE x1 @1）
  *     empty | none | off 空手（用于验证"空手放块被明确拒绝"）
  *     slot=MATERIAL:amount[;slot=MATERIAL:amount...]
  *                        显式槽位清单（slot 0..40；分隔符 ; 或 ,）
@@ -83,6 +81,11 @@ public final class InventoryDefaults {
      * @param inventory 目标背包（非 null）
      */
     public static void apply(final PlayerInventoryImpl inventory) {
+        apply(inventory, false);
+    }
+
+    /** An explicit "default" still requests the legacy kit in every game mode. */
+    public static void apply(final PlayerInventoryImpl inventory, final boolean survivalStart) {
         if (inventory == null) {
             throw new IllegalArgumentException("inventory == null");
         }
@@ -91,7 +94,7 @@ public final class InventoryDefaults {
         lastApplyErrors = 0;
         inventory.clear();
 
-        if (spec.equalsIgnoreCase(PRESET_EMPTY) || spec.equalsIgnoreCase("none")
+        if ((survivalStart && spec.isEmpty()) || spec.equalsIgnoreCase(PRESET_EMPTY) || spec.equalsIgnoreCase("none")
                 || spec.equalsIgnoreCase("off")) {
             lastApplyGranted = 0;
             return;

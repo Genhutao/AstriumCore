@@ -102,7 +102,15 @@ bool commit(const Rows& edits,Read&& read,Replace&& replace) {
 }
 bool frame(mc_chunk_store* store,Pos fire,Rows& result);
 bool ignite(mc_chunk_store* store,const Rows& edits);
-bool destination(mc_chunk_store* store,Pos target,Pos& result);
+struct Search {
+    int radius;
+    int creation_radius;
+    bool can_create;
+};
+// Empty edits means an existing gate was selected. Otherwise approve edits
+// outside store locks and recheck every cell when installing the pair.
+bool plan_destination(mc_chunk_store* store,Pos target,Search options,Pos& result,Rows& edits);
+bool install_destination(mc_chunk_store* store,const Rows& edits);
 void changed(mc_chunk_store* store,Pos point);
 void forget(mc_chunk_store* store);
 void tick();

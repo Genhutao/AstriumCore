@@ -495,6 +495,17 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         return slot.before == null ? isEmpty(slots[slot.index]) : slot.before.equals(slots[slot.index]);
     }
 
+    /** Also detect replacement by an equal clone without handing out a mutable inventory reference. */
+    public synchronized java.util.function.BooleanSupplier watchHand(HandSlot hand) {
+        if (!currentHandSlot(hand)) return () -> false;
+        var original = slots[hand.index];
+        return () -> {
+            synchronized (this) {
+                return slots[hand.index] == original && currentHandSlot(hand);
+            }
+        };
+    }
+
     /** Publish exactly one reserved throw against the hand captured before listener dispatch. */
     public synchronized boolean commitThrow(CombatItem current, boolean consume,
                                             java.util.function.BooleanSupplier publish) {

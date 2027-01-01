@@ -1,0 +1,11 @@
+name: PortalTravelProbe
+version: "1.0"
+main: probe.PortalTravelProbe
+api-version: "1.21"
+commands:
+  pairprobe:
+    description: Inspect portal routing and paired-frame transactions
+    permission: pairprobe.admin
+permissions:
+  pairprobe.admin:
+    default: op

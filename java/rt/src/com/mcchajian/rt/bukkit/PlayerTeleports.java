@@ -44,7 +44,7 @@ public final class PlayerTeleports {
         synchronized (READY) { generation++; }
     }
 
-    private static boolean live(McPlayer player) {
+    static boolean live(McPlayer player) {
         return player.isOnline() && (player.getNetworkEntityId() == 0 ||
                 (PlayerRegistry.get(player.getNetworkEntityId()) == player && player.getHealth() > 0));
     }
@@ -61,7 +61,7 @@ public final class PlayerTeleports {
         return result;
     }
 
-    private static boolean valid(Location to) {
+    static boolean valid(Location to) {
         return to != null && to.getWorld() instanceof McWorld world &&
                 BukkitBridge.world(world.dimensionId()) == world &&
                 Math.abs(to.getX()) <= 30000000 && Math.abs(to.getZ()) <= 30000000 &&
