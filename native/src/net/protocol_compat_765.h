@@ -57,6 +57,8 @@ inline bool read_item(const Tables& tables, Reader& in, WriteBuffer& out, bool p
         // writes. In particular, never ignore extra or duplicate fields.
         constexpr std::uint8_t key[] = {3, 0, 6, 'D', 'a', 'm', 'a', 'g', 'e'};
         const std::uint8_t* bytes{};
+        std::uint16_t root{};
+        if (tables.format().named_nbt() && (in.read_u16(root) != ok || root)) return false;
         if (tag != 10 || !tables.damageable(item) || in.read_bytes(sizeof(key), bytes) != ok ||
             std::memcmp(bytes, key, sizeof(key)) != 0 || in.read_i32(damage) != ok || damage < 0 ||
             in.read_u8(tag) != ok || tag != 0 || (prediction && damage != 0)) return false;
@@ -76,13 +78,22 @@ inline bool read_item(const Tables& tables, Reader& in, WriteBuffer& out, bool p
 inline bool effects(const Tables& tables, Reader& in, WriteBuffer& out) {
     std::int32_t size{}, id{}, duration{};
     if (in.read_varint(size) != ok || size < 0 || size > 256) return false;
-    list(out, "effects", size);
+    const bool old = tables.protocol() < 764;
+    list(out, old ? "Effects" : "effects", size);
     for (int i = 0; i < size; ++i) {
         if (in.read_varint(id) != ok || in.read_varint(duration) != ok || duration < 0) return false;
-        const auto key = tables.legacy_key(Registry::effect, id);
-        if (key.empty()) return false;
-        if (duration != 160) integer(out, "duration", duration);
-        string(out, "id", key);
+        if (old) {
+            const int effect = tables.client(Registry::effect, id);
+            if (effect < 0 || effect >= 127) return false;
+            field(out, 1, "EffectId");
+            out.append_u8(static_cast<std::uint8_t>(effect + 1));
+            integer(out, "EffectDuration", duration);
+        } else {
+            const auto key = tables.legacy_key(Registry::effect, id);
+            if (key.empty()) return false;
+            if (duration != 160) integer(out, "duration", duration);
+            string(out, "id", key);
+        }
         out.append_u8(0);
     }
     return true;
@@ -149,6 +160,7 @@ inline bool write_item(const Tables& tables, Reader& in, WriteBuffer& out) {
         return true;
     }
     out.append_u8(10);
+    if (tables.format().named_nbt()) out.append_u16(0);
     std::bitset<104> seen;
     std::int32_t damage{};
     // Delay bow enchantments to reproduce the stock compound entry order

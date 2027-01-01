@@ -24,6 +24,8 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
+    constexpr bool configuration() const noexcept { return protocol >= 764; }
+    constexpr bool named_nbt() const noexcept { return protocol < 764; }
     constexpr bool json_components() const noexcept { return protocol < 765; }
     constexpr bool known_packs() const noexcept { return protocol >= 766; }
     constexpr bool item_components() const noexcept { return protocol >= 766; }
@@ -43,6 +45,7 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{763, "--compat-763", "1.20.1", "1.20/1.20.1", 6, 145, 0x24},
     Format{764, "--compat-764", "1.20.2", "1.20.2", 6, 145, 0x25},
     Format{765, "--compat-765", "1.20.4", "1.20.3/1.20.4", 6, 145, 0x25},
     Format{766, "--compat-766", "1.20.6", "1.20.5/1.20.6", 8, 196, 0x27},
@@ -85,6 +88,11 @@ public:
     const char* core() const noexcept { return format_.core; }
     void append_known_packs(WriteBuffer& frames) const;
     void append_configuration(WriteBuffer& frames, bool matching_pack) const;
+    std::span<const std::uint8_t> join_registry() const noexcept {
+        if (format_.configuration()) return {};
+        return full_;
+    }
+    void append_join_features(WriteBuffer& frames) const;
     // A negative result is unrepresentable. In particular, 1.21.11-only
     // items are never mapped to air or to another player's property.
     int backend(Registry key, std::int32_t id) const;
@@ -117,6 +125,10 @@ private:
     std::unordered_map<std::string, int> recipe_displays_;
     Format format_{};
 };
+
+// Through 1.20.1, Login Start carried a presence bit before its optional
+// UUID. Validate the boundary before passing it to the shared name parser.
+bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& error);
 
 class Client {
 public:

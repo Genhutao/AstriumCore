@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate optional 1.20.3–1.21.10 direct PLAY tables from pinned local stock JARs."""
+"""Generate optional 1.20–1.21.10 direct PLAY tables from pinned local stock JARs."""
 import argparse
 import hashlib
 import json
@@ -28,6 +28,7 @@ TABLES = ('item', 'entity_type', 'sound_event', 'data_component_type', 'custom_s
 FILENAME = 'protocol-773.bin'
 DIGEST = 'accb5feb99b4b87977848dbc4046bc86e127c18c1dd9560c883736b4336840a5'
 PACKET_DIGESTS = {
+    763: 'cf6e0c5c42215e9679e9d89efbc258e458c8d734b38bb2d2b4767913f994f3b2',
     764: '014620ed98d00b00d9b46f8fac877a679707a73269b6ff948cabc325503b920d',
     765: '48426b1890128ca2d6ea5095ee0a2df9507cb50cc2add5812b1e948a00ca9e54',
     766: '5313d815d377a63fa047243896973ba99d7c6ce9ca7d82b74ea9728b44f79270',
@@ -40,13 +41,14 @@ PACKET_DIGESTS = {
     773: '27c63f68e35f7a2662fd633b7f50ae7d321824f64d07f4fb2b2b7e1d3c63cbf8',
     774: '53db6f160d5546bf7dd7a2a121ed21cbf56164665d01353789c670b9e974baf3',
 }
-PATCHES = {764: ('1.20.2',), 765: ('1.20.3', '1.20.4'), 766: ('1.20.5', '1.20.6'),
+PATCHES = {763: ('1.20', '1.20.1'), 764: ('1.20.2',), 765: ('1.20.3', '1.20.4'), 766: ('1.20.5', '1.20.6'),
            767: ('1.21', '1.21.1'), 768: ('1.21.2', '1.21.3'),
            769: ('1.21.4',), 770: ('1.21.5',),
            771: ('1.21.6',), 772: ('1.21.7', '1.21.8'), 773: OLD}
 PER_VERSION = {release: p for p, group in PATCHES.items() for release in group} | {'1.21.11': 774}
-NAMED_RECIPES = {764: (1174, 1160), 765: (1174, 1160), 766: (1175, 1161), 767: (1290, 1276)}
+NAMED_RECIPES = {763: (1174, 1160), 764: (1174, 1160), 765: (1174, 1160), 766: (1175, 1161), 767: (1290, 1276)}
 DIGESTS = {
+    763: '965eb1fcb0d8284833559dc566c6f95ec8fac052a0f7ba637c4923dd09c70990',
     764: '4ee65735a609949cc848d7d399250e271d03648cfdbc9dd8477fc60f77e2931a',
     765: '7f9eec0857e5ca4cc54a55959f302e454642316f0bc117ac44e6f1e7d7fdc3d0',
     766: '1967b22800031a42c0c322eca990c5e52f0c4b081d1db6821695db5a4e9a2efa',
@@ -188,7 +190,140 @@ def stock_source_764(path, work):
     return result
 
 
+CLASS_763 = {
+    'sn': 'se', 've': 'up', 'vd': 'uo', 'hq': 'hr', 'cdz': 'cat', 'cqo': 'cnf', 'cjf': 'cfz',
+    'aer': 'acl', 'aff': 'acz', 'afg': 'ada', 'aey': 'acs', 'anh': 'akl', 'afq': 'adj',
+    'aqk': 'ano', 'vm': 'yy', 'aay': 'yx', 'rq': 'rk', 'qw': 'qr', 'rc': 'qx', 'du': 'dt',
+    'hr': 'hs', 'so': 'sf', 'yg': 'wd', 'yl': 'wi', 'aav': 'yt', 'zd': 'xb', 'xq': 'vk',
+    'aby': 'zx', 'yv': 'wt', 'aaq': 'yo', 'dhr': 'dej',
+}
+
+
+def stock_source_763(path, work):
+    """Use the 1.20/1.20.1 factories and the named Join Game registry codec."""
+    parent = stock_source_764(path, work)
+    source = re.sub(r'\b(' + '|'.join(CLASS_763) + r')\b', lambda m: CLASS_763[m[0]], parent.read_text('utf8'))
+
+    def replace(old, new):
+        nonlocal source
+        require(old in source, f'missing 1.20 stock operation {old}')
+        source = source.replace(old, new)
+
+    def region(start, end, new):
+        nonlocal source
+        a = source.index(start)
+        source = source[:a] + new + source[source.index(end, a):]
+
+    replace('764', '763')
+    if path == SOURCE:
+        replace('phase.a(side);', 'phase.b(side);')
+        replace('akl.c()', 'new aki(new akl())')
+        replace('var bound = phase.b(up.valueOf("CLIENTBOUND"));', 'var side = up.valueOf("CLIENTBOUND");')
+        replace('bound.a(packet)', 'phase.a(side, packet)')
+        replace('bound.a(id, buffer)', 'phase.a(side, id, buffer)')
+        region('            if (packet instanceof wr)', '            byte[] wire = ', '')
+        # ClientboundLoginPacket writes the network registry using RegistryOps
+        # with BuiltInRegistries.REGISTRY. Decode and freeze before enumerating.
+        region('            var decoded = (wr)', '            var dynamic = ', '''            var ops = aco.a(rc.a, hs.a(jb.ap));
+            var buffer = new sf(Unpooled.buffer());
+            buffer.a(ops, hv.a, layers.c(acz.b));
+            var sorted = (qr) ordered(buffer.p());
+            check(!buffer.isReadable(), "registry suffix");
+            buffer.clear();
+            buffer.a(sorted);
+            byte[] raw = new byte[buffer.readableBytes()];
+            buffer.getBytes(0, raw);
+            Files.write(output.resolve("full.bin"), raw);
+            var registries = buffer.a(ops, hv.a).c().b().toList();
+            check(!buffer.isReadable(), "registry read suffix");
+            buffer.release();
+''')
+        replace('    public static void main', '    @SuppressWarnings("deprecation")\n    public static void main')
+        replace('"tags", "CONFIGURATION", new yy(ano.a(layers)), 8', '"tags", "PLAY", new yy(ano.a(layers)), 0x6e')
+        replace('r -> r.a().toString()', 'r -> r.e().toString()')
+        replace('0x6f', '0x6d')
+    else:
+        replace('var bound = protocol.b(up.valueOf(client ? "CLIENTBOUND" : "SERVERBOUND"));',
+                'var side = up.valueOf(client ? "CLIENTBOUND" : "SERVERBOUND");')
+        replace('bound.a(id, ', 'protocol.a(side, id, ')
+        replace('bound.a(packet)', 'protocol.a(side, packet)')
+        replace('packet.e().a()', 'packet.d().a()')
+        replace('buf.r()', 'buf.s()')
+        replace('af.b(buf);', '{ buf.s(); ae.a.b(buf); }')
+        replace('id == 0x07', 'id == 0x08')
+        replace('    private void frame(', '''    private static void compareStack(sf wire, sf encoded) {
+        boolean present = wire.readBoolean();
+        check(present == encoded.readBoolean(), "changed slot presence");
+        if (present) check(wire.m() == encoded.m() && wire.readByte() == encoded.readByte() &&
+                           Objects.equals(wire.p(), encoded.p()), "changed stack");
+    }
+
+    private void frame(''')
+        # Level key order is Set iteration order. Registry NBT key order is
+        # immaterial. All keys, values, flags and trailing bytes must match.
+        region('                } else if (packet instanceof wr)', '                } else if (packet instanceof yy',
+               '''                } else if (packet instanceof wi) {
+                    check(ByteBufUtil.equals(wire.readSlice(7), encoded.readSlice(7)), "changed login header");
+                    int levels = wire.m();
+                    check(levels > 0 && levels == encoded.m(), "changed dimension count");
+                    Set<String> keys = new HashSet<>();
+                    for (int i = 0; i < levels; i++) check(keys.add(wire.s()), "duplicate level");
+                    for (int i = 0; i < levels; i++) check(keys.remove(encoded.s()), "changed level");
+                    check(Objects.equals(wire.p(), encoded.p()) && ByteBufUtil.equals(wire, encoded),
+                          "changed login registry or world");
+                } else if (packet instanceof vk) {
+                    // Suspicious stew's EffectDuration and EffectId keys
+                    // may be written in either order by CompoundTag.
+                    check(wire.readUnsignedByte() == encoded.readUnsignedByte() && wire.m() == encoded.m(),
+                          "changed window or revision");
+                    int size = wire.m();
+                    check(size >= 0 && size <= 1024 && size == encoded.m(), "changed inventory size");
+                    for (int i = 0; i <= size; i++) compareStack(wire, encoded); // Includes the cursor.
+                    check(!wire.isReadable() && !encoded.isReadable(), "trailing inventory bytes");
+                    reordered++;
+                } else if (phase == 3 && client && id == 0x55) {
+                    check(wire.m() == encoded.m(), "changed equipped entity");
+                    int slot;
+                    do {
+                        slot = wire.readUnsignedByte();
+                        check(slot == encoded.readUnsignedByte(), "changed equipment slot");
+                        compareStack(wire, encoded);
+                    } while ((slot & 128) != 0);
+                    check(!wire.isReadable() && !encoded.isReadable(), "trailing equipment bytes");
+                    reordered++;
+                } else if (phase == 3 && client && id == 0x14) {
+                    check(wire.readByte() == encoded.readByte() && wire.m() == encoded.m() &&
+                          wire.readShort() == encoded.readShort(), "changed window, revision or slot");
+                    compareStack(wire, encoded);
+                    check(!wire.isReadable() && !encoded.isReadable(), "trailing slot bytes");
+                    reordered++;
+''')
+        region('            if (packet instanceof wr table)', '            } else if (packet instanceof wd chunk)',
+               '''            if (packet instanceof wi login) {
+                check(registries == null && login.g().b().count() == 6 &&
+                      login.g().b().mapToInt(entry -> entry.b().e().size()).sum() == 145,
+                      "incomplete or duplicate Join Game registry");
+                registries = login.g();
+                check(registries.d(jc.au).a(login.h()) != null, "missing dimension type");
+                full++;
+                joins++;
+            } else if (packet instanceof yy networkTags) {
+                check(registries != null && !tags && networkTags.a().size() == 12, "wrong PLAY tags");
+                tags = true;
+''')
+        region('                    if (!client && ((phase == 0', '                } catch (Throwable cause)',
+               '''                    if (phase == 0 && !client && id == 0) phase = 1;
+                    else if (phase == 1 && client && id == 2) phase = 3;
+''')
+        replace('check(phase == 3 && joins == previousJoins', 'check(phase == 3 && tags && joins == previousJoins')
+    parent.write_text(source, encoding='utf8')
+    return parent
+
+
 def stock_source(path, protocol, work, release=None):
+    if protocol == 763:
+        require(release in PATCHES[protocol], 'expected exact 1.20.x release')
+        return stock_source_763(path, work)
     if protocol == 774 and path.name == 'protocol773_mojang.java':
         require(release == '1.21.11', 'expected exact native control release')
         source = re.sub(r'\b(?:' + '|'.join(CLASS_774) + r')\b', lambda m: CLASS_774[m[0]], path.read_text('utf8'))
@@ -349,9 +484,9 @@ def states(blocks, count=29671):
     return result
 
 
-def static_ids(registry):
+def static_ids(registry, *, start=0):
     ids = sorted((value['protocol_id'], name) for name, value in registry['entries'].items())
-    require([i for i, _ in ids] == list(range(len(ids))), 'sparse registry')
+    require([i for i, _ in ids] == list(range(start, start + len(ids))), 'sparse registry')
     return [name for _, name in ids]
 
 
@@ -442,7 +577,7 @@ def named_recipes(directories, protocol=767):
     names = identical('recipes.txt').decode('ascii').splitlines()
     stream = Payload(packet)
     count, mapped = NAMED_RECIPES[protocol]
-    require(stream.varint() == ({764: 0x6f, 765: 0x73}.get(protocol, 0x77)) and
+    require(stream.varint() == ({763: 0x6d, 764: 0x6f, 765: 0x73}.get(protocol, 0x77)) and
             stream.varint() == len(names) == count and names == sorted(set(names)),
             f'invalid {protocol} recipe catalog')
     require(sha256_file(DISPLAY_CAPTURE) == '2ebf414f6b9c36414a84450bc7df6eeaab76f41099e27789b463abd027722099',
@@ -482,10 +617,13 @@ def assemble_earlier(directories, protocol):
     payloads = []
     for name in (('full', 'tags') if protocol <= 765 else ('full', 'known', 'tags')):
         blobs = [(d / 'registry' / (name + '.bin')).read_bytes() for d in directories[:-1]]
-        if protocol <= 765:
+        if protocol < 764 and name == 'full':
+            # The named compound is embedded in PLAY Login without a frame header.
+            require(all(b.startswith(b'\x0a\x00\x00') for b in blobs), 'wrong named registry root')
+        elif protocol <= 765:
             blobs = [encode_varint(len(blob)) + blob for blob in blobs]
         if name == 'tags':
-            normalized = [canonical_tags(blob, {764: 8, 765: 9}.get(protocol, 13)) for blob in blobs]
+            normalized = [canonical_tags(blob, {763: 0x6e, 764: 8, 765: 9}.get(protocol, 13)) for blob in blobs]
             blobs = [value[0] for value in normalized]
             tag_counts = normalized[0][1]
         require(all(b == blobs[0] for b in blobs), f'patch release {name} registry mismatch')
@@ -502,7 +640,7 @@ def assemble_earlier(directories, protocol):
     source = ROOT / 'tools/codegen/gen-tags/data/registries_774.json'
     backend = {t['key']: t['entries'] for t in json.loads(source.read_text('utf8'))['core_registries']}
     entries = sum(map(len, earlier.values()))
-    expected = {764: (6, 145), 765: (6, 145), 766: (8, 196), 767: (11, 313), 768: (12, 323), 769: (12, 325),
+    expected = {763: (6, 145), 764: (6, 145), 765: (6, 145), 766: (8, 196), 767: (11, 313), 768: (12, 323), 769: (12, 325),
                 770: (20, 357), 771: (21, 361), 772: (21, 363)}
     require((len(earlier), entries) == expected[protocol], 'wrong registry count')
     for name, names in earlier.items():
@@ -536,7 +674,7 @@ def assemble_earlier(directories, protocol):
     if protocol <= 766:
         # The raw reports include 1.21 experimental content. This listener
         # enables only vanilla, as confirmed with FeatureElement.isEnabled.
-        counts = {764: (0, 0, 0, 0), 765: (57, 55, 2, 0), 766: (72, 57, 5, 3)}[protocol]
+        counts = {763: (0, 0, 0, 0), 764: (0, 0, 0, 0), 765: (57, 55, 2, 0), 766: (72, 57, 5, 3)}[protocol]
         for name, count in zip(('item', 'block', 'entity_type', 'enchantment'), counts):
             keys = [(d / 'registry' / f'disabled-{name}.txt').read_text('ascii').splitlines()
                     for d in directories[:-1]]
@@ -544,7 +682,7 @@ def assemble_earlier(directories, protocol):
                     set(keys[0]) <= b['minecraft:' + name]['entries'].keys(), 'invalid feature flags')
             disabled[name] = set(keys[0])
         disabled['block_entity_type'] = disabled['block'] & b['minecraft:block_entity_type']['entries'].keys()
-        excluded = set() if protocol == 764 else {'minecraft:crafter', 'minecraft:trial_spawner'}
+        excluded = set() if protocol <= 764 else {'minecraft:crafter', 'minecraft:trial_spawner'}
         if protocol == 766:
             excluded.add('minecraft:vault')
         require(disabled['block_entity_type'] == excluded, 'unexpected disabled block entities')
@@ -569,7 +707,8 @@ def assemble_earlier(directories, protocol):
         require(a['minecraft:' + key]['entries'] == b['minecraft:' + key]['entries'],
                 f'unexpected {key} changes')
     result = bytearray(f'ASTR{protocol}\x01', 'ascii')
-    state_count = {764: 24276, 765: 26644, 766: 26684, 767: 26684, 768: 27318, 769: 27866, 770: 27914}.get(protocol, 27946)
+    state_count = {763: 24135, 764: 24276, 765: 26644, 766: 26684, 767: 26684, 768: 27318,
+                   769: 27866, 770: 27914}.get(protocol, 27946)
     details = {}
     for table_name in KEYS:
         key = 'minecraft:' + table_name
@@ -580,12 +719,25 @@ def assemble_earlier(directories, protocol):
             # The iron chain was renamed when the copper chain was added.
             # Retain its exact axis and waterlogged properties, never a copper chain.
             right = [('minecraft:iron_chain' if k == 'minecraft:chain' else k, props) for k, props in right]
-            if protocol == 764:
+            if protocol <= 764:
                 right = [('minecraft:short_grass' if key == 'minecraft:grass' else key, props)
                          for key, props in right]
+            if protocol < 764:
+                # Earlier heads and barriers have no powered or waterlogged
+                # property. Only the unpowered/dry backend state is reversible.
+                def absent(key, props):
+                    if key == 'minecraft:barrier':
+                        require(not props, 'unexpected barrier state')
+                        return (('waterlogged', 'false'),)
+                    if key.endswith(('_head', '_skull')) and key != 'minecraft:piston_head':
+                        require('powered' not in dict(props), 'unexpected head state')
+                        return tuple(sorted((*props, ('powered', 'false'))))
+                    return props
+                right = [(key, absent(key, props)) for key, props in right]
             if protocol <= 766:
                 disabled[table_name] = {state for state in right if state[0] in disabled['block']}
-                require(len(disabled[table_name]) == {764: 0, 765: 2368, 766: 2408}[protocol], 'wrong disabled state count')
+                require(len(disabled[table_name]) == {763: 0, 764: 0, 765: 2368, 766: 2408}[protocol],
+                        'wrong disabled state count')
         elif table_name in ('clientbound', 'serverbound'):
             left, right = [static_ids({'entries': p['play'][table_name]}) for p in packets]
             if table_name == 'clientbound':
@@ -608,10 +760,12 @@ def assemble_earlier(directories, protocol):
         elif key in earlier:
             left, right = backend[key], earlier[key]
         else:
-            left, right = static_ids(a[key]), static_ids(b[key])
+            # Mob effects used positive (one-based) IDs before 1.20.2.
+            origin = 1 if protocol < 764 and table_name == 'mob_effect' else 0
+            left, right = static_ids(a[key]), static_ids(b[key], start=origin)
             if table_name in ('item', 'block'):
                 right[right.index('minecraft:chain')] = 'minecraft:iron_chain'
-                if protocol == 764:
+                if protocol <= 764:
                     right[right.index('minecraft:grass')] = 'minecraft:short_grass'
             if protocol <= 765 and table_name == 'item':
                 right[right.index('minecraft:scute')] = 'minecraft:turtle_scute'
@@ -650,8 +804,10 @@ def assemble_earlier(directories, protocol):
                     missing.remove('minecraft:debug_sample_subscription')
                 elif protocol == 765 and table_name == 'sound_event':
                     missing.add('minecraft:entity.generic.wind_burst')
-                elif protocol == 764 and table_name == 'clientbound':
+                elif protocol <= 764 and table_name == 'clientbound':
                     missing.add('minecraft:resource_pack')
+                    if protocol < 764:
+                        missing.update(('minecraft:add_player', 'minecraft:update_enabled_features'))
                 elif table_name == 'attribute':
                     missing = {'minecraft:horse.jump_strength'}
                 elif table_name == 'data_component_type':
@@ -663,7 +819,7 @@ def assemble_earlier(directories, protocol):
             if table_name == 'block_state':
                 expected_block = 'minecraft:trial_spawner' if protocol <= 765 else 'minecraft:creaking_heart'
                 missing = {state for state in right if state[0] == expected_block}
-                require(len(missing) == {764: 0, 765: 6, 766: 0, 767: 0, 768: 9, 769: 12}[protocol],
+                require(len(missing) == {763: 0, 764: 0, 765: 6, 766: 0, 767: 0, 768: 9, 769: 12}[protocol],
                         'unexpected block-state differences')
         require(set(right) - set(left) == missing, f'unrepresentable {table_name} in an older client')
         raw, info = pairing(left, right, disabled.get(table_name, frozenset()))
@@ -684,7 +840,7 @@ def assemble_earlier(directories, protocol):
                 all(0 < i < len(items) for i in flags[0]), 'wrong item default tags')
         result.extend(bytes(int(i in flags[0]) for i in range(len(items))))
         for name in ('item', 'mob_effect', 'enchantment', 'attribute'):
-            names = static_ids(b['minecraft:' + name])
+            names = static_ids(b['minecraft:' + name], start=int(protocol < 764 and name == 'mob_effect'))
             result.extend(struct.pack('>H', len(names)))
             for entry in names:
                 result.extend(encode_string(entry))

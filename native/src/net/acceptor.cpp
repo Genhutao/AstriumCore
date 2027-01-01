@@ -17338,6 +17338,9 @@ bool handle_play_player_action(std::uint64_t conn_index,
     //   STOP 只在生存进度 >= 1.0 时发，`hio.java:202`）。旧实现只认 STOP ⇒ 真实
     //   客户端创造挖方块被忽略（幽灵方块/回弹）。这里把 creative START 直接送进
     //   下方共享破块完成路径（写 store + 广播 Block Update + 掉落判断，创造无掉落）。
+    // Count completion attempts only, not the initial animation of a
+    // time-consuming harvest. Instant survival START is counted below.
+    if (is_stop || (is_start && action_gamemode == 1)) ++runtime.break_packets;
     const bool was_mining=runtime.dig_anim_active;
     if (is_start && was_mining) (void)clear_play_break_animation(runtime);
     if (is_stop && runtime.dig_anim_active) {
@@ -17423,6 +17426,7 @@ bool handle_play_player_action(std::uint64_t conn_index,
 
             return true;
         }
+        if (is_start) ++runtime.break_packets;
         if (is_stop) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now()-runtime.dig_anim_start).count();
@@ -23842,6 +23846,16 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             // 只发一次（previous_state 不是 play），发送失败按连接错误收尾。
             if (state == ConnectionState::play &&
                 previous_state != ConnectionState::play) {
+                if (previous_state == ConnectionState::login) {
+                    // 1.20.1 and earlier skip CONFIGURATION. Wait until the
+                    // login frames above have been sent in their own codec.
+                    const auto direct = adapter_for(offered_protocol);
+                    if (!direct || direct->format().configuration()) {
+                        abort = true;
+                        break;
+                    }
+                    codec->compatibility = std::make_unique<protocol_compat::Client>(direct);
+                }
                 mc::net::PlaySession play_session = mc::net::make_play_session(index);
                 play_session.last_death = player_registry_last_death();
                 if (play_runtime.got_client_information) {
@@ -24882,7 +24896,11 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                 }
                 // N2：解析 Login Start → 名字校验。
                 std::string error;
-                if (!login_start_parse(packet, info, error)) {
+                PacketView login = packet;
+                WriteBuffer login_scratch;
+                if ((adapter && !adapter->format().configuration() &&
+                     !protocol_compat::optional_uuid_login(login, login_scratch, error)) ||
+                    !login_start_parse(login, info, error)) {
                     log_net("login start parse failed: %s", error.c_str());
                     append_login_disconnect(out, "Login Start 格式错误：" + error);
                     close_after = true;
@@ -25109,7 +25127,8 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                     compression_threshold_);
             // 1.20.2+：Login Success 之后客户端会发 Login Acknowledged(0x03)，
             // 不能直接进 PLAY —— 必须先完成 CONFIGURATION 阶段（见 config_state.h）。
-            state = ConnectionState::login_acknowledged;
+            state = adapter && !adapter->format().configuration()
+                ? ConnectionState::play : ConnectionState::login_acknowledged;
             return true;
         }
         case ConnectionState::login_acknowledged: {

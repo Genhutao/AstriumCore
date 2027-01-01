@@ -19,7 +19,7 @@ from run_release_play import ROOT, check_status, free_ports, stage, start_backen
 from verify_native773 import SOURCES, official
 from viaproxy import check_java
 
-VERSIONS = ('1.20.2', '1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1',
+VERSIONS = ('1.20', '1.20.1', '1.20.2', '1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1',
             '1.21.2', '1.21.3', '1.21.4', '1.21.5', '1.21.6',
             '1.21.7', '1.21.8',
             '1.21.9', '1.21.10', '1.21.11',
@@ -27,6 +27,7 @@ VERSIONS = ('1.20.2', '1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1',
 # oak_log, oak_planks, birch_planks, stick, oak_button, iron_pickaxe. These
 # are the numeric item IDs in the pinned server reports for each release.
 ITEMS = {
+    763: (110, 23, 25, 807, 662, 794),
     764: (110, 23, 25, 807, 662, 794),
     765: (131, 36, 38, 844, 683, 831),
     766: (132, 36, 38, 847, 684, 834),
@@ -154,8 +155,9 @@ class Pocket:
 
 # bowl, brown mushroom, red mushroom, oxeye daisy, suspicious stew,
 # suspicious_stew_effects component. The oxeye daisy gives regeneration
-# (numeric effect 9 on each of these versions) for 140 ticks.
+# for 140 ticks. Effect IDs were one-based before 1.20.2.
 STEW_IDS = {
+    763: (808, 212, 213, 205, 1144, 'Effects'),
     764: (808, 212, 213, 205, 1144, 'effects'),
     765: (845, 233, 234, 226, 1183, 'effects'),
     766: (848, 234, 235, 227, 1190, 32),
@@ -168,7 +170,7 @@ STEW_IDS = {
     775: (893, 248, 249, 241, 1341, 53), 776: (920, 275, 276, 268, 1371, 53),
     777: (1006, 317, 318, 310, 1492, 55), 778: (1029, 329, 330, 322, 1518, 56),
 }
-MUSHROOM_STEW = {764: 809, 765: 846, 766: 849, 767: 849, 768: 871, 769: 880,
+MUSHROOM_STEW = {763: 809, 764: 809, 765: 846, 766: 849, 767: 849, 768: 871, 769: 880,
                  770: 889, 771: 906, 772: 906, 773: 947, 774: 947,
                  775: 948, 776: 975, 777: 1061, 778: 1084}
 
@@ -242,12 +244,22 @@ class Stew:
                 require(((item, count) if count else None) == expected.get(slot),
                         f'step {step} slot {slot}: expected {expected.get(slot)}, saw {(item, count)}')
                 if self.p < 766 and count:
+                    if item in (self.items[4], ITEMS[self.p][-1]):
+                        require(data.unpack('>B')[0] == 10, 'missing NBT stack')
+                        if self.p < 764:
+                            require(field_name(data) == b'', 'named NBT root must have an empty name')
                     if item == self.items[4]:
-                        require(data.unpack('>B')[0] == 10, 'missing network stew tag')
-                        saved_stew(data, b'effects')
-                        row.setdefault('stew', []).append([step, slot, item, self.items[5], 9, 140])
+                        effect = 10 if self.p < 764 else 9
+                        if self.p < 764:
+                            require(data.unpack('>B')[0] == 9 and field_name(data) == b'Effects' and
+                                    data.unpack('>BiB') == (10, 1, 1) and field_name(data) == b'EffectId' and
+                                    data.unpack('>BB') == (effect, 3) and field_name(data) == b'EffectDuration' and
+                                    data.unpack('>iBB') == (140, 0, 0), 'wrong legacy stew NBT')
+                        else:
+                            saved_stew(data, b'effects')
+                        row.setdefault('stew', []).append([step, slot, item, self.items[5], effect, 140])
                     elif item == ITEMS[self.p][-1]:
-                        require(data.unpack('>BB')[0:2] == (10, 3) and field_name(data) == b'Damage'
+                        require(data.unpack('>B')[0] == 3 and field_name(data) == b'Damage'
                                 and data.unpack('>iB') == (0, 0), 'unexpected pickaxe default NBT')
                     else:
                         require(data.unpack('>B')[0] == 0, 'unexpected ingredient NBT')

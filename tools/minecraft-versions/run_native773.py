@@ -19,7 +19,7 @@ import time
 from generate_native773 import DIGESTS, NAMED_RECIPES, PACKET_DIGESTS, PATCHES, PER_VERSION, VERSIONS
 from generate_native778 import PROFILES
 from release_chest_storage import REGION, read_origin, saved_chests
-from release_chunks import require
+from release_chunks import bounded, compound, require
 from release_containers import CHESTS, ChestSetup, chest_click, read_open
 from release_gameplay import Game, connection_id, place_stone, read_menu, registered_session, saved_hotbar
 from release_packets import Profile
@@ -28,7 +28,7 @@ from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapsh
 from run_release_play import ROOT, check_status, free_ports, host_evidence, stage, start_backend, stop_host, wait_log
 from viaproxy import LOOPBACK, MAX_FRAME, Payload, Wire, encode_string, encode_varint
 
-STARS = {764: 1064, 765: 1103, 766: 1110, 767: 1110, 768: 1152, 769: 1161,
+STARS = {763: 1064, 764: 1064, 765: 1103, 766: 1110, 767: 1110, 768: 1152, 769: 1161,
          770: 1172, 771: 1190, 772: 1190, 773: 1236, 774: 1240,
          775: 1241, 776: 1270, 777: 1391, 778: 1416}  # minecraft:nether_star
 STAR_NAME = b'minecraft:nether_star'
@@ -37,7 +37,8 @@ TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items()} |
 TARGET = {p: versions[-1] for p, versions in PATCHES.items()} | {p: v.version for p, v in PROFILES.items()}
 RELEASE_PROTOCOL = PER_VERSION | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
 EXTRA_RELEASES = {p: names[:-1] for p, names in PATCHES.items() if p != 773} | {775: ('26.1', '26.1.1')}
-NEIGHBOURS = {764: (763, 765, 773), 765: (764, 766, 773), 766: (765, 767, 773), 767: (766, 768, 773),
+NEIGHBOURS = {763: (762, 764, 773), 764: (763, 765, 773), 765: (764, 766, 773),
+              766: (765, 767, 773), 767: (766, 768, 773),
               768: (767, 769, 773), 769: (768, 770, 773),
               770: (769, 771, 773), 771: (770, 772, 773),
               772: (770, 771, 773), 773: (772, 775),
@@ -75,6 +76,9 @@ def profile_for(directory, release):
     report = json.loads(path.read_text('utf-8'))
 
     def table(state, direction):
+        if state == 'configuration' and protocol < 764:
+            require('configuration' not in report, 'unexpected configuration state')
+            return {}
         return {key.removeprefix('minecraft:').upper(): value['protocol_id']
                 for key, value in report[state][direction].items()}
 
@@ -107,9 +111,9 @@ def config_sections(binary, protocol=773):
     if protocol in PROFILES:
         data.read(PROFILES[protocol].states)  # Air/fluid flags, one per client block state.
     if protocol <= 765:
-        items = 1255 if protocol == 764 else 1312
+        items = 1255 if protocol <= 764 else 1312
         data.read(items)  # default Damage slots by client item ID
-        for size in (items, 33, 39, 14):
+        for size in (items, 33, 39, 13 if protocol < 764 else 14):
             require(data.unpack('>H')[0] == size, f'wrong {protocol} resource table')
             values = [data.string() for _ in range(size)]
             require(len(set(values)) == size and all(k.startswith('minecraft:') for k in values),
@@ -129,8 +133,9 @@ def config_sections(binary, protocol=773):
 
 
 def captured_config(path, protocol=773):
-    """Collect CONFIG Registry Data and Update Tags exactly as sent by the live host."""
+    """Collect registry and tag bytes, including named Join NBT on pre-CONFIG clients."""
     config = False
+    features = False
     frames = bytearray()
     with gzip.open(path, 'rb') as trace:
         for _ in range(1024):
@@ -138,6 +143,29 @@ def captured_config(path, protocol=773):
             require(size <= MAX_FRAME, 'oversized trace packet')
             body = trace.read(size)
             require(len(body) == size, 'short trace packet')
+            if protocol < 764:
+                if direction != b'C':
+                    continue
+                if not config:
+                    require(packet in (2, 3), 'unexpected login response before Join Game')
+                    config = packet == 2
+                elif not frames:
+                    require(packet == 0x28, 'Login Success not followed by Join Game')
+                    join = Payload(body)
+                    join.read(7)
+                    for _ in range(bounded(join, 1024, 'dimensions')):
+                        join.string()
+                    start = join.offset
+                    compound(join, named=True)
+                    frames += body[start:join.offset]
+                elif packet == 0x6b:
+                    require(not features and body == b'\x01' + encode_string('minecraft:vanilla'),
+                            'unexpected enabled features')
+                    features = True
+                elif packet == 0x6e:
+                    require(features, 'missing enabled features before tags')
+                    return bytes(frames) + encode_varint(1 + size) + bytes((packet,)) + body
+                continue
             if direction == b'S' and config and packet == (2 if protocol < 766 else 3):
                 return bytes(frames)
             if direction == b'S' and not config and packet == 3:
@@ -296,8 +324,10 @@ def run(args):
                 require(row['wire_pass'], f'{mode}/{role}: {row.get("phase")} {row.get("error")}')
                 if profile.protocol == protocol:
                     require(captured_config(path, protocol) == sections[bool(pack)], 'different registry/tag payloads')
-                    require(row['config']['known_pack_offer'] == core_offer(protocol),
-                            'wrong core offer')
+                    if protocol < 764:
+                        require('config' not in row, 'unexpected CONFIG phase')
+                    else:
+                        require(row['config']['known_pack_offer'] == core_offer(protocol), 'wrong core offer')
                 log = wait_log(log_path, f'unregister player "{player}"', host, 12)
                 # `unregister` precedes the final play stats. A partial read
                 # can otherwise report a missing command or missing movement.

@@ -2,7 +2,7 @@
 """Observe one real End fight from every enabled writable direct protocol.
 
 The two survival players use protocol 774. Each additional client has its
-own LOGIN, CONFIGURATION, view, teleports, metadata and gateway transfer.
+own LOGIN, registry exchange, view, teleports, metadata and gateway transfer.
 --replay rechecks saved bidirectional frames, without running the host.
 --portals adds a Nether round trip and a walk into the activated End portal.
 """
@@ -19,7 +19,7 @@ import sys
 from threading import Thread
 import time
 
-from release_wire import RecordedWire, ReplayWire, configure, login, read_join, read_position, teleport_ack
+from release_wire import RecordedWire, ReplayWire, configure, login, read_join, read_position, settings, teleport_ack
 from run_native773 import TABLES, TARGET, profile_for
 from run_play393_dual import sha256_file
 from viaproxy import LOOPBACK
@@ -39,6 +39,7 @@ from worldgen_probe import leveldat_seed
 # Gateway block entity and block. Particles: breath, explosion, emitter.
 # Last: raw sound_event ID (the network holder adds one).
 IDS = {
+    763: (27, 26, 1, 22, 41, 57, 21, 603, 8, 23, 22, 517),
     764: (27, 26, 1, 22, 41, 57, 21, 603, 8, 23, 22, 517),
     765: (28, 27, 1, 23, 42, 58, 21, 603, 8, 23, 22, 546),
     766: (31, 30, 1, 26, 45, 62, 21, 603, 7, 22, 21, 576),
@@ -75,12 +76,16 @@ def respawn(data, protocol):
           'creative observer changed game mode', mode, previous)
     if protocol < 778:
         check(data.read(1)[0] == 0, 'unexpected debug world')
-    check(data.read(1)[0] < 2 and data.read(1)[0] == 0, 'flat flag or death position')
+    check(data.read(1)[0] < 2, 'flat flag')
+    if protocol < 764:
+        check(data.read(1)[0] in (0, 1, 2, 3), 'invalid keep mask')
+    check(data.read(1)[0] == 0, 'unexpected death position')
     check(data.varint() >= 0, 'negative portal cooldown')
     if protocol >= 768:
         sea = (data.varint() ^ 0x80000000) - 0x80000000
         check(-64 <= sea < 320, 'bad sea level', sea)
-    check(data.read(1)[0] in (0, 1, 2, 3), 'invalid keep mask')
+    if protocol >= 764:
+        check(data.read(1)[0] in (0, 1, 2, 3), 'invalid keep mask')
     data.finish()
     return code
 
@@ -157,7 +162,7 @@ def boss_event(data, protocol, known):
     bar, op = bytes(data.read(16)), data.varint()
     if op == 0:
         check(not known, 'duplicate dragon boss bar')
-        if protocol == 764:
+        if protocol <= 764:
             check(json.loads(data.string()) == {'translate': battle.TITLE.decode()}, 'boss title JSON')
         else:
             check(data.read(len(battle.TITLE_NBT)) == battle.TITLE_NBT, 'boss title NBT')
@@ -208,6 +213,7 @@ class Observer:
         self.gate_pos = (x+.5, float(y), z+.5)
         self.portals = portals
         self.terrain = []
+        self.unbatched = set()
         self.dimensions = ['O']
         self.landings = []
         self.waiting_for_pose = False
@@ -227,8 +233,15 @@ class Observer:
                 else:
                     sock = stack.enter_context(socket.create_connection((LOOPBACK, self.port), timeout=10))
                     self.wire = RecordedWire(sock, time.monotonic() + 30, trace)
-                login(self.wire, self.port, self.profile, self.name)
-                configure(self.wire, self.profile, known_core=self.profile.release if self.known else None)
+                # Exercise the optional Login Start UUID in addition to the
+                # absent UUID used by the separate persistence run. The host
+                # must still return the offline UUID for this name.
+                login(self.wire, self.port, self.profile, self.name,
+                      claimed_id=bytes(range(16)) if self.p < 764 else None)
+                if self.p >= 764:
+                    configure(self.wire, self.profile, known_core=self.profile.release if self.known else None)
+                else:
+                    self.send('CLIENT_INFORMATION', settings(self.p))
                 while self.running and not self.arrived:
                     self.wire.deadline = time.monotonic() + 30
                     self.pump()
@@ -254,6 +267,18 @@ class Observer:
         elif state != self.wall[key]:
             # Fire can occupy a broken cell in the same tick.
             self.broken.add(key)
+
+    def terrain_ready(self):
+        if not self.loaded and 'PLAYER_LOADED' in self.profile.sb:
+            self.send('PLAYER_LOADED')
+        self.loaded = True
+        c = self.count
+        if not self.waiting_for_pose and self.landings:
+            c['landed_' + self.dimensions[-1]] += 1
+        if c['inner'] and tuple(self.pose[:3]) == self.home:
+            c['inner_batch'] += 1
+        if c['outer'] and tuple(self.pose[:3]) == self.away:
+            self.arrived = True
 
     def pump(self):
         pid, data = self.wire.receive()
@@ -287,6 +312,7 @@ class Observer:
             self.types.clear()
             c['respawns'] += 1
         elif pid == cb['PLAYER_POSITION']:
+            self.unbatched.clear()
             self.pose, token = read_position(data, p, self.pose)
             self.send('ACCEPT_TELEPORTATION', teleport_ack(p, token, self.pose))
             c['positions'] += 1
@@ -316,19 +342,19 @@ class Observer:
                     opened = bool(c['dragon_removed'])
                     crystals.gateway_chunk(body, source, target, protocol=p, kind=be, present=opened)
                     c[key if opened else 'before_death_' + key] += 1
-        elif pid == cb['CHUNK_BATCH_FINISHED']:
+            if p < 764 and self.pose and not self.waiting_for_pose:
+                # There is no batch envelope or client acknowledgement
+                # before 1.20.2. Wait for actual terrain at each new pose.
+                self.unbatched.add(coords)
+                center = (math.floor(self.pose[0]) >> 4, math.floor(self.pose[2]) >> 4)
+                if center in self.unbatched and len(self.unbatched) >= 9:
+                    self.terrain_ready()
+                    self.unbatched.clear()
+        elif pid == cb.get('CHUNK_BATCH_FINISHED'):
             check(data.varint() >= 0, 'batch count')
             data.finish()
             self.send('CHUNK_BATCH_RECEIVED', struct.pack('>f', 20.))
-            if not self.loaded and 'PLAYER_LOADED' in self.profile.sb:
-                self.send('PLAYER_LOADED')
-            self.loaded = True
-            if not self.waiting_for_pose and self.landings:
-                c['landed_' + self.dimensions[-1]] += 1
-            if c['inner'] and tuple(self.pose[:3]) == self.home:
-                c['inner_batch'] += 1
-            if c['outer'] and tuple(self.pose[:3]) == self.away:
-                self.arrived = True
+            self.terrain_ready()
         elif pid in (cb['KEEP_ALIVE'], cb['PING']):
             keep = pid == cb['KEEP_ALIVE']
             self.send('KEEP_ALIVE' if keep else 'PONG', bytes(data.read(8 if keep else 4)))
@@ -437,7 +463,8 @@ class Observer:
             if point == self.inner:
                 if pid == cb['BLOCK_ENTITY_DATA']:
                     check(data.varint() == be, 'gateway block entity kind', be)
-                    crystals.gateway_tag(bytes(data.data[data.offset:]), point, self.away, classic=p < 766)
+                    crystals.gateway_tag(bytes(data.data[data.offset:]), point, self.away,
+                                         classic=p < 766, named=p < 764)
                     c['refresh'] += 1
                 else:
                     check(data.unpack('>BB') == (1, 0) and data.varint() == block, 'gateway cooldown', p)

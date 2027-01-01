@@ -9,6 +9,7 @@
 #include <bitset>
 #include <cmath>
 #include <limits>
+#include <set>
 
 namespace mc::net::protocol_compat {
 namespace {
@@ -82,7 +83,8 @@ class Payload {
             return true;
         }
         if (mapped < 0) return false;
-        out_.append_varint(mapped + prefix);
+        const int origin = !to_backend_ && type == Registry::effect && tables_.protocol() < 764 ? 1 : 0;
+        out_.append_varint(mapped + prefix + origin);
         if (backend_id) *backend_id = to_backend_ ? mapped : source;
         return true;
     }
@@ -136,7 +138,12 @@ class Payload {
         const auto* p = in_.current();
         std::uint8_t type{};
         if (in_.read_u8(type) != ok || !tag(type, 0)) return false;
-        out_.append(p, in_.position() - start);
+        if (!to_backend_ && tables_.format().named_nbt()) {
+            if (type != 10) return false;
+            out_.append_u8(type);
+            out_.append_u16(0);
+            out_.append(p + 1, in_.position() - start - 1);
+        } else out_.append(p, in_.position() - start);
         return true;
     }
 
@@ -161,6 +168,7 @@ class Payload {
     bool classic_gateway() {
         std::uint8_t kind{};
         if (!byte(kind) || kind != 10) return false;
+        if (tables_.format().named_nbt()) out_.append_u16(0);
         bool exit_seen = false;
         while (tags_left_) {
             const auto* begin = in_.current();
@@ -749,6 +757,29 @@ class Payload {
         return true;
     }
 
+    bool classic_criteria() {
+        // 1.20/1.20.1 transmit a criteria map before the requirements.
+        // Each value is a zero-byte placeholder. Rebuild its unique keys
+        // without consuming or flattening the original AND/OR groups.
+        Reader scan = in_;
+        std::set<std::string> names;
+        std::int32_t groups{};
+        if (scan.read_varint(groups) != ok || groups < 0 || groups > 8192) return false;
+        for (int i = 0; i < groups; ++i) {
+            std::int32_t count{};
+            if (scan.read_varint(count) != ok || count < 0 || count > 8192) return false;
+            for (int j = 0; j < count; ++j) {
+                std::string key;
+                if (scan.read_string(key, 131068) != ok) return false;
+                names.emplace(std::move(key));
+                if (names.size() > 8192) return false;
+            }
+        }
+        out_.append_varint(static_cast<std::int32_t>(names.size()));
+        for (const auto& key : names) out_.append_string(key);
+        return true;
+    }
+
     bool advancements() {
         // Only display icons are ItemStacks. Preserve identifiers,
         // criteria and times, even if the client has no notification flag.
@@ -766,6 +797,7 @@ class Payload {
                 if (((flags & 1) && !text()) || in_.read_i64(coordinates) != ok) return false;
                 if (!tables_.format().since_26_3()) out_.append_i64(coordinates);
             }
+            if (tables_.protocol() < 764 && !classic_criteria()) return false;
             std::int32_t groups{};
             if (!number(groups, 8192)) return false;
             for (int j = 0; j < groups; ++j) {
@@ -823,7 +855,70 @@ class Payload {
         return in_.empty();
     }
 
+    // Before 1.20.2 the dimension codec is carried by PLAY Login, not a
+    // separate configuration packet. The game modes precede the level set
+    // and Respawn puts the keep-data mask *before* the last death location.
+    bool embedded_registry(bool respawn) {
+        std::int32_t n{}, dimension{}, cooldown{}, sea{};
+        std::uint8_t mode{}, previous{}, debug{}, flat{}, death{}, keep{};
+        std::int64_t seed{}, death_point{};
+        std::string level, death_level;
+        const std::uint8_t *keys = nullptr, *options = nullptr;
+        std::size_t key_bytes{}, option_bytes{};
+        if (!respawn) {
+            if (!bytes(5)) return false;  // player ID and hardcore
+            keys = in_.current();
+            if (in_.read_varint(n) != ok || n <= 0 || n > 1024) return false;
+            std::string name;
+            for (int i = 0; i < n; ++i) if (in_.read_string(name, 32767) != ok) return false;
+            options = in_.current();
+            key_bytes = static_cast<std::size_t>(options - keys);
+            for (int i = 0; i < 3; ++i) if (in_.read_varint(n) != ok || n < 0) return false;
+            std::uint8_t a{}, b{}, limited{};
+            if (in_.read_u8(a) != ok || a > 1 || in_.read_u8(b) != ok || b > 1) return false;
+            option_bytes = static_cast<std::size_t>(in_.current() - options);
+            if (in_.read_u8(limited) != ok || limited) return false;
+        }
+        constexpr std::array keys_by_id{"minecraft:overworld", "minecraft:overworld_caves",
+                                        "minecraft:the_end", "minecraft:the_nether"};
+        if (in_.read_varint(dimension) != ok || dimension < 0 ||
+            static_cast<unsigned>(dimension) >= keys_by_id.size() || in_.read_string(level, 32767) != ok ||
+            in_.read_i64(seed) != ok || in_.read_u8(mode) != ok || mode > 3 ||
+            in_.read_u8(previous) != ok || (previous != 255 && previous > 3) ||
+            in_.read_u8(debug) != ok || debug > 1 || in_.read_u8(flat) != ok || flat > 1 ||
+            in_.read_u8(death) != ok || death > 1 ||
+            (death && (in_.read_string(death_level, 32767) != ok || in_.read_i64(death_point) != ok)) ||
+            in_.read_varint(cooldown) != ok || cooldown < 0 || in_.read_varint(sea) != ok ||
+            in_.read_u8(keep) != ok || keep > (respawn ? 3 : 0) || !in_.empty()) return false;
+        if (!respawn) {
+            const auto registry = tables_.join_registry();
+            if (registry.empty()) return false;
+            out_.append_u8(mode);
+            out_.append_u8(previous);
+            out_.append(keys, key_bytes);
+            out_.append(registry.data(), registry.size());
+        }
+        out_.append_string(keys_by_id[static_cast<unsigned>(dimension)]);
+        out_.append_string(level);
+        out_.append_i64(seed);
+        if (respawn) {
+            out_.append_u8(mode);
+            out_.append_u8(previous);
+        } else out_.append(options, option_bytes);
+        out_.append_u8(debug);
+        out_.append_u8(flat);
+        if (respawn) out_.append_u8(keep);
+        out_.append_u8(death);
+        if (death) {
+            out_.append_string(death_level);
+            out_.append_i64(death_point);
+        }
+        out_.append_varint(cooldown);
+        return true;
+    }
+
     bool play_login(bool respawn) {
+        if (!tables_.format().configuration()) return embedded_registry(respawn);
         std::int32_t levels{};
         if (!respawn) {
             if (!bytes(5) || !number(levels, 1024)) return false;
@@ -1077,7 +1172,7 @@ class Payload {
                 if (std::abs(impulse) > std::numeric_limits<float>::max()) return false;
                 out_.append_i32(std::bit_cast<std::int32_t>(static_cast<float>(impulse)));
             }
-            if (version == 764) return true;
+            if (version <= 764) return true;
             const int small = tables_.client(Registry::particle, 23);
             const int large = tables_.client(Registry::particle, 22);
             if (small < 0 || large < 0) return false;
@@ -1335,6 +1430,22 @@ public:
             !std::isfinite(yaw) || !std::isfinite(pitch)) return false;
         out_.append_i32(std::bit_cast<std::int32_t>(yaw));
         out_.append_i32(std::bit_cast<std::int32_t>(pitch));
+        return true;
+    }
+
+    // The pre-1.20.2 player-specific spawn carries yaw before pitch and
+    // has no velocity, head yaw or data. Only accept the backend's exact
+    // stationary player template when projecting to this packet.
+    bool classic_player(WriteBuffer& result) {
+        std::int32_t type{}, data{};
+        std::uint8_t stationary{}, pitch{}, yaw{}, head{};
+        if (!value() || !bytes(16) || in_.read_varint(type) != ok || type != 155 || !bytes(24) ||
+            in_.read_u8(stationary) != ok || stationary || in_.read_u8(pitch) != ok ||
+            in_.read_u8(yaw) != ok || in_.read_u8(head) != ok || head != yaw ||
+            in_.read_varint(data) != ok || data != 0 || !in_.empty()) return false;
+        out_.append_u8(yaw);
+        out_.append_u8(pitch);
+        packet_append(result, 3, out_.raw());
         return true;
     }
 
@@ -1612,6 +1723,7 @@ bool Client::classic_entity(const PacketView& frame, int& tracked) {
     case 0x01:
         if (input.read_varint(entity) != ok || !input.advance(16) || input.read_varint(type) != ok) return false;
         classic_entities_.erase(entity);
+        if (type == 155 && !tables_->format().configuration()) tracked = type;
         if (type == 26 || type == 39 || type == 49 || (type == 3 && protocol() <= 765) ||
             (tables_->format().pre_1_21_2() && (type == 6 || type == 123 || type == 135))) {
             if (classic_entities_.size() >= 16384) return false;
@@ -1659,6 +1771,15 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
                 why = "invalid entity lifecycle for " + std::to_string(protocol());
                 return false;
             }
+            if (tracked == 155) {
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                if (!payload.classic_player(outgoing_)) {
+                    why = "invalid player spawn on player-specific entity wire";
+                    return false;
+                }
+                copied = input.position();
+                continue;
+            }
             if (tracked == 49) {
                 if (offset != copied) outgoing_.append(data + copied, offset - copied);
                 if (!payload.classic_orb(frame.id == 0x01, input, outgoing_)) {
@@ -1668,6 +1789,19 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
                 copied = input.position();
                 continue;
             }
+        }
+        if (!tables_->format().configuration() && (frame.id == 0x0b || frame.id == 0x0c)) {
+            // There is no chunk batch envelope or acknowledgement on this
+            // wire. The actual chunk frames still pass through the mapper.
+            Reader envelope(frame.payload, frame.length);
+            std::int32_t count{};
+            if ((frame.id == 0x0b && (envelope.read_varint(count) != ok || count < 0)) || !envelope.empty()) {
+                why = "invalid chunk batch envelope";
+                return false;
+            }
+            if (offset != copied) outgoing_.append(data + copied, offset - copied);
+            copied = input.position();
+            continue;
         }
         if ((tables_->format().pre_1_21_2() && (frame.id == 0x23 || frame.id == 0x7b)) ||
             (tables_->format().since_26_3() && frame.id == 0x23)) {
@@ -1735,6 +1869,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
         if (offset != copied) outgoing_.append(data + copied, offset - copied);
         if (changed) packet_append(outgoing_, id, payload_.raw());
         else packet_append(outgoing_, id, frame.payload, frame.length);
+        if (frame.id == 0x30) tables_->append_join_features(outgoing_);
         copied = input.position();
     }
     if (copied) {

@@ -15,6 +15,8 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{763, 344228, "965eb1fcb0d8284833559dc566c6f95ec8fac052a0f7ba637c4923dd09c70990", "ASTR763\x01",
+        {1255, 124, 1474, 0, 75, 33, 44, 39, 1003, 24135, 41, 24, 13, 95, 0, 49, 64, 111, 51}},
     Profile{764, 343607, "4ee65735a609949cc848d7d399250e271d03648cfdbc9dd8477fc60f77e2931a", "ASTR764\x01",
         {1255, 124, 1485, 0, 75, 33, 44, 39, 1003, 24276, 41, 24, 14, 95, 0, 49, 64, 113, 54}},
     Profile{765, 345937, "7f9eec0857e5ca4cc54a55959f302e454642316f0bc117ac44e6f1e7d7fdc3d0", "ASTR765\x01",
@@ -152,7 +154,15 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
                 if (input.read_string(resource, 192) != ok || !resource.starts_with("minecraft:")) return {};
         }
     }
-    if (!format->known_packs()) {
+    if (!format->configuration()) {
+        std::int32_t size_nbt{};
+        const std::uint8_t* data = nullptr;
+        if (input.read_i32(size_nbt) != ok || size_nbt < 4 || size_nbt > 1048576 ||
+            input.read_bytes(static_cast<unsigned>(size_nbt), data) != ok ||
+            data[0] != 10 || data[1] || data[2] || data[size_nbt - 1] ||
+            !frames(input, result->tags_, 0x6e, 1)) return {};
+        result->full_.assign(data, data + size_nbt);
+    } else if (!format->known_packs()) {
         if (!frames(input, result->full_, 5, 1) ||
             !frames(input, result->tags_, format->json_components() ? 8 : 9, 1)) return {};
     } else if (format->modern()) {
@@ -237,6 +247,7 @@ void Tables::append_known_packs(WriteBuffer& frames) const {
 }
 
 void Tables::append_configuration(WriteBuffer& frames, bool matching_pack) const {
+    if (!format_.configuration()) return;
     if (!format_.known_packs()) {
         WriteBuffer features;
         features.append_varint(1);
@@ -252,6 +263,32 @@ void Tables::append_configuration(WriteBuffer& frames, bool matching_pack) const
     const auto& payload = matching_pack ? matching_ : full_;
     frames.append(payload.data(), payload.size());
     if (!tags_.empty()) frames.append(tags_.data(), tags_.size());
+}
+
+void Tables::append_join_features(WriteBuffer& frames) const {
+    if (format_.configuration()) return;
+    WriteBuffer features;
+    features.append_varint(1);
+    features.append_string("minecraft:vanilla");
+    packet_append(frames, 0x6b, features.raw());
+    frames.append(tags_.data(), tags_.size());
+}
+
+bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& error) {
+    Reader input(login.payload, login.length);
+    std::string name;
+    std::uint8_t present{};
+    if (login.id != 0 || input.read_string(name, 64) != ok || input.read_u8(present) != ok ||
+        present > 1 || input.remaining() != (present ? 16U : 0U)) {
+        error = "malformed optional profile ID";
+        return false;
+    }
+    scratch.clear();
+    scratch.append_string(name);
+    if (present) scratch.append(input.current(), 16);
+    login.payload = scratch.data();
+    login.length = scratch.size();
+    return true;
 }
 
 }  // namespace mc::net::protocol_compat

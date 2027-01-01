@@ -202,7 +202,8 @@ bool Tables::append_chunk_sections(Reader& input, WriteBuffer& out) const {
     if (!input.advance(8) || input.read_varint(maps) != ok || maps < 0 || maps > 6) return false;
     if (nbt_heights) {
         out.append(start, 8);
-        out.append_u8(10); // anonymous network TAG_Compound
+        out.append_u8(10);
+        if (format().named_nbt()) out.append_u16(0);  // empty root name through 1.20.1
     }
     unsigned seen = 0;
     for (int i = 0; i < maps; ++i) {

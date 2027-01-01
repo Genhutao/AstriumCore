@@ -21,7 +21,7 @@ from generate_native773 import NAMED_RECIPES
 from release_chunks import boolean, bounded, read_chunk, require
 from release_gameplay import TARGETS, break_stone, packed_position, place_stone, read_menu, saved_hotbar
 from release_wire import (RecordedWire, ReplayWire, configure, literal_component, login, offline_id, read_join, read_position,
-                          system_text, teleport_ack, unsigned_command)
+                          settings, system_text, teleport_ack, unsigned_command)
 from run_native773 import (PROFILES, RELEASE_PROTOCOL, TABLES, TARGET, captured_config, config_sections,
                            plain_stack, profile_for)
 from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapshot, write_json
@@ -31,11 +31,11 @@ from verify_native773 import SOURCES, official
 from viaproxy import LOOPBACK, check_java, encode_string, encode_varint
 
 # Protocol IDs from the pinned reports. Gold block changes both item and state.
-PLAYER = {764: 122, 765: 124, 766: 128, 767: 128, 768: 148, 769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
+PLAYER = {763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148, 769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
           774: 155, 775: 155, 776: 156, 777: 159, 778: 161}
-GOLD_ITEM = {764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92, 770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
+GOLD_ITEM = {763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92, 770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
              775: 92, 776: 126, 777: 128, 778: 140}
-GOLD_STATE = {764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
+GOLD_STATE = {763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
               770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137,
               775: 2338, 776: 2338, 777: 3830, 778: 3830}
 # golden_dandelion, cinnabar, abandoned_camp_map (26.3 and 26.4).
@@ -78,7 +78,11 @@ class Player:
             sock = self.stack.enter_context(socket.create_connection((LOOPBACK, room.port), timeout=8))
             self.wire = RecordedWire(sock, time.monotonic() + room.timeout, self.trace)
         self.uuid = login(self.wire, room.port, self.profile, name)
-        configure(self.wire, self.profile, known_core=version if core else None)
+        if p >= 764:
+            configure(self.wire, self.profile, known_core=version if core else None)
+        else:
+            require(not core, 'core packs require a CONFIG state')
+            self.send('CLIENT_INFORMATION', settings(p))
         self.row = {'release': version, 'username': name, 'protocol': p, 'uuid': self.uuid, 'trace': self.path.name,
                     'core': core, 'teleports': [], 'keepalives': [], 'blocks': [], 'messages': [],
                     'recipes': [], 'chat': [], 'added': [], 'removed': [], 'updates': [], 'listed': [], 'unlisted': []}
@@ -125,18 +129,21 @@ class Player:
             self.position, token = read_position(data, p, self.position)
             self.send('ACCEPT_TELEPORTATION', teleport_ack(p, token, self.position))
             row['teleports'].append([token, self.position])
-        elif kind == cb['CHUNK_BATCH_START']:
+        elif kind == cb.get('CHUNK_BATCH_START'):
             require(self.batch is None, 'nested batch')
             self.batch = 0
             data.finish()
         elif kind == cb['LEVEL_CHUNK_WITH_LIGHT']:
-            require(self.batch is not None, 'unbatched terrain')
+            require(p < 764 or self.batch is not None, 'unbatched terrain')
             part = read_chunk(data, p, sample_at=POINT)
-            self.batch += 1
             self.seen.add((part['x'], part['z']))
+            if p >= 764:
+                self.batch += 1
+            elif (0, 0) in self.seen and len(self.seen) >= 9:
+                self.loaded = True
             if 'sample_state' in part:
                 row['sample'] = part['sample_state']
-        elif kind == cb['CHUNK_BATCH_FINISHED']:
+        elif kind == cb.get('CHUNK_BATCH_FINISHED'):
             require(self.batch == data.varint(), 'wrong batch count')
             data.finish()
             self.send('CHUNK_BATCH_RECEIVED', struct.pack('>f', 20.0))
@@ -195,12 +202,17 @@ class Player:
                 identity = str(UUID(bytes=bytes(data.read(16))))
                 row['unlisted'].append(self.names.pop(identity))
             data.finish()
-        elif kind == cb['ADD_ENTITY']:
+        elif kind in (cb['ADD_ENTITY'], cb.get('ADD_PLAYER')):
             entity = data.varint()
             uid = str(UUID(bytes=bytes(data.read(16))))
-            if data.varint() == PLAYER[p]:
+            separate = kind == cb.get('ADD_PLAYER')
+            if separate or data.varint() == PLAYER[p]:
+                require(separate == (p < 764), 'incorrect player spawn packet')
                 require(entity not in self.entities and uid != self.uuid, 'duplicate player entity')
                 coords = list(data.unpack('>ddd'))
+                if separate:
+                    data.read(2)  # yaw, pitch
+                    data.finish()
                 self.entities[entity] = (uid, coords)
                 row['added'].append([entity, uid, coords])
         elif kind == cb['SET_ENTITY_DATA'] and self.room.report.get('controls'):

@@ -1,6 +1,8 @@
 """Pure offline checks for the writable compatibility runners and their evidence."""
+import gzip
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
@@ -9,7 +11,7 @@ from generate_native773 import (DIGESTS, KEYS, NAMED_RECIPES, PATCHES, SOURCE, S
 from native_stations import CHEST, chest_contents, click as menu_click
 from release_wire import player_loaded_marker
 from run_native773 import (EXTRA_RELEASES, NEIGHBOURS, RELEASE_PROTOCOL, STARS, TABLES, TARGET,
-                           predicted_stack, roles_for)
+                           captured_config, predicted_stack, roles_for)
 from run_native_matrix import check_stock, pairs, profiles
 from run_native_mixed import GOLD_ITEM, GOLD_STATE, PLAYER, connection, read_posture
 from run_native_pocket import ITEMS, MUSHROOM_STEW, STEW_IDS, VERSIONS, click, variants, versions_for
@@ -24,7 +26,7 @@ class NativeProfiles(unittest.TestCase):
         # distinct metadata layouts captured on the 765 and 766 clients.
         ordinary = bytes.fromhex('00 00 02 06 14 05 ff')
         shifted = bytes.fromhex('00 00 02 06 15 05 ff')
-        expected = {764: ordinary, 765: ordinary, 766: shifted, 767: shifted,
+        expected = {763: ordinary, 764: ordinary, 765: ordinary, 766: shifted, 767: shifted,
                     768: shifted, 769: shifted, 770: shifted, 771: shifted,
                     772: shifted, 773: ordinary, 774: ordinary, 775: ordinary,
                     776: ordinary, 777: ordinary, 778: ordinary}
@@ -37,6 +39,26 @@ class NativeProfiles(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, 'Pose serializer', read_posture, protocol, other)
                 for bad in (data[:-1], data + b'\0', data[:5] + b'\x80\xff', data[:3] + b'\x07' + data[4:]):
                     self.assertRaises(ValueError, read_posture, protocol, bad)
+
+    def test_join_registry_before_configuration(self):
+        def packet(pid, body=b''):
+            return struct.pack('>cII', b'C', pid, len(body)) + body
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'wire.gz'
+            prefix = packet(3, encode_varint(256)) + packet(2)
+            world = bytes(7) + b'\1' + encode_string('minecraft:overworld')
+            registry = bytes.fromhex('0a0000030001610000000700')
+            join = packet(0x28, world + registry)
+            flags = packet(0x6b, b'\1' + encode_string('minecraft:vanilla'))
+            tags = packet(0x6e, b'\0')
+            path.write_bytes(gzip.compress(prefix + join + flags + tags))
+            self.assertEqual(captured_config(path, 763), registry + b'\x02\x6e\0')
+            for bad in (flags + join + tags, join + tags, join + flags + flags + tags,
+                        packet(0x28, world + b'\x0a\0') + flags + tags,
+                        join + packet(0x6b, b'\0') + tags):
+                path.write_bytes(gzip.compress(prefix + bad))
+                self.assertRaises(ValueError, captured_config, path, 763)
 
     def test_version_grid(self):
         self.assertEqual(len(KEYS), 19)
@@ -72,7 +94,7 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(predicted_stack((1161, 6), 769), b'\6' + encode_varint(1161) + b'\0\0')
         self.assertEqual(predicted_stack((1172, 6), 770), b'\1' + encode_varint(1172) + b'\6\0\0')
         self.assertEqual(predicted_stack((1103, 6), 765), b'\1' + encode_varint(1103) + b'\6\0')
-        for p in (764, 765, 766, 767, 768, 769, 770, 778):
+        for p in (763, 764, 765, 766, 767, 768, 769, 770, 778):
             self.assertEqual(predicted_stack(None, p), b'\0')
             self.assertEqual(click(p, 1, 42, 1, 2, carried=(1, 12), changed=[(36, None)]),
                              b'\0\1\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))

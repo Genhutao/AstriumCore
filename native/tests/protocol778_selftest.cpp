@@ -141,9 +141,9 @@ void check_end(int p, const std::filesystem::path& directory) {
         return a;
     };
     // Release registry IDs, independent of the tables under test.
-    constexpr int sounds[]{517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
-    constexpr int gates[]{603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
-    const int sound = sounds[p - 764] + 1;
+    constexpr int sounds[]{517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
+    constexpr int gates[]{603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
+    const int sound = sounds[p - 763] + 1;
     const int breath = p <= 765 ? 8 : p <= 772 ? 7 : p <= 775 ? 8 : 15;
     const int emitter = breath + 14;
     for (float power : {1.5f, 6.f}) {
@@ -162,7 +162,7 @@ void check_end(int p, const std::filesystem::path& directory) {
             target.append_i32(bits);
             target.append_varint(0);
             for (int i = 0; i < 3; ++i) target.append_i32(0);
-            if (p != 764) {
+            if (p >= 765) {
                 target.append_varint(0);
                 target.append_varint(emitter + 1);
                 target.append_varint(emitter);
@@ -213,14 +213,14 @@ void check_end(int p, const std::filesystem::path& directory) {
     Bytes add(17, 0);
     add.front() = 1;
     const auto bar = join(join(add, title), decode_hex("3f800000000006"));
-    if (p == 764) {
+    if (p <= 764) {
         WriteBuffer json;
         json.append_string(R"({"translate":"entity.minecraft.ender_dragon"})");
         title = json.raw();
     }
     require(convert(client, 9, bar, mapped(9)) == join(join(add, title), decode_hex("3f800000000006")),
             "boss title or flags");
-    if (p == 764) {
+    if (p <= 764) {
         auto cut = bar;
         cut.pop_back();
         convert(client, 9, cut, -1);
@@ -277,17 +277,18 @@ void check_end(int p, const std::filesystem::path& directory) {
     convert(client, 0x2e, particle.raw(), -1);
     const auto location = decode_hex("000016fffffe204b");
     auto gateway = decode_hex("0a04000341676500000000000000c80b000b657869745f706f7274616c00000003000003d00000003ffffffec301000d457861637454656c65706f72740100");
-    const auto legacy = decode_hex("0a04000341676500000000000000c80a000a45786974506f7274616c03000158000003d0030001590000003f0300015afffffec30001000d457861637454656c65706f72740100");
+    auto legacy = decode_hex("0a04000341676500000000000000c80a000a45786974506f7274616c03000158000003d0030001590000003f0300015afffffec30001000d457861637454656c65706f72740100");
+    if (p < 764) legacy.insert(legacy.begin() + 1, 2, 0);
     require(convert(client, 6, join(join(location,{22}), gateway), mapped(6)) ==
             join(join(location, fields({p < 768 ? 21 : 22})), p <= 765 ? legacy : gateway), "gateway NBT");
     require(convert(client, 7, join(location, fields({1,0,665})), mapped(7)) ==
-            join(location, fields({1,0,gates[p-764]})), "gateway block event");
+            join(location, fields({1,0,gates[p-763]})), "gateway block event");
     if (p <= 765) {
         gateway[32] = 2;
         convert(client, 6, join(join(location,{22}), gateway), -1);
     }
     auto sound_packet = decode_hex("ee090700000034fffffe34000000273f8000003f800000f0f18f3aa948c596");
-    if (p == 764) {
+    if (p <= 764) {
         // The exact player-teleport cue did not exist before 1.20.3.
         // A silent pearl arrival must not swallow the adjoining packets.
         WriteBuffer mixed, expected;
@@ -413,11 +414,12 @@ void charged_1204(Client& client, int protocol) {
                                 "0800026964000f6d696e6563726166743a6172726f77010005436f756e740100"
                                 "010007436861726765640103000644616d6167650000000000");
     const auto charged = fields({1,1339,1,0,47,3,1,895,0,0,1,1292,1,0,22,1,895,1,0,22});
-    if (protocol == 764) { bow[5] = 0xf7; bow[6] = 8; }
-    require(convert(client, 0x5e, charged, 0x15) == bow, "changed legacy crossbow compound");
+    if (protocol <= 764) { bow[5] = 0xf7; bow[6] = 8; }
+    if (protocol < 764) bow.insert(bow.begin() + 9, 2, 0);
+    require(convert(client, 0x5e, charged, protocol < 764 ? 0x14 : 0x15) == bow, "changed legacy crossbow compound");
     auto creative = Bytes{0,36};
     creative.insert(creative.end(), bow.begin() + 4, bow.end());
-    inbound(client, protocol == 764 ? 0x2e : 0x2f, creative, -1);  // No intangible marker on import.
+    inbound(client, protocol < 764 ? 0x2b : protocol == 764 ? 0x2e : 0x2f, creative, -1);
     convert(client, 0x5e, fields({1,1339,1,0,47,1,1,895,1,0,3}), -1);
     convert(client, 0x5e, fields({1,1339,1,0,47,1,1,1293,0,0}), -1);
     convert(client, 0x5e, fields({1,1339,1,0,47,2,1,895,0,0,1,895,0,0}), -1);
@@ -764,16 +766,86 @@ void json_1202(Client& client, const Tables& tables) {
             "764 dropped a block update while removing tick defaults");
 }
 
+void pre_config(Client& client, const Tables& tables) {
+    require(!tables.format().configuration() && tables.format().named_nbt() &&
+            tables.join_registry().size() == 39164, "1.20 registry layout");
+    WriteBuffer scratch;
+    std::string why;
+    for (int flag : {-1,0,1,2}) for (int size : {0,1,15,16,17}) {
+        WriteBuffer start;
+        start.append_string("OfflineUser");
+        if (flag >= 0) start.append_u8(static_cast<std::uint8_t>(flag));
+        start.raw().insert(start.raw().end(), static_cast<std::size_t>(size), 7);
+        PacketView login{0,start.data(),start.size()};
+        const bool accepted = (flag == 0 && size == 0) || (flag == 1 && size == 16);
+        require(optional_uuid_login(login, scratch, why) == accepted, "invalid Login Start profile ID");
+        if (accepted) {
+            auto expected = start.raw();
+            expected.erase(expected.begin() + 12);
+            require(login.length == expected.size() && std::equal(expected.begin(), expected.end(), login.payload),
+                    "changed name or UUID");
+        }
+    }
+    require(convert(client, 0x5e, fields({1,933,0,0}), 0x14) ==
+            decode_hex("ff00ffff019a06010a000003000644616d6167650000000000"), "1.20 default Damage");
+    inbound(client, 0x2b, decode_hex("0024019a06010a000003000644616d6167650000000700"),
+            0x37, fields({0,36,1,933,1,0,3,7}));
+    inbound(client, 0x2b, decode_hex("0024019a06010a03000644616d6167650000000700"), -1);
+    inbound(client, 0x2b, decode_hex("0024019a06010a000003000644616d61676500000007010001780000"), -1);
+    require(convert(client, 0x5e, fields({1,1340,1,0,51,1,9,140}), 0x14) ==
+            decode_hex("ff00ffff01f808010a0000090007456666656374730a0000000101000845666665637449640a"
+                       "03000e4566666563744475726174696f6e0000008c0000"), "one-based stew effect");
+    auto spawn = entity_spawn(7, 155);
+    spawn[spawn.size()-4] = 16;
+    spawn[spawn.size()-3] = spawn[spawn.size()-2] = 32;
+    auto old = Bytes(43, 0);
+    old[0] = 7;
+    std::fill_n(old.begin()+1, 16, static_cast<std::uint8_t>(2));
+    old[41] = 32;
+    old[42] = 16;
+    require(convert(client, 1, spawn, 3) == old, "separate player spawn position or rotation");
+    spawn[spawn.size()-2] = 22;
+    convert(client, 1, spawn, -1);
+    WriteBuffer batch;
+    packet_append(batch, 0x0c, Bytes{});
+    packet_append(batch, 0x08, Bytes(9, 0));
+    packet_append(batch, 0x0b, Bytes{0});
+    const auto* input = batch.data();
+    auto size = batch.size();
+    require(client.outgoing(input, size, why), "unbatching old terrain");
+    Reader frames(input, size);
+    PacketView frame;
+    require(packet_next(frames, frame) == FrameStatus::ok && frame.id == 10 && frame.length == 9 && frames.empty(),
+            "dropped a packet in a batch");
+    convert(client, 0x0c, {0}, -1);
+    convert(client, 0x0b, {1,1}, -1);
+    convert(client, 0x0b, {}, -1);
+    // Two groups have one criterion in common. The legacy criteria map
+    // must list each name just once and leave both groups intact.
+    const Bytes groups{2,1,1,'a',2,1,'b',1,'a',0,0,0};
+    Bytes original{0,1,1,'k',0,0};
+    auto expected = original;
+    expected.insert(expected.end(), {2,1,'a',1,'b'});
+    expected.insert(expected.end(), groups.begin(), groups.end());
+    original.insert(original.end(), groups.begin(), groups.end());
+    original.push_back(1);
+    require(convert(client, 0x80, original, 0x69) == expected, "criteria projection");
+    original.resize(12);
+    convert(client, 0x80, original, -1);
+}
+
 void named_profile(Client& client, const Tables& tables, const char* recipes) {
-    const bool json = tables.protocol() == 764;
+    const bool embedded = tables.protocol() < 764;
+    const bool json = tables.protocol() <= 764;
     const bool legacy = tables.protocol() <= 765;
     const bool experimental = tables.protocol() == 766;
-    if (json) json_1202(client, tables);
+    if (embedded) pre_config(client, tables);
+    else if (json) json_1202(client, tables);
     else if (legacy) patch_1204(client, tables);
-    const int count_states = json ? 24276 : legacy ? 26644 : 26684;
-    const int book = legacy ? 0x3f : 0x41;
-    const int meta = json ? 0x54 : legacy ? 0x56 : 0x58;
-    const int seen_recipe = json ? 0x25 : legacy ? 0x26 : 0x29;
+    const int count_states = embedded ? 24135 : json ? 24276 : legacy ? 26644 : 26684;
+    const int book = embedded ? 0x3d : legacy ? 0x3f : 0x41;
+    const int meta = embedded ? 0x52 : json ? 0x54 : legacy ? 0x56 : 0x58;
+    const int seen_recipe = embedded ? 0x22 : json ? 0x25 : legacy ? 0x26 : 0x29;
     if (experimental) patch_1206(client, tables);
     const int mapped = legacy ? 1160 : experimental ? 1161 : 1276;
     int missing = 0;
@@ -797,7 +869,7 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     auto placed = key.raw();
     placed.insert(placed.begin(), 7);
     placed.push_back(1);
-    inbound(client, json ? 0x1e : legacy ? 0x1f : 0x22, placed, 0x26, fields({7,838,1}));
+    inbound(client, embedded ? 0x1b : json ? 0x1e : legacy ? 0x1f : 0x22, placed, 0x26, fields({7,838,1}));
     key.clear();
     key.append_string("minecraft:nonexistent");
     inbound(client, seen_recipe, key.raw(), -1);
@@ -809,20 +881,20 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     require(convert(client, 0x49, fields({2,838,770}), book) == removed.raw(), "named recipe removal");
     convert(client, 0x49, fields({2,838}), -1);
     convert(client, 0x4a, {2,0,0,0,0,0,0,0}, -1);
-    require(convert(client, 0x5e, {0}, 0x15) == Bytes{0xff,0,0xff,0xff,0}, "old cursor channel");
-    require(convert(client, 0x6a, {4,0}, 0x15) == Bytes{0xfe,0,0,4,0}, "old inventory channel");
+    require(convert(client, 0x5e, {0}, embedded ? 0x14 : 0x15) == Bytes{0xff,0,0xff,0xff,0}, "old cursor channel");
+    require(convert(client, 0x6a, {4,0}, embedded ? 0x14 : 0x15) == Bytes{0xfe,0,0,4,0}, "old inventory channel");
     convert(client, 0x6a, {41,0}, -1);
     Bytes time(17, 0);
     Bytes frozen(16, 0);
     std::fill(frozen.begin() + 8, frozen.end(), std::uint8_t{255});
-    require(convert(client, 0x6f, time, json ? 0x60 : legacy ? 0x62 : 0x64) == frozen, "frozen zero");
+    require(convert(client, 0x6f, time, embedded ? 0x5e : json ? 0x60 : legacy ? 0x62 : 0x64) == frozen, "frozen zero");
     WriteBuffer pose;
     pose.append_varint(509);
     pose.raw().insert(pose.raw().end(), 56, 0);
     pose.append_i32(0xe3);
     auto old_pose = Bytes(32, 0);
     old_pose.insert(old_pose.end(), {3,253,3});
-    require(convert(client, 0x46, pose.raw(), legacy ? 0x3e : 0x40) == old_pose, "767 player pose");
+    require(convert(client, 0x46, pose.raw(), embedded ? 0x3c : legacy ? 0x3e : 0x40) == old_pose, "767 player pose");
     pose.raw()[26] = 1;
     convert(client, 0x46, pose.raw(), -1);
     WriteBuffer entity, batch;
@@ -841,14 +913,14 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     Reader frames(bytes, size);
     PacketView frame;
     require(packet_next(frames, frame) == FrameStatus::ok &&
-            frame.id == (json ? 0x6b : legacy ? 0x6d : 0x70) && frame.length == 28 &&
+            frame.id == (embedded ? 0x68 : json ? 0x6b : legacy ? 0x6d : 0x70) && frame.length == 28 &&
             frame.payload[0] == 7 && frame.payload[25] == 64 && frame.payload[26] == 192 && frame.payload[27] == 1,
             "767 entity teleport");
-    require(packet_next(frames, frame) == FrameStatus::ok && frame.id == (json ? 0x56 : legacy ? 0x58 : 0x5a) &&
+    require(packet_next(frames, frame) == FrameStatus::ok && frame.id == (embedded ? 0x54 : json ? 0x56 : legacy ? 0x58 : 0x5a) &&
             Bytes(frame.payload, frame.payload + frame.length) == Bytes{7,31,64,0,0,224,192}, "767 entity velocity");
     require(packet_next(frames, frame) == FrameStatus::ok && frames.empty(), "lost trailing block update");
     const auto projectile = [&](int type) {
-        convert(client, 1, entity_spawn(53, type), 1);
+        convert(client, 1, entity_spawn(53, type), embedded && type == 155 ? 3 : 1);
     };
     const Bytes ground{53,10,8,1,255};
     const auto remove = tables.client(Registry::clientbound, 0x4b);
@@ -1098,8 +1170,10 @@ void test(const char* path, const char* recipes, const char* output) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 3 && std::string_view(argv[1]) == "--end") {
-            for (int p = 764; p <= 778; ++p) {
+        if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--end") {
+            const auto first = argc == 4 ? std::stoi(argv[3]) : 764;
+            require(first >= 763 && first <= 773, "unsupported first End profile");
+            for (int p = first; p <= 778; ++p) {
                 if (p != 774) check_end(p, std::filesystem::path(argv[2]) / ("native" + std::to_string(p) + "-tables"));
             }
             return 0;
@@ -1110,7 +1184,7 @@ int main(int argc, char** argv) {
         }
         if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--profile") {
             const int protocol = std::stoi(argv[2]);
-            require(protocol >= 764 && protocol <= 772, "expected an early direct profile");
+            require(protocol >= 763 && protocol <= 772, "expected an early direct profile");
             earlier(protocol, argv[3], argc == 5 ? argv[4] : nullptr);
             return 0;
         }
