@@ -281,7 +281,10 @@ else
     skip rel-command-selftest "java not found"
   fi
 
+  run_logged rel-route-selftest 120 python -B -X utf8 tools/server-bench/survival_route_self_test.py
   if [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged rel-itemdrop-physics 180 python -B -X utf8 tools/server-bench/itemdrop_physics_checks.py \
+      --dll "$BRIDGE_ABS" --world-dir "$WORLD" --out "$OUT"
     run_logged rel-light-parity 240 python -B -X utf8 native/tests/light_flat_parity.py \
       "$BRIDGE_ABS" --runs 20 --out "$OUT/light-flat.json"
     run_logged rel-chunk-metadata 240 python -B -X utf8 tools/server-bench/chunk_metadata_probe.py \
@@ -293,6 +296,7 @@ else
     run_logged rel-store 300 python -B -X utf8 tools/server-bench/bench_store_concurrency.py \
       --dll "$BRIDGE_ABS" --chunks 64 --rounds 1 --stress-limits --out "$OUT/store.json"
   else
+    skip rel-itemdrop-physics "bridge or fixture world missing"
     skip rel-light-parity "bridge or fixture world missing"
     skip rel-chunk-metadata "bridge or fixture world missing"
     skip rel-container-command "bridge or fixture world missing"
@@ -312,11 +316,12 @@ else
                 dragon_battle eye_of_ender end_crystal dragon_interactions dragon_collision end_gateway ghast_fireball
                 difficulty spawner_lifecycle)
   INTERACTION_CHECKS=(mining_tool field_tool nether_portal portal_travel portal_cooldown spawner blaze_fireball
-                      creeper skeleton enderman daylight sunlight placement_receipt entity_exposure end_return)
+                      creeper skeleton enderman daylight sunlight placement_receipt entity_exposure end_return
+                      natural_light fishing teleport_order)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \
-      --players 4 --seconds 8 --view 3 --verify-payloads
+      --players 4 --drivers 2 --seconds 8 --view 3 --verify-payloads
     run_logged rel-play-stream 900 python -B -X utf8 tools/server-bench/play_stream_probe.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-stream" --all
     for probe in "${PAPER_CHECKS[@]}"; do
