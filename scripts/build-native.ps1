@@ -379,7 +379,8 @@ try {
     # 配置到 staging 目录（最终目录留给"原子发布"的产物）
     Write-Host "[build] configure ($Preset -> staging)" -ForegroundColor Cyan
     $cmakeArgs = @('-S', $NativeDir, '-B', $StageDir, '-G', 'Ninja',
-        "-DCMAKE_BUILD_TYPE=$BuildType", '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
+        "-DCMAKE_BUILD_TYPE=$BuildType", '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
+        "-DCMAKE_PROJECT_mcchajian_INCLUDE:FILEPATH=$NativeDir/cmake/msvc-show-includes.cmake")
     $originalCxxFlags = $env:CXXFLAGS
     try {
         if ($ShadowDispatchBuildDir) {

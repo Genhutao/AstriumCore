@@ -9,7 +9,8 @@
       "binaryDir": "${sourceDir}/../build/native/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_PROJECT_mcchajian_INCLUDE": "${sourceDir}/cmake/msvc-show-includes.cmake"
       }
     },
     {
@@ -19,7 +20,8 @@
       "binaryDir": "${sourceDir}/../build/native/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_PROJECT_mcchajian_INCLUDE": "${sourceDir}/cmake/msvc-show-includes.cmake"
       }
     }
   ],
