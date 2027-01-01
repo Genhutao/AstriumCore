@@ -45,11 +45,13 @@ bool admit(int actor, int dimension, double x, double y, double z, int tx, int t
     return true;
 }
 
-void publish(const PlaySlotPtr& peer) {
-    if (!peer || peer->closed) return;
+bool publish(const PlaySlotPtr& peer, bool& running) {
+    if (!peer || peer->closed) return false;
     std::lock_guard lock(peer->mob_publish_mutex);
-    if (!peer->player_ready || peer->respawning || peer->portal_travel_pending || peer->dimension != 0) return;
     auto& prior = peer->published_eyes;
+    if (!peer->player_ready || peer->respawning || peer->portal_travel_pending || peer->dimension != 0)
+        return !prior.empty();
+    running = true;
     static thread_local std::vector<std::int32_t> next, removed;
     static thread_local WriteBuffer frame;
     next.clear();
@@ -85,20 +87,19 @@ void publish(const PlaySlotPtr& peer) {
     }
     while (i < prior.size()) removed.push_back(prior[i++]);
     append_play_remove_entities(frame,removed.data(),removed.size());
-    if (frame.empty() || play_slot_send_frame(peer,frame)) prior.swap(next);
+    if (!frame.empty() && !play_slot_send_frame(peer,frame)) return !prior.empty();
+    prior.swap(next);
+    return false;
 }
 
 void tick() {
-    if (active.empty()) return;
+    static thread_local bool pending = false;
+    if (active.empty() && !pending) return;
     // Emit the exact launch point first. The terminal frame is sent 81 ticks
     // later. A full item pool retries delivery without replaying any effects.
     bool running = false;
-    for (const auto& peer : play_slots_snapshot_all()) {
-        if (!peer || peer->closed || peer->dimension != 0 || !peer->player_ready ||
-            peer->respawning || peer->portal_travel_pending) continue;
-        running = true;
-        publish(peer);
-    }
+    pending = false;
+    for (const auto& peer : play_slots_snapshot_all()) pending |= publish(peer, running);
     for (auto& eye : active) {
         auto& f = eye.flight;
         if (eye.result == Result::flying) {

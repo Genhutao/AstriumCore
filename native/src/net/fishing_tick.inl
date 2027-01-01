@@ -123,11 +123,13 @@ void metadata(WriteBuffer& frame,const FishingWatch& watch) {
     packet_append(frame,kPlayClientboundSetEntityData,data.raw());
 }
 
-void publish(const PlaySlotPtr& peer) {
-    if (!peer || peer->closed || !peer->player_ready) return;
+// Return true when the final removal still needs to reach this viewer.
+bool publish(const PlaySlotPtr& peer) {
+    if (!peer || peer->closed) return false;
     std::lock_guard guard(peer->mob_publish_mutex);
-    if (peer->respawning || peer->portal_travel_pending || peer->mob_scope.radius<=0) return;
     auto& prior=peer->published_bobbers;
+    if (!peer->player_ready || peer->respawning || peer->portal_travel_pending || peer->mob_scope.radius<=0)
+        return !prior.empty();
     static thread_local std::vector<FishingWatch> next;
     static thread_local std::vector<std::int32_t> removed;
     static thread_local WriteBuffer frame;
@@ -152,14 +154,16 @@ void publish(const PlaySlotPtr& peer) {
     }
     while (i<prior.size()) removed.push_back(prior[i++].wire);
     append_play_remove_entities(frame,removed.data(),removed.size());
-    if (frame.empty() || play_slot_send_frame(peer,frame)) prior.swap(next);
+    if (!frame.empty() && !play_slot_send_frame(peer,frame)) return !prior.empty();
+    prior.swap(next);
+    return false;
 }
 
 void tick() {
     if (lines.empty() && !refresh) return;
     std::erase_if(lines,[](const Line& l){ return !l.ready || !l.live() || !l.in_range(l.motion); });
-    for (const auto& peer:play_slots_snapshot_all()) publish(peer);
     refresh=false;
+    for (const auto& peer:play_slots_snapshot_all()) refresh |= publish(peer);
 }
 
 bool pull(int owner,int target,double ax,double ay,double az) {

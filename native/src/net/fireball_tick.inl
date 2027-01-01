@@ -92,11 +92,13 @@ bool deflect(const PlaySlotPtr& player, int wire) {
     return true;
 }
 
-void publish(const PlaySlotPtr& player) {
-    if (!player || !player->player_ready || player->closed) return;
+// Even after the last impact, a changing view can owe one final removal.
+bool publish(const PlaySlotPtr& player) {
+    if (!player || player->closed) return false;
     std::lock_guard guard(player->mob_publish_mutex);
-    if (player->portal_travel_pending || player->respawning || player->mob_scope.radius<=0) return;
     auto& before=player->published_fireballs;
+    if (!player->player_ready || player->portal_travel_pending || player->respawning || player->mob_scope.radius<=0)
+        return !before.empty();
     static thread_local WriteBuffer frame;
     static thread_local std::vector<std::int32_t> next,removed;
     frame.clear(); next.clear(); removed.clear();
@@ -125,7 +127,9 @@ void publish(const PlaySlotPtr& player) {
     for (const auto wire : before)
         if (std::find(next.begin(),next.end(),wire)==next.end()) removed.push_back(wire);
     append_play_remove_entities(frame,removed.data(),removed.size());
-    if (!frame.size() || play_slot_send_frame(player,frame)) before.swap(next);
+    if (!frame.empty() && !play_slot_send_frame(player,frame)) return !before.empty();
+    before.swap(next);
+    return false;
 }
 
 int owner(int wire) {
@@ -516,7 +520,8 @@ void step(Ball& b,const Slots& players,const MobList& mobs) {
 }
 
 void tick() {
-    if (balls.empty()) return;
+    static thread_local bool pending=false;
+    if (balls.empty() && !pending) return;
     const auto players=play_slots_snapshot_all();
     static thread_local std::array<MobList,3> targets;
     bool ready[3]{};
@@ -526,7 +531,8 @@ void tick() {
         if (!ready[dim]) { collect(dim,targets[dim]); ready[dim]=true; }
         step(b,players,targets[dim]);
     }
-    for (const auto& p : players) publish(p);
+    pending=false;
+    for (const auto& p : players) pending |= publish(p);
     std::erase_if(balls,[](const Ball& b){ return b.removed; });
 }
 } // namespace fireball_tick
