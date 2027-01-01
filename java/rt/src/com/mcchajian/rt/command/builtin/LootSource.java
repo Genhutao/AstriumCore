@@ -80,8 +80,7 @@ record LootSource(String id, Supplier<List<ItemStack>> generator) {
             String key = BlockStates.blockIdOfState(state);
             if (key == null || key.isEmpty()) throw new IllegalArgumentException("Unknown block state " + state);
             if (key.indexOf(':') < 0) key = "minecraft:" + key;
-            int separator = key.indexOf(':') + 1;
-            String table = key.substring(0, separator) + "blocks/" + key.substring(separator);
+            String table = LootTables.blockTableId(key);
             String block = key;
             var properties = BlockStates.statePropsOf(state);
             boolean known = BlockStates.statePropsKnown(state);

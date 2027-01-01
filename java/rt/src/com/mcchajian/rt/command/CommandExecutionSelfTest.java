@@ -4826,6 +4826,30 @@ public final class CommandExecutionSelfTest {
     }
 
     private static void checkLootResources(Path root) throws java.io.IOException {
+        int shared = 0, absent = 0;
+        var silk = new LootTables.ToolInfo("diamond_pickaxe", null, 0, 1);
+        for (var mat : org.bukkit.Material.values()) {
+            String name = mat.name().toLowerCase(java.util.Locale.ROOT);
+            String id = "minecraft:" + name;
+            String key = BlockLootKeys.get(id);
+            if (key == null) {
+                ++absent;
+                check("loot.no table " + name, LootTables.evaluateBlock(id).isEmpty(), id);
+            } else if (!key.equals("minecraft:blocks/" + name)) {
+                ++shared;
+                String item = name.replace("wall_", "");
+                var stacks = LootTables.evaluateBlock(id, java.util.Map.of(), silk);
+                check("loot.shared " + name, key.equals("minecraft:blocks/" + item)
+                        && stacks != null && stacks.size() == 1 && stacks.getFirst().getAmount() == 1
+                        && stacks.getFirst().getType().name().equalsIgnoreCase(item), id + " -> " + stacks);
+                if (name.endsWith("_coral_wall_fan")) {
+                    check("loot.coral requires silk " + name, LootTables.evaluateBlock(id).isEmpty(), id);
+                }
+            }
+        }
+        check("loot.release keys", absent == 22 && shared == 61, absent + " " + shared);
+        check("loot.mod wall key", LootTables.blockTableId("r19test:wall_torch")
+                .equals("r19test:blocks/wall_torch"), "custom namespace");
         check("loot.empty dragon entity", LootTables.evaluateEntity("minecraft:ender_dragon", true, 0)
                 .isEmpty(), "empty dragon table suppresses fallback");
         check("loot.empty block", LootTables.evaluateBlock("minecraft:cake").isEmpty(),

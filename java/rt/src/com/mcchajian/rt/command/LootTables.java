@@ -355,8 +355,9 @@ public final class LootTables {
         if (colon <= 0) {
             return null;
         }
-        final String tableId = block.substring(0, colon + 1) + "blocks/"
-                + block.substring(colon + 1);
+        final String tableId = BlockLootKeys.get(block);
+        // Explicitly empty blocks must not fall through to the registry item.
+        if (tableId == null) return List.of();
         final List<ItemStack> out = new ArrayList<ItemStack>();
         final BlockContext prev = BLOCK_CONTEXT.get();
         BLOCK_CONTEXT.set(new BlockContext(block, blockProps, tool, propsKnown));
@@ -372,6 +373,13 @@ public final class LootTables {
             }
         }
         return out;
+    }
+
+    /** Shared table for a normalized block name. Preserve the actual block
+     * in predicate context, even when it borrows another block's table. */
+    public static String blockTableId(String block) {
+        String id = BlockLootKeys.get(block);
+        return id == null ? "minecraft:empty" : id;
     }
 
     /** 表是否存在（启用数据包或模组 jar 中可读到 JSON）。 */
