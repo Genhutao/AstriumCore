@@ -26,7 +26,7 @@ struct Refund {
 };
 
 std::mutex mutex;
-std::condition_variable settled;
+std::condition_variable settled,cell_available;
 std::atomic<bool> enabled{false};
 std::map<std::uint64_t,Action> pending;
 std::map<std::array<int,4>,std::uint64_t> cells;
@@ -44,7 +44,34 @@ mc::net::PlayStoreWriteResult write(mc_chunk_store* store, Action& action,
     const auto key=action.position();
     // A second speculative edit in the same cell could make the first CAS
     // roll back an unrelated, identical block. Other cells remain independent.
-    std::lock_guard guard(mutex);
+    std::unique_lock guard(mutex);
+    if (cells.contains(key)) {
+        // A different client can see the speculative Block Update before the
+        // tick has called its listeners. Serialize just this cell. Neither a
+        // menu lock nor the store write mutex is held during the wait.
+        const auto ready=cell_available.wait_for(guard,std::chrono::seconds(2),
+            [&]{ return !cells.contains(key); });
+        guard.unlock();
+        const auto owner=play_slot_by_entity(action.actor);
+        const int mode=(action.slot>=0 || action.drop_amount>0) ? 0 : 1;
+        if (!ready || !owner || owner->closed || owner->dimension!=action.dimension ||
+            owner->gamemode!=mode || owner->portal_travel_pending || owner->respawning ||
+            owner->death_event_reported || !owner->player_ready) {
+            mc::net::PlayStoreWriteResult denied;
+            denied.reason="prior block decision timed out or the player left the interaction";
+            return denied;
+        }
+        const auto pos=play_slot_position(owner);
+        const auto dx=pos.x-(action.x+.5),dy=pos.y+1.62-(action.y+.5),dz=pos.z-(action.z+.5);
+        if (dx*dx+dy*dy+dz*dz>36.) {
+            mc::net::PlayStoreWriteResult denied;
+            denied.reason="target out of reach after prior block decision";
+            return denied;
+        }
+        guard.lock();
+    }
+    // Still require the original state CAS, including when the first edit
+    // was vetoed, its block was changed, or a competing waiter won the cell.
     if (pending.size()+retries.size()>=max_total || cells.contains(key) ||
         (outstanding.contains(action.actor) && outstanding.at(action.actor)>=max_per_actor)) {
         mc::net::PlayStoreWriteResult denied;
@@ -184,6 +211,7 @@ void drain() {
             it=pending.erase(it);
         }
     }
+    if (!ready.empty()) cell_available.notify_all();
     // Never call Java, query the store, or write a network frame with the
     // action table locked. A slow or re-entrant listener cannot block writers.
     for (auto r:retry) (void)refund(r,true);

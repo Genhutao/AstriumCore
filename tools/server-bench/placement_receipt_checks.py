@@ -27,7 +27,8 @@ CREATIVE = ('creative', 'creativecancel', 'tagcreative', 'tagcreativecancel')
 PAYLOAD = ('tagged', 'tagmerge', 'tagaccept', 'tagreplace', 'tagfull', 'tagshift',
            'plainfull', 'tagdrop', 'offcancel')
 MODES = ('air', 'previous', 'later', 'grass', 'interact', 'cancel', 'both', 'mixed', 'retry',
-         'menu', 'invalidated', 'breakveto', 'mirror', 'mirrorcancel', 'canbuild', 'quantity', 'menurefund') + (
+         'menu', 'invalidated', 'breakveto', 'mirror', 'mirrorcancel', 'canbuild', 'quantity', 'menurefund',
+         'queued', 'queuedcancel') + (
              PAYLOAD + CREATIVE + BREAKS + LEAVE + STORE_FAILURES)
 
 
@@ -327,6 +328,29 @@ def creative_trial(admin, bot, mode, seq):
     return dict(trace=[row, after])
 
 
+def queued_break(admin, bot, mode, seq):
+    """The second client acts before the first placement callback has returned."""
+    select(bot, 8)
+    arm = report(admin, f'arm {mode} 4')
+    check(arm['count'] == 4 and arm['block'] == 'AIR', mode, arm)
+    start = len(bot.packets)
+    stamp = time.monotonic()
+    bot.use_item_on(*FLOOR, 1, seq)
+    ack(bot, start, seq)
+    mark = len(admin.packets)
+    admin.player_action(0, *SITE, 1, seq + 1)
+    elapsed = int((time.monotonic() - stamp) * 1000)
+    ack(admin, mark, seq + 1)
+    veto = int(mode == 'queuedcancel')
+    row = verify(admin, bot, start, [3, 4] if veto else [3],
+                 expected=dict(place=1, interact=1, veto=veto, total=3+veto,
+                               block='AIR', **{'break': 1-veto}))
+    check(elapsed < row['slow'] and row['slow'] >= 700, 'no overlap', mode, elapsed, row)
+    check_states([bot], [start], 0)
+    print('PASS', mode, 'second client acted at', elapsed, 'ms during', row['slow'], 'ms callback', flush=True)
+    return dict(trace=[row], elapsed=elapsed)
+
+
 def menu_refund(admin, bot, seq):
     """A different table stays open while a delayed veto moves the owed item to slot zero."""
     select(bot, 8)
@@ -568,7 +592,9 @@ def run_regular(args, out, modes, rows):
                 mirror.move(23.5, 90., -40.5)
                 command(admin, '/gamemode survival ReceiptMirror', 'Survival')
                 select(mirror, 8)
-            if mode == 'menurefund':
+            if mode.startswith('queued'):
+                rows[mode] = queued_break(admin, bot, mode, 800 + 20 * i)
+            elif mode == 'menurefund':
                 rows[mode] = menu_refund(admin, bot, 800 + 20 * i)
             elif mode in CREATIVE:
                 rows[mode] = creative_trial(admin, bot, mode, 800 + 20 * i)

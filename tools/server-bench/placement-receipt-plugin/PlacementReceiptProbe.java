@@ -165,6 +165,14 @@ public final class PlacementReceiptProbe extends JavaPlugin implements Listener 
             ++vetoes;
             return;
         }
+        if (mode.startsWith("queued")) {
+            delay();
+            if (mode.equals("queuedcancel")) {
+                event.setCancelled(true);
+                ++vetoes;
+            }
+            return;
+        }
         if (mode.equals("quantity")) {
             event.setCancelled(true);
             ++vetoes;
@@ -201,6 +209,14 @@ public final class PlacementReceiptProbe extends JavaPlugin implements Listener 
     }
 
     @EventHandler public void broken(BlockBreakEvent event) {
+        if (mode.startsWith("queued") && event.getPlayer().getName().equals("ReceiptReader")) {
+            var site = event.getBlock();
+            check(site.getX() == X && site.getY() == Y && site.getZ() == Z &&
+                    site.getType() == TABLE && slowMillis >= 700, "out-of-order-break");
+            mark();
+            ++breaks;
+            return;
+        }
         if (!target(event.getPlayer(), event.getBlock(), Y)) return;
         mark();
         ++breaks;
