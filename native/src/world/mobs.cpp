@@ -34,6 +34,7 @@
 #include "ghast.h"
 #include "blaze.h"
 #include "skeleton.h"
+#include "gameplay_sky.h"
 #include "enderman.h"
 #include "mob_navigation.h"
 #include "melee_reach.h"
@@ -111,6 +112,7 @@ struct MobWorld {
     std::uint64_t rng = 0;
     std::vector<mc_mob_attack_event> attacks;
     std::vector<mc::mobs::enderman::Request> attention;
+    mc::mobs::SkyConditions weather;
     std::vector<mc::mobs::Record> pending;
     std::vector<std::pair<std::uint32_t,std::uint32_t>> births;
     mc::mobs::Breed breeding;
@@ -2026,6 +2028,8 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     out.vz = mob->vz;
     out.flags = mob->on_ground ? MC_MOB_FLAG_ON_GROUND : 0u;
     if (mob->growth_ticks) out.flags |= MC_MOB_FLAG_BABY;
+    if (mob->head.item) out.flags |= MC_MOB_FLAG_HEAD;
+    if (mob->head.burns(out.net_type)) out.flags |= MC_MOB_FLAG_SUN_SENSITIVE;
     if (mob->charging()) out.flags |= MC_MOB_FLAG_CHARGING;
     if (mob->focus.screaming) out.flags |= MC_MOB_FLAG_SCREAMING;
     if (mob->focus.stared) out.flags |= MC_MOB_FLAG_STARED;
@@ -2130,6 +2134,34 @@ void finish(int dimension,int wire,bool detonated) {
 }
 } // namespace creeper
 
+HeadItem head_item(std::uint32_t wire) {
+    const auto* m=locate(wire).mob();
+    return m && m->health>0 && !m->pending_spawn ? m->head.item : nullptr;
+}
+
+bool edit_head(int dimension,int wire,int op,HeadBytes& value) {
+    if (wire<=0 || op<0 || op>4) return false;
+    const auto found=locate(static_cast<std::uint32_t>(wire));
+    if (!found.world || found.world->dimension!=dimension) return false;
+    auto& m=found.world->mobs[found.index];
+    if (!m.def || !(m.health>0) || m.pool_slot<0 || m.dragon_parts) return false;
+    // Pending spawns already own their slot. If the spawn is vetoed both
+    // the override and equipment are discarded with the candidate.
+    auto& head=m.head;
+    if (op>=2) {
+        if (op!=2) head.sunlight=default_sunlight(m.def->id)==(op==4) ? -1 : op==4 ? 1 : 0;
+        value.assign(1,head.burns(m.def->id) ? 1 : 0);
+    } else if (op==1) {
+        if (value.size()==1 && value[0]==0) head.item.reset();
+        else {
+            if (!valid_head(value)) return false;
+            if (!head.item || *head.item!=value) head.item=std::make_shared<const HeadBytes>(value);
+        }
+    } else if (head.item) value=*head.item;
+    else value.assign(1,0);
+    return true;
+}
+
 std::uint64_t arrow_effects(std::uint32_t wire) {
     const auto* mob=locate(wire).mob();
     return mob && mob->health>0 && !mob->pending_spawn ? mob->tipped.packed() : 0;
@@ -2200,6 +2232,10 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
             const int phase = m.origin == Origin::end_battle ? world.battle.phase : 10;
             v.flags |= static_cast<std::uint32_t>(phase) << MC_MOB_DRAGON_PHASE_SHIFT;
         }
+        if (!m.dragon_parts) {
+            if (m.head.item) v.flags |= MC_MOB_FLAG_HEAD;
+            if (m.head.burns(v.net_type)) v.flags |= MC_MOB_FLAG_SUN_SENSITIVE;
+        }
         if (m.on_ground) v.flags |= MC_MOB_FLAG_ON_GROUND;
         if (m.def != nullptr && m.def->hostile) v.flags |= MC_MOB_FLAG_HOSTILE;
         if (m.hurt_this_tick) v.flags |= MC_MOB_FLAG_HURT;
@@ -2240,13 +2276,14 @@ int take_attacks(int dimension, mc_mob_attack_event* out, int max) {
 
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const mc_mob_player* players, int player_count, std::int64_t day_time,
-          const TargetState* targets, SpawnGate gate, bool peaceful, int difficulty) {
+          const TargetState* targets, SpawnGate gate, bool peaceful, int difficulty, SkyConditions sky) {
     if (!valid_dimension(dimension)) return;
     auto& world = worlds[dimension];
     if (store == nullptr) return;
     world.store = store;
     world.attacks.clear();
     world.attention.clear();
+    world.weather=sky;
     if (!world.pending.empty() && tick_index % 10 == 0) activate_pending(world);
     if (peaceful) {
         // Peaceful removes only species disallowed in that difficulty. This
@@ -2430,7 +2467,23 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             if (focus.teleport_delay>0) --focus.teleport_delay;
             const bool wet=!peaceful && m.age_ticks%10==0 && enderman::soaked(world,m);
             if (wet) world.attention.push_back({m.wire_id,0,enderman::Reason::water});
-            if (!m.anger_ticks) {
+            const bool leave=!wet && !peaceful && !focus.teleport_delay && dimension==0 &&
+                sky.open && sky.darkening<4 && m.age_ticks-focus.target_age>=600 &&
+                mc::sky::exposed_roll(sky.darkening,static_cast<float>(rng_unit(world))) &&
+                enderman::daylight(world,m);
+            if (leave) {
+                // One request at most. Do not simultaneously start a stare or
+                // melee attack when breaking off a pursuit in bright sunlight.
+                world.attention.push_back({m.wire_id,0,enderman::Reason::daylight});
+                focus.teleport_delay=10;
+                m.anger_ticks=0;
+                m.anger_target={};
+                m.target_player=target_id=0;
+                focus.screaming=focus.stared=false;
+                focus.observe(0);
+                m.route.cancel();
+                freeze=true;
+            } else if (!m.anger_ticks) {
                 if (focus.observe(watching) && !wet)
                     world.attention.push_back({m.wire_id,watching,enderman::Reason::acquire});
                 freeze=watching && focus.ticks<=enderman::attention && !focus.retry;

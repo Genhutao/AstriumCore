@@ -82,6 +82,7 @@
 #include "vertical_pair.h"
 #include "placement_profiles.h"
 #include "mob_observers.h"
+#include "dimension_bridge.h"
 #include "item_observers.h"
 #include "player_pose_views.h"
 #include "player_equipment_views.h"
@@ -119,7 +120,7 @@
 #include "chunk_extras.h"
 #include "../world/bans.h"       // L-P1-04：封禁 / IP 封禁 / 白名单（登录拦截，纯内存查表）
 #include "../world/playerdata.h"  // L-P1-04：玩家存档（进服读 / 退服写）
-#include "../world/gameplay_sky.h"
+#include "../world/sky_exposure.h"
 #include "../world/worldtime.h"  // 世界时间/天气状态机（宿主单写；本文件只读快照）
 #include "../world/redstone.h"   // 容器内容变化 → 相邻比较器刷新（红石读数）
 #include "../world/blockupdates.h" // 发射器放置方块 → 方块更新通知（task-190）
@@ -7614,6 +7615,11 @@ void entity_tracking_net_tick() {
 //  距离上限 6 格（vanilla 约 3 格，这里只做"明显作弊"拒绝）。
 // ===========================================================================
 void append_level_event(WriteBuffer& frame, mc::containers::Position p, int event_id, int data);
+namespace sunlight {
+bool in_rain(mc_chunk_store* store, int x, int y, int z);
+bool apply(const mc_worldtime& clock, mc_chunk_store* store, std::span<const mc_mob_view> mobs,
+           std::uint64_t now);
+}
 namespace enderman_tick { void settle(int dim); }
 namespace projectile_tick {
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
@@ -8446,13 +8452,19 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     mc::mobs::tick(dimension, static_cast<std::uint64_t>(ticks), store,
                  players.empty() ? nullptr : players.data(),
                  static_cast<int>(players.size()), day_time, targets.data(), approve_creature_spawn,
-                 play_difficulty_state().difficulty == kPlayDifficultyPeaceful,play_difficulty_state().difficulty);
+                 play_difficulty_state().difficulty == kPlayDifficultyPeaceful,play_difficulty_state().difficulty,
+                 {dimension==0 && world_time ? world_sky_darken(*world_time) : 15,
+                  published_weather.raining() ? sunlight::in_rain : nullptr,
+                  [](mc_chunk_store* data,int x,int y,int z) { return mc_light_exposed(data,x,y,z,nullptr)!=0; }});
     settle_breeding(dimension);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
     static mc_mob_view buffer[mc::mobs::kCapacity+1];
     int vn = mc::mobs::snapshot(dimension, buffer, mc::mobs::kCapacity);
     const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
+    if (dimension==0 && world_time &&
+        sunlight::apply(*world_time,store,{buffer,static_cast<std::size_t>(vn)},now))
+        vn=mc::mobs::snapshot(dimension,buffer,mc::mobs::kCapacity);
     bool fire_damage=false, detonate=false, poison=false;
     for (int i=0;i<vn;++i) fire_damage|=fireball_tick::mark_fire(buffer[i],store,now);
     if (dying) {
@@ -8549,6 +8561,13 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
             if (!created && (hp != tr.health || phase != (tr.flags >> MC_MOB_DRAGON_PHASE_SHIFT)))
                 append_play_dragon(changed, static_cast<int>(v.wire_id), hp, static_cast<int>(phase));
             tr.health = hp;
+        }
+        if (tr.head || (v.flags & MC_MOB_FLAG_HEAD)) {
+            auto head = mc::mobs::head_item(v.wire_id);
+            if (tr.head != head) {
+                if (!created) mob_views::append_head(changed, static_cast<int>(v.wire_id), head);
+                tr.head = std::move(head);
+            }
         }
         tr.flags = v.flags;
         tr.length = changed.size() - tr.offset;
@@ -10185,7 +10204,7 @@ struct ClientStateJni {
     jmethodID end_gateway = nullptr;
     jmethodID player_portal = nullptr, portal_create = nullptr, portal_exit = nullptr;
     jmethodID fireball_launch = nullptr, fireball_hit = nullptr, fireball_prime = nullptr;
-    jmethodID fireball_combust = nullptr;
+    jmethodID fireball_combust = nullptr, mob_sunlight = nullptr;
     jmethodID creeper_prime = nullptr, creeper_use = nullptr;
     jmethodID fireball_deflect = nullptr, fireball_damage = nullptr, fireball_death = nullptr;
     jmethodID fireball_death_applied = nullptr, block_explosion = nullptr, blast_ignite = nullptr;
@@ -10620,6 +10639,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.fireball_launch = optional("networkFireballLaunch","(II)Z");
     jni.fireball_hit = optional("networkFireballHit","(IIIIIII)Z");
     jni.fireball_prime = optional("networkFireballPrime","(II)J");
+    jni.mob_sunlight = optional("networkMobSunlight","(III)I");
     jni.fireball_combust = optional("networkFireballCombust","(IIII)I");
     jni.creeper_prime = optional("networkCreeperPrime","(IIF)J");
     jni.creeper_use = optional("networkCreeperUse","(IIII)I");
@@ -22059,7 +22079,8 @@ void survival_tick() {
         const bool burns = fx.fire_resistance < 0 && mc::rules::enabled(mc::rules::Id::FireDamage);
         // Reuse Bukkit CombatState's absolute timer. Flight, potion immunity
         // and rule changes must not create a separate copy of fire duration.
-        if (feet_water) status.fire_until_tick = 0;
+        if (feet_water || (status.fire_until_tick>now && sunlight::in_rain(pstore,bx,eye_y,bz)))
+            status.fire_until_tick = 0;
         const bool burning = status.fire_until_tick > now;
         fire_visual(burning);
         if (!burning) t.next_burn = 0;
@@ -22487,6 +22508,7 @@ void experience_net_tick() {
 #include "blast_blocks.inl"
 #include "end_fight.inl"
 #include "fireball_tick.inl"
+#include "sunlight_tick.inl"
 #include "enderman_tick.inl"
 #include "projectile_tick.inl"
 #include "ender_eye_tick.inl"

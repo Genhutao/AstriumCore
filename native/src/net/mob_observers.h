@@ -12,6 +12,7 @@
 #include "play_chunk_scope.h"
 #include "play_state.h"
 #include "../world/mobs.h"
+#include "../world/mob_head.h"
 #include "../world/mob_identity.h"
 #include "../world/skeleton.h"
 #include "../world/enderman.h"
@@ -31,6 +32,7 @@ struct Track {
     int cx = 0, cz = 0;
     std::size_t row = 0;
     std::size_t offset = 0, length = 0;
+    mc::mobs::HeadItem head;
 };
 
 struct Registry {
@@ -108,6 +110,15 @@ inline void append_creeper(WriteBuffer& frame,const mc_mob_view& v) {
     payload.append_u8((v.flags & MC_MOB_FLAG_IGNITED) ? 1 : 0);
     payload.append_u8(0xff);
     packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
+}
+
+inline void append_head(WriteBuffer& frame, std::int32_t wire, const mc::mobs::HeadItem& item) {
+    WriteBuffer payload;
+    payload.append_varint(wire);
+    payload.append_u8(5); // EquipmentSlot.HEAD, final entry
+    if (item) payload.append(item->data(), item->size());
+    else payload.append_u8(0);
+    packet_append(frame,kPlayClientboundSetEquipment,payload.data(),payload.size());
 }
 
 inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_view& v) {
@@ -203,6 +214,7 @@ public:
             const auto& track = registry_.entries.at(static_cast<std::uint32_t>(id));
             if (!same && !contains(previous, id)) {
                 append_mob_spawn_frame(output, views_[track.row]);
+                if (track.head) append_head(output, id, track.head);
             } else if (track.length != 0) {
                 output.append(changes_.data() + track.offset, track.length);
             }

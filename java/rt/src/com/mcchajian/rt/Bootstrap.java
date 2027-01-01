@@ -2107,6 +2107,10 @@ public final class Bootstrap {
         if (com.mcchajian.rt.bukkit.FireballEvents.applied(dimension, wire, mob, committed)) entityDeathDispatched++;
     }
 
+    public static int networkMobSunlight(int dimension, int wire, int wear) {
+        return com.mcchajian.rt.bukkit.MobSunlight.apply(dimension, wire, wear);
+    }
+
     public static int networkFireballCombust(int dimension, int wire, int target, int ticks) {
         return com.mcchajian.rt.bukkit.FireballEvents.combust(dimension, wire, target, ticks);
     }

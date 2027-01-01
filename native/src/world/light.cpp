@@ -1554,6 +1554,35 @@ int mc_light_sky_changes(uint32_t old_state, uint32_t new_state) {
                                  optical::profile_for_state(new_state));
 }
 
+int mc_light_exposed(const mc_chunk_store* store, int x, int y, int z,
+                     const std::uint8_t* rain_barriers) {
+    if (!store || y < MC_LIGHT_MIN_Y || !mc_store_chunk_is_loaded(store,x>>4,z>>4)) return 0;
+    const int dimension=mc_store_dimension(store);
+    if (dimension==1 || (dimension==2 && y<0)) return 0;
+    const int top=dimension==2 ? 255 : MC_LIGHT_MAX_Y;
+    if (y>top) return 1;
+    const int column=((z&15)<<4)|(x&15);
+    auto upper=optical::kAirProfile;
+    for (int i=(top-MC_LIGHT_MIN_Y)>>4; i>=((y-MC_LIGHT_MIN_Y)>>4); --i) {
+        const auto* section=mc_store_section_ptr(store,x>>4,z>>4,i);
+        if (!section) {
+            if (upper!=optical::kAirProfile && direct_sky_stops(upper,optical::kAirProfile)) return 0;
+            upper=optical::kAirProfile;
+            continue;
+        }
+        const int min_y=(std::max)(0,y-(MC_LIGHT_MIN_Y+i*16));
+        for (int ly=15; ly>=min_y; --ly) {
+            const auto state=std::atomic_ref<const std::uint16_t>(section[(ly<<8)|column])
+                .load(std::memory_order_relaxed);
+            if (rain_barriers && (rain_barriers[state]&2)) return 0;
+            const auto here=optical::profile_for_state(state);
+            if (direct_sky_stops(upper,here)) return 0;
+            upper=here;
+        }
+    }
+    return 1;
+}
+
 mc_light_chunk* mc_light_create(void) {
     auto* lc = new (std::nothrow) mc_light_chunk();
     if (lc == nullptr) {

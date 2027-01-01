@@ -354,8 +354,13 @@ public final class CombatMob implements InvocationHandler {
             case "getTicksLived" -> { refresh(); yield age; }
             case "isOnGround" -> refresh() && onGround;
             case "isGlowing" -> refresh() && glowTicks > 0;
+            case "shouldBurnInDay" -> SkeletonEquipment.burnFlag(api, 2);
+            case "setShouldBurnInDay" -> {
+                SkeletonEquipment.burnFlag(api, (boolean)args[0] ? 4 : 3);
+                yield null;
+            }
             case "getEquipment" -> {
-                if (!SkeletonEquipment.supported(type)) throw new UnsupportedOperationException("Equipment for " + type);
+                if (!SkeletonEquipment.hasHead(type)) throw new UnsupportedOperationException("Equipment for " + type);
                 if (equipment == null) equipment = SkeletonEquipment.view(api);
                 yield equipment;
             }

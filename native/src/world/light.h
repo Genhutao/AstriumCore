@@ -116,6 +116,10 @@ int mc_light_compute(mc_light_chunk* lc, struct mc_chunk_store* store, int cx, i
 int mc_light_state_changes(uint32_t old_state, uint32_t new_state);
 // Emission alone cannot change a column's direct or scattered skylight.
 int mc_light_sky_changes(uint32_t old_state, uint32_t new_state);
+// Cheap direct-sky test on loaded columns. For rain, pass the motion-blocking
+// height flags so transparent roofs still keep the cells below them dry.
+int mc_light_exposed(const struct mc_chunk_store* store, int x, int y, int z,
+                     const uint8_t* rain_barriers);
 
 // -------------------------------------------------------- 网络层取数（供 chunk_packet）
 // section_index ∈ [0, 26)：返回该段 2048 字节指针；索引非法/该段无数据/lc 为空

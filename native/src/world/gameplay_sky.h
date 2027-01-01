@@ -38,4 +38,16 @@ inline int darken(int day_time, Weather weather) noexcept {
     return std::clamp(static_cast<int>(15.0f - light), 0, 11);
 }
 
+// The monsters_burn track and isBrightOutside have different thresholds.
+inline bool monsters_burn(int daytime) noexcept {
+    return (daytime >= 0 && daytime < 12542) || (daytime >= 23460 && daytime < 24000);
+}
+
+inline bool exposed_roll(int darkening, float sample) noexcept {
+    // A directly exposed voxel receives all 15 levels of sky before weather.
+    const float brightness = (15 - darkening) / 15.0f;
+    const float light = brightness / (4.0f - 3.0f * brightness);
+    return light > 0.5f && sample * 30.0f < (light - 0.4f) * 2.0f;
+}
+
 } // namespace mc::sky

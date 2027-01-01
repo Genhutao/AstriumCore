@@ -20,6 +20,7 @@ void direct(MobWorld& world,Mob& m,int player,const std::uint8_t* uuid,bool univ
     m.target_player=player;
     m.focus={};
     m.focus.screaming=m.def->id==type;
+    m.focus.target_age=m.age_ticks;
     m.route.cancel();
 }
 
@@ -92,7 +93,13 @@ bool soaked(const MobWorld& world,const Mob& m) {
     const int x=cell(m.x),z=cell(m.z);
     for (int y=cell(m.y);y<=cell(m.y+2.9);++y)
         if (water(name(mc_store_get(world.store,x,y,z)))) return true;
-    return false;
+    return world.dimension==0 && world.weather.rain &&
+           world.weather.rain(world.store,x,cell(m.y+eye),z);
+}
+
+bool daylight(const MobWorld& world,const Mob& m) {
+    return world.dimension==0 && world.weather.darkening<4 && world.weather.open &&
+        world.weather.open(world.store,cell(m.x),cell(m.y),cell(m.z));
 }
 } // namespace
 
@@ -161,6 +168,12 @@ bool wet(const mc_mob_view& expected) {
     const auto found=locate(expected.wire_id);
     const auto* m=current(found,expected);
     return m && soaked(*found.world,*m);
+}
+
+bool in_daylight(const mc_mob_view& expected) {
+    const auto found=locate(expected.wire_id);
+    const auto* m=current(found,expected);
+    return m && !m->anger_ticks && daylight(*found.world,*m);
 }
 
 bool choose(const mc_mob_view& expected,Reason reason,const Point* target,Point& out) {

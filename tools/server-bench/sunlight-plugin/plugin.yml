@@ -1,0 +1,11 @@
+name: SunlightProbe
+version: "1.0"
+main: probe.SunlightProbe
+api-version: "1.21"
+commands:
+  sunprobe:
+    description: Inspect undead daylight sensitivity and head gear
+    permission: sunprobe.admin
+permissions:
+  sunprobe.admin:
+    default: op

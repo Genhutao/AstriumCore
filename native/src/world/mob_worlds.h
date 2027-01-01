@@ -102,11 +102,18 @@ struct TargetState {
     std::array<double,3> look{};
     std::array<std::uint8_t,16> uuid{};
 };
+// Tick-local access to the loaded sky column. Independent tests and the
+// legacy C entry point may omit these callbacks in worlds without weather.
+struct SkyConditions {
+    int darkening = 15;
+    bool (*rain)(mc_chunk_store*, int, int, int) = nullptr;
+    bool (*open)(mc_chunk_store*, int, int, int) = nullptr;
+};
 inline constexpr double kAttackReachSq = 2.2 * 2.2;
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const mc_mob_player* players, int player_count, std::int64_t day_time,
           const TargetState* targets = nullptr, SpawnGate gate = nullptr, bool peaceful = false,
-          int difficulty = 2);
+          int difficulty = 2, SkyConditions sky = {});
 int snapshot(int dimension, mc_mob_view* out, int max);
 int take_attacks(int dimension, mc_mob_attack_event* out, int max);
 

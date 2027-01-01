@@ -62,6 +62,8 @@ bool teleport(int dim,const mc_mob_view& m,Reason reason,int toward=0) {
         if (call.failed("networkEndermanTeleport(result)") || !valid) return false;
         to={xyz[0],xyz[1],xyz[2]};
     }
+    if (reason==Reason::daylight && !en::in_daylight(m)) return false;
+    if (reason==Reason::water && !en::wet(m)) return false;
     if ((toward && !approach(toward,dim,wanted)) || !en::move(m,to)) return false;
     for (const auto p:{Point{m.x,m.y,m.z},to}) {
         (void)broadcast_play_sound_effect_at(568,p.x,p.y,p.z,1.f,1.f,kPlaySoundSourceHostile,dim);
@@ -81,6 +83,10 @@ void settle(int dim) {
         int dimension=-1;
         mc_mob_view m{};
         if (!actor(wire,dimension,m) || dimension!=dim) continue;
+        if (reason==Reason::daylight) {
+            if (en::in_daylight(m)) (void)teleport(dim,m,reason);
+            continue;
+        }
         if (reason==Reason::water) {
             if (!en::wet(m)) continue;
             if (fireball_tick::damage_mob({dim,0,8,0,false},m,6,1.,0.,{})==1 &&

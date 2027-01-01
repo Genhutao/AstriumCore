@@ -314,7 +314,11 @@ bool mark_fire(mc_mob_view& mob,mc_chunk_store* store,std::uint64_t now) {
     if (until<=now) return false;
     const int x=static_cast<int>(std::floor(mob.x)),y=static_cast<int>(std::floor(mob.y)),
               z=static_cast<int>(std::floor(mob.z));
-    if (fire_immune(mob.net_type) || survival_is_water(survival_block_name(mc_store_get(store,x,y,z)))) {
+    const auto* type=mc_mobs_type_by_id(mob.net_type);
+    const int eye=type ? static_cast<int>(std::floor(mob.y+mc::combat::mob_eye_height(*type)*
+                                                    mc::mobs::size_scale(mob))) : y;
+    if (fire_immune(mob.net_type) || survival_is_water(survival_block_name(mc_store_get(store,x,y,z))) ||
+        sunlight::in_rain(store,x,eye,z)) {
         until=0;
         return false;
     }

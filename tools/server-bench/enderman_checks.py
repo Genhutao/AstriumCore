@@ -20,7 +20,7 @@ FAR, NEAR, ORIGIN = (.5, -59., .5), (.5, -59., 4.), (.5, -59., 7.5)
 EXIT = (4.5, -59., 5.5)
 MODES = ('api', 'move', 'recursive', 'toward', 'cow', 'blocked', 'block', 'disguise', 'force',
          'notarget', 'clear', 'creative', 'self', 'redirect', 'allow', 'escape', 'veto',
-         'staremove', 'distant', 'arrowdeny', 'arrow', 'wetveto', 'wetdamage', 'water', 'melee', 'universal', 'forgive', 'remember', 'restart')
+         'staremove', 'distant', 'arrowdeny', 'arrow', 'wetveto', 'wetdamage', 'water', 'rain', 'daylight', 'melee', 'universal', 'forgive', 'remember', 'restart')
 MELEE = ('melee', 'universal', 'forgive', 'remember')
 
 
@@ -57,7 +57,7 @@ def inside(row):
 
 def ticks(admin, count):
     first = int(paper(admin)['now'])
-    return poll(admin, lambda row: int(row['now']) >= first + count)
+    return poll(admin, lambda row: int(row['now']) >= first + count, timeout=max(6, count / 10))
 
 
 def look(bot, location, on):
@@ -147,6 +147,62 @@ def shoot(admin, bot):
     check(wait_until(lambda: arrow_spawns(bot, mark), 5), 'bow did not launch')
 
 
+def climate(admin, mode):
+    command(admin, '/gamerule advance_time false', 'set to: false')
+    command(admin, '/gamerule advance_weather false', 'set to: false')
+    command(admin, '/time set 6000', 'Set the time to 6000')
+    command(admin, '/weather clear 600s', 'Set the weather to')
+
+    def roof(block):
+        command(admin, '/setblock 0 -56 7 ' + block, 'Changed the block')
+
+    def sheltered(label):
+        state = ticks(admin, 30)
+        check(inside(state) and state['order'] == '-' and float(state['hp']) == 40., label, state)
+
+    if mode == 'rain':
+        # A motion-blocking transparent roof transmits sky but keeps rain out.
+        roof('glass')
+        command(admin, '/weather rain 600s', 'Set the weather to')
+        sheltered('glass cover')
+        command(admin, '/fill 3 -56 4 5 -56 6 glass', 'Successfully filled')
+        for name in ('desert', 'snowy_plains', 'plains'):
+            command(admin, '/fillbiome 0 -60 4 3 -53 7 ' + name, 'biome entry/entries set')
+            if name == 'desert':
+                roof('air')
+            if name != 'plains':
+                sheltered(name)
+        row = poll(admin, lambda r: int(r['moves']) > 0)
+        check(row['reason'] == 'DROWN' and row['order'] == 'WEM' and row['rewrites'] == '1' and
+              float(row['hp']) == 39., 'rain escape', row)
+        command(admin, '/weather clear 600s', 'Set the weather to')
+        roof('obsidian')
+        return row
+
+    # Check the full initial grace interval on an open column, then let
+    # that interval expire under a solid roof. Test night and daylight
+    # separately, including an EscapeEvent veto before the successful move.
+    roof('air')
+    early = poll(admin, lambda row: int(row['age']) >= 560, timeout=45)
+    check(early['order'] == '-' and int(early['age']) < 600, 'early sunlight escape', early)
+    roof('obsidian')
+    poll(admin, lambda row: int(row['age']) >= 630, timeout=10)
+    sheltered('opaque cover')
+    command(admin, '/time set 18000', 'Set the time to 18000')
+    roof('air')
+    sheltered('night')
+    paper(admin, 'mode escape')
+    command(admin, '/time set 6000', 'Set the time to 6000')
+    veto = poll(admin, lambda r: int(r['escapes']) > 0, timeout=27)
+    check(veto['reason'] == 'RUNAWAY' and veto['moves'] == '0' and inside(veto), 'daylight veto', veto)
+    paper(admin, 'mode daylight')
+    row = poll(admin, lambda r: int(r['moves']) > 0, timeout=27)
+    check(row['order'] == 'EM' and row['reason'] == 'RUNAWAY' and row['rewrites'] == '1' and
+          float(row['hp']) == 40., 'retreat from daylight', row)
+    roof('obsidian')
+    return row
+
+
 def trial(admin, bot, other, mode):
     if mode in MELEE or mode == 'restart':
         # Closer than the real attacker. Reconnect this player first to reuse the old network slot.
@@ -165,6 +221,8 @@ def trial(admin, bot, other, mode):
             paper(admin, 'mode move')
         row = paper(admin, action, result=True, order='M', moves=1, escapes=0, rewrites=1)
         check(math.dist(position(row), EXIT) < .01, 'plugin destination not applied', row)
+    elif mode in ('rain', 'daylight'):
+        row = climate(admin, mode)
     elif mode.startswith('wet') or mode == 'water':
         command(admin, '/setblock 0 -59 7 water', 'Changed the block')
         row = poll(admin, lambda r: int(r['wet']) > 0)
@@ -261,13 +319,18 @@ def trial(admin, bot, other, mode):
     if mode == 'restart':
         return row
     if mode in ('api', 'move', 'recursive', 'toward', 'cow', 'veto', 'escape', 'arrow', 'arrowdeny', 'water',
-                'wetdamage', 'wetveto'):
-        moved = mode in ('move', 'recursive', 'toward', 'cow', 'arrow', 'water')
+                'wetdamage', 'wetveto', 'rain', 'daylight'):
+        moved = mode in ('move', 'recursive', 'toward', 'cow', 'arrow', 'water', 'rain', 'daylight')
         for peer, mark in ((bot, start), (admin, witness)):
             teleport_signal(peer, mark, wire, moved)
     command(admin, '/difficulty peaceful', 'The difficulty has been set to')
     check(wait_until(lambda: removed(bot, start, wire), 4), 'not removed', mode)
     paper(admin, 'stale', alive=False)
+    if mode == 'rain':
+        # Do not leave a free-roaming Enderman in fading rain after testing
+        # the first escape. The next trial starts with a clear weather level.
+        ticks(admin, 108)
+        command(admin, '/fill 3 -56 4 5 -56 6 air', 'Successfully filled')
     return row
 
 

@@ -96,7 +96,7 @@ public final class EndermanProbe extends JavaPlugin implements Listener {
                 event.setTo(new Location(other, 4.5, 45, 5.5));
             }
             case "solid" -> event.setTo(new Location(mob.getWorld(), .5, -59, 6.5));
-            case "recursive", "move", "staremove", "water", "arrow" -> {
+            case "recursive", "move", "staremove", "water", "arrow", "rain", "daylight" -> {
                 if (mode.equals("recursive")) check(!mob.teleport(), "recursive");
                 var chosen = new Location(mob.getWorld(), 4.5, -59, 5.5);
                 event.setTo(chosen);
@@ -186,7 +186,7 @@ public final class EndermanProbe extends JavaPlugin implements Listener {
                     " target=" + (target == null ? "-" : target.getName()) +
                     " escapes=" + escapes + " reason=" + reason + " moves=" + moves + " wet=" + wet +
                     " arrows=" + arrows + " damage=" + hit + " rewrites=" + redirected + " result=" + result +
-                    " alive=" + live + " scream=" + (live && mob.isScreaming()) +
+                    " age=" + (live ? mob.getTicksLived() : -1) + " alive=" + live + " scream=" + (live && mob.isScreaming()) +
                     " stared=" + (live && mob.hasBeenStaredAt()) +
                     " hp=" + (live ? mob.getHealth() : -1) + " pos=" + (live ? position(mob.getLocation()) : "-") +
                     " errors=" + error + " end");

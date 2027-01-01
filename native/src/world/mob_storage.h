@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include "mob_lifecycle.h"
+#include "mob_head.h"
 #include "creeper.h"
 #include "end_arena.h"
 #include <filesystem>
@@ -36,6 +37,7 @@ struct State {
     // Remaining time only while on disk or waiting for a chunk. The live
     // entity uses combat_state::fire_until_tick, shared with Bukkit.
     int fire_ticks = 0;
+    HeadState head;
     creeper::Settings explosive;
     // Newborns (egg or breeding) keep their remaining loaded growth ticks.
     // Chickens additionally remember their cold/temperate/warm variant.

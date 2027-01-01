@@ -46,6 +46,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../world/mob_identity.h"
 #include "../world/skeleton.h"
 #include "../world/mob_worlds.h"
+#include "../world/mob_head.h"
 #include "../world/creeper.h"
 #include "../world/end_battle.h"
 #include "../world/mob_types.h"
@@ -4132,6 +4133,25 @@ jboolean JNICALL mc_jni_worldIgnitePortal(JNIEnv* env, jclass, jint dim, jintArr
     MC_JNI_GUARD_END(env, "mc_jni_worldIgnitePortal", JNI_FALSE)
 }
 
+jbyteArray JNICALL mc_jni_mobHead(JNIEnv* env,jclass,jint dimension,jint wire,jint op,jbyteArray slot) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"mobHead") || (op==1)!=(slot!=nullptr)) return nullptr;
+    mc::mobs::HeadBytes value;
+    if (slot) {
+        const auto n=env->GetArrayLength(slot);
+        if (n<1 || static_cast<std::size_t>(n)>mc::mobs::max_head_bytes) return nullptr;
+        value.resize(static_cast<std::size_t>(n));
+        env->GetByteArrayRegion(slot,0,n,reinterpret_cast<jbyte*>(value.data()));
+        if (env->ExceptionCheck()) return nullptr;
+    }
+    if (!mc::mobs::edit_head(dimension,wire,op,value)) return nullptr;
+    const auto n=static_cast<jsize>(value.size());
+    auto result=env->NewByteArray(n);
+    if (result) env->SetByteArrayRegion(result,0,n,reinterpret_cast<const jbyte*>(value.data()));
+    return result;
+    MC_JNI_GUARD_END(env,"mc_jni_mobHead",nullptr)
+}
+
 jint JNICALL mc_jni_playerPortalCooldown(JNIEnv* env,jclass,jint player,jint value) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env,"playerPortalCooldown")) return -1;
@@ -5511,6 +5531,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_worldIgnitePortal)}
                     };
                     rc = env_->RegisterNatives(local,portal,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"mobHead","(III[B)[B")) {
+                    JNINativeMethod entry={const_cast<char*>("mobHead"),const_cast<char*>("(III[B)[B"),
+                                           to_jni_fn(&mc_jni_mobHead)};
+                    rc=env_->RegisterNatives(local,&entry,1);
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

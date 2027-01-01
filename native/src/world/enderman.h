@@ -20,6 +20,7 @@ struct Request {
 
 struct Focus {
     int candidate{}, ticks{}, retry{}, distant{}, teleport_delay{};
+    int target_age{};
     bool screaming{}, stared{};
 
     bool observe(int id) noexcept {
@@ -55,4 +56,5 @@ void forgive(int dimension,const std::uint8_t* uuid);
 bool choose(const mc_mob_view& expected,Reason reason,const Point* target,Point& out);
 bool move(const mc_mob_view& expected,Point to);
 bool wet(const mc_mob_view& expected);
+bool in_daylight(const mc_mob_view& expected);
 } // namespace mc::mobs::enderman

@@ -803,6 +803,10 @@ public final class NativeBridge {
     public static native long[] endDragonBattle();
     /** Read with -1, set with a non-negative tick count. Returns -1 for a detached player. */
     public static native int playerPortalCooldown(int playerWire, int ticks);
+
+    /** Mob head slot (0 read, 1 replace) or daylight sensitivity (2 read, 3 off, 4 on).
+     * A missing mob returns null. Slots include count, registry ID and the component patch. */
+    public static native byte[] mobHead(int dimension, int wire, int op, byte[] value);
     /** Five ints per entry: x, y, z, current state, proposed state. Interior first, frame last. */
     public static native int[] worldPortalFrame(int dimension, int x, int y, int z);
     /** Under one store lock, compare the entire frame and publish the interior only if unchanged. */
