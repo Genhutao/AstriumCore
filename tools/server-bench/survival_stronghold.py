@@ -12,6 +12,7 @@ import shutil
 import struct
 import tempfile
 import time
+import uuid
 import zipfile
 
 import functional_probe as fp
@@ -50,6 +51,43 @@ def hashes(root):
     return {f.relative_to(root).as_posix(): digest(f) for f in sorted(root.rglob('*')) if f.is_file()}
 
 
+def record_hash(record):
+    """A canonical digest so legacy records survive line-ending changes."""
+    return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+class Attempt:
+    """One CLI invocation. Never append to an earlier or a resumed world."""
+    def __init__(self, args):
+        self.run = {'id': uuid.uuid4().hex, 'origin': 'resume' if args.resume else 'fresh', 'leg': 0}
+        self.path = args.out.resolve() / ('survival-attempt-' + self.run['id'] + '.jsonl')
+        self.started = time.monotonic()
+        self.leg = {}
+        with self.path.open('x', encoding='utf8') as stream:
+            stream.write(json.dumps(dict(self.run, event='start', source=args.resume.name if args.resume else None,
+                                         journey=args.journey, via_crystal=args.via_crystal)) + '\n')
+        print('Attempt log', self.path, flush=True)
+
+    def report(self, event, **details):
+        with self.path.open('a', encoding='utf8') as stream:
+            stream.write(json.dumps(dict(self.run, **self.leg, event=event,
+                                         seconds=round(time.monotonic() - self.started, 2), **details)) + '\n')
+
+    def begin(self, out, stage, checkpoint=None):
+        self.run['leg'] += 1
+        self.run['previous'] = record_hash(checkpoint.data) if checkpoint else None
+        self.leg = {'stage': stage, 'directory': out.name}
+        before = checkpoint.data if checkpoint else {}
+        self.report('begin', health=before.get('health'), food=before.get('food'),
+                    eyes=before.get('items', {}).get('ENDER_EYE', 0), pos=before.get('saved_pos'))
+
+    def write(self, out, summary):
+        summary['attempt'] = dict(self.run)
+        (out / 'results.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf8')
+        self.report('saved', digest=record_hash(summary), health=summary['health'], food=summary['food'],
+                    eyes=summary['items'].get('ENDER_EYE', 0), pos=summary['saved_pos'])
+
+
 def check_history(root, current):
     """Check every retained leg, including pre-numbered legacy histories."""
     past = [json.loads(path.read_text(encoding='utf8')) for path in (root / 'history').glob('*.json')]
@@ -59,7 +97,26 @@ def check_history(root, current):
     mined = {}
     placed = [frame for frame in required_frames().values() if frame not in NATURAL_EYES]
     blazes = endermen = eyes = 0
+    previous, runs = None, set()
     for row in (*past, current):
+        attempt = row.get('attempt')
+        if attempt is not None:
+            uid = attempt['id']
+            prior = previous.get('attempt') if previous else None
+            check(isinstance(uid, str) and len(uid) == 32 and
+                  attempt['previous'] == (record_hash(previous) if previous else None),
+                  'invalid attempt or previous record', attempt)
+            if prior and prior['id'] == uid:
+                check(attempt['origin'] == prior['origin'] and attempt['leg'] == prior['leg'] + 1,
+                      'changed attempt start or skipped leg', attempt)
+            else:
+                check(uid not in runs and attempt['leg'] == 1 and
+                      attempt['origin'] == ('resume' if previous else 'fresh'),
+                      'an invocation from a checkpoint must be marked as resumed', attempt)
+                runs.add(uid)
+        else:
+            check(not runs, 'missing attempt after annotated history')
+        previous = row
         elapsed = row['elapsed_seconds']
         check(math.isfinite(elapsed) and elapsed > last_time and row['account'] == PLAYER and
               row['seed'] == SEED and tuple(row['spawn']) == SPAWN and
@@ -120,6 +177,12 @@ def verify(root):
         check(player['XpTotal'] == data['xp_total'] and player['XpLevel'] == data['xp_level']
               and data['xp_total'] == data['xp_before_dragon'] + 12000, 'incorrect XP on return')
     result(f'checked {legs} successful legs, {len(recorded)} hashed files and {len(seen)} inventory slots')
+    if (run := data.get('attempt')) is None:
+        result('legacy save, earlier invocations and retries are not recorded')
+    elif run['origin'] == 'fresh':
+        result(f'one invocation from a fresh world, completed stages = {run["leg"]}')
+    else:
+        result(f'resumed from a checkpoint, stages in this invocation = {run["leg"]}')
 
 
 def saved_inventory(route, data):
@@ -294,8 +357,11 @@ def enter_nether(r):
     if r.pocket.total('SHIELD'):
         encounter = Encounter(r)
         encounter.scan()
-        if encounter.nearest(32)[0] < 14:
-            guard = Guard(r, encounter, species=32)
+        # During the full survival-portal delay a zombie can land four
+        # successive hits. Face the actual threats, including incoming arrows.
+        surface_threats = (32, 115, 124, 150)
+        if any(encounter.nearest(kind)[0] < 18 for kind in (*surface_threats, 6)):
+            guard = Guard(r, encounter, species=32, other_threats=surface_threats[1:])
             guard.raise_shield()
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
@@ -346,25 +412,27 @@ def gather(r, eyes):
 
 def foray(r, stage):
     """Retake the full trip from the portal to the previously built staircase."""
-    from survival_hunt import hunt
+    from survival_hunt import fortress_path, hunt
     if r.dimension:
         first = len(r.bot.packets)
         if health(r)[0] < 16:
             # Returning blazes can see down the full width of the bridge.
             # Use two mined blocks as cover, then dismantle it from behind.
-            for x in range(-47, -42):
-                r.step(x, 65, 8)
+            approach = fortress_path(r)
+            for cell in reversed(approach[-6:-1]):
+                r.step(*cell)
+            wall = approach[-5][0]
             for y in (65, 66):
-                r.place((-44, y, 8), 'cobblestone')
+                r.place((wall, y, 8), 'cobblestone')
             # Do not wait for full health next to a live spawner. A blaze
             # can walk around the temporary cover to attack from the side.
             eat(r, target=16)
             r.select('STONE_PICKAXE')
             for y in (65, 66):
-                r.dig((-44, y, 8), 'cobblestone', 15, 5)
+                r.dig((wall, y, 8), 'cobblestone', 15, 4 if wall > 0 else 5)
             result(f'rested behind a temporary stone wall, health and food {health(r)}')
-            for x in range(-44, -49, -1):
-                r.step(x, 65, 8)
+            for cell in approach[-5:]:
+                r.step(*cell)
         hunt(r)
         r.descend_bridge()
         r.cross_back((0, 40, -17), first, 0)
@@ -381,9 +449,10 @@ def foray(r, stage):
         r.step(-2, 65, z)
     result('ascended all 25 player-built steps after the restart')
     if stage == 'wing':
-        for x in range(-3, -49, -1):
-            r.step(x, 65, 8)
+        for cell in fortress_path(r)[1:]:
+            r.step(*cell)
         r.stops.append(('wing', r.pos))
+        result(f'reached the fortress wing at {r.pos}')
         return
     hunt(r)
     r.descend_bridge()
@@ -432,10 +501,10 @@ def prepare(r):
     result('crafted bread and a second stone pickaxe with Nether blackstone')
 
 
-def drop_to(r, y):
+def drop_to(r, y, *, limit=4):
     """Walk off the broken floor. Gravity and drag apply until the first solid surface."""
     x, height, z = r.pos
-    check(1 <= height - y <= 4 and r.block((math.floor(x), y - 1, math.floor(z))) not in AIR,
+    check(1 <= height - y <= limit and r.block((math.floor(x), y - 1, math.floor(z))) not in AIR,
           'unsafe drop', r.pos, y)
     speed = 0.
     mark = len(r.bot.packets)
@@ -600,7 +669,7 @@ def fill_ring(r, activate):
     r.cross(travel, 2)
 
 
-def finish(r, checkpoint, out, stage, elapsed):
+def finish(r, checkpoint, out, stage, elapsed, attempt):
     player = profile(out, PLAYER)
     expected = ('minecraft:the_end' if stage in IN_END else
                 'minecraft:the_nether' if stage == 'wing' else 'minecraft:overworld')
@@ -634,7 +703,7 @@ def finish(r, checkpoint, out, stage, elapsed):
         summary['xp_level'], summary['xp_total'] = r.end_xp
         summary.setdefault('xp_before_dragon', checkpoint.player['XpTotal'])
     (out / 'sha256.json').write_text(json.dumps(hashes(out / 'world'), indent=2) + '\n', encoding='utf8')
-    (out / 'results.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf8')
+    attempt.write(out, summary)
     result('survivor position and inventory match disk, original checkpoint unchanged')
 
 
@@ -714,6 +783,7 @@ def continue_route(args, registry, parent, *, checkpoint=None):
     check(repeat or stages.index(args.stage) > stages.index(checkpoint.stage),
           'checkpoint already at or past requested stage', checkpoint.stage, args.stage)
     out = Path(tempfile.mkdtemp(prefix='survival-' + args.stage + '-', dir=args.out.resolve()))
+    args.attempt.begin(out, args.stage, checkpoint)
     print('Resuming', checkpoint.root, 'in', out, flush=True)
     started = time.monotonic()
     with world(args, out, checkpoint.root) as bot:
@@ -765,5 +835,5 @@ def continue_route(args, registry, parent, *, checkpoint=None):
         if args.stage == 'home':
             from survival_end import return_home
             return_home(r, checkpoint)
-    finish(r, checkpoint, out, args.stage, time.monotonic() - started)
+    finish(r, checkpoint, out, args.stage, time.monotonic() - started, args.attempt)
     return out

@@ -4,7 +4,7 @@ import math
 import time
 
 from survival_hunt import Encounter, path_to
-from survival_route_probe import AIR, OVEN, TABLE, EMPTY, check, item, result
+from survival_route_probe import AIR, OVEN, TABLE, EMPTY, UNSUPPORTED, FootingLost, check, item, result
 from survival_stronghold import eat, settle, walk
 
 
@@ -188,18 +188,80 @@ def forge(r):
     result('smelted four ingots, crafted four backup shields and two swords')
 
 
+def repair_footing(r, guard, cell):
+    """Rebuild the next missing step from the supported side of a crater."""
+    from survival_spike import jump_place
+    a, b, c = map(math.floor, r.pos)
+    x, y, z = cell
+    if 1 < y - b <= 5:
+        # The explosion tore away our own footing too. Pillar up just far
+        # enough to resume the old path or extend a ledge from this side.
+        guard.release()
+        climb = y - b - 1
+        check(r.pocket.total('COBBLESTONE') >= climb, 'no blocks to climb out', r.pos, cell)
+        for _ in range(climb):
+            jump_place(r, 'cobblestone')
+        r.select('STONE_SWORD')
+        result(f'climbed {climb} blocks out of a crater to {r.pos}')
+        b = math.floor(r.pos[1])
+        if r.block((x, y - 1, z)) not in UNSUPPORTED:
+            return cell
+    if y + 1 == b and r.block((x, y - 1, z)) in UNSUPPORTED:
+        # No reachable top face in the pit. Bridge from the exposed side
+        # of the current surface and cross level with the previous step.
+        cell = x, b, z
+        y = b
+    check(abs(a - x) + abs(c - z) == 1 and 0 <= y - b <= 1 and
+          r.block((a, b - 1, c)) not in UNSUPPORTED and
+          all(r.block((x, h, z)) in UNSUPPORTED for h in range(y - 1, y + 2)),
+          'damaged step cannot be rebuilt safely', r.pos, cell,
+          [r.block((x, h, z)) for h in range(y - 1, y + 2)])
+    bottom = r.block((x, b - 1, z))
+    guard.release()
+    before = r.pocket.total('COBBLESTONE')
+    cost = int(bottom in UNSUPPORTED) + (y - b)
+    check(before >= cost, 'not enough mined stone to repair the route', before, cost)
+    # A blast near the irrigation channels may fill the missing block with
+    # flowing water. Click the exposed solid face, not the fluid itself.
+    if bottom in UNSUPPORTED:
+        r.select('COBBLESTONE')
+        r.extend_edge(x - a, z - c, 'cobblestone', replace=UNSUPPORTED)
+    if y > b:
+        r.place((x, y - 1, z), 'cobblestone', replace=UNSUPPORTED)
+    r.wait_for('COBBLESTONE', before - cost)
+    r.select('STONE_SWORD')
+    check(r.block((x, y - 1, z)) == 'cobblestone', 'missing rebuilt step', cell)
+    result(f'rebuilt the step to {cell} with {cost} mined cobblestone')
+    return cell
+
+
 def defend_path(r, route):
     """Follow the visible route while warding off nearby surface hostiles."""
-    from survival_stronghold import drop_to
+    from survival_stronghold import drop_to, health
     from survival_wing import Guard
     fight = Encounter(r)
     guard = Guard(r, fight, species=115)
     walked = 0
+    target = route[-1] if route else None
     while route:
         cell = route[0]
+        changed = False
+        wait_for_contact = time.monotonic() + 2.5
+        missed = None
         while True:
             fight.scan()
-            distance, uid = min((fight.nearest(k) for k in (32, 115, 150, 124)), key=lambda p: p[0])
+            a, b, c = map(math.floor, r.pos)
+            if r.block((a, b - 1, c)) in UNSUPPORTED:
+                floor = next((h for h in range(b - 2, b - 14, -1)
+                              if r.block((a, h, c)) not in UNSUPPORTED), None)
+                check(floor is not None and health(r)[0] > max(0, b - floor - 4) + 2,
+                      'lost support above unsafe drop', r.pos, floor)
+                drop_to(r, floor + 1, limit=12)
+                changed = True
+                continue
+            distance, uid = fight.nearest(32)
+            if distance > 3.5:
+                distance, uid = min((fight.nearest(k) for k in (32, 115, 150, 124)), key=lambda p: p[0])
             if uid is None or distance > (16 if fight.actors[uid]['type'] == 115 else 8):
                 guard.release()
                 break
@@ -207,36 +269,62 @@ def defend_path(r, route):
             guard.species = kind
             guard.target = uid
             guard.raise_shield()
-            if distance > 2.8 or abs(fight.actors[uid]['y'] - r.pos[1]) > 1.5:
-                break
-            if kind == 32:
-                # A nearby creeper can detonate before four sword strikes.
-                # Block the blast and re-check each subsequent foothold.
+            if kind == 32 and distance <= 3.5 and time.monotonic() < wait_for_contact:
+                # A primed creeper can be below a ledge. Do not step over
+                # it while waiting for the fuse, even if melee is blocked.
                 time.sleep(.04)
                 continue
+            if distance > 2.8 or abs(fight.actors[uid]['y'] - r.pos[1]) > 1.5:
+                if (distance < 6. and time.monotonic() < wait_for_contact and
+                        (changed or r.block((cell[0], cell[1] - 1, cell[2])) in UNSUPPORTED)):
+                    time.sleep(.04)
+                    continue
+                break
+            if kind == 32 or missed == uid:
+                break
             if time.monotonic() < max(fight.last_hit + .72, fight.actors[uid].get('hurt_until', 0)):
                 time.sleep(.04)
                 continue
-            guard.release()
-            if fight.swing(uid, .65 if kind == 124 else 1.25):
+            # Keep the shield up until a melee enemy has spent its attack.
+            # Only then take the short opening to swing, tracking the target
+            # through a full jump when there is room above the player.
+            if kind in (124, 150):
+                wear = guard.damage()
+                contact = time.monotonic() + 1.25
+                while time.monotonic() < contact and guard.damage() == wear:
+                    guard.face(r.pos[0], r.pos[2])
+                    if fight.nearest(32)[0] < 3. or uid not in fight.actors:
+                        break
+                    time.sleep(.04)
+                if fight.nearest(32)[0] < 3. or uid not in fight.actors:
+                    continue
+            if fight.swing(uid, .65 if kind == 124 else 1.25, jump_guard=guard):
                 result(f'defended the route against hostile type {kind}')
-        a, b, c = map(math.floor, r.pos)
-        x, y, z = cell
-        if r.block((a, b - 1, c)) in AIR or r.block((x, y - 1, z)) in AIR:
-            if r.block((a, b - 1, c)) in AIR:
-                floor = next((h for h in range(b - 2, b - 6, -1) if r.block((a, h, c)) not in AIR), None)
-                check(floor is not None, 'lost support above unsafe drop', r.pos)
-                drop_to(r, floor + 1)
-            tx, ty, tz = route[-1]
-            route = path_to(r, (tx + .5, ty, tz + .5), .01)
-            check(route is not None, 'no surviving path after terrain change', r.pos, (tx, ty, tz))
-            result(f'replanned around a damaged path from {r.pos}')
+            elif fight.misses:
+                # Do not repeatedly swing through a wall. Reposition with
+                # the shield raised, then reassess from the next foothold.
+                missed = uid
+        if not changed:
+            try:
+                r.step(*cell, guarded=guard.face if guard.active else False)
+            except FootingLost:
+                # Block updates can arrive after the last combat packet.
+                # Do not retry corrections or anything already sent.
+                pass
+            else:
+                walked += 1
+                route = route[1:]
+                continue
+        tx, ty, tz = target
+        detour = path_to(r, (tx + .5, ty, tz + .5), .01)
+        if detour is None:
+            route[0] = repair_footing(r, guard, cell)
             continue
-        flat = r.pos[1] == cell[1]
-        r.step(*cell, guarded=guard.face if flat and guard.active else False)
-        walked += 1
-        route = route[1:]
+        route = detour
+        result(f'replanned around a damaged path from {r.pos}')
     guard.remove()
+    if target is not None:
+        check(r.pos == (target[0] + .5, target[1], target[2] + .5), 'missed patrol target', r.pos, target)
     return walked
 
 

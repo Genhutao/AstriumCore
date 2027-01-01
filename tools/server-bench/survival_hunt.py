@@ -34,7 +34,7 @@ class Encounter:
                 row = parse_add_entity(raw)
                 if row['type'] == 6:
                     row['moving'] = time.monotonic()
-                if row['type'] in (6, 14, 41, 71, 118, 150, 115, 32, 124):
+                if row['type'] in (6, 14, 41, 52, 71, 118, 150, 115, 32, 124):
                     self.actors[row['id']] = row
                 if row['type'] == 118:
                     self.last_volley = time.monotonic()
@@ -44,6 +44,9 @@ class Encounter:
                     actor = self.actors[loc['id']]
                     if actor['type'] == 6 and any(actor[a] != loc[a] for a in ('x', 'y', 'z')):
                         actor['moving'] = time.monotonic()
+                    if actor['type'] == 52:
+                        _, start = fp.read_vi(raw)
+                        actor['velocity'] = struct.unpack_from('>ddd', raw, start + 24)
                     actor.update(loc)
             elif pid == 0x4b:
                 for wire in parse_remove(raw):
@@ -79,18 +82,67 @@ class Encounter:
                     for uid, a in self.actors.items() if a['type'] == kind and uid not in skip),
                    default=(math.inf, None))
 
-    def swing(self, uid, aim):
+    def incoming(self, radius=15.):
+        """Only consider fireballs approaching this player, not shots flying back."""
+        x, y, z = self.r.pos
+        nearest = (radius, None)
+        for uid, ball in self.actors.items():
+            if ball['type'] != 52 or 'velocity' not in ball:
+                continue
+            delta = ball['x'] - x, ball['y'] + .5 - y - 1.62, ball['z'] - z
+            dist = math.hypot(*delta)
+            if dist >= nearest[0]:
+                continue
+            vel = ball['velocity']
+            towards = -sum(a * b for a, b in zip(delta, vel))
+            if towards <= 0:
+                continue
+            # Fast-moving balls sometimes pass overhead on a descent.
+            if dist**2 - towards**2 / sum(v*v for v in vel) <= 4.**2:
+                nearest = dist, uid
+        return nearest
+
+    def swing(self, uid, aim, *, jump_guard=None):
         mob = self.actors[uid]
         if mob.get('hurt_until', 0.) > time.monotonic():
             return False
         x, y, z = self.r.pos
-        dx, dy, dz = mob['x'] - x, mob['y'] + aim - y - 1.62, mob['z'] - z
-        yaw = math.degrees(math.atan2(-dx, dz))
-        pitch = math.degrees(math.atan2(-dy, math.hypot(dx, dz)))
-        self.bot.send(0x1f, struct.pack('>ffB', yaw, pitch, 1))
+        jump = False
+        if jump_guard and mob['y'] >= y - .25:
+            from survival_route_probe import AIR
+            cell = math.floor(x), math.floor(y), math.floor(z)
+            jump = all(self.r.block((cell[0], h, cell[2])) in AIR
+                       for h in range(cell[1] + 2, cell[1] + 4))
+        # A full jump takes twelve ticks. Track the target and shield the
+        # ascent, then swing on descent, never asserting a fictitious fall.
+        height, speed = 0., .42
+        for tick in range(1, 11 if jump else 2):
+            if jump:
+                self.scan()
+                height += speed
+                speed = (speed - .08) * .98
+            dx, dy, dz = mob['x'] - x, mob['y'] + aim - y - 1.62 - height, mob['z'] - z
+            yaw = math.degrees(math.atan2(-dx, dz))
+            pitch = math.degrees(math.atan2(-dy, math.hypot(dx, dz)))
+            if jump:
+                self.bot.send(0x1e, struct.pack('>dddffB', x, y + height, z, yaw, pitch, 0))
+                if tick == 10:
+                    jump_guard.release()
+                else:
+                    time.sleep(.05)
+            else:
+                if jump_guard:
+                    jump_guard.release()
+                self.bot.send(0x1f, struct.pack('>ffB', yaw, pitch, 1))
         mark = len(self.bot.packets)
         self.bot.send(0x19, fp.vi(uid) + fp.vi(1) + b'\0')
         self.last_hit = time.monotonic()
+        if jump:
+            for _ in range(2):
+                height = max(0., height + speed)
+                speed = (speed - .08) * .98
+                self.bot.send(0x1d, struct.pack('>dddB', x, y + height, z, height == 0.))
+                time.sleep(.05)
         frame = self.bot.wait_packet(lambda p: p[0] == 0x42 or
                                      (p[0] == 0x22 and p[1][:4] == struct.pack('>i', uid)
                                       and p[1][4] in (2, 3)), .4, mark)
@@ -183,10 +235,41 @@ def pearls(route, amount=1):
     # around. Ignore a failed route, never a nearby returning attacker.
     provoked = set()
 
+    def cover():
+        if not guard:
+            return
+        # Host sends a fresh position and velocity each tick. Stop walking
+        # and face a large fireball early enough to raise the real shield.
+        encounter.scan()
+        while True:
+            distance, wire = encounter.incoming()
+            if wire is None:
+                return
+            guard.raise_shield()
+            ball = encounter.actors.get(wire)
+            if ball and distance < 3. and encounter.nearest(41)[0] > 5.:
+                # No melee attacker nearby. Swing at the incoming ball while
+                # in reach. The server decides line of sight and reflection.
+                x, y, z = route.pos
+                dx, dy, dz = ball['x'] - x, ball['y'] + .5 - y - 1.62, ball['z'] - z
+                yaw = math.degrees(math.atan2(-dx, dz))
+                pitch = math.degrees(math.atan2(-dy, math.hypot(dx, dz)))
+                if not ball.get('attempted'):
+                    ball['attempted'] = True
+                    guard.release()
+                    route.bot.send(0x1f, struct.pack('>ffB', yaw, pitch, 1))
+                    route.bot.send(0x19, fp.vi(wire) + fp.vi(1) + b'\0')
+                    encounter.last_hit = time.monotonic()
+                    print('FIREBALL attempted return', wire, 'distance', round(distance, 2), flush=True)
+            time.sleep(.02)
+            encounter.scan()
+
     def walk(cell):
         # Look at the ground while travelling, not into the eyes of a
         # second enderman directly behind the current target.
         if guard and not guard.active:
+            cover()
+            guard.release()
             route.bot.send(0x1f, struct.pack('>ffB', 0., 62., 1))
         route.step(*cell, guarded=guard.face if guard and guard.active else False)
         if cell in trail:
@@ -213,6 +296,7 @@ def pearls(route, amount=1):
     engaged = None
     while True:
         encounter.scan()
+        cover()
         threat = min(((math.dist(route.pos, destination(key)), key)
                       for key, mob in encounter.actors.items() if mob['type'] == 41
                       and (key in provoked or mob.get('angry'))), default=(math.inf, None))
@@ -327,8 +411,6 @@ def pearls(route, amount=1):
             if guard:
                 guard.target = uid
                 guard.raise_shield()
-    if guard:
-        guard.remove()
     require(route.enderman_kills > previous and route.tool_wear('STONE_SWORD') == route.sword_hits,
             'enderman attack accounting')
     route.nether_loot['ENDER_PEARL'] = route.pocket.total('ENDER_PEARL')
@@ -336,23 +418,46 @@ def pearls(route, amount=1):
     print('PASS collected', route.nether_loot['ENDER_PEARL'], 'natural enderman drop(s) at', route.pos, flush=True)
     end = trail[0]
     direct = path_to(route, (end[0] + .5, end[1], end[2] + .5), .01)
-    for cell in (direct if direct is not None else reversed(trail[:-1])):
+    back = direct if direct is not None else trail[-2::-1]
+    # The collecting deadline covers the hunt. A remote last kill can leave
+    # another 150+ steps to the portal, including jumps and projectile cover.
+    encounter.deadline = time.monotonic() + 25 + len(back) * .65
+    for cell in back:
+        if guard:
+            cover()
+            guard.release()
+            route.bot.send(0x1f, struct.pack('>ffB', 0., 62., 1))
         route.step(*cell)
+    if guard:
+        guard.remove()
     require(route.pos == (end[0] + .5, end[1], end[2] + .5), 'missed return path', route.pos, end)
+
+
+def fortress_path(route):
+    """Alternate approaches on later visits. Preserve the actual side of a resumed raid."""
+    left = -2
+    if route.pos == (-1.5, 65., 8.5):
+        last = next((pos[0] for kind, pos in reversed(route.stops) if kind == 'blaze_rod'), None)
+        wing = 48 if last is not None and last < 0 else -48
+    else:
+        wing = math.floor(route.pos[0])
+        require(wing in (-48, 48) and route.pos == (wing + .5, 65., 8.5),
+                'not on a fortress approach', route.pos)
+    direction = 1 if wing > 0 else -1
+    return [(x, 65, 8) for x in range(left, wing + direction, direction)]
 
 
 def hunt(route):
     from survival_wing import raid
     encounter = Encounter(route)
     route.select('STONE_SWORD')
-    # Follow the central safe lane to the west wing, then the two steps
-    # and the open passage through its south wall. No mob is summoned.
-    trail = [(x, 65, 8) for x in range(-2, -49, -1)]
+    # Walk the central lane, then the two steps through the side entrance.
+    trail = fortress_path(route)
     if route.pos == (-1.5, 65., 8.5):
         for cell in trail[1:]:
             encounter.scan()
             route.step(*cell)
-    require(route.pos == (-47.5, 65., 8.5), 'wrong fortress wing', route.pos)
+    require(route.pos == (trail[-1][0] + .5, 65., 8.5), 'wrong fortress wing', route.pos)
     earlier = route.blaze_kills
     raid(route, encounter, trail)
     require(route.blaze_kills > earlier, 'a blaze rod without a kill')

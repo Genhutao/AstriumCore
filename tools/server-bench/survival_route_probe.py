@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import contextmanager
 from functools import lru_cache
+from importlib import import_module
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -37,6 +39,7 @@ TABLE = (39, 67, -15)
 OVEN = (38, 67, -14)
 FARM_OVEN = (11, 89, -13)
 AIR = ('air', 'cave_air', 'void_air')
+UNSUPPORTED = AIR + ('short_grass', 'water')
 item = lru_cache(maxsize=None)(fp.item_id)
 
 
@@ -44,6 +47,10 @@ def check(value, *detail):
     if not value:
         raise AssertionError(detail)
     return value
+
+
+class FootingLost(AssertionError):
+    """A surface changed after planning and before the first movement packet."""
 
 
 def result(message):
@@ -382,8 +389,8 @@ class Route:
         self.bot.use_item_on(*pos, face, self.next_seq())
         return start
 
-    def place(self, pos, kind):
-        check(self.block(pos) in AIR and self.block((pos[0], pos[1] - 1, pos[2])) not in AIR,
+    def place(self, pos, kind, *, replace=AIR):
+        check(self.block(pos) in replace and self.block((pos[0], pos[1] - 1, pos[2])) not in UNSUPPORTED,
               'not a free, supported placement', pos)
         self.select(kind.upper())
         before = self.pocket.total(kind.upper())
@@ -425,8 +432,9 @@ class Route:
                                             'torch', 'wall_torch') or
                   height == y and entering_end,
                   'blocked path', cell, self.block(cell))
-        check(self.block((x, y - 1, z)) not in AIR + ('short_grass', 'water'),
-              'no support', (x, y - 1, z))
+        current = self.block((x, y - 1, z))
+        if floor in UNSUPPORTED or current in UNSUPPORTED:
+            raise FootingLost('no support', (x, y - 1, z), floor, current)
         # Walk at most .20 blocks per 50 ms. Jump into the next cell only
         # after clearing its upper edge. On a descent, walk off before falling.
         if guarded:
@@ -659,7 +667,7 @@ class Route:
         check(saved == expected and damage == wear,
               'saved totals', saved, damage, expected, wear)
 
-    def audit(self, out, elapsed, reserve=False):
+    def audit(self, out, elapsed, reserve, attempt):
         """Read-only check of the normal disconnect save, with no save command."""
         player = profile(out, PLAYER)
         check(player.get('Dimension') == 'minecraft:overworld' and player.get('playerGameType') == 0
@@ -678,7 +686,7 @@ class Route:
                        outgoing_play={hex(pid): n for pid, n in sorted(self.bot.sent.items())})
         if reserve:
             summary['stage'] = 'reserve'
-        (out / 'results.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf8')
+        attempt.write(out, summary)
         result('wire inventory, tool wear, survival mode, dimension and position match disconnect save')
 
     def check_session(self, crossings):
@@ -817,14 +825,14 @@ class Route:
             self.step(*cell)
         result(f'mined and collected Nether materials on foot: {dict(self.nether_loot)}')
 
-    def extend_edge(self, dx=0, dz=1, kind='netherrack'):
+    def extend_edge(self, dx=0, dz=1, kind='netherrack', *, replace=AIR):
         # Sneak with the player's feet still supported by 0.2m of the
         # block. Look back at the exposed side face to extend the floor.
         x, y, z = map(math.floor, self.pos)
         face = {(0, -1): 2, (0, 1): 3, (-1, 0): 4, (1, 0): 5}[dx, dz]
         target = (x + dx, y - 1, z + dz)
         floor = self.block((x, y - 1, z))
-        check(self.block(target) in AIR and floor not in AIR and
+        check(self.block(target) in replace and floor not in UNSUPPORTED and
               (kind != 'netherrack' or floor == kind), 'bridge edge', self.pos, self.block(target), floor)
         before = self.pocket.total(kind.upper())
         self.bot.send(0x2a, b'\x20')
@@ -1038,13 +1046,31 @@ def main():
         parser.error('--stage end requires --resume with all ten collected eyes')
     if args.stage in ('island', 'crystal', 'perch', 'dragon', 'home') and not args.resume:
         parser.error('End stages require --resume from the preceding stage')
+    if args.resume and not args.stage and not args.journey:
+        parser.error('--resume requires --stage or --journey')
+    if args.resume and args.out.resolve().is_relative_to((args.resume / 'world').resolve()):
+        parser.error('--out must be outside the original world')
     args.out.mkdir(parents=True, exist_ok=True)
+    from survival_stronghold import Attempt
+    args.attempt = Attempt(args)
+    try:
+        run(args)
+    except BaseException as error:
+        args.attempt.report('failed', reason=type(error).__name__, detail=str(error)[:2000])
+        raise
+    args.attempt.report('complete')
+
+
+def run(args):
+    if args.journey:
+        # Load the whole client before joining. A long run can outlive a local
+        # edit, which must not silently switch a later leg to another revision.
+        for module in ('survival_end', 'survival_spike', 'survival_supplies', 'survival_wing'):
+            import_module(module)
     registry = terrain.Bridge(args.host.resolve().with_name('mcchajian_bridge.dll'))
     if args.resume or args.stage or args.bundle or args.journey:
         from survival_stronghold import bundle, continue_route, journey
     if args.resume:
-        if not args.stage and not args.journey:
-            parser.error('--resume requires --stage or --journey')
         out = (journey if args.journey else continue_route)(args, registry, args.resume)
         if args.bundle:
             bundle(out)
@@ -1053,6 +1079,7 @@ def main():
         args.eye = True
     reserve = args.journey or args.stage == 'reserve'
     out = Path(tempfile.mkdtemp(prefix='survival-route-', dir=args.out.resolve()))
+    args.attempt.begin(out, 'reserve' if reserve else 'eye' if args.eye else 'route')
     print('Isolated survival host', out, flush=True)
     started = time.monotonic()
     with world(args, out) as bot:
@@ -1080,7 +1107,7 @@ def main():
             route.portal()
             route.return_home(args.materials, args.fortress or route.blaze)
     result('clean shutdown after disconnect')
-    route.audit(out, time.monotonic() - started, reserve)
+    route.audit(out, time.monotonic() - started, reserve, args.attempt)
     from survival_stronghold import hashes
     (out / 'sha256.json').write_text(json.dumps(hashes(out / 'world'), indent=2) + '\n', encoding='utf8')
     if args.journey or (args.stage and not reserve):
@@ -1090,4 +1117,7 @@ def main():
 
 
 if __name__ == '__main__':
+    # Helpers import Route and FootingLost by module name. Use the same class
+    # objects as the CLI even when this file is the interpreter's entry point.
+    sys.modules.setdefault('survival_route_probe', sys.modules[__name__])
     main()
