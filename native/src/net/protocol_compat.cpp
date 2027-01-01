@@ -15,6 +15,8 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{758, 285475, "942b4f2c9973a2cdcd9ca4335fdedc58819c547775ec744276d54b3a4f8bb4ed", "ASTR758\x01",
+        {1101, 113, 1203, 0, 75, 32, 0, 38, 898, 20342, 34, 24, 13, 88, 0, 46, 61, 104, 48}},
     Profile{759, 296545, "a5d14e4b04cf77580d67ed468d68a16e8a91f03518f3c923ccfa626ef84557d8", "ASTR759\x01",
         {1152, 118, 1321, 0, 75, 33, 0, 39, 933, 21448, 36, 24, 13, 93, 0, 48, 63, 105, 50}},
     Profile{760, 296539, "3f934a847008bfbf1aa0e84064bb2e9ec2c69fb064bbf7407be8c05f5ad4bc58", "ASTR760\x01",
@@ -162,13 +164,37 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
                 if (input.read_string(resource, 192) != ok || !resource.starts_with("minecraft:")) return {};
         }
     }
+    if (format->pre_1_19()) {
+        // Arguments were transmitted by name. The extra three compounds
+        // are the exact holders for overworld, Nether and End.
+        auto& parsers = result->tables_[static_cast<unsigned>(Registry::argument)];
+        std::uint16_t entries{};
+        if (input.read_u16(entries) != ok || entries != parsers.backend.size()) return {};
+        parsers.names.resize(entries);
+        for (auto& key : parsers.names)
+            if (input.read_string(key, 192) != ok ||
+                !(key.starts_with("minecraft:") || key.starts_with("brigadier:"))) return {};
+        const auto entities = static_cast<std::size_t>(target[static_cast<unsigned>(Registry::entity)]);
+        const std::uint8_t* living = nullptr;
+        if (input.read_bytes(entities, living) != ok ||
+            std::any_of(living, living + entities, [](auto flag) { return flag > 1; })) return {};
+        result->living_.assign(living, living + entities);
+        for (auto& holder : result->holders_) {
+            const std::uint8_t* data = nullptr;
+            std::uint16_t length{};
+            if (input.read_u16(length) != ok || length < 4 || length >= 4096 ||
+                input.read_bytes(length, data) != ok || data[0] != 10 || data[1] || data[2] || data[length - 1])
+                return {};
+            holder.assign(data, data + length);
+        }
+    }
     if (!format->configuration()) {
         std::int32_t size_nbt{};
         const std::uint8_t* data = nullptr;
         if (input.read_i32(size_nbt) != ok || size_nbt < 4 || size_nbt > 1048576 ||
             input.read_bytes(static_cast<unsigned>(size_nbt), data) != ok ||
             data[0] != 10 || data[1] || data[2] || data[size_nbt - 1] ||
-            !frames(input, result->tags_, version == 759 ? 0x68 : version == 760 ? 0x6b :
+            !frames(input, result->tags_, version <= 758 ? 0x67 : version == 759 ? 0x68 : version == 760 ? 0x6b :
                     version == 761 ? 0x6a : 0x6e, 1))
             return {};
         result->full_.assign(data, data + size_nbt);
@@ -191,11 +217,12 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(length) != ok || length < 1 || static_cast<std::size_t>(length) >= kMaxPacketLength ||
             input.read_bytes(static_cast<std::size_t>(length), start) != ok) return {};
         Reader recipe(start, static_cast<std::size_t>(length));
-        const int expected = version <= 762 ? 1089 : version <= 765 ? 1174 : version == 766 ? 1175 : 1290;
+        const int expected = version <= 758 ? 1058 : version <= 762 ? 1089 :
+                             version <= 765 ? 1174 : version == 766 ? 1175 : 1290;
         if (recipe.read_varint(count) != ok || count != expected) return {};
         result->recipe_catalog_.assign(start, start + length);
         std::uint16_t pairs{};
-        if (input.read_u16(pairs) != ok || pairs != (version <= 762 ? 1031 : expected - 14)) return {};
+        if (input.read_u16(pairs) != ok || pairs != (version <= 762 ? expected - 58 : expected - 14)) return {};
         result->recipe_names_.resize(1459);
         result->recipe_displays_.reserve(pairs);
         for (unsigned i = 0; i < pairs; ++i) {
@@ -286,6 +313,19 @@ void Tables::append_join_features(WriteBuffer& frames) const {
     frames.append(tags_.data(), tags_.size());
 }
 
+void append_break_result(WriteBuffer& frames, int x, int y, int z, std::uint32_t state,
+                         int action, bool accepted) {
+    WriteBuffer body;
+    const auto packed = ((static_cast<std::uint64_t>(x) & 0x3ffffff) << 38) |
+                        ((static_cast<std::uint64_t>(z) & 0x3ffffff) << 12) |
+                        (static_cast<std::uint64_t>(y) & 0xfff);
+    body.append_i64(static_cast<std::int64_t>(packed));
+    body.append_varint(static_cast<std::int32_t>(state));
+    body.append_varint(action);
+    body.append_u8(accepted ? 1 : 0);
+    packet_append(frames, kInternalBreakResult, body.raw());
+}
+
 bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& error, const Format& format) {
     Reader input(login.payload, login.length);
     std::string name;
@@ -294,7 +334,7 @@ bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& e
         error = "malformed legacy login";
         return false;
     }
-    if (format.pre_1_19_3()) {
+    if (!format.pre_1_19() && format.pre_1_19_3()) {
         // This offline-only adapter consumes the optional profile key
         // without trusting it as identity.
         const auto blob = [&](std::int32_t maximum) {

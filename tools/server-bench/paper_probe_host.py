@@ -75,7 +75,7 @@ def command(bot, line, expected, timeout=15):
 
 
 @contextmanager
-def server(out, args, name, admin, *, properties=None, **options):
+def server(out, args, name, admin, *, properties=None, compatibility=None, **options):
     port = fp.free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
     env.update(ASTRIUM_LITE='0', MCCHAJIAN_OPS_JSON=str(out / 'ops.json'), **options)
@@ -84,6 +84,8 @@ def server(out, args, name, admin, *, properties=None, **options):
            '--bind-ip', '127.0.0.1', '--store-attach', str(out / 'world/region'), '--store-area', '4',
            '--hold-seconds', '300', '--classes', cp, '--max-players', '8', '--world-time', '6000',
            '--plugins', str(out / 'plugins')]
+    for protocol, directory in (compatibility or {}).items():
+        cmd += [f'--compat-{int(protocol)}', str(directory.resolve(strict=True))]
     if properties is not None:
         config = out / (name + '.properties')
         config.write_text(''.join(f'{key}={value}\n' for key, value in properties.items()), encoding='utf8')

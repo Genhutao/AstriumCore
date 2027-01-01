@@ -26,7 +26,8 @@ class NativeProfiles(unittest.TestCase):
         # distinct metadata layouts captured on the 765 and 766 clients.
         ordinary = bytes.fromhex('00 00 02 06 14 05 ff')
         shifted = bytes.fromhex('00 00 02 06 15 05 ff')
-        expected = {759: bytes.fromhex('00 00 02 06 12 05 ff'), 760: bytes.fromhex('00 00 02 06 12 05 ff'),
+        expected = {758: bytes.fromhex('00 00 02 06 12 05 ff'),
+                    759: bytes.fromhex('00 00 02 06 12 05 ff'), 760: bytes.fromhex('00 00 02 06 12 05 ff'),
                     761: bytes.fromhex('00 00 02 06 13 05 ff'),
                     762: ordinary, 763: ordinary, 764: ordinary, 765: ordinary, 766: shifted, 767: shifted,
                     768: shifted, 769: shifted, 770: shifted, 771: shifted,
@@ -77,6 +78,15 @@ class NativeProfiles(unittest.TestCase):
             self.assertRaises(ValueError, captured_config, path, 760)
             path.write_bytes(gzip.compress(prefix + first + packet(0x6b, b'\0')))
             self.assertRaisesRegex(ValueError, 'immediately', captured_config, path, 759)
+            holder = bytes.fromhex('0a0000010007736b796c6974650100')
+            tags118 = packet(0x67, b'\0')
+            old = packet(0x26, world + registry + holder)
+            path.write_bytes(gzip.compress(prefix + old + tags118))
+            self.assertEqual(captured_config(path, 758), registry + holder + b'\x02\x67\0')
+            self.assertRaises(ValueError, captured_config, path, 759)
+            for missing in (b'', holder[3:], holder[:-1]):
+                path.write_bytes(gzip.compress(prefix + packet(0x26, world + registry + missing) + tags118))
+                self.assertRaises(ValueError, captured_config, path, 758)
             for bad in (flags + join + tags, join + tags, join + flags + flags + tags,
                         packet(0x28, world + b'\x0a\0') + flags + tags,
                         join + packet(0x6b, b'\0') + tags):
@@ -117,7 +127,7 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(predicted_stack((1161, 6), 769), b'\6' + encode_varint(1161) + b'\0\0')
         self.assertEqual(predicted_stack((1172, 6), 770), b'\1' + encode_varint(1172) + b'\6\0\0')
         self.assertEqual(predicted_stack((1103, 6), 765), b'\1' + encode_varint(1103) + b'\6\0')
-        for p in (759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 770, 778):
+        for p in (758, 759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 770, 778):
             self.assertEqual(predicted_stack(None, p), b'\0')
             self.assertEqual(click(p, 1, 42, 1, 2, carried=(1, 12), changed=[(36, None)]),
                              b'\0\1\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))

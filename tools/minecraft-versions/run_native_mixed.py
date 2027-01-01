@@ -31,13 +31,13 @@ from verify_native773 import SOURCES, official
 from viaproxy import LOOPBACK, check_java, encode_string, encode_varint
 
 # Protocol IDs from the pinned reports. Gold block changes both item and state.
-PLAYER = {759: 116, 760: 116, 761: 117, 762: 122, 763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148,
+PLAYER = {758: 111, 759: 116, 760: 116, 761: 117, 762: 122, 763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148,
           769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
           774: 155, 775: 155, 776: 156, 777: 159, 778: 161}
-GOLD_ITEM = {759: 70, 760: 70, 761: 72, 762: 75, 763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92,
+GOLD_ITEM = {758: 67, 759: 70, 760: 70, 761: 72, 762: 75, 763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92,
              770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
              775: 92, 776: 126, 777: 128, 778: 140}
-GOLD_STATE = {759: 1681, 760: 1681, 761: 2039, 762: 2087, 763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
+GOLD_STATE = {758: 1483, 759: 1681, 760: 1681, 761: 2039, 762: 2087, 763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
               770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137,
               775: 2338, 776: 2338, 777: 3830, 778: 3830}
 # golden_dandelion, cinnabar, abandoned_camp_map (26.3 and 26.4).
@@ -51,7 +51,7 @@ def read_posture(protocol, fields):
     # EntityDataSerializers registers one additional type before Pose
     # in 1.20.5 through 1.21.8. Check the observer's wire format.
     require(protocol in PLAYER, f'unsupported posture protocol {protocol}')
-    serializer = {759: 18, 760: 18, 761: 19}.get(protocol, 21 if 766 <= protocol <= 772 else 20)
+    serializer = {758: 18, 759: 18, 760: 18, 761: 19}.get(protocol, 21 if 766 <= protocol <= 772 else 20)
     require(len(fields) == 7 and fields[:2] == b'\0\0' and fields[3] == 6 and
             fields[5] < 128 and fields[-1] == 255, 'invalid player posture metadata')
     require(fields[4] == serializer,
@@ -169,7 +169,29 @@ class Player:
         elif kind == cb['CONTAINER_SET_CONTENT'] and 'hotbar' not in row:
             _, slots = read_menu(data, p, 0, 46)
             row['hotbar'] = list(slots[36]) if slots[36] else None
-        elif kind == cb['SYSTEM_CHAT']:
+        elif p <= 758 and kind == cb['CHAT']:
+            component = json.loads(data.string())
+            position = data.unpack('>B')[0]
+            uid = UUID(bytes=bytes(data.read(16)))
+            data.finish()
+            if position == 0:
+                require(component.get('translate') == 'chat.type.text' and len(component['with']) == 2,
+                        'invalid legacy player chat')
+                sender, message = component['with']
+                require(sender.get('text') == self.names[str(uid)] and isinstance(message.get('text'), str),
+                        'legacy chat identity mismatch')
+                row['chat'].append([None, str(uid), message['text']])
+            else:
+                require(position in (1, 2) and not uid.int, 'unexpected system chat source')
+                row['messages'].append(component.get('text', '') if isinstance(component, dict) else component)
+        elif p <= 758 and kind == cb['BLOCK_BREAK_ACK']:
+            point = bytes(data.read(8))
+            state, action, accepted = data.varint(), data.varint(), boolean(data)
+            data.finish()
+            require(point == packed_position(p, POINT) and action == 0 and accepted and state == 0,
+                    'legacy creative break result mismatch')
+            row.setdefault('break_replies', []).append([state, action, accepted])
+        elif kind == cb.get('SYSTEM_CHAT'):
             row['messages'].append(system_text(data, p))
         elif p == 759 and kind == cb['PLAYER_CHAT']:
             message = json.loads(data.string())
@@ -185,7 +207,7 @@ class Player:
             require(timestamp == self.room.stamp and salt == 0 and data.varint() == 0, 'wrong unsigned chat footer')
             data.finish()
             row['chat'].append([None, uid, message['text']])
-        elif kind == cb['PLAYER_CHAT']:
+        elif kind == cb.get('PLAYER_CHAT'):
             index = data.varint() if p >= 770 else None
             if p == 760:
                 require(not boolean(data), 'unexpected previous signature')
@@ -218,7 +240,7 @@ class Player:
                     require(action == 0, 'unknown player list action')
                     name = data.string()
                     require(str(offline_id(name)) == identity and data.varint() == 0 and data.varint() == 1 and
-                            data.varint() >= 0 and not boolean(data) and not boolean(data),
+                            data.varint() >= 0 and not boolean(data) and (p <= 758 or not boolean(data)),
                             'incorrect legacy player profile')
                     self.names[identity] = name
                     row['listed'].append(name)
@@ -401,20 +423,25 @@ class Room:
                 if p != who:
                     p.wait(lambda: [who.uuid, pos] in p.row['updates'], 'peer movement')
             text = 'hello-' + who.name
-            who.send('CHAT', encode_string(text) + struct.pack('>qq', self.stamp, 0) +
-                     bytes(2 if who.protocol == 759 else 4 if who.protocol == 760 else 6 if who.protocol >= 770 else 5))
+            footer = b'' if who.protocol <= 758 else struct.pack('>qq', self.stamp, 0) + bytes(
+                2 if who.protocol == 759 else 4 if who.protocol == 760 else 6 if who.protocol >= 770 else 5)
+            who.send('CHAT', encode_string(text) + footer)
             for p in people:
                 p.wait(lambda: any(m[1:] == [who.uuid, text] for m in p.row['chat']), 'chat delivery')
         for sequence, (who, other, count) in enumerate(((old, new, 3), (new, old, 6)), 1):
             who.send('SET_CREATIVE_MODE_SLOT', creative(GOLD_ITEM[who.protocol], count, who.protocol))
-            who.send('USE_ITEM_ON', place_stone(who.protocol, POINT)[:-1] + encode_varint(sequence))
+            place = place_stone(who.protocol, POINT)
+            who.send('USE_ITEM_ON', place if who.protocol <= 758 else place[:-1] + encode_varint(sequence))
             for p in people:
                 p.wait(lambda: len(p.row['blocks']) >= sequence * 2 - 1, 'block placement')
                 require(p.row['blocks'][-1] == GOLD_STATE[p.protocol], 'wrong audience block ID')
-            other.send('PLAYER_ACTION', break_stone(other.protocol, POINT)[:-1] + encode_varint(sequence))
+            destroy = break_stone(other.protocol, POINT)
+            other.send('PLAYER_ACTION', destroy if other.protocol <= 758 else destroy[:-1] + encode_varint(sequence))
             for p in people:
                 p.wait(lambda: len(p.row['blocks']) >= sequence * 2, 'block destruction')
                 require(p.row['blocks'][-1] == 0, 'failed to remove gold')
+        if old.protocol <= 758:
+            old.wait(lambda: len(old.row.get('break_replies', ())) == 1, 'legacy creative break result')
         for who in (old, new):
             before = len(admin.row['messages'])
             admin.command('recipe take ' + who.name + ' *')

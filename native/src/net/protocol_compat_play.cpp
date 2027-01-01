@@ -9,6 +9,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -438,8 +439,13 @@ class Payload {
             out_.append_varint(0);
             return true;
         }
-        if (protocol <= 765) {
-            // 1.20.2/4 place only the particle type ahead of the flags.
+        if (protocol <= 758) {
+            if (in_.read_varint(particle) != ok || particle < 0) return false;
+            const int mapped = tables_.client(Registry::particle, particle);
+            if (mapped < 0) return false;
+            out_.append_i32(mapped);
+        } else if (protocol <= 765) {
+            // 1.19–1.20.4 place only the particle type ahead of the flags.
             if (!field(Registry::particle, 0, &particle)) return false;
         }
         out_.append_u8(header[0]);
@@ -941,7 +947,11 @@ class Payload {
             out_.append(keys, key_bytes);
             out_.append(registry.data(), registry.size());
         }
-        out_.append_string(keys_by_id[static_cast<unsigned>(dimension)]);
+        if (tables_.format().pre_1_19()) {
+            const auto holder = tables_.dimension_holder(dimension);
+            if (holder.empty()) return false;
+            out_.append(holder.data(), holder.size());
+        } else out_.append_string(keys_by_id[static_cast<unsigned>(dimension)]);
         out_.append_string(level);
         out_.append_i64(seed);
         if (respawn) {
@@ -950,9 +960,12 @@ class Payload {
         } else out_.append(options, option_bytes);
         out_.append_u8(debug);
         out_.append_u8(flat);
-        if (respawn) out_.append_u8(keep);
-        out_.append_u8(death);
-        if (death) {
+        // Before 1.19.3 Respawn has a keep-attributes boolean, not the
+        // attributes/entity-data bit mask. A dimension change uses mask 3.
+        if (respawn) out_.append_u8(tables_.format().pre_1_19_3() ?
+            static_cast<std::uint8_t>(keep & 1U) : keep);
+        if (!tables_.format().pre_1_19()) out_.append_u8(death);
+        if (death && !tables_.format().pre_1_19()) {
             out_.append_string(death_level);
             out_.append_i64(death_point);
         }
@@ -1032,7 +1045,7 @@ class Payload {
                 !number(n, 0) || !number(n, 3) || in_.read_u8(listed) != ok || listed != 1 ||
                 !number(n)) return false;
             out_.append_u8(0);
-            out_.append_u8(0);
+            if (!tables_.format().pre_1_19()) out_.append_u8(0); // optional chat public key
         }
         return in_.empty();
     }
@@ -1076,6 +1089,30 @@ class Payload {
             }
         }
         json += "\"}";
+        if (tables_.format().pre_1_19()) {
+            // 1.18 has one CHAT packet. Preserve the claimed player UUID
+            // separately from the displayed sender and message components.
+            auto read_component = [this](std::string& text) {
+                std::uint8_t type{};
+                unsigned budget = 4096;
+                text.clear();
+                return in_.read_u8(type) == ok && json764::component(in_, text, type, 0, budget) &&
+                    text.size() <= json764::max_json;
+            };
+            std::string sender;
+            if (in_.read_u8(flag) != ok || flag > 1 || (flag && !read_component(json)) ||
+                in_.read_varint(n) != ok || n || in_.read_varint(channel) != ok ||
+                !read_component(sender) || in_.read_u8(flag) != ok || flag || !in_.empty()) return false;
+            if (channel != 1 && channel != 2 && channel != 5) return false;
+            std::string decorated = R"({"translate":")";
+            decorated += channel == 1 ? "chat.type.text" : channel == 2 ? "chat.type.emote" : "chat.type.announcement";
+            decorated += R"(","with":[)" + sender + "," + json + "]}";
+            if (decorated.size() > json764::max_json) return false;
+            out_.append_string(decorated);
+            out_.append_u8(0);
+            out_.append(uuid, 16);
+            return true;
+        }
         out_.append_string(json);
         if (!boolean(flag) || (flag && !chat_component()) || in_.read_varint(n) != ok || n ||
             in_.read_varint(channel) != ok) return false;
@@ -1129,7 +1166,7 @@ class Payload {
             level < 0 || level > 127) return false;
         out_.append_u8(static_cast<std::uint8_t>(level));
         if (!value() || !bytes(1) || !in_.empty()) return false;
-        out_.append_u8(0);
+        if (!tables_.format().pre_1_19()) out_.append_u8(0);
         return true;
     }
 
@@ -1253,6 +1290,10 @@ class Payload {
         std::uint8_t inside{};
         if (!number(hand, 1) || !bytes(8) || !number(face, 5) || !bytes(12) || !boolean(inside)) return false;
         out_.append_u8(0);  // worldBorderHit was added in 1.21.2
+        if (tables_.format().pre_1_19()) {
+            out_.append_varint(0);
+            return in_.empty();
+        }
         return number(sequence) && in_.empty();
     }
 
@@ -1479,6 +1520,19 @@ class Payload {
                bytes(3) && field(Registry::state) && in_.empty();
     }
 
+    bool argument_type(int parser) {
+        if (tables_.format().pre_1_19()) {
+            const auto argument = tables_.legacy_key(Registry::argument, parser);
+            if (argument.empty()) return false;
+            out_.append_string(std::string(argument));
+        } else {
+            const int mapped = tables_.client(Registry::argument, parser);
+            if (mapped < 0) return false;
+            out_.append_varint(mapped);
+        }
+        return true;
+    }
+
     bool argument(bool& ask_server) {
         std::int32_t parser{};
         if (in_.read_varint(parser) != ok || parser < 0) return false;
@@ -1486,9 +1540,7 @@ class Payload {
             // 1.19.1/2 knows neither GameModeArgument nor ResourceKeyArgument.
             // Read mode as one word and advancement as a namespaced identifier.
             // Validation and completion for both remain on the server.
-            const int mapped = tables_.client(Registry::argument, parser == 42 ? 5 : 36);
-            if (mapped < 0) return false;
-            out_.append_varint(mapped);
+            if (!argument_type(parser == 42 ? 5 : 36)) return false;
             if (parser == 42) {
                 out_.append_varint(0);  // SINGLE_WORD
             } else {
@@ -1519,9 +1571,7 @@ class Payload {
             out_.append_string(key);
             return true;
         }
-        const int mapped = tables_.client(Registry::argument, parser);
-        if (mapped < 0) return false;
-        out_.append_varint(mapped);
+        if (!argument_type(parser)) return false;
         if (parser >= 1 && parser <= 4) {
             std::uint8_t flags{};
             if (!byte(flags) || (flags & ~3U)) return false;
@@ -1721,12 +1771,34 @@ public:
         return true;
     }
 
+    bool chat_118(int& id) {
+        std::string text;
+        if (in_.read_string(text, 1024) != ok || !in_.empty() || text.empty()) return false;
+        if (text[0] == '/') {
+            if (text.size() == 1) return false;
+            id = 0x06;  // unsigned command
+            out_.append_string(text.substr(1));
+            return true;
+        }
+        // No timestamp exists on this wire. Use receipt time, an empty
+        // last-seen set and no signature for the ordinary offline backend.
+        out_.append_string(text);
+        out_.append_i64(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        out_.append_i64(0);
+        out_.append_u8(0);
+        out_.append_varint(0);
+        out_.append_i32(0);
+        return true;
+    }
+
     bool classic_use_item(float yaw, float pitch) {
         // Before 1.21 only hand and sequence are sent. Use the current,
         // server-accepted rotation, including any intervening teleport.
         std::int32_t n{};
-        if (!number(n, 1) || !number(n) || !in_.empty() ||
+        if (!number(n, 1) || (!tables_.format().pre_1_19() && !number(n)) || !in_.empty() ||
             !std::isfinite(yaw) || !std::isfinite(pitch)) return false;
+        if (tables_.format().pre_1_19()) out_.append_varint(0);
         out_.append_i32(std::bit_cast<std::int32_t>(yaw));
         out_.append_i32(std::bit_cast<std::int32_t>(pitch));
         return true;
@@ -1744,7 +1816,35 @@ public:
             in_.read_varint(data) != ok || data != 0 || !in_.empty()) return false;
         out_.append_u8(yaw);
         out_.append_u8(pitch);
-        packet_append(result, tables_.format().pre_1_19_4() ? 0x02 : 0x03, out_.raw());
+        packet_append(result, tables_.format().pre_1_19() ? 0x04 :
+                      tables_.format().pre_1_19_4() ? 0x02 : 0x03, out_.raw());
+        return true;
+    }
+
+    bool spawn_118(WriteBuffer& frames) {
+        std::int32_t entity{}, kind{}, data{};
+        std::uint8_t pitch{}, yaw{}, head{};
+        std::array<double, 3> velocity{};
+        if (!number(entity) || !bytes(16) || in_.read_varint(kind) != ok || kind < 0) return false;
+        const int mapped = tables_.client(Registry::entity, kind);
+        if (mapped < 0 || mapped == 60) return false; // Paintings use their own hanging-entity packet.
+        out_.append_varint(mapped);
+        if (!bytes(24) || !lp_vector(velocity) || in_.read_u8(pitch) != ok || in_.read_u8(yaw) != ok ||
+            in_.read_u8(head) != ok || in_.read_varint(data) != ok || !in_.empty()) return false;
+        const bool living = tables_.living_spawn(mapped);
+        if (living) {
+            if (data != 0) return false;
+            out_.append_u8(yaw);
+            out_.append_u8(pitch);
+            out_.append_u8(head);
+        } else {
+            if (kind == 51 && (data = tables_.client(Registry::state, data)) < 0) return false;
+            out_.append_u8(pitch);
+            out_.append_u8(yaw);
+            out_.append_i32(data);
+        }
+        if (!fixed_velocity(velocity)) return false;
+        packet_append(frames, living ? 2 : 0, out_.raw());
         return true;
     }
 
@@ -1809,6 +1909,14 @@ public:
                     return true;
                 case 0x12: return window() && in_.empty();
                 case 0x26: return named_action(true);
+                case 0x28:
+                    if (!tables_.format().pre_1_19()) break;
+                    {
+                        std::int32_t action{};
+                        if (!number(action, 6) || !bytes(9) || !in_.empty()) return false;
+                        out_.append_varint(0);
+                        return true;
+                    }
                 case 0x2a: return classic_input();
                 case 0x2e: return named_action(false);
                 case 0x3b:  // A 1.19.4 sign has only its front face.
@@ -1862,9 +1970,13 @@ public:
             return id >= 0 && id <= 0x41;
         }
         std::int32_t n{};
+        if (tables_.format().pre_1_19() && id == kInternalBreakResult) {
+            std::uint8_t accepted{};
+            return bytes(8) && field(Registry::state) && number(n, 2) && boolean(accepted) && in_.empty();
+        }
         if (tables_.format().pre_1_19_3()) {
             switch (id) {
-            case 0x3f: return tables_.protocol() == 759 ? player_chat_119() : legacy_player_chat();
+            case 0x3f: return tables_.protocol() <= 759 ? player_chat_119() : legacy_player_chat();
             case 0x43: case 0x44: return legacy_player_info(id == 0x43);
             case 0x72: case 0x73: {
                 // Before holders were introduced, registered sounds used
@@ -1873,6 +1985,11 @@ public:
                 const int sound = tables_.client(Registry::sound, n - 1);
                 if (sound < 0) return false;
                 out_.append_varint(sound);
+                if (tables_.format().pre_1_19()) {
+                    // 1.18 has no seed field on positional or entity sounds.
+                    return number(n) && (id == 0x73 ? bytes(12) : value()) &&
+                           bytes(8) && in_.advance(8) && in_.empty();
+                }
                 return tail();
             }
             default: break;
@@ -1923,7 +2040,11 @@ public:
             case 0x77:
                 if (!chat_component() || in_.read_u8(flag) != ok || flag > 1 || !in_.empty()) return false;
                 // 759 uses a chat_type VarInt (1 system, 2 game_info).
-                if (tables_.protocol() == 759) out_.append_varint(flag ? 2 : 1);
+                if (tables_.format().pre_1_19()) {
+                    out_.append_u8(flag ? 2 : 1);
+                    out_.append_i64(0);
+                    out_.append_i64(0);
+                } else if (tables_.protocol() == 759) out_.append_varint(flag ? 2 : 1);
                 else out_.append_u8(flag);
                 return true;
             case 0x78: return chat_component() && chat_component() && in_.empty();
@@ -2045,7 +2166,10 @@ bool Client::incoming(PacketView& packet, std::string& why, int own_entity, floa
     }
     Payload payload(*tables_, packet, incoming_, true);
     bool valid;
-    if (protocol() < 767 && id == 0x40) {
+    if (tables_->format().pre_1_19() && id == 0x08) {
+        changed = true;
+        valid = payload.chat_118(id);
+    } else if (protocol() < 767 && id == 0x40) {
         changed = true;
         valid = payload.classic_use_item(yaw, pitch);
     } else if (protocol() < 771 && id == 0x29) {
@@ -2149,6 +2273,31 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
                 continue;
             }
         }
+        if (tables_->format().pre_1_19()) {
+            if (frame.id == 1) {
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                if (!payload.spawn_118(outgoing_)) {
+                    why = "unrepresentable 1.18 entity spawn";
+                    return false;
+                }
+                copied = input.position();
+                continue;
+            }
+            if (frame.id == 0x04 || frame.id == 0x54) {
+                // No block prediction sequence or server data packet existed.
+                // A break has a separate, authoritative result on this wire.
+                Reader check(frame.payload, frame.length);
+                std::int32_t sequence{};
+                if (frame.id == 0x04 ? check.read_varint(sequence) != ok || sequence < 0 || !check.empty()
+                                     : !payload.rewrite(frame.id, changed, -1, tracked)) {
+                    why = "malformed prediction or server data on 1.18";
+                    return false;
+                }
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                copied = input.position();
+                continue;
+            }
+        }
         if (tables_->format().pre_1_19_4()) {
             if (tables_->format().pre_1_19_3() && frame.id == 0x43) type = 0x44;
             if (frame.id == 0x19) type = 0x22;  // Entity Event
@@ -2191,7 +2340,9 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             if (frame.id == 0x5e || frame.id == 0x6a) type = 0x14;
             if (frame.id == 0x49 || frame.id == 0x4a) type = 0x48;
         }
-        const int id = tables_->format().full_tables() ? tables_->client(Registry::clientbound, type) : type;
+        const int id = tables_->format().pre_1_19() && (type == 0x3f || type == 0x77) ? 0x0f :
+                       tables_->format().pre_1_19() && type == kInternalBreakResult ? 0x08 :
+                       tables_->format().full_tables() ? tables_->client(Registry::clientbound, type) : type;
         if (tables_->format().json_components()) {
             // A thrown pearl was silent on arrival in 1.20.2. Only the
             // 1.20.3+ positional player teleport sound at unit volume and

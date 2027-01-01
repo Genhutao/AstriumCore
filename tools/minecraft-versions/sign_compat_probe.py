@@ -230,8 +230,8 @@ class Editing:
         require(chunk['sample_state'] != 0, 'fixture sign missing')
         if not self.opened and self.invalid is None:
             x, y, z = point
-            wire.send(self.profile.sb['USE_ITEM_ON'], place_stone(p, (x, y + 1, z))[:-1] +
-                      encode_varint(1 + self.side))
+            body = place_stone(p, (x, y + 1, z))
+            wire.send(self.profile.sb['USE_ITEM_ON'], body[:-1] + encode_varint(1 + self.side) if p >= 759 else body)
             return
         slot = bytes([1 - self.side])
         body = packed_position(p, point) + (slot if 763 <= p < 777 else b'')

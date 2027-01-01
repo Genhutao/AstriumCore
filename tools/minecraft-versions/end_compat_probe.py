@@ -9,6 +9,7 @@ own LOGIN, registry exchange, view, teleports, metadata and gateway transfer.
 from collections import Counter
 from contextlib import ExitStack
 import gzip
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -20,7 +21,7 @@ from threading import Thread
 import time
 
 from release_wire import RecordedWire, ReplayWire, configure, login, read_join, read_position, settings, teleport_ack
-from release_chunks import bitset, chunk_lighting
+from release_chunks import bitset, chunk_lighting, compound
 from run_native773 import TABLES, TARGET, profile_for
 from run_play393_dual import sha256_file
 from viaproxy import LOOPBACK, Payload
@@ -40,6 +41,7 @@ from worldgen_probe import leveldat_seed
 # Gateway block entity and block. Particles: breath, explosion, emitter.
 # Last: raw sound_event ID (the network holder adds one).
 IDS = {
+    758: (20, 19, 0, 16, 30, 43, 20, 513, 8, 23, 22, 402),
     759: (22, 21, 1, 18, 33, 46, 20, 537, 8, 23, 22, 430),
     760: (22, 21, 1, 18, 33, 46, 20, 537, 8, 23, 22, 430),
     761: (23, 22, 1, 19, 34, 47, 21, 576, 8, 23, 22, 465),
@@ -66,14 +68,26 @@ DIMENSIONS = {'minecraft:overworld': (0, 'O'), 'minecraft:the_nether': (3, 'N'),
               'minecraft:the_end': (2, 'E')}
 NETHER_LEDGE = (11.5, -59., 13.5)
 END_LEDGE = (6.5, -59., 3.5)
+# Named dimension compounds exported by the pinned 1.18.2 server.
+DIMENSION_HASHES = {
+    'O': '0f13d68a263a9b1290b4de0dc8e50134e4e5ab5e6b8e0b19557edb1018b6e02b',
+    'N': '595e1266b8860c0e5d3f21211f96555d52667a91897dd172be25150c081a01cc',
+    'E': '1a5c38d15a62208fe7a0031dcf4052a6063a55d3a7d67c4ddf4bca937af9547a',
+}
 
 
 def respawn(data, protocol):
-    holder = data.string() if protocol < 766 else data.varint()
+    if protocol <= 758:
+        start = data.offset
+        compound(data, named=True)
+        holder = sha256(data.data[start:data.offset]).hexdigest()
+    else:
+        holder = data.string() if protocol < 766 else data.varint()
     name = data.string()
     check(name in DIMENSIONS, 'unknown dimension', name)
     index, code = DIMENSIONS[name]
-    check(holder == (name if protocol < 766 else index), 'dimension registry mismatch', holder, name)
+    expected = DIMENSION_HASHES[code] if protocol <= 758 else name if protocol < 766 else index
+    check(holder == expected, 'dimension registry mismatch', holder, name)
     if protocol < 778:
         data.read(8)  # hashed biome seed
     mode, previous = (data.varint(), data.varint()) if protocol >= 777 else data.unpack('>BB')
@@ -82,16 +96,19 @@ def respawn(data, protocol):
     if protocol < 778:
         check(data.read(1)[0] == 0, 'unexpected debug world')
     check(data.read(1)[0] < 2, 'flat flag')
-    if protocol < 764:
-        check(data.read(1)[0] in (0, 1, 2, 3), 'invalid keep mask')
-    check(data.read(1)[0] == 0, 'unexpected death position')
+    if protocol <= 760:
+        check(data.read(1)[0] == 1, 'did not keep attributes during transfer')
+    elif protocol < 764:
+        check(data.read(1)[0] == 3, 'did not keep attributes and entity data')
+    if protocol >= 759:
+        check(data.read(1)[0] == 0, 'unexpected death position')
     if protocol >= 763:
         check(data.varint() >= 0, 'negative portal cooldown')
     if protocol >= 768:
         sea = (data.varint() ^ 0x80000000) - 0x80000000
         check(-64 <= sea < 320, 'bad sea level', sea)
     if protocol >= 764:
-        check(data.read(1)[0] in (0, 1, 2, 3), 'invalid keep mask')
+        check(data.read(1)[0] == 3, 'did not keep attributes and entity data')
     data.finish()
     return code
 
@@ -134,7 +151,7 @@ def explosion(data, protocol):
 
 def particles(data, p):
     breath, _, large, _ = IDS[p][-4:]
-    particle = data.varint() if p <= 765 or p >= 777 else None
+    particle = data.unpack('>i')[0] if p <= 758 else data.varint() if p <= 765 or p >= 777 else None
     if p >= 777:
         if particle not in (breath, large):
             return 'other_particle'
@@ -406,10 +423,17 @@ class Observer:
             self.send('KEEP_ALIVE' if keep else 'PONG', bytes(data.read(8 if keep else 4)))
             data.finish()
             c['keepalive' if keep else 'ping'] += 1
-        elif pid == cb['ADD_ENTITY']:
+        elif pid in (cb['ADD_ENTITY'], cb.get('ADD_MOB')):
             wire = data.varint()
             data.read(16)
             kind = data.varint()
+            if p <= 758 and kind in (dragon, ghast, crystal, pool, ball, fireball):
+                mob = kind in (dragon, ghast)
+                check(mob == (pid == cb['ADD_MOB']), 'wrong legacy spawn packet', p, kind, pid)
+                pose = data.unpack('>ddd')
+                check(all(map(math.isfinite, pose)), 'non-finite spawn', pose)
+                data.unpack('>BBBhhh' if mob else '>BBihhh')
+                data.finish()
             self.types[wire] = kind
             if kind == dragon:
                 self.dragon_id = wire

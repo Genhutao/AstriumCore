@@ -24,6 +24,7 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
+    constexpr bool pre_1_19() const noexcept { return protocol < 759; }
     constexpr bool pre_1_19_3() const noexcept { return protocol < 761; }
     constexpr bool pre_1_19_4() const noexcept { return protocol < 762; }
     constexpr bool legacy_light_flags() const noexcept { return protocol < 763; }
@@ -49,6 +50,7 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{758, "--compat-758", "1.18.2", "1.18.2", 2, 65, 0x22},
     Format{759, "--compat-759", "1.19", "1.19", 3, 75, 0x1f},
     Format{760, "--compat-760", "1.19.2", "1.19.1/1.19.2", 3, 74, 0x21},
     Format{761, "--compat-761", "1.19.3", "1.19.3", 3, 74, 0x20},
@@ -96,6 +98,15 @@ public:
     const char* core() const noexcept { return format_.core; }
     void append_known_packs(WriteBuffer& frames) const;
     void append_configuration(WriteBuffer& frames, bool matching_pack) const;
+    std::span<const std::uint8_t> dimension_holder(int type) const noexcept {
+        if (type == 0) return holders_[0];
+        if (type == 3) return holders_[1];
+        if (type == 2) return holders_[2];
+        return {};
+    }
+    bool living_spawn(int type) const noexcept {
+        return static_cast<std::size_t>(type) < living_.size() && living_[static_cast<unsigned>(type)] != 0;
+    }
     std::span<const std::uint8_t> join_registry() const noexcept {
         if (format_.configuration()) return {};
         return full_;
@@ -128,17 +139,26 @@ private:
     };
     std::array<Table, static_cast<unsigned>(Registry::count)> tables_;
     std::vector<std::uint8_t> full_, matching_, tags_, flags_, damageable_;
+    std::array<std::vector<std::uint8_t>, 3> holders_;
+    std::vector<std::uint8_t> living_;
     std::vector<std::uint8_t> recipe_catalog_;
     std::vector<std::string> recipe_names_;
     std::unordered_map<std::string, int> recipe_displays_;
     Format format_{};
 };
 
-// 1.19 has an optional key only, 1.19.1/2 an optional key and UUID,
+// 1.18 sends just a name. 1.19 has an optional key, 1.19.1/2 an optional key and UUID,
 // and 1.19.3–1.20.1 an optional UUID. Pass only the name and any UUID
 // on to the shared parser after checking the version-specific boundary.
 bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& error,
                          const Format& format);
+
+// Internal queue message consumed by the 1.18 adapter. No protocol
+// number is reserved on the network. It passes the final backend state
+// through the same ordered mapper and compressor as Block Update.
+inline constexpr int kInternalBreakResult = 0x100;
+void append_break_result(WriteBuffer& frames, int x, int y, int z, std::uint32_t state,
+                         int action, bool accepted);
 
 class Client {
 public:

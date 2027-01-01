@@ -12,7 +12,7 @@ from run_play393_dual import sha256_file
 from viaproxy import encode_varint
 
 # Item IDs from each pinned stock registry. The crafting table follows the chest.
-CHEST = {759: 256, 760: 256, 761: 263, 762: 275, 763: 277, 764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
+CHEST = {758: 245, 759: 256, 760: 256, 761: 263, 762: 275, 763: 277, 764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
          773: 331, 774: 331, 775: 332, 776: 359, 777: 404, 778: 416}
 CHEST_SIZE = 27
 
@@ -147,7 +147,7 @@ class Stations:
             self.stage = stage
             x, y, z = pos
             body = place_stone(self.p, (x, y if place else y + 1, z))
-            wire.send(sb['USE_ITEM_ON'], body[:-1] + encode_varint(self.sequence))
+            wire.send(sb['USE_ITEM_ON'], body[:-1] + encode_varint(self.sequence) if self.p >= 759 else body)
 
         def action(stage, slot, button=0, mode=0, *, carried=None, state=None, changed=()):
             self.stage = stage

@@ -23,7 +23,7 @@ SUGGESTIONS = (('/xp q', ['query']), ('/whitelist re', ['reload', 'remove']),
 
 
 def suggestions(protocol):
-    # 1.19–1.19.2 use a single word plus server completion for game modes.
+    # 1.18–1.19.2 use a single word plus server completion for game modes.
     return SUGGESTIONS + (('/gamemode sur', ['survival']),) if protocol <= 760 else SUGGESTIONS
 
 
@@ -38,12 +38,15 @@ def read_tree(data, protocol):
         ids = (6, 8, 10, 28, 41, 42, 46, 3)
     elif protocol == 765:
         ids = (6, 8, 10, 28, 40, 41, 45, 3)
+    elif protocol <= 758:
+        ids = ('minecraft:entity', 'minecraft:block_pos', 'minecraft:vec3', 'minecraft:rotation',
+               'brigadier:string', 'minecraft:time', 'minecraft:resource_location', 'brigadier:integer')
     elif protocol <= 760:
         ids = (6, 8, 10, 27, 5, 42, 33, 3)
     else:
         ids = (6, 8, 10, 27, 39, 40, 44, 3)
     entity, block, vec, rotation, mode, time, key, integer = ids
-    strings = (62, 42, 20) if protocol >= 778 else (5,)
+    strings = (62, 42, 20) if protocol >= 778 else ('brigadier:string',) if protocol <= 758 else (5,)
     count = data.varint()
     require(0 < count < 8192, 'unreasonable command node count')
     nodes, arguments, providers = [], Counter(), []
@@ -60,7 +63,7 @@ def read_tree(data, protocol):
         name = data.string() if kind else None
         nodes.append((name, children))
         if kind == 2:
-            typ = data.varint()
+            typ = data.string() if protocol <= 758 else data.varint()
             arguments[typ] += 1
             if typ in strings:
                 if protocol < 778:

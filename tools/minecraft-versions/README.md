@@ -94,11 +94,12 @@ $world = "$batch/translated-340-02/astrium/backend/world"
 $common = @('--java', $java, '--java25', $java25, '--references', "$batch/references")
 $run = "$batch/direct-matrix"
 python -u -B "$tools/run_native_matrix.py" @common --host $exe --classes java/rt/build/classes `
-    --demo java/demo/build/classes --world $world --out $run --minimum 759 --full
-python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 759 --full
+    --demo java/demo/build/classes --world $world --out $run --minimum 758 --full
+python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 758 --full
 ```
 
-- `--minimum 759` 选择 1.19 到 26.4 的 30 个发行版，横跨 20 个协议。测试会给前 27 个账号分配一个共享箱，再为剩余账号放置第二个箱子。每个账号存入不同数量的下界之星，重启后改用其他协议取回。检查包括箱内所有邻近槽位、区块文件和每位玩家的背包。
+- `--minimum 758` 选择 1.18.2 到 26.4 的 31 个发行版，横跨 21 个协议。测试会给前 27 个账号分配一个共享箱，再为剩余账号放置第二个箱子。每个账号存入不同数量的下界之星，重启后改用其他协议取回。检查包括箱内所有邻近槽位、区块文件和每位玩家的背包。
+- `--minimum 759` 从 1.19 开始，共 30 版。
 - `--minimum 760` 从 1.19.1 开始，共 29 版。
 - `--minimum 761` 从 1.19.3 开始，共 27 版。`--minimum 762` 从 1.19.4 开始，共 26 版。`--minimum 763` 从 1.20 开始，共 25 版。省略该参数会覆盖当前所有可写适配器。
 - `--minimum 764` 选择 1.20.2 到 26.4，共 23 个发行版。`--minimum 765` 选择 1.20.3 到 26.4，共 22 个发行版。`--minimum 766` 选择 1.20.5 到 26.4，共 20 个发行版。`--minimum 767` 选择 1.21 到 26.4，共 18 个发行版。`--minimum 768` 可复现 16 版报告，`--minimum 769` 可复现 14 版报告，`--minimum 773` 可复现最先接入的九个版本。
@@ -106,10 +107,11 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 - `--full` 追加工作台和共享箱实测、各协议的启动拒绝、三轮世界读写与三人同时在线。`--replay` 不启动宿主，只读取已完成的 PLAY 转录和存档，复核原始 JAR 的包编解码。每个适配发行版独立读取对应原版类库，普通 774 对照使用协议脚本复核。现场拒绝启动用例只在实机阶段执行。
 - 如使用不同构建目录，可增加 `--deps-cp <依赖清单>`，并替换示例中的宿主、Java 类目录和未改动测试世界。切勿把先前运行的 `server/world` 副本用作下一次的输入。
 
-## 1.19 至 1.21.10 原生接入可写的 1.21.11 世界
+## 1.18.2 至 1.21.10 原生接入可写的 1.21.11 世界
 
 | 普通宿主参数 | 可接入版本 | 动态注册表 | 主要差异 |
 |---|---|---:|---|
+| `--compat-758 <表目录>` | 1.18.2 | 2 张 65 项 | 仅玩家名登录，维度类型嵌入具名 NBT，生物和物体分包生成，破坏按位置和动作回执 |
 | `--compat-759 <表目录>` | 1.19 | 3 张 75 项 | 登录无 UUID 字段，独立的聊天类型表、玩家消息与系统消息格式 |
 | `--compat-760 <表目录>` | 1.19.1、1.19.2 | 3 张 74 项 | Join 后直接发标签，无实验开关包，按资源名重排群系和聊天，旧式玩家列表及未签名聊天 |
 | `--compat-761 <表目录>` | 1.19.3 | 3 张 74 项 | 11 组标签，无包捆绑，受击反馈使用实体状态和旧式动画，传送增加下马标志 |
@@ -134,9 +136,23 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 
 760 的两份官方服务端各自导出 159 个 PLAY 包绑定、21,448 个可双向映射的方块状态、11 组 327 个标签及 1,089 条配方。其中 1,031 个配方名可对应 774。旧锻造台无法表达新版槽位，适配器拒绝转换。1.19.1 和 1.19.2 的登录数据可携带公钥和 UUID，离线宿主仍按玩家名确定身份。此路径仅接收无签名、无预览、无历史记录的聊天与命令。游戏模式参数使用一个单词，进度参数使用资源标识符，补全由服务端提供。
 
+758 的 1.18.2 官方服务端包含 152 个 PLAY 包绑定、113 类实体、46 个命令参数类型和 20,342 个可双向映射的方块状态。6 组标签共 260 项、2,974 个引用。1,058 条具名配方中 1,000 个键能对应 774。客户端以一条聊天包提交普通消息和斜杠命令。维度切换时，758 至 760 的保留属性字段为布尔值，761 起使用位掩码。旧版不支持深暗之域等新群系，仍拒绝发送无法表示的区块。
+
 759 的 1.19 官方服务端有 155 个 PLAY 包绑定和 8 种聊天类型。可双向映射 21,448 个方块状态，使用 11 组 327 个标签、1,089 条配方，其中 1,031 个键可对应 774。登录仅携带玩家名和可选公钥。此版本没有聊天历史回执，适配器只接受无签名、无预览的命令与聊天，按该版格式写入发言者、普通文本与可选的服务端展示内容。旧锻造台仍拒绝转换。
 
 以下记录来自本机隔离副本。协议客户端直连回环宿主，原版 JAR 复读录制的帧。未测试图形客户端或对外监听。本机 `build/tmp/continuation/versions/` 下的证据文件不随仓库分发。
+
+| 758 接入后的核验 | 结果 |
+|---|---|
+| 1.18.2 启动与存档 | [12 个启动拒绝用例](../../build/tmp/continuation/versions/acceptance-758/guard758-arena29ca.json)和[三轮 10 次登录](../../build/tmp/continuation/versions/acceptance-758/758-arena29cb.json)通过。与 774 互换存取后，[原版服务端类库](../../build/tmp/continuation/versions/acceptance-758/758-arena29cb-stock1.json)复读 984 帧、702 个区块。 |
+| 758、774、778 同场 | [5 次会话](../../build/tmp/continuation/versions/acceptance-758/mix758-arena29ca.json)验证姿态、聊天、放置、异版破坏、物品同步和同 UUID 重登。[两端原版](../../build/tmp/continuation/versions/acceptance-758/mix758-arena29ca-stock1.json)共复读 599 帧。 |
+| 1.18.2 实际破坏回执 | [6 组用例](../../build/tmp/continuation/versions/acceptance-758/legacy-actions-pivuwu3g.json)核验 23 条位置回执和 391 帧原版复读。覆盖超距放置和破坏、取消、过早完成、插件慢回调、恢复相同状态、禁掉落、与 774 同位置交错操作和创造模式破坏箱子。 |
+| 31 个发行版重启换版 | [背包](../../build/tmp/continuation/versions/acceptance-758/wood758-arena29fa.json)、[可疑炖菜](../../build/tmp/continuation/versions/acceptance-758/stew758-arena29fa.json)和[工作台及共享箱](../../build/tmp/continuation/versions/acceptance-758/stations758-arena29fa.json)共 186 次会话。30 个适配发行版的[前两轮](../../build/tmp/continuation/versions/acceptance-758/wood758-arena29fa-stock1.json)及[第三轮](../../build/tmp/continuation/versions/acceptance-758/stations758-arena29fa-stock1.json)原版复读共 34,774 帧、21,060 个区块、960 份物品栏。 |
+| 21 个协议的投射物 | [非管理员射手与 774 观察者](../../build/tmp/continuation/versions/acceptance-758/projectile-compat-inol8shw.json)核对 231 枚投射物，[原版复读](../../build/tmp/continuation/versions/acceptance-758/projectile-compat-inol8shw-stock1.json)共 54,577 帧、1,120 个区块。 |
+
+这轮的[告示牌编辑与重登](../../build/tmp/continuation/versions/acceptance-758/signs-arena30aall.json)覆盖 43 次会话和 12 个无效编辑用例。21 个协议的[原版复读](../../build/tmp/continuation/versions/acceptance-758/signs-arena30aall-stock.json)共 7,696 帧。[管理员命令测试](../../build/tmp/continuation/versions/acceptance-758/operators-arena30aall.json)逐版解析 221 节点的命令树，[原版复读](../../build/tmp/continuation/versions/acceptance-758/operators-arena30aall-stock.json)共 4,043 帧。1.18.2 的原版命令树重编码会合并等价终结节点，核对时按根节点可达的参数、标志、子边及重定向比较，拒绝无效引用。
+
+[跨维度同场试验](../../build/tmp/continuation/versions/acceptance-758/end-compat-u1pcwpds.json)使用 21 个协议的 22 个观察端，含两种 774 配置。实际走过下界往返、恶魂火球和玻璃破坏、末地门、龙战及折跃门。[原版复读](../../build/tmp/continuation/versions/acceptance-758/end-compat-u1pcwpds-stock1.json)共 55,068 帧、7,028 个区块。1.18.2 的维度持有者在重编码时可能调整 NBT 键顺序，检查时比较完整标签值和其余包体，另对照原版导出的三个维度摘要。
 
 | 759 接入后的核验 | 结果 |
 |---|---|
@@ -170,6 +186,8 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 ```powershell
 $play = @('--host', $exe, '--classes', 'java/rt/build/classes', '--demo', 'java/demo/build/classes',
           '--tables', "$run/tables", '--world-dir', 'fixtures/world-20261209')
+python -u -B "$tools/legacy_action_probe.py" @play --protocol 758 --references "$batch/references" --java $java --out "$batch/actions"
+if ($LASTEXITCODE) { throw 'Legacy break receipts failed' }
 $shots = 'tools/server-bench/projectile_compat_probe.py'
 python -u -B $shots @play --out "$batch/projectiles"
 if ($LASTEXITCODE) { throw 'Projectile session failed' }
@@ -182,7 +200,7 @@ $trace = (Get-ChildItem "$batch/dimensions" -Directory -Filter 'end-compat-*' | 
 python -u -B "$tools/end_compat_probe.py" @play @common --replay $trace --stock-out "$batch/dimensions-stock"
 ```
 
-759 至 767 只能接收物品编号的冷却提示。服务端仍处理自定义冷却组，没有对应物品的组不会生成旧版提示。766 起，多重射击的额外箭使用原版 `intangible_projectile` 空 NBT 复合标签。旧客户端通过装填箭列表显示，是否可以回收由服务端决定。末地的 `has_skylight` 在 773 改为开启。759 至 772 只在末地移除天空光掩码和数组，保留方块光及主世界天空光。原版复读使用各协议的一个代表发行版，同协议的其它补丁版不计入这一组。
+758 至 767 只能接收物品编号的冷却提示。服务端仍处理自定义冷却组，没有对应物品的组不会生成旧版提示。766 起，多重射击的额外箭使用原版 `intangible_projectile` 空 NBT 复合标签。旧客户端通过装填箭列表显示，是否可以回收由服务端决定。末地的 `has_skylight` 在 773 改为开启。758 至 772 只在末地移除天空光掩码和数组，保留方块光及主世界天空光。原版复读使用各协议的一个代表发行版，同协议的其它补丁版不计入这一组。
 
 以下是此前 762 接入后的独立回环验收记录。
 
@@ -207,7 +225,7 @@ foreach ($name in 'sign_compat_probe', 'sign_authority_probe', 'operator_compat_
 }
 ```
 
-普通文本告示牌仅接受已获授权的位置和面，759 至 762 只能编辑正面。客户端的普通编辑不会覆盖上蜡、带样式或暂不支持的数据。26.4 的命令节点为单词、引号字符串和贪婪字符串分配不同的类型编号，并使用新的时间上下界、三维坐标居中标志及补全注册表。管理员探针直接核对这些字段。
+普通文本告示牌仅接受已获授权的位置和面，758 至 762 只能编辑正面。客户端的普通编辑不会覆盖上蜡、带样式或暂不支持的数据。26.4 的命令节点为单词、引号字符串和贪婪字符串分配不同的类型编号，并使用新的时间上下界、三维坐标居中标志及补全注册表。管理员探针直接核对这些字段。
 
 764 使用 1.20.2 和 1.21.11 两份原版服务端 JAR 生成独立适配表。它将后端文本转换成旧版 JSON，支持文本、翻译、按键、追加内容与基础样式。未覆盖的交互事件和无法转写的文本会拒绝发送。仅允许正常的 20 Hz 计时及零步进。普通服的在线认证和非回环监听仍不能启用适配。详见[1.20.2 实服与 23 版重登](../../docs/audits/2026-12-29-version-coverage.md#q189-原生-764-和-23-版重登)。
 

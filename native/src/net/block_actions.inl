@@ -3,6 +3,23 @@
 // using the monotonic ring position, then settle the action on the tick thread.
 // Never infer a refund by polling the block. Other edits can restore its state.
 namespace block_actions {
+// Protocol 758 has no sequence acknowledgement. Use the actual result of
+// the operation on this connection, including deferred plugin decisions.
+bool needs_break_reply(const PlaySlotPtr& slot) {
+    return slot && slot->codec && slot->codec->compatibility &&
+           slot->codec->compatibility->protocol() <= 758;
+}
+
+void break_reply(const PlaySlotPtr& slot, mc_chunk_store* store, int x, int y, int z,
+                 int action, bool accepted) {
+    if (action < 0 || !needs_break_reply(slot) || slot->closed ||
+        (store && slot->dimension != mc_store_dimension(store))) return;
+    WriteBuffer reply;
+    const auto state = store ? mc::net::play_store_read_block(store, x, y, z) : 0U;
+    mc::net::protocol_compat::append_break_result(reply, x, y, z, state, action, accepted && store);
+    (void)play_slot_send_frame(slot, reply);
+}
+
 enum class Result : int { waiting=0, accepted=1, no_drops=2, restored=3, conflict=4 };
 
 struct Action {
@@ -15,6 +32,7 @@ struct Action {
     bool published{};
     Result result=Result::waiting;
     bool legacy{};
+    int break_action = -1; // START/STOP to echo, separate from legacy event delivery
     std::chrono::steady_clock::time_point deadline{};
     std::array<int,4> position() const { return {dimension,x,y,z}; }
 };
@@ -222,6 +240,12 @@ void drain() {
                 const auto actual=mc::net::play_store_read_block(store,action.x,action.y,action.z);
                 (void)broadcast_play_block_update(action.x,action.y,action.z,actual,action.dimension);
             }
+        }
+        if (action.break_action >= 0) {
+            auto* store = mc_store_dimension_store(action.dimension);
+            if (store) break_reply(play_slot_by_entity(action.actor), store, action.x, action.y, action.z,
+                                   action.break_action,
+                                   action.result == Result::accepted || action.result == Result::no_drops);
         }
         if (action.slot>=0 && action.result==Result::restored) {
             const auto result=refund({action.actor,action.slot,static_cast<int>(action.written_state),

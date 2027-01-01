@@ -1516,6 +1516,7 @@ struct ManagedPlacement {
     struct Activation { int hand; float x, y, z; };
     std::optional<Activation> activation{};
     std::shared_ptr<const SignSubmission> sign{};
+    int break_action = -1; // protocol 1.18's positional break result
 };
 
 std::mutex managed_placement_mutex;
@@ -16987,6 +16988,28 @@ void queue_egg(const PlaySlotPtr& peer,int dim,int x,int y,int z,int hand,int fa
     egg_input.push_back({peer->entity_id,dim,hand,face,{x,y,z},peer->dimension_epoch.load(),attack});
 }
 
+bool legacy_target_sent(const PlayRuntime& runtime, mc_chunk_store* store, int x, int y, int z) {
+    const int cx = x >> 4, cz = z >> 4;
+    return store && y >= -64 && y <= 319 &&
+           runtime.chunk_view.sent.contains(mc::net::play_chunk_key(cx, cz)) &&
+           mc_store_has_chunk(store, cx, cz);
+}
+
+void correct_legacy_use(const PlayRuntime& runtime, mc_chunk_store* store, const mc::net::PlayUseItemOn& use) {
+    if (!block_actions::needs_break_reply(runtime.slot) || !store ||
+        runtime.slot->dimension != mc_store_dimension(store)) return;
+    WriteBuffer correction;
+    const auto cell = [&](int x, int y, int z) {
+        if (legacy_target_sent(runtime, store, x, y, z))
+            mc::net::append_play_block_update(correction, x, y, z, mc::net::play_store_read_block(store, x, y, z));
+    };
+    int dx = 0, dy = 0, dz = 0;
+    direction_normal(use.face, dx, dy, dz);
+    cell(use.x, use.y, use.z);
+    cell(use.x + dx, use.y + dy, use.z + dz);
+    if (correction.size()) (void)play_slot_send_frame(runtime.slot, correction);
+}
+
 bool handle_play_player_action(std::uint64_t conn_index,
                                const mc::net::PacketView& packet,
                                PlayRuntime& runtime, std::string& why) {
@@ -17084,7 +17107,16 @@ bool handle_play_player_action(std::uint64_t conn_index,
     // 就回 Block Changed Ack(0x04)。Paper 对三种动作统一 ackBlockChangesUpTo(sequence)
     // （SGPLI:1968/1987）；客户端据此确认方块预测。旧实现只在 STOP 写入成功后才回，
     // 创造模式 START（客户端唯一会发的破坏动作）永不 ack。
-    ack_player_action_sequence(runtime, action.sequence);
+    const int legacy_action = block_actions::needs_break_reply(runtime.slot) ? action_ordinal : -1;
+    if (legacy_action < 0) ack_player_action_sequence(runtime, action.sequence);
+    const auto finish_break = [&](bool accepted) {
+        if (legacy_action >= 0) {
+            auto* world = mc_store_current();
+            if (!legacy_target_sent(runtime, world, action.x, action.y, action.z)) world = nullptr;
+            block_actions::break_reply(runtime.slot, world, action.x, action.y, action.z, legacy_action, accepted);
+        }
+        return true;
+    };
 
     if (is_abort) {
         // ABORT(1)：取消该位置的破坏状态（vanilla `destroyBlockProgress(id,pos,-1)`），
@@ -17099,7 +17131,7 @@ bool handle_play_player_action(std::uint64_t conn_index,
                     runtime.dig_anim_x, runtime.dig_anim_y, runtime.dig_anim_z,
                     static_cast<unsigned long long>(anim_sent));
         }
-        return true;
+        return finish_break(true);
     }
 
     // ---- A2（P0）：创造模式 START 立即毁块 ----
@@ -17138,7 +17170,7 @@ bool handle_play_player_action(std::uint64_t conn_index,
                     action.y, action.z, target.reason.c_str(),
                     static_cast<unsigned long long>(runtime.break_rejected));
         }
-        return true;  // 拒绝这一包，连接保留
+        return finish_break(false);  // 拒绝这一包，连接保留
     }
 
     const std::uint32_t old_state =
@@ -17150,9 +17182,9 @@ bool handle_play_player_action(std::uint64_t conn_index,
             append_play_block_update(correction,action.x,action.y,action.z,old_state);
             (void)play_slot_send_frame(runtime.slot,correction);
         }
-        return true;
+        return finish_break(false);
     };
-    if (!old_state) return true;
+    if (!old_state) return finish_break(false);
     if (!runtime.slot || action_gamemode < 0 || action_gamemode > 1 ||
         runtime.slot->death_event_reported || runtime.slot->respawning ||
         runtime.slot->portal_travel_pending) return correct();
@@ -17196,7 +17228,7 @@ bool handle_play_player_action(std::uint64_t conn_index,
                     static_cast<unsigned long long>(anim_sent), expected_ticks,
                     static_cast<long long>(runtime.dig_anim_total_ms));
 
-            return true;
+            return finish_break(true);
         }
         if (is_start) ++runtime.break_packets;
         if (is_stop) {
@@ -17232,27 +17264,29 @@ bool handle_play_player_action(std::uint64_t conn_index,
             ManagedPlacement request{store, {action.x, action.y, action.z}, 0, old_state, 0,
                 runtime.slot->entity_id, 0, action.sequence, 0, action_gamemode == 1};
             request.pair = pair;
+            request.break_action = legacy_action;
             if (enqueue_managed_placement(std::move(request))) return true;
         }
         ++runtime.break_rejected;
         WriteBuffer correction;
         mc::net::append_play_block_update(correction, action.x, action.y, action.z, old_state);
         if (runtime.slot) (void)play_slot_send_frame(runtime.slot, correction);
-        return true;
+        return finish_break(false);
     }
     if (managed_break_enabled.load(std::memory_order_acquire) &&
         mc::containers::kind_of_state(old_state) != mc::containers::Kind::none) {
         const mc::containers::Position position{action.x, action.y, action.z};
-        if (runtime.slot && action_gamemode < 2 &&
-            enqueue_managed_placement({store, position, mc::containers::block_generation(store, position),
-                old_state, 0, runtime.slot->entity_id, 0, action.sequence, 0, action_gamemode == 1})) {
-            return true;
+        if (runtime.slot && action_gamemode < 2) {
+            ManagedPlacement request{store, position, mc::containers::block_generation(store, position),
+                old_state, 0, runtime.slot->entity_id, 0, action.sequence, 0, action_gamemode == 1};
+            request.break_action = legacy_action;
+            if (enqueue_managed_placement(std::move(request))) return true;
         }
         ++runtime.break_rejected;
         WriteBuffer correction;
         mc::net::append_play_block_update(correction, action.x, action.y, action.z, old_state);
         if (runtime.slot) (void)play_slot_send_frame(runtime.slot, correction);
-        return true;
+        return finish_break(false);
     }
     // task-193：破坏容器（hopper/dispenser/brewing 等）时先记录内容物；survival 破块
     // 的掉落路径（deferred 确认 / 无事件通道立即路径）会将其生成掉落物实体；creative
@@ -17283,6 +17317,7 @@ bool handle_play_player_action(std::uint64_t conn_index,
     receipt.x=action.x; receipt.y=action.y; receipt.z=action.z;
     receipt.restore_state=old_state;
     receipt.actor=break_actor_entity_id;
+    receipt.break_action = legacy_action;
     receipt.drop_amount=action_gamemode==0 && old_state!=0U ? 1 : 0;
     receipt.container_drops=std::move(container_drops);
     const auto write=block_actions::write(store,receipt,nullptr);
@@ -17300,9 +17335,10 @@ bool handle_play_player_action(std::uint64_t conn_index,
                 mc::net::play_store_read_block(store, action.x, action.y, action.z));
             (void)play_slot_send_frame(runtime.slot, correction);
         }
-        return true;
+        return finish_break(false);
     }
     ++runtime.breaks_applied;
+    if (!write.event_queued) (void)finish_break(true);
 
     // Block Changed Ack(0x04) 已在进入破坏动作时统一回给操作者（见上方
     // ack_player_action_sequence；Paper 对 START/ABORT/STOP 统一 ackBlockChangesUpTo）。
@@ -17704,6 +17740,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     const mc::net::PlayBlockTargetResult hit = mc::net::play_validate_block_target(
         runtime.position, runtime.chunk_view, store, use.x, use.y, use.z);
     if (hit.status != mc::net::PlayBlockTargetStatus::ok) {
+        correct_legacy_use(runtime, store, use);
         ++runtime.place_rejected;
         if (runtime.place_rejected <= kPlayMoveRejectLogLimit ||
             runtime.place_rejected % 100 == 0) {
@@ -17948,6 +17985,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     const mc::net::PlayBlockTargetResult target = mc::net::play_validate_block_target(
         runtime.position, runtime.chunk_view, store, px, py, pz);
     if (target.status != mc::net::PlayBlockTargetStatus::ok) {
+        correct_legacy_use(runtime, store, use);
         ++runtime.place_rejected;
         if (runtime.place_rejected <= kPlayMoveRejectLogLimit ||
             runtime.place_rejected % 100 == 0) {
@@ -19961,6 +19999,8 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
             if (dim != request.pair->dimension) continue;
             if (!request.pair->matches(store)) {
                 pair_correction(request, slot);
+                if (request.break_action >= 0)
+                    block_actions::break_reply(slot, store, x, y, z, request.break_action, false);
                 continue;
             }
             if (request.after == 0) {
@@ -19971,6 +20011,8 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
                     publish_managed_block(request);
                     if (after_break) after_break(context);
                 } else if (still_here()) pair_correction(request, slot);
+                if (request.break_action >= 0 && still_here())
+                    block_actions::break_reply(slot, store, x, y, z, request.break_action, result.committed);
                 continue;
             }
         }
@@ -20006,6 +20048,8 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
                 append_play_block_update(correction, x, y, z, play_store_read_block(store, x, y, z));
                 (void)play_slot_send_frame(slot, correction);
             }
+            if (request.break_action >= 0 && still_here())
+                block_actions::break_reply(slot, store, x, y, z, request.break_action, removed);
             continue;
         }
         // 第 147 轮（round 109）：Java 玩家/背包未就绪时延迟重试（最多 40 tick；不派发
@@ -24945,7 +24989,14 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                         static_cast<unsigned>(kPacketIdLoginSetCompression),
                         compression_threshold_, codec->encrypted ? "aes-128-cfb8" : "off");
             }
-            if (adapter && adapter->format().strict_login_flag()) {
+            if (adapter && adapter->format().pre_1_19()) {
+                // 1.18's Login Success ends after the username.
+                if (!legacy340::append_login_success(out, std::span<const std::uint8_t, 16>(uuid, 16),
+                                                     info.name, legacy340::kPlay1182)) {
+                    why = "invalid 1.18 Login Success";
+                    return false;
+                }
+            } else if (adapter && adapter->format().strict_login_flag()) {
                 // This wire revision has one additional strict-errors flag.
                 const auto& format = adapter->protocol() == 766 ? legacy340::kPlay1205 : legacy340::kPlay121;
                 if (!legacy340::append_login_success(out, std::span<const std::uint8_t, 16>(uuid, 16),

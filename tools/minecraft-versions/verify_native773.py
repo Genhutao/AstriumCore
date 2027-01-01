@@ -22,7 +22,7 @@ from verify_legacy_preview import BUILD_STOCK, stock_classpath
 from viaproxy import check_java, loopback_java_hosts
 
 SOURCES = {p: ROOT / f'native/tests/protocol{773 if p <= 773 else 778}_mojang.java' for p in TABLES}
-for p in (759, 760, 761, 762, 763, 764, 765):
+for p in (758, 759, 760, 761, 762, 763, 764, 765):
     SOURCES[p] = ROOT / 'native/tests/protocol765_mojang.java'
 SOURCES[774] = SOURCES[773]  # 1.21.11 control, using its own published class names
 CLICK_SOURCE = ROOT / 'native/tests/protocol_compat_click.java'

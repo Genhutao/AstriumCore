@@ -35,6 +35,7 @@ from viaproxy import LOOPBACK, check_java
 # Independent registry IDs from the release reports: arrow, crossbow, pearl,
 # pearl entity, charged_projectiles and intangible_projectile. Through 765 items use NBT.
 IDS = {
+    758: (683, 1033, 858, 90, None, None),
     759: (719, 1078, 897, 94, None, None),
     760: (719, 1078, 897, 94, None, None),
     761: (736, 1112, 925, 95, None, None),
@@ -54,6 +55,7 @@ IDS = {
 
 # The item registry and entity type registry use independent numbers.
 SPECTRAL = {
+    758: (1006, 84),
     759: (1049, 87),
     760: (1049, 87),
     761: (1083, 88),
@@ -70,6 +72,7 @@ SPECTRAL = {
 # Experience bottle item, thrown entity, orb entity. Protocols before
 # 1.21.5 carry the orb value in a dedicated spawn instead of entity data.
 BOTTLE = {
+    758: (940, 91, 25),
     759: (983, 95, 27),
     760: (983, 95, 27),
     761: (1016, 96, 28),
@@ -87,6 +90,7 @@ BOTTLE = {
 # Snowball item, egg item, snowball, thrown egg, chicken, chicken variant serializer.
 # From 770 onward the two egg colours follow the ordinary egg in the registry.
 HATCH = {
+    758: (780, 794, 83, 89, 10, None),
     759: (817, 832, 86, 93, 12, None),
     760: (817, 832, 86, 93, 12, None),
     761: (845, 860, 87, 94, 13, None),
@@ -142,7 +146,7 @@ def lp_vec3(row):
 class Client:
     def __init__(self, stack, out, port, profile, reference=None):
         self.p = profile.protocol
-        self.arrow = 3 if self.p <= 765 else 4 if self.p < 768 else 6
+        self.arrow = 2 if self.p <= 758 else 3 if self.p <= 765 else 4 if self.p < 768 else 6
         _, _, self.snowball, self.egg, self.chicken, _ = HATCH[self.p]
         self.breaks, self.data, self.chicks = [], {}, {}
         self.spectral_item, self.spectral = SPECTRAL[self.p]
@@ -165,6 +169,7 @@ class Client:
             configure(self.wire, profile)
         self.legacy_chunks = set()
         self.legacy_hurt, self.damage_fence = [], False
+        self.use_fence = 0
         self.entity, self.seq, self.loaded = 0, 0, False
         self.pose = None
         self.acks, self.stuck, self.removed = set(), set(), set()
@@ -232,14 +237,19 @@ class Client:
             keepalive = pid == cb['KEEP_ALIVE']
             self.send('KEEP_ALIVE' if keepalive else 'PONG', bytes(row.read(8 if keepalive else 4)))
             row.finish()
-        elif pid == cb['BLOCK_CHANGED_ACK']:
+        elif pid == cb.get('BLOCK_CHANGED_ACK'):
             self.acks.add(row.varint())
             row.finish()
         elif pid in (cb['CONTAINER_SET_CONTENT'], cb['CONTAINER_SET_SLOT']):
             self.inventory.append(bytes(row.data[row.offset:]))
         elif p <= 761 and pid == cb['COMMAND_SUGGESTIONS']:
-            assert row.varint() == 913 and not self.damage_fence
-            self.damage_fence = True
+            token = row.varint()
+            if p <= 758 and token == 700 + self.seq:
+                assert self.use_fence < self.seq
+                self.use_fence = self.seq
+            else:
+                assert token == 913 and not self.damage_fence
+                self.damage_fence = True
         elif pid == cb['SET_HEALTH']:
             self.health.append(row.unpack('>f')[0])
         elif pid == cb['COOLDOWN']:
@@ -335,7 +345,7 @@ class Client:
                     self.stuck.add(entity)
                 else:
                     self.initial.add(entity)
-        elif pid == cb['ADD_ENTITY']:
+        elif pid in (cb['ADD_ENTITY'], cb.get('ADD_MOB')):
             wire = row.varint()
             key = str(uuid.UUID(bytes=bytes(row.read(16))))
             kind = row.varint()
@@ -344,6 +354,10 @@ class Client:
                 self.orb_ids.add(wire)
                 return
             if kind == self.chicken:
+                if p <= 758:
+                    assert pid == cb['ADD_MOB']
+                    row.unpack('>dddBBBhhh')
+                    row.finish()
                 self.chicks[wire] = key
                 return
             if kind not in (self.arrow, self.spectral, self.bottle, self.snowball, self.egg, IDS[p][3]):
@@ -351,8 +365,12 @@ class Client:
             pos = row.unpack('>ddd')
             if p >= 773:
                 velocity = lp_vec3(row)
-            row.read(3)
-            owner = row.varint()
+            if p <= 758:
+                assert pid == cb['ADD_ENTITY']
+                _, _, owner = row.unpack('>BBi')
+            else:
+                row.read(3)
+                owner = row.varint()
             if p < 773:
                 velocity = tuple(value / 8000. for value in row.unpack('>hhh'))
             row.finish()
@@ -362,13 +380,21 @@ class Client:
 
     def use(self):
         self.seq += 1
+        if self.p <= 758:
+            # USE_ITEM had no sequence. Confirm the server processed a later
+            # request on the same connection before timing the bow draw.
+            self.send('USE_ITEM', fp.vi(0))
+            self.send('COMMAND_SUGGESTION', fp.vi(700 + self.seq) + fp.mcstr('/li'))
+            self.wait(lambda: self.use_fence == self.seq, 'pre-1.19 use fence')
+            return
         aim = b'' if self.p <= 766 else struct.pack('>ff', 0., 0.)
         self.send('USE_ITEM', fp.vi(0) + fp.vi(self.seq) + aim)
         self.wait(lambda: self.seq in self.acks, 'use sequence acknowledgement')
 
     def release(self):
         self.seq += 1
-        self.send('PLAYER_ACTION', fp.vi(5) + struct.pack('>qB', 0, 0) + fp.vi(self.seq))
+        seq = b'' if self.p <= 758 else fp.vi(self.seq)
+        self.send('PLAYER_ACTION', fp.vi(5) + struct.pack('>qB', 0, 0) + seq)
 
     def check(self, admin, x):
         p = self.p
