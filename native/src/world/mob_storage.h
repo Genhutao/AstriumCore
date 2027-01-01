@@ -40,7 +40,7 @@ struct Record {
 };
 
 std::filesystem::path save_path(const char* world_directory, int dimension);
-bool load_records(const std::filesystem::path& path, int dimension, std::vector<Record>& records);
-bool save_records(const std::filesystem::path& path, int dimension, const std::vector<Record>& records);
+bool load_records(const std::filesystem::path& path, int dimension, std::vector<Record>& records, bool* defeated = nullptr);
+bool save_records(const std::filesystem::path& path, int dimension, const std::vector<Record>& records, bool defeated = false);
 
 } // namespace mc::mobs

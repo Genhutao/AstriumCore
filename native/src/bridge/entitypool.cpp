@@ -98,6 +98,13 @@ void* mc_entity_combat_state(void) {
 }
 
 int mc_entity_spawn(uint32_t type, double x, double y, double z, double health) {
+    return mcchajian::bridge::hot::spawn_multipart(type, x, y, z, health, 1u);
+}
+
+} // extern "C"
+
+int mcchajian::bridge::hot::spawn_multipart(std::uint32_t type, double x, double y, double z,
+                                           double health, std::uint32_t count) {
     using mcchajian::bridge::hot::EntitySlot;
     EntitySlot* slots = mcchajian::bridge::hot::g_entity_pool_block.slots;
     for (std::uint32_t i = 0; i < kCapacity; ++i) {
@@ -106,7 +113,8 @@ int mc_entity_spawn(uint32_t type, double x, double y, double z, double health) 
             continue;
         }
         // P1-10：wire entity id 与掉落物实体共用同一分配器（唯一 id 空间）。
-        const std::uint32_t id = mc_entity_alloc_id();
+        const std::uint32_t id = itemdrop_alloc_entity_ids(count);
+        if (!id) return -1;
         // 槽复用：先清战斗侧车（上一任实体的无敌帧/速度/掉落记录不得残留）。
         mc_combat_reset_slot(static_cast<int>(i));
         s.id       = id;
@@ -121,6 +129,8 @@ int mc_entity_spawn(uint32_t type, double x, double y, double z, double health) 
     }
     return -1; // 池满
 }
+
+extern "C" {
 
 void mc_entity_despawn(int slot) {
     mcchajian::bridge::hot::EntitySlot* s = mcchajian::bridge::hot::entity_slot(slot);

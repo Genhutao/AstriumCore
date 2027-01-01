@@ -794,6 +794,10 @@ public final class NativeBridge {
     public static native long[] mobSnapshotWithTraits(int dimension, int entityId);
     /** UUID of the original feeder for an active love period, even after logout. */
     public static native long[] mobBreedCause(int dimension, int entityId);
+    /** Bound wire, previous kill, portal present, portal X/Y/Z, vanilla phase. Null outside a fight world. */
+    public static native long[] endDragonBattle();
+    /** Eight consecutive x/y/z/width/height tuples for a specific loaded parent. */
+    public static native double[] endDragonParts(int dimension, int entityId);
     /** Type name, with native width, height and maximum health written to the destination. */
     public static native String mobType(int networkType, float[] dimensions);
     /** IDs of players already tracking this exact wire entity in the requested dimension. */

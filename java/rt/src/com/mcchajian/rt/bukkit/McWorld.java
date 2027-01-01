@@ -47,6 +47,7 @@ public final class McWorld implements org.bukkit.World {
     private final org.bukkit.NamespacedKey key;
     private final ChunkTickets tickets = new ChunkTickets(this);
     private final WorldStructures structures = new WorldStructures(this);
+    private McDragonBattle dragonBattle;
     private final java.util.Map<Long, McPersistentDataContainer> chunkData = new java.util.HashMap<>();
 
     public McWorld() { this(0); }
@@ -1174,9 +1175,16 @@ public final class McWorld implements org.bukkit.World {
     @Override public org.bukkit.ChunkSnapshot getEmptyChunkSnapshot(int x, int z, boolean biomes, boolean climate) {
         return McChunkSnapshot.empty(this, x, z, biomes || climate);
     }
+    McDragonBattle dragonController() {
+        requireEntityThread();
+        if (dimension != 2) return null;
+        if (dragonBattle == null) dragonBattle = new McDragonBattle(this);
+        return dragonBattle;
+    }
+
     @Override public org.bukkit.boss.DragonBattle getEnderDragonBattle() {
-        throw new UnsupportedOperationException(
-                "not implemented: getEnderDragonBattle（缺末影龙战斗子系统：native/Java 均无 DragonBattle 状态）");
+        var battle = dragonController();
+        return battle != null && battle.read() ? battle : null;
     }
     static void requireEntityThread() {
         if (BukkitBridge.pluginManager() != null && !org.bukkit.Bukkit.isPrimaryThread()) {

@@ -3,6 +3,7 @@
 // ============================================================================
 #include "mobs.h"
 #include "gameplay_rules.h"
+#include "end_battle.h"
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -31,6 +33,7 @@
 #include "mob_navigation.h"
 #include "melee_reach.h"
 #include "mob_worlds.h"
+#include "dragon_parts.h"
 #include "mob_breeding.h"
 #include "projectiles.h"
 #include "mob_index.h"
@@ -79,6 +82,7 @@ struct Mob : mc::mobs::State {
     int anger_ticks = 0;
     mc::mobs::navigation::Route route;
     mc::mobs::breeding::Courtship court;
+    std::shared_ptr<mc::mobs::dragon::Pose> dragon_parts;
     std::uint64_t feed_revision = 0;
     bool hurt_this_tick = false;
     bool glow_added_this_tick = false;
@@ -97,10 +101,12 @@ struct MobWorld {
     std::vector<std::pair<std::uint32_t,std::uint32_t>> births;
     mc::mobs::Breed breeding;
     bool writable = true;
+    mc::mobs::end::Battle battle;
 };
 
 MobWorld worlds[mc::mobs::WireIndex::dimensions];
 mc::mobs::WireIndex wire_index;
+int active_dragons = 0;
 bool valid_dimension(int dimension) {
     return dimension >= 0 && dimension < mc::mobs::WireIndex::dimensions;
 }
@@ -232,6 +238,7 @@ void remove_mob_at(MobWorld& world, int index) {
     Mob& m = world.mobs[index];
     const int last = world.count - 1;
     const bool erased = wire_index.erase_swap(world.dimension, index, last, m.wire_id, world.mobs[last].wire_id);
+    if (m.dragon_parts) --active_dragons;
     if (m.pool_slot >= 0) mc_entity_despawn(m.pool_slot);
     if (index != last) m = world.mobs[last];
     world.mobs[last] = Mob{};
@@ -552,7 +559,11 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
         set_error("mob capacity reached");
         return -2;
     }
-    const int slot = mc_entity_spawn(1u, x, y, z, static_cast<double>(def->max_health));
+    const bool multipart = def->id == mc::mobs::kDragonType;
+    auto parts = multipart ? std::make_shared<mc::mobs::dragon::Pose>() : nullptr;
+    const int slot = multipart ?
+        mcchajian::bridge::hot::spawn_multipart(1u, x, y, z, def->max_health, 1+mc::mobs::kDragonParts) :
+        mc_entity_spawn(1u, x, y, z, static_cast<double>(def->max_health));
     if (slot < 0) {
         set_error("entity pool full");
         return -2;
@@ -569,6 +580,10 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
     m.wire_id = wire;
     m.pool_slot = slot;
     m.def = def;
+    if (multipart) {
+        m.dragon_parts = std::move(parts);
+        ++active_dragons;
+    }
     m.attack_damage = runtime_attack_damage_for(def);
     m.x = x;
     m.y = y;
@@ -701,6 +716,11 @@ void activate_pending(MobWorld& world) {
                 summon_impl(world, record.name.c_str(), row.x, row.y, row.z, true, true) > 0) {
             Mob& mob = world.mobs[world.count - 1];
             static_cast<mc::mobs::State&>(mob) = row;
+            if (mob.origin == mc::mobs::Origin::end_battle) {
+                world.battle.wire = static_cast<int>(mob.wire_id);
+                world.battle.phase = mc::mobs::end::path(mob.age_ticks).phase;
+                mc::mobs::dragon_pose(mob.wire_id, world.battle.phase == 6);
+            }
             mob.health = (std::min)(mob.health, static_cast<double>(mob.def->max_health));
             mc_entity_set_health(mob.pool_slot, mob.health);
         } else {
@@ -723,7 +743,7 @@ int save_world(const char* root, const MobWorld& world) {
         records.push_back({mob.def->name, static_cast<std::int32_t>(mob.def->id), mob});
     }
     auto path = mc::mobs::save_path(root, world.dimension);
-    if (!mc::mobs::save_records(path, world.dimension, records)) return -1;
+    if (!mc::mobs::save_records(path, world.dimension, records, world.battle.defeated)) return -1;
     return static_cast<int>(records.size());
 }
 }  // namespace
@@ -758,6 +778,7 @@ void mc_mobs_shutdown(void) {
         world.pending.clear();
         world.births.clear();
         world.breeding = {};
+        world.battle = {};
         world.store = nullptr;
     }
     wire_index.clear();
@@ -789,7 +810,7 @@ int mc_mobs_load(const char* world_dir) {
         world.writable = false;
         try {
             auto path = mc::mobs::save_path(world_dir, world.dimension);
-            world.writable = mc::mobs::load_records(path, world.dimension, world.pending);
+            world.writable = mc::mobs::load_records(path, world.dimension, world.pending, &world.battle.defeated);
         } catch (...) {}
         if (!world.writable) {
             std::fprintf(stderr, "[mobs] invalid or unreadable dimension=%d; preserving original\n",
@@ -979,8 +1000,17 @@ int mc_mobs_player_attack(struct mc_bridge* bridge, std::uint32_t target_wire_id
     const int loot_smelts = g_pending_loot_smelts;
     g_pending_loot_looting = 0;
     g_pending_loot_smelts = 0;
-    return mc::mobs::player_hit(bridge, target_wire_id, attacker_pool_slot, damage, ax, ay, az, -1.0,
-                                loot_looting, loot_smelts, out_health, out_killed, out_slot);
+    int dimension = -1;
+    mc_mob_view parent{};
+    mc::mobs::HitBox box;
+    if (!mc::mobs::lookup_hit(target_wire_id,dimension,parent,box)) return 0;
+    if (parent.net_type == mc::mobs::kDragonType) {
+        damage = mc::mobs::dragon_damage(box.part,damage);
+        if (!(damage > 0)) return 0;
+    }
+    return mc::mobs::player_hit(bridge, parent.wire_id, attacker_pool_slot, damage, ax, ay, az, -1.0,
+                                loot_looting, loot_smelts, out_health, out_killed, out_slot,
+                                false,0.,1.62,nullptr,box.part);
 }
 
 void mc_mobs_tick(std::uint64_t tick_index, struct mc_chunk_store* store,
@@ -1141,6 +1171,26 @@ int mc_mobs_probe_run(struct mc_chunk_store* store) {
 }  // extern "C"
 
 namespace mc::mobs {
+
+end::Battle end::state() { return worlds[2].battle; }
+void end::exit_opened() { worlds[2].battle.exit_checked = true; }
+
+bool end::enter(SpawnGate gate) {
+    auto& world = worlds[2];
+    if (!world.writable || world.battle.defeated || !world.store) return false;
+    if (world.battle.wire) return true;
+    activate_pending(world);
+    if (world.battle.wire) return true;
+    for (const auto& saved : world.pending)
+        if (saved.state.origin == Origin::end_battle) return false;
+    const auto p = path(0);
+    if (!loaded(world,p.x,p.z)) return false;
+    const int wire = summon_impl(world, "ender_dragon", p.x, p.y, p.z, true);
+    if (authorize_spawn(world, wire, Origin::end_battle, gate) <= 0) return false;
+    world.battle = {wire, false, p.phase};
+    dragon_pose(static_cast<std::uint32_t>(wire), p.phase == 6);
+    return true;
+}
 
 int summon(int dimension, const char* type, double x, double y, double z, SpawnGate gate) {
     if (!valid_dimension(dimension)) {
@@ -1384,24 +1434,123 @@ std::vector<std::int32_t> fallback_drops(const char* name) {
     return entries;
 }
 
+namespace {
+bool live_dragon(const MobLookup& found, int slot) {
+    const auto* mob = found.mob();
+    return mob && mob->dragon_parts && mob->pool_slot == slot && !mob->pending_spawn &&
+           mob->health > 0 && loaded(*found.world,mob->x,mob->z);
+}
+
+bool contact_box(const Mob& m, int part, HitBox& box) {
+    if (!m.def || part < 0 || part > kDragonParts) return false;
+    if (m.dragon_parts) {
+        // The parent is not pickable in vanilla. Direct damage to it is
+        // treated as a body hit, never as a hit on its 16 x 8 visual extent.
+        box = m.dragon_parts->boxes(m)[part ? part-1 : 2];
+        box.part = part;
+        return true;
+    }
+    if (part) return false;
+    box = {m.x,m.y,m.z,m.def->width*m.size_scale(),m.def->height*m.size_scale(),0};
+    return true;
+}
+} // namespace
+
+void dragon_pose(std::uint32_t wire, bool sitting, float y_rot_a) {
+    const auto* m = locate(wire).mob();
+    if (m && m->dragon_parts && std::isfinite(y_rot_a))
+        m->dragon_parts->record(m->y,m->yaw,sitting,y_rot_a);
+}
+
+bool dragon_sitting(std::uint32_t wire) {
+    const auto* m = locate(wire).mob();
+    return m && m->dragon_parts && m->dragon_parts->sitting();
+}
+
+bool dragon_boxes(const mc_mob_view& parent, std::array<HitBox,kDragonParts>& boxes) {
+    if (parent.net_type != kDragonType) return false;
+    const auto found = locate(parent.wire_id);
+    if (!live_dragon(found,parent.pool_slot)) return false;
+    const auto& m = *found.mob();
+    boxes = m.dragon_parts->boxes(m);
+    return true;
+}
+
+double dragon_contact(const projectiles::Arrow& arrow, const mc_mob_view& parent, int& part) {
+    part = 0;
+    const auto found = locate(parent.wire_id);
+    if (parent.net_type != kDragonType || !live_dragon(found,parent.pool_slot) ||
+        arrow.dimension != found.world->dimension || arrow.removed || arrow.grounded()) return 1.;
+    const auto& m = *found.mob();
+    double nearest = 1.;
+    for (const auto& box : m.dragon_parts->boxes(m)) {
+        const double t = projectiles::contact(arrow,box.x,box.y,box.z,box.width,box.height);
+        if (t < nearest) {
+            nearest = t;
+            part = box.part;
+        }
+    }
+    return nearest;
+}
+
+double dragon_damage(int part, double raw) noexcept {
+    if (part < 0 || part > kDragonParts || !std::isfinite(raw) || !(raw > 0)) return 0.;
+    const auto damage = part == 1 ? raw : raw * .25 + (std::min)(raw,1.);
+    return damage < .01f ? 0. : damage;
+}
+
+bool hit_box(const mc_mob_view& parent, int part, HitBox& box) {
+    const auto found = locate(parent.wire_id);
+    const auto* m = found.mob();
+    return m && m->pool_slot == parent.pool_slot && !m->pending_spawn && m->health > 0 &&
+           m->def && m->def->id == parent.net_type && loaded(*found.world,m->x,m->z) &&
+           contact_box(*m,part,box);
+}
+
+bool lookup_hit(std::uint32_t target, int& dimension, mc_mob_view& parent, HitBox& box,
+                int viewer_protocol) {
+    // Only misses in a world set with dragons need to consider child offsets.
+    // This also survives dense-row swaps, despawn and world reload.
+    if (!target || target > 0x7ffffffeu) return false;
+    const unsigned last = active_dragons ? kDragonParts : 0;
+    for (std::uint32_t offset = 0; offset <= last && offset < target; ++offset) {
+        const auto found = locate(target-offset);
+        const auto* m = found.mob();
+        if (!m) continue;
+        // EnderDragon.recreateFromPacket used parent + i in 1.20.2-1.21.3.
+        // Since 1.21.4 it uses parent + i + 1. Never shift any other entity,
+        // and do not let an old client claim an unadvertised ninth part.
+        const bool zero_based = m->dragon_parts && viewer_protocol >= 764 && viewer_protocol < 769;
+        const int part = static_cast<int>(offset) + (zero_based ? 1 : 0);
+        if ((offset && !m->dragon_parts) || m->pending_spawn || !(m->health > 0) ||
+            !loaded(*found.world,m->x,m->z) || !contact_box(*m,part,box)) return false;
+        return lookup(m->wire_id,dimension,parent);
+    }
+    return false;
+}
+
 int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_pool_slot,
                double damage, double ax, double ay, double az, double impulse,
                int loot_looting, int loot_smelts, double* out_health, int* out_killed, int* out_slot,
-               bool handled_loot, double revive_health, double eye_height, const projectiles::Arrow* arrow) {
+               bool handled_loot, double revive_health, double eye_height, const projectiles::Arrow* arrow,
+               int part) {
     const auto found = locate(target_wire_id);
     if (!found.world) return 0;
     auto& world = *found.world;
     const int idx = found.index;
     Mob& m = world.mobs[idx];
     if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
-    if (!m.def || m.pending_spawn) return 0;
-    const auto scale = m.size_scale();
+    HitBox box;
+    if (m.pending_spawn || !loaded(world,m.x,m.z) || !contact_box(m,part,box)) return 0;
     if (arrow) {
         projectiles::Impact wall;
-        if (arrow->removed || arrow->grounded() || !projectiles::sweep(*arrow,world.store,wall) ||
-            projectiles::contact(*arrow,m.x,m.y,m.z,m.def->width*scale,m.def->height*scale) >= wall.t) return 0;
+        if (arrow->dimension != world.dimension || arrow->removed || arrow->grounded() ||
+            (m.dragon_parts && m.dragon_parts->sitting() && !arrow->throwable()) ||
+            !projectiles::sweep(*arrow,world.store,wall) ||
+            projectiles::contact(*arrow,box.x,box.y,box.z,box.width,box.height) >= wall.t) return 0;
     } else if (!mc::combat::player_melee_in_reach(world.store, ax, ay, az, eye_height,
-            m.x, m.y, m.z, m.def->width*scale, m.def->height*scale, 36.0)) return 0;
+            box.x, box.y, box.z, box.width, box.height, 36.0)) return 0;
+    if (m.dragon_parts && impulse > 0) impulse = 0.;
     if (out_slot != nullptr) *out_slot = m.pool_slot;
     const int rc = impulse < 0 ?
         mc_combat_attack(bridge, attacker_pool_slot, m.pool_slot, static_cast<float>(damage)) :
@@ -1419,7 +1568,10 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
         breeding::reset(m);
         stop_courtship(m);
     }
-    if (impulse >= 0 && rc == MC_COMBAT_HIT) {
+    if (m.dragon_parts && rc == MC_COMBAT_HIT) {
+        auto& combat = mcchajian::bridge::hot::combat_state()->slots[m.pool_slot];
+        combat.velocity_x = combat.velocity_y = combat.velocity_z = 0;
+    } else if (impulse >= 0 && rc == MC_COMBAT_HIT) {
         // The pool stores an impulse, not a second independent mob velocity.
         // Transfer it once. The world simulation applies collision and drag.
         auto& combat = mcchajian::bridge::hot::combat_state()->slots[m.pool_slot];
@@ -1445,6 +1597,7 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
         log_mob("mob killed type=%s wire=%u pos=(%.2f,%.2f,%.2f) loot=%s",
                 dead.def ? dead.def->name : "?", dead.wire_id, dx, dy, dz,
                 handled_loot ? "event" : "native");
+        if (dead.origin == Origin::end_battle) world.battle = {0, true, 9};
         remove_mob_at(world, idx);
         return 2;
     }
@@ -1460,6 +1613,10 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     dimension = found.world->dimension;
     out.wire_id = wire;
     out.net_type = mob->def ? mob->def->id : 0;
+    out.hostile = mob->def ? mob->def->hostile : 0;
+    out.health = mob->health;
+    out.yaw = mob->yaw;
+    out.pitch = mob->pitch;
     out.pool_slot = mob->pool_slot;
     out.x = mob->x;
     out.y = mob->y;
@@ -1565,6 +1722,10 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         v.pitch = m.pitch;
         v.health = m.health;
         v.flags = 0u;
+        if (m.def && m.def->id == kDragonType) {
+            const int phase = m.origin == Origin::end_battle ? world.battle.phase : 10;
+            v.flags |= static_cast<std::uint32_t>(phase) << MC_MOB_DRAGON_PHASE_SHIFT;
+        }
         if (m.on_ground) v.flags |= MC_MOB_FLAG_ON_GROUND;
         if (m.def != nullptr && m.def->hostile) v.flags |= MC_MOB_FLAG_HOSTILE;
         if (m.hurt_this_tick) v.flags |= MC_MOB_FLAG_HURT;
@@ -1634,6 +1795,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     for (int i = world.count - 1; i >= 0; --i) {
         Mob& m = world.mobs[i];
         if (!m.active || m.pending_spawn || !loaded(world, m.x, m.z)) continue;
+        if (m.origin == Origin::end_battle && (!players || !player_count)) continue;
         if (m.age_ticks < (std::numeric_limits<int>::max)()) ++m.age_ticks;
         breeding::age(m);
         if (!m.love_ticks && m.court.partner) stop_courtship(m);
@@ -1642,6 +1804,47 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (m.attack_cooldown > 0) --m.attack_cooldown;
         if (m.glow_added_this_tick) m.glow_added_this_tick = false;
         else if (m.glow_ticks > 0) --m.glow_ticks;
+
+        if (m.origin == Origin::end_battle) {
+            const auto next = end::path(m.age_ticks);
+            if (!loaded(world, next.x, next.z)) {
+                --m.age_ticks;
+                continue;
+            }
+            world.battle.phase = next.phase;
+            m.vx = next.x - m.x;
+            m.vy = next.y - m.y;
+            m.vz = next.z - m.z;
+            m.x = next.x;
+            m.y = next.y;
+            m.z = next.z;
+            m.yaw = next.yaw;
+            m.on_ground = false;
+            pool_write_position(m.pool_slot, m.x, m.y, m.z);
+            dragon_pose(m.wire_id, next.phase == 6);
+            // Contact damage is rechecked by the host after plugin callbacks.
+            if (!m.attack_cooldown) {
+                bool touched = false;
+                for (int pi = 0; pi < player_count; ++pi) {
+                    if (targets && !targets[pi].attackable) continue;
+                    const auto& p = players[pi];
+                    const auto eye = targets ? targets[pi].eye_height : 1.62;
+                    if (!mc::combat::melee_in_reach(store, m.x,m.y,m.z,p.x,p.y,p.z,16.,1.5,eye)) continue;
+                    world.attacks.push_back({m.wire_id,m.pool_slot,p.entity_id,6.,m.x,m.y,m.z});
+                    touched = true;
+                }
+                if (touched) m.attack_cooldown = 40;
+            }
+            continue;
+        }
+
+        if (m.dragon_parts) {
+            // A command-spawned dragon has no battle AI. Keep the displayed
+            // hover phase and its geometry instead of running ground AI.
+            m.vx = m.vy = m.vz = 0;
+            m.on_ground = false;
+            continue;
+        }
 
         // Neutral mobs only acquire players after being hurt. This does not
         // model group anger, eye contact or a persistent anger target.

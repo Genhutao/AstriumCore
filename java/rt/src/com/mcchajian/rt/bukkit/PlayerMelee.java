@@ -38,6 +38,11 @@ public final class PlayerMelee {
 
     /** Projectile hits share defense, death and rewards, without resetting the melee cooldown. */
     PlayerMelee(LivingEntity victim, McPlayer attacker, org.bukkit.entity.Projectile missile, int resistance) {
+        this(victim, attacker, missile, resistance, 0);
+    }
+
+    PlayerMelee(LivingEntity victim, McPlayer attacker, org.bukkit.entity.Projectile missile, int resistance,
+                int part) {
         this.attacker = attacker;
         this.victim = victim;
         this.weapon = null;
@@ -58,8 +63,8 @@ public final class PlayerMelee {
             base = missile instanceof org.bukkit.entity.Snowball &&
                     victim.getType() == org.bukkit.entity.EntityType.BLAZE ? 3 : 0;
         }
-        defense = new PlayerProtection(victim, source, DamageCause.PROJECTILE, base, resistance,
-                critical, 0, impulse);
+        defense = new PlayerProtection(victim, source, DamageCause.PROJECTILE, damageAtPart(part, base),
+                resistance, critical, 0, impulse);
     }
 
     public PlayerMelee(McPlayer victim, McPlayer attacker, int flags, int attackBonus, int resistance) {
@@ -67,6 +72,10 @@ public final class PlayerMelee {
     }
 
     public PlayerMelee(LivingEntity victim, McPlayer attacker, int flags, int attackBonus, int resistance) {
+        this(victim, attacker, flags, attackBonus, resistance, 0);
+    }
+
+    public PlayerMelee(LivingEntity victim, McPlayer attacker, int flags, int attackBonus, int resistance, int part) {
         this.attacker = attacker;
         this.victim = victim;
         this.weapon = inventory(attacker).combatItem(-1);
@@ -88,8 +97,17 @@ public final class PlayerMelee {
                 + (strong && sprinting ? 1 : 0);
         var source = DamageSource.builder(DamageType.PLAYER_ATTACK)
                 .withCausingEntity(attacker).withDirectEntity(attacker).build();
-        defense = new PlayerProtection(victim, source, DamageCause.ENTITY_ATTACK, base, resistance,
-                critical, breach, 0.4 + 0.5 * extra);
+        defense = new PlayerProtection(victim, source, DamageCause.ENTITY_ATTACK, damageAtPart(part, base),
+                resistance, critical, breach, 0.4 + 0.5 * extra);
+    }
+
+    /** Part zero is the legacy path. The new host sends a body hit as part three.
+     * Scale before dispatch so a listener's replacement damage is not scaled again. */
+    static double damageAtPart(int part, double raw) {
+        if (part == 0) return raw;
+        if (part < 1 || part > 8 || !Double.isFinite(raw) || raw <= 0) return 0;
+        double amount = part == 1 ? raw : raw * .25 + Math.min(raw, 1);
+        return amount < .01f ? 0 : amount;
     }
 
     // minecraft:entity_type/sensitive_to_{smite,bane_of_arthropods,impaling}, 1.21.11.

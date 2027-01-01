@@ -4809,6 +4809,22 @@ public final class CommandExecutionSelfTest {
     }
 
     private static void checkLootResources(Path root) throws java.io.IOException {
+        check("loot.empty dragon entity", LootTables.evaluateEntity("minecraft:ender_dragon", true, 0)
+                .isEmpty(), "empty dragon table suppresses fallback");
+        check("loot.empty block", LootTables.evaluateBlock("minecraft:cake").isEmpty(),
+                "empty cake table suppresses fallback");
+        for (String invalid : java.util.List.of("null", "{}", "1")) {
+            writeText(root.resolve("bad_pools.json"), "{\"pools\":" + invalid + "}");
+            CommandFunctions.invalidateTagCache();
+            String problem = "";
+            try {
+                LootTables.evaluate("r19test:bad_pools");
+            } catch (IllegalArgumentException expected) {
+                problem = expected.getMessage();
+            }
+            check("loot.empty rejects explicit invalid pools " + invalid,
+                    problem.contains("pools must be an array"), problem);
+        }
         Path block = root.resolve("blocks/cachecheck.json");
         String source = """
                 {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:diamond",

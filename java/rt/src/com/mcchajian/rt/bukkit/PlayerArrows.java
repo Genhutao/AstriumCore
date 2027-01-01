@@ -243,6 +243,10 @@ public final class PlayerArrows {
     }
 
     public static PlayerMelee damage(int id,int source,int entity,int resistance) {
+        return damage(id, source, entity, resistance, 0);
+    }
+
+    public static PlayerMelee damage(int id, int source, int entity, int resistance, int part) {
         var arrow = ProjectileView.byId(id);
         if (!(arrow instanceof AbstractArrow || arrow instanceof org.bukkit.entity.Egg ||
                 arrow instanceof org.bukkit.entity.Snowball)) return null;
@@ -255,7 +259,8 @@ public final class PlayerArrows {
                 other.getGameMode() == GameMode.CREATIVE || other.isInvulnerable() ||
                 PlayerTeleports.transferring(other) || !player.canSee(other)
                 || !PlayerMelee.permitsFriendlyFire(player, other))) return null;
-        return new PlayerMelee(victim,player,arrow,resistance);
+        if (part < 0 || part > 8 || (part > 0 && !(victim instanceof org.bukkit.entity.EnderDragon))) return null;
+        return new PlayerMelee(victim, player, arrow, resistance, part);
     }
 
     // A positive return tells the native host to commit the effect to this

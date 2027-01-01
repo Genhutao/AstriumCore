@@ -2044,6 +2044,11 @@ public final class Bootstrap {
         return com.mcchajian.rt.entity.MobViews.approveSpawn(dimension,wire,origin);
     }
 
+    /** Called on the server thread when the End has players or its last dragon just left. */
+    public static void networkDragonTick() {
+        com.mcchajian.rt.bukkit.McDragonBattle.tick();
+    }
+
     public static int networkAnimalLove(int dimension, int wire, int feeder, int ticks) {
         return com.mcchajian.rt.entity.MobViews.approveLove(dimension, wire, feeder, ticks);
     }
@@ -2068,7 +2073,12 @@ public final class Bootstrap {
 
     public static com.mcchajian.rt.bukkit.PlayerMelee networkArrowDamage(
             int arrow, int attacker, int victim, int resistance) {
-        var hit = com.mcchajian.rt.bukkit.PlayerArrows.damage(arrow, attacker, victim, resistance);
+        return networkArrowDamagePart(arrow, attacker, victim, resistance, 0);
+    }
+
+    public static com.mcchajian.rt.bukkit.PlayerMelee networkArrowDamagePart(
+            int arrow, int attacker, int victim, int resistance, int part) {
+        var hit = com.mcchajian.rt.bukkit.PlayerArrows.damage(arrow, attacker, victim, resistance, part);
         return hit != null && dispatchPlayerAttack(hit.event(), hit) ? hit : null;
     }
 
@@ -2085,12 +2095,19 @@ public final class Bootstrap {
 
     public static com.mcchajian.rt.bukkit.PlayerMelee networkPlayerMeleeMob(
             int attackerId, int flags, int attackBonus, int mobId, int mobSlot, String name, double maxHealth) {
+        return networkPlayerMeleeMobPart(attackerId, flags, attackBonus, mobId, mobSlot, name, maxHealth, 0);
+    }
+
+    public static com.mcchajian.rt.bukkit.PlayerMelee networkPlayerMeleeMobPart(
+            int attackerId, int flags, int attackBonus, int mobId, int mobSlot, String name, double maxHealth,
+            int part) {
         final var attacker = com.mcchajian.rt.player.PlayerRegistry.get(attackerId);
         if (attacker == null || attacker.getGameMode() == org.bukkit.GameMode.SPECTATOR) return null;
         final var victim = com.mcchajian.rt.entity.CombatMob.view(
                 attacker.getWorld(), mobId, mobSlot, name, maxHealth);
-        if (victim == null) return null;
-        var hit = new com.mcchajian.rt.bukkit.PlayerMelee(victim, attacker, flags, attackBonus, 0);
+        if (victim == null || part < 0 || part > 8 ||
+                (part > 0 && !(victim instanceof org.bukkit.entity.EnderDragon))) return null;
+        var hit = new com.mcchajian.rt.bukkit.PlayerMelee(victim, attacker, flags, attackBonus, 0, part);
         return dispatchPlayerAttack(hit.event(), hit) ? hit : null;
     }
 

@@ -1693,6 +1693,19 @@ void append_play_player_air(WriteBuffer& out, std::int32_t entity_id, std::int32
     packet_append(out, kPlayClientboundSetEntityData, payload.data(), payload.size());
 }
 
+void append_play_dragon(WriteBuffer& out, std::int32_t entity, float health, int phase) {
+    WriteBuffer payload;
+    payload.append_varint(entity);
+    payload.append_u8(9);  // LivingEntity health
+    payload.append_varint(3);
+    append_f32_be(payload, health);
+    payload.append_u8(16); // EnderDragon phase
+    payload.append_varint(1);
+    payload.append_varint(phase);
+    payload.append_u8(0xff);
+    packet_append(out, kPlayClientboundSetEntityData, payload.data(), payload.size());
+}
+
 void append_play_mob_age(WriteBuffer& out, std::int32_t entity_id, bool baby, int chicken_variant) {
     if (entity_id <= 0) return;
     WriteBuffer payload;

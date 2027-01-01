@@ -119,7 +119,7 @@ bool hit_player(const Arrow& a, const PlaySlotPtr& shooter, int source, const Pl
     return true;
 }
 
-bool hit_mob(const Arrow& a, const PlaySlotPtr& shooter, int source, const mc_mob_view& mob) {
+bool hit_mob(const Arrow& a, const PlaySlotPtr& shooter, int source, const mc_mob_view& mob, int part) {
     int killed = 0, slot = -1;
     unsigned feedback = 0;
     MobDeathOutput death;
@@ -127,7 +127,7 @@ bool hit_mob(const Arrow& a, const PlaySlotPtr& shooter, int source, const mc_mo
     double health = 0;
     if (mc_mobs_pool_slot_of_wire(mob.wire_id) != mob.pool_slot ||
         settle_player_hit_mob(mc_bridge_current(),shooter,source,mob,a.dimension,damage,health,
-                              killed,slot,feedback,death,&a) <= 0) return false;
+                              killed,slot,feedback,death,&a,part) <= 0) return false;
     WriteBuffer frame;
     append_play_entity_status(frame,static_cast<int>(mob.wire_id),static_cast<std::uint8_t>(killed ? 3 : 2));
     if (killed && death.handled) {
@@ -243,6 +243,7 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
     double nearest = wall.t;
     PlaySlotPtr victim;
     const mc_mob_view* target = nullptr;
+    int hit_part = 0;
     if (a.throwable() || g_pvp_enabled.load(std::memory_order_relaxed)) {
         for (const auto& peer : slots) {
             if (peer == shooter || !available_for_combat(peer) || peer->dimension != a.dimension ||
@@ -264,13 +265,17 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         const auto* type = mc_mobs_type_by_id(mob.net_type);
         if (!type) continue;
         const auto scale = mc::mobs::size_scale(mob);
-        const double t = projectiles::contact(a,mob.x,mob.y,mob.z,type->width * scale,type->height * scale);
+        int part = 0;
+        const double t = mob.net_type == mc::mobs::kDragonType
+            ? mc::mobs::dragon_contact(a, mob, part)
+            : projectiles::contact(a,mob.x,mob.y,mob.z,type->width * scale,type->height * scale);
         if (t >= nearest || a.struck(static_cast<int>(mob.wire_id)) ||
             !sees_mob(shooter,a.dimension,static_cast<int>(mob.wire_id)) ||
             mc_mobs_pool_slot_of_wire(mob.wire_id) != mob.pool_slot) continue;
         nearest = t;
         victim.reset();
         target = &mob;
+        hit_part = part;
     }
     if (!victim && !target) return false;
     const auto id = victim ? victim->entity_id : static_cast<int>(target->wire_id);
@@ -295,7 +300,7 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         if (!a.removed && available_for_combat(shooter) && shooter->dimension == a.dimension &&
                 host_player_slot(shooter->entity_id) == source) {
             if (victim) (void)hit_player(a,shooter,source,victim,slots);
-            else (void)hit_mob(a,shooter,source,*target);
+            else (void)hit_mob(a,shooter,source,*target,hit_part);
         }
         // A zero-damage hit or a cancelled damage event still shatters an
         // egg or snowball. Cancelling the contact itself took the branch above.
@@ -304,7 +309,7 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
     }
     if (a.removed || !available_for_combat(shooter) || shooter->dimension != a.dimension ||
         host_player_slot(shooter->entity_id) != source) return a.removed;
-    const bool hit = victim ? hit_player(a,shooter,source,victim,slots) : hit_mob(a,shooter,source,*target);
+    const bool hit = victim ? hit_player(a,shooter,source,victim,slots) : hit_mob(a,shooter,source,*target,hit_part);
     if (hit) {
         if (!a.removed && a.penetrate(id)) return false;
         a.removed = true;

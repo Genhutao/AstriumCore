@@ -33,6 +33,8 @@ namespace mc::net {
 void item_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void arrow_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
+// Only populated during the synchronous dragon bar refresh.
+const std::vector<std::int32_t>* current_dragon_viewers();
 void mob_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void player_tracking_players(std::int32_t id, std::vector<std::int32_t>& out);
 bool publish_player_hand(std::int32_t id, int flags);

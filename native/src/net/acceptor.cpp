@@ -129,6 +129,7 @@
 #include "../world/experience_viewers.h"
 #include "../world/melee_reach.h"
 #include "../world/mob_worlds.h"
+#include "../world/end_battle.h"
 #include "../world/mob_storage.h"
 #include "../world/collision_shapes.h"
 #include "../world/mobs.h"        // 生物子系统：/summon、AI、网络快照（mob_net_tick）
@@ -7836,7 +7837,7 @@ struct MobDeathOutput {
 int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int attacker_slot,
                           const mc_mob_view& mob, int dimension, float& damage, double& health,
                           int& killed, int& out_slot, unsigned& feedback, MobDeathOutput& death,
-                          const projectiles::Arrow* arrow = nullptr);
+                          const projectiles::Arrow* arrow = nullptr, int part = 0);
 
 int melee_sound(unsigned feedback) {
     return (feedback & 4u) ? mc::net::kPlaySoundRegistryPlayerAttackCrit :
@@ -7888,7 +7889,10 @@ void combat_net_tick() {
         {
             int mob_dimension = -1;
             mc_mob_view target_mob{};
-            if (mc::mobs::lookup(static_cast<std::uint32_t>(target_id), mob_dimension, target_mob)) {
+            mc::mobs::HitBox box{};
+            const int protocol = attacker->codec && attacker->codec->compatibility
+                ? attacker->codec->compatibility->protocol() : 774;
+            if (mc::mobs::lookup_hit(static_cast<std::uint32_t>(target_id), mob_dimension, target_mob, box, protocol)) {
                 if (attacker->dimension.load(std::memory_order_acquire) != mob_dimension) {
                     log_combat_attack_rejected(
                         g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
@@ -7903,7 +7907,7 @@ void combat_net_tick() {
                 unsigned feedback = 8u;
                 MobDeathOutput death;
                 const int rc = settle_player_hit_mob(bridge, attacker, attacker_slot, target_mob,
-                    mob_dimension, player_damage, mob_hp, killed, out_slot, feedback, death);
+                    mob_dimension, player_damage, mob_hp, killed, out_slot, feedback, death, nullptr, box.part);
                 if (rc <= 0) {
                     log_combat_attack_rejected(
                         g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
@@ -7926,7 +7930,7 @@ void combat_net_tick() {
                                          1.0f, 1.0f, kPlaySoundSourcePlayers);
                 append_play_sound_effect(feedback_frame, hurt_sound, mx, my, mz,
                                          1.0f, 1.0f, kPlaySoundSourceHostile);
-                append_play_entity_status(feedback_frame, target_id,
+                append_play_entity_status(feedback_frame, static_cast<int>(target_mob.wire_id),
                                           static_cast<std::uint8_t>(killed ? 3 : 2));
                 if (killed) {
                     if (!death.handled) {
@@ -7938,7 +7942,7 @@ void combat_net_tick() {
                                                  death.volume, death.pitch, death.category);
                     }
                 }
-                (void)broadcast_visible_mob(feedback_frame, mob_dimension, target_id);
+                (void)broadcast_visible_mob(feedback_frame, mob_dimension, static_cast<int>(target_mob.wire_id));
                 log_net_hot("play Use Entity ATTACK attacker=%d target=%d(mob slot=%d type=%s) "
                             "damage=%.3f -> %s hp=%.2f",
                             attacker_id, target_id, out_slot,
@@ -8195,6 +8199,9 @@ bool mob_still_in_reach(const PlaySlotPtr& victim, const mc_mob_attack_event& ev
     const auto* type = mc_mobs_type_by_id(actor.net_type);
     const auto* store = dimension == 0 ? mc_store_current() : mc_store_dimension_store(dimension);
     const auto pos = play_slot_position(victim);
+    if (store && actor.net_type == mc::mobs::kDragonType) {
+        return mc::combat::melee_in_reach(store,actor.x,actor.y,actor.z,pos.x,pos.y,pos.z,16.,1.5,pos.eye_height);
+    }
     return type && store && mc::combat::melee_in_reach(store, actor.x, actor.y, actor.z,
         pos.x, pos.y, pos.z, mc::mobs::kAttackReachSq, mc::combat::mob_eye_height(*type), pos.eye_height);
 }
@@ -8393,6 +8400,13 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
             tr.x = v.x; tr.y = v.y; tr.z = v.z;
         }
         if (created || turned) tr.yaw = v.yaw;
+        if (v.net_type == mc::mobs::kDragonType) {
+            const auto hp = static_cast<float>(v.health);
+            const auto phase = v.flags >> MC_MOB_DRAGON_PHASE_SHIFT;
+            if (!created && (hp != tr.health || phase != (tr.flags >> MC_MOB_DRAGON_PHASE_SHIFT)))
+                append_play_dragon(changed, static_cast<int>(v.wire_id), hp, static_cast<int>(phase));
+            tr.health = hp;
+        }
         tr.flags = v.flags;
         tr.length = changed.size() - tr.offset;
     }
@@ -8453,8 +8467,16 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     for (int i = 0; i < n; ++i) settle_mob_attack_on_player(attacks[i], dimension);
 }
 
-void mob_net_tick(const struct mc_worldtime* world_time) {
+thread_local const std::vector<std::int32_t>* dragon_viewers = nullptr;
+
+void mob_net_tick(const struct mc_worldtime* world_time, std::vector<std::int32_t>& end_players) {
     const auto slots = play_slots_snapshot_all();
+    if (mc::mobs::end::state().wire) {
+        for (const auto& slot : slots) {
+            if (slot && slot->entity_id > 0 && slot->dimension == 2 && !slot->closed &&
+                !slot->respawning && !slot->portal_travel_pending) end_players.push_back(slot->entity_id);
+        }
+    }
     tick_mob_dimension(world_time, slots, 0, mc_store_current());
     for (int dimension = 1; dimension <= 2; ++dimension) {
         tick_mob_dimension(world_time, slots, dimension, mc_store_dimension_store(dimension));
@@ -10005,6 +10027,9 @@ struct ClientStateJni {
     jmethodID arrow_contact = nullptr;
     jmethodID egg_hatch = nullptr;
     jmethodID hatch_spawn = nullptr;
+    jmethodID dragon_tick = nullptr;
+    jmethodID dragon_melee = nullptr;
+    jmethodID dragon_arrow = nullptr;
     jmethodID animal_love = nullptr;
     jmethodID animal_breed = nullptr;
     jmethodID creature_spawn = nullptr;
@@ -10420,6 +10445,10 @@ bool client_state_actions_ensure(std::string& why) {
     jni.arrow_contact = optional("networkArrowContact", "(IIIIII)Z");
     jni.egg_hatch = optional("networkEggHatch", "(I)[B");
     jni.hatch_spawn = optional("networkHatchSpawn", "(II)Z");
+    jni.dragon_tick = optional("networkDragonTick", "()V");
+    jni.dragon_melee = optional("networkPlayerMeleeMobPart",
+            "(IIIIILjava/lang/String;DI)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
+    jni.dragon_arrow = optional("networkArrowDamagePart", "(IIIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.animal_love = optional("networkAnimalLove", "(IIII)I");
     jni.animal_breed = optional("networkAnimalBreed", "(IIIIJJII)I");
     jni.creature_spawn = optional("networkCreatureSpawn", "(III)Z");
@@ -10924,10 +10953,13 @@ bool arrow_player_reachable(const projectiles::Arrow& arrow, const PlaySlotPtr& 
 int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int attacker_slot,
                           const mc_mob_view& mob, int dimension, float& damage, double& health,
                           int& killed, int& out_slot, unsigned& feedback, MobDeathOutput& death,
-                          const projectiles::Arrow* arrow) {
+                          const projectiles::Arrow* arrow, int part) {
     const auto* store = dimension == 0 ? mc_store_current() : mc_store_dimension_store(dimension);
     const auto* type = mc_mobs_type_by_id(mob.net_type);
-    const double scale = mc::mobs::size_scale(mob);
+    mc::mobs::HitBox box{};
+    const bool dragon = mob.net_type == mc::mobs::kDragonType;
+    if (!mc::mobs::hit_box(mob,part,box) ||
+        (dragon && arrow && mc::mobs::dragon_sitting(mob.wire_id))) return 0;
     double ax = 0, ay = 0, az = 0;
     const auto valid = [&] {
         return available_for_combat(attacker) && attacker->dimension == dimension &&
@@ -10938,29 +10970,40 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
             mc_combat_hurt_time(mob.pool_slot) <= 0 &&
             !mcchajian::bridge::hot::combat_state()->slots[mob.pool_slot].invulnerable &&
             mcchajian::bridge::hot::entity_position(attacker_slot, &ax, &ay, &az) &&
-            (!arrow || (type && arrow_hits(*arrow, store, mob.x, mob.y, mob.z, type->width * scale, type->height * scale)));
+            (!arrow || (type && arrow_hits(*arrow, store, box.x, box.y, box.z, box.width, box.height)));
     };
     const auto eye = [&] { return player_eye_height(attacker->pose_flags.load(std::memory_order_acquire)); };
     if (!store || !type || !valid() || (!arrow && !mc::combat::player_melee_in_reach(store, ax, ay, az, eye(),
-            mob.x, mob.y, mob.z, type->width * scale, type->height * scale, kPlayerAttackMaxDistanceSq))) return 0;
+            box.x, box.y, box.z, box.width, box.height, kPlayerAttackMaxDistanceSq))) return 0;
     const int loot = arrow ? ((arrow->flags & projectiles::kBurning) ? 0x100 : 0) : inventory_held_loot_context(attacker->entity_id);
     HostActionCall call;
     auto* env = call.env;
     auto& jni = call.jni;
     HitReference event{env};
     double impulse = -1;
+    // Part damage is the base presented to plugins. Legacy runtimes need the
+    // same reduction after dispatch, but never reduce a modern event twice.
+    const auto specific = dragon ? (arrow ? jni.dragon_arrow : jni.dragon_melee) : nullptr;
+    const jint hit_part = part ? part : 3;
     if (arrow && (!env || !jni.arrow_damage || !jni.melee_mob_method ||
                   !jni.melee_resolution_method || !jni.melee_applied_method)) return 0;
     if (env && jni.melee_mob_method && jni.melee_resolution_method && jni.melee_applied_method) {
         if (!type->name) return 0;
         if (arrow) {
-            event.hit = env->CallStaticObjectMethod(jni.bootstrap_cls, jni.arrow_damage,
-                arrow->id, attacker->entity_id, static_cast<jint>(mob.wire_id), 0);
+            event.hit = specific
+                ? env->CallStaticObjectMethod(jni.bootstrap_cls, specific, arrow->id,
+                      attacker->entity_id, static_cast<jint>(mob.wire_id), 0, hit_part)
+                : env->CallStaticObjectMethod(jni.bootstrap_cls, jni.arrow_damage,
+                      arrow->id, attacker->entity_id, static_cast<jint>(mob.wire_id), 0);
         } else {
             const auto inputs = melee_inputs(bridge, attacker);
             auto name = env->NewStringUTF(type->name);
             if (call.failed("networkPlayerMeleeMob(name)") || !name) return 0;
-            event.hit = env->CallStaticObjectMethod(jni.bootstrap_cls, jni.melee_mob_method,
+            event.hit = specific
+                ? env->CallStaticObjectMethod(jni.bootstrap_cls, specific,
+                      attacker->entity_id, inputs.motion, inputs.bonus, static_cast<jint>(mob.wire_id),
+                      mob.pool_slot, name, static_cast<jdouble>(type->max_health),hit_part)
+                : env->CallStaticObjectMethod(jni.bootstrap_cls, jni.melee_mob_method,
                 attacker->entity_id, inputs.motion, inputs.bonus, static_cast<jint>(mob.wire_id),
                 mob.pool_slot, name, static_cast<jdouble>(type->max_health));
             env->DeleteLocalRef(name);
@@ -10978,6 +11021,11 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
     } else {
         damage = player_attack_damage_for(attacker->entity_id);
     }
+    if (dragon) {
+        if (!specific || !event.hit) damage = static_cast<float>(mc::mobs::dragon_damage(part, damage));
+        if (!(damage > 0)) return 0;
+        impulse = 0.;
+    }
     const double before = mc_entity_health(mob.pool_slot);
     mc::experience::RewardTicket ticket;
     if (damage >= before && event.hit && jni.mob_death_method) {
@@ -10988,7 +11036,7 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
     }
     const int rc = mc::mobs::player_hit(bridge, mob.wire_id, attacker_slot, damage,
         ax, ay, az, impulse, loot & 0xff, (loot & 0x100) ? 1 : 0, &health, &killed, &out_slot,
-        death.handled, death.revive, eye(), arrow);
+        death.handled, death.revive, eye(), arrow, part);
     if (rc > 0 && killed && death.xp > 0) {
         std::uint8_t source[16]{};
         mob_views::mob_entity_uuid(mob.wire_id, source);
@@ -17778,7 +17826,7 @@ bool try_open_end_portal(mc_chunk_store* s, int fx, int fy, int fz, int dim,
 
 // 末地落点平台：y=99 的 5×5 黑曜石 + (0,100,0) 返回 end_portal；到达 (0.5,100,2.5)。
 // 调用方须先把 TLS 切到末地 store。
-bool ensure_end_arrival_platform(mc_chunk_store* s, double* ox, double* oy, double* oz) {
+bool ensure_end_arrival_platform(mc_chunk_store* s, bool survival, double* ox, double* oy, double* oz) {
     if (s == nullptr || ox == nullptr || oy == nullptr || oz == nullptr) return false;
     for (int dx = -1; dx <= 1; ++dx) {
         for (int dz = -1; dz <= 1; ++dz) (void)dim_load_chunk(s, dx, dz);
@@ -17789,14 +17837,19 @@ bool ensure_end_arrival_platform(mc_chunk_store* s, double* ox, double* oy, doub
     auto put = [&](int x, int y, int z, std::uint32_t st) -> bool {
         const std::uint32_t old = mc_store_get(s, x, y, z);
         if (old == st) return true;
-        return play_store_write_block(s, x, y, z, old, st).ok;
+        if (!play_store_write_block(s, x, y, z, old, st).ok) return false;
+        (void)broadcast_play_block_update(x,y,z,st,2);
+        return true;
     };
     for (int x = -2; x <= 2; ++x) {
         for (int z = -2; z <= 2; ++z) {
             if (!put(x, 99, z, obsidian)) return false;
         }
     }
-    if (!put(0, 100, 0, end_portal)) return false;
+    // Only survival travel starts the encounter. A second traveller must
+    // never reopen a gate while another player is still fighting.
+    if (survival) (void)mc::mobs::end::enter(approve_creature_spawn);
+    if (!put(0, 100, 0, mc::mobs::end::state().wire ? 0 : end_portal)) return false;
     *ox = 0.5;
     *oy = 100.0;
     *oz = 2.5;
@@ -21686,13 +21739,20 @@ void survival_tick() {
                             slot->end_return_y = pos.y;
                             slot->end_return_z = pos.z;
                             slot->end_return_valid.store(true, std::memory_order_release);
-                            ok = ensure_end_arrival_platform(dstore, &ox, &oy, &oz);
+                            ok = ensure_end_arrival_platform(dstore, slot->gamemode == 0, &ox, &oy, &oz);
                             if (!ok) slot->end_return_valid.store(false, std::memory_order_release);
                         } else if (slot->end_return_valid.load(std::memory_order_acquire)) {
                             ox = slot->end_return_x;
                             oy = slot->end_return_y;
                             oz = slot->end_return_z;
                             ok = true;
+                        } else {
+                            // An End login after a disconnect has no session-local entrance.
+                            const auto spawn = play_world_spawn();
+                            ox = spawn.x + .5;
+                            oy = spawn.y;
+                            oz = spawn.z + .5;
+                            ok = dim_load_chunk(dstore, spawn.x >> 4, spawn.z >> 4);
                         }
                         mc_store_set_thread_current(nullptr);
                         if (ok) {
@@ -22611,6 +22671,10 @@ void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32
     }
 }
 
+const std::vector<std::int32_t>* current_dragon_viewers() {
+    return dragon_viewers;
+}
+
 void mob_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out) {
     out.clear();
     if (dimension < 0 || dimension > 2 || id <= 0) return;
@@ -22747,7 +22811,41 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     itemdrop_net_tick();
     // 生物子系统：AI/刷怪/近战攻击 → 玩家掉血/事件；mob 快照 → Add/Move/Hurt/Remove。
     // 无 mob 时一次空判断即返回（默认运行零输出、零成本）。
-    mob_net_tick(world_time);
+    static thread_local std::vector<std::int32_t> end_players;
+    end_players.clear();
+    mob_net_tick(world_time, end_players);
+    {
+        const auto battle = mc::mobs::end::state();
+        static thread_local bool bar_active = false;
+        if (battle.wire || bar_active) {
+            HostActionCall call;
+            if (call.env && call.jni.dragon_tick) {
+                dragon_viewers = &end_players;
+                call.env->CallStaticVoidMethod(call.jni.bootstrap_cls, call.jni.dragon_tick);
+                dragon_viewers = nullptr;
+                call.failed("networkDragonTick");
+            }
+            bar_active = battle.wire != 0;
+        }
+        // Retry an unavailable exit after a world reload. Do not replace
+        // player blocks in a completed arena just because a portal is absent.
+        if (battle.defeated && !battle.exit_checked) {
+            auto* end_store = mc_store_dimension_store(2);
+            if (end_store && mc_store_has_chunk(end_store,0,0)) {
+                const auto old = mc_store_get(end_store,0,100,0);
+                const auto portal = dim_block_state("end_portal");
+                if (portal && old == portal) mc::mobs::end::exit_opened();
+                if (portal && !old) {
+                    mc_store_set_thread_current(end_store);
+                    if (play_store_write_block(end_store,0,100,0,0,portal).ok) {
+                        mc::mobs::end::exit_opened();
+                        (void)broadcast_play_block_update(0,100,0,portal,2);
+                    }
+                    mc_store_set_thread_current(nullptr);
+                }
+            }
+        }
+    }
     // 事件生产者修复：真实客户端攻击实体（Use Entity 0x19）→ C++ 战斗结算 →
     // EV_ENTITY_DAMAGE 入环（下一行 jvm.tick 派发 EntityDamageEvent）。无攻击时零成本。
     combat_net_tick();

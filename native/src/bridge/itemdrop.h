@@ -544,17 +544,25 @@ __forceinline int itemdrop_ifloor(double v) noexcept {
  * Reserve ID 1 for the first PLAY session, including when world entities are
  * restored before login. Keep id+1 representable for Damage Event packets.
  * The Java McItem allocator must apply the same limits to its CAS loop. */
-__forceinline std::uint32_t itemdrop_alloc_entity_id() noexcept {
+// A multipart entity is published once, but its client will claim the next
+// count-1 IDs without sending another packet. Reserve its entire range in the
+// same CAS as the parent, including when Java is concurrently spawning items.
+__forceinline std::uint32_t itemdrop_alloc_entity_ids(std::uint32_t count) noexcept {
+    constexpr std::uint32_t last = 0x7ffffffeu;
+    if (count == 0 || count > last - 1) return 0;
     std::atomic_ref<std::uint32_t> low(
         *reinterpret_cast<std::uint32_t*>(&g_itemdrop_block.header.next_entity_id));
+    auto cur = low.load(std::memory_order_relaxed);
     for (;;) {
-        std::uint32_t cur = low.load(std::memory_order_relaxed);
-        std::uint32_t next = cur + 1u;
-        if (next < 2u || next > 0x7ffffffeU) next = 2u;
-        if (low.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
-            return next;
+        const std::uint32_t first = cur && cur <= last - count ? cur + 1u : 2u;
+        if (low.compare_exchange_weak(cur, first + count - 1u, std::memory_order_relaxed)) {
+            return first;
         }
     }
+}
+
+__forceinline std::uint32_t itemdrop_alloc_entity_id() noexcept {
+    return itemdrop_alloc_entity_ids(1);
 }
 
 /* 计数器当前值上限（回绕/自测断言用；不含已发出的最后一个 id）。 */

@@ -1,0 +1,11 @@
+name: DragonProbe
+version: "1.0"
+main: probe.DragonProbe
+api-version: "1.21"
+commands:
+  dragonprobe:
+    description: Check the End dragon battle in a disposable server
+    permission: dragonprobe.admin
+permissions:
+  dragonprobe.admin:
+    default: op

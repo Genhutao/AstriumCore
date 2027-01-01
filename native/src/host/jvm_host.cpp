@@ -44,6 +44,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../world/experience_orbs.h"
 #include "../world/projectiles.h"
 #include "../world/mob_worlds.h"
+#include "../world/end_battle.h"
 #include "../world/mob_types.h"
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "tick_control.h"          // /tick：冻结/单步/冲刺/目标速率
@@ -4074,6 +4075,49 @@ jlongArray JNICALL mc_jni_mobSnapshot(JNIEnv* env, jclass, jint dimension, jint 
     return mob_snapshot_rows(env,dimension,wanted,false);
 }
 
+jlongArray JNICALL mc_jni_endDragonBattle(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env, "endDragonBattle")) return nullptr;
+    auto* store = mc_store_dimension_store(2);
+    if (!store) return nullptr;
+    const auto state = mc::mobs::end::state();
+    const auto block = mc_reg_find_block("end_portal");
+    const bool portal = block >= 0 && mc_reg_block_of_state(mc_store_get(store,0,100,0)) ==
+        static_cast<std::uint32_t>(block);
+    const jlong fields[] = {state.wire, state.defeated, portal, 0, 100, 0, state.phase};
+    const auto* viewers = mc::net::current_dragon_viewers();
+    const auto extra = viewers ? (std::max)(std::size_t{1}, viewers->size()) : 0;
+    auto result = env->NewLongArray(static_cast<jsize>(7 + extra));
+    if (!result) return nullptr;
+    env->SetLongArrayRegion(result,0,7,fields);
+    if (viewers && !viewers->empty()) {
+        static thread_local std::vector<jlong> ids;
+        ids.assign(viewers->begin(),viewers->end());
+        env->SetLongArrayRegion(result,7,static_cast<jsize>(ids.size()),ids.data());
+    }
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_endDragonBattle", nullptr)
+}
+
+jdoubleArray JNICALL mc_jni_endDragonParts(JNIEnv* env, jclass, jint dimension, jint wire) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env, "endDragonParts") || wire <= 0) return nullptr;
+    int current = -1;
+    mc_mob_view parent{};
+    std::array<mc::mobs::HitBox,mc::mobs::kDragonParts> parts{};
+    if (!mc::mobs::lookup(static_cast<std::uint32_t>(wire),current,parent) ||
+        dimension != current || !mc::mobs::dragon_boxes(parent,parts)) return nullptr;
+    std::array<jdouble,mc::mobs::kDragonParts * 5> buffer{};
+    std::size_t off = 0;
+    for (const auto& part : parts) {
+        for (const auto d : {part.x,part.y,part.z,part.width,part.height}) buffer[off++] = d;
+    }
+    auto result = env->NewDoubleArray(static_cast<jsize>(off));
+    if (result) env->SetDoubleArrayRegion(result,0,static_cast<jsize>(off),buffer.data());
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_endDragonParts", nullptr)
+}
+
 jlongArray JNICALL mc_jni_mobBreedCause(JNIEnv* env, jclass, jint dimension, jint wire) {
     MC_JNI_GUARD_BEGIN
     std::uint8_t uuid[16]{};
@@ -5248,6 +5292,15 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("mobTrackers"), const_cast<char*>("(II)[I"), to_jni_fn(&mc_jni_mobTrackers)},
             };
             rc = env_->RegisterNatives(local, mobs, static_cast<jint>(std::size(mobs)));
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"endDragonBattle","()[J")) {
+                    JNINativeMethod dragon[] = {
+                        {const_cast<char*>("endDragonBattle"),const_cast<char*>("()[J"),to_jni_fn(&mc_jni_endDragonBattle)},
+                        {const_cast<char*>("endDragonParts"),const_cast<char*>("(II)[D"),to_jni_fn(&mc_jni_endDragonParts)}
+                    };
+                    rc = env_->RegisterNatives(local,dragon,2);
+                } else env_->ExceptionClear();
+            }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
                 if (env_->GetStaticMethodID(local,"mobBreedCause","(II)[J")) {
                     JNINativeMethod cause = {const_cast<char*>("mobBreedCause"),

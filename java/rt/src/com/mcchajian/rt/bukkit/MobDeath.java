@@ -128,6 +128,10 @@ final class MobDeath {
     private static int reward(LivingEntity entity, boolean hostile) {
         return switch (entity.getType().name()) {
             case "UNKNOWN", "BAT", "IRON_GOLEM", "SNOW_GOLEM", "VILLAGER", "WANDERING_TRADER" -> 0;
+            case "ENDER_DRAGON" -> {
+                var fight = ((org.bukkit.entity.EnderDragon)entity).getDragonBattle();
+                yield fight != null && !fight.hasBeenPreviouslyKilled() ? 12000 : 500;
+            }
             case "WITHER" -> 50;
             case "RAVAGER", "PIGLIN_BRUTE" -> 20;
             case "BLAZE", "BREEZE", "EVOKER", "GUARDIAN", "ELDER_GUARDIAN" -> 10;

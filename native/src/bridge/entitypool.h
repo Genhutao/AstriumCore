@@ -64,4 +64,10 @@ void* mc_entity_combat_state(void);
 
 #ifdef __cplusplus
 }
+
+namespace mcchajian::bridge::hot {
+// One physical slot and a contiguous range of wire IDs (including the parent).
+int spawn_multipart(std::uint32_t type, double x, double y, double z, double health,
+                    std::uint32_t count);
+}
 #endif

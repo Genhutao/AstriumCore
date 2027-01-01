@@ -19,6 +19,9 @@ static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(double) == 8);
 // Use the oldest complete format for each dimension. v3 adds spectral
 // duration, v4 adds a newborn's age and variant, v5 preserves the exact
 // spawn source, parents' cooldown and the active breeding player's UUID.
+// v6 adds a single byte after dimension. It lives in the same atomic,
+// checksummed file as the dragon, never in a separately committed flag.
+constexpr char kBattle[] = "MCMOBS6\n";
 constexpr char kTraits[] = "MCMOBS5\n";
 constexpr char kHatched[] = "MCMOBS4\n";
 constexpr char kEffects[] = "MCMOBS3\n";
@@ -59,7 +62,10 @@ bool valid(const Record& record) {
         std::isfinite(s.yaw) && std::isfinite(s.pitch) && std::isfinite(s.health) && s.health > 0 &&
         s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
         s.growth_ticks <= breeding::growth && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
-        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::breeding &&
+        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::end_battle &&
+        (s.origin != Origin::end_battle || (record.name == "ender_dragon" && !s.hatched &&
+            s.health <= 200 && !s.cooldown && !s.love_ticks && std::abs(s.x) < 16 &&
+            std::abs(s.z) < 16 && s.y >= 100 && s.y <= 130)) &&
         (s.origin != Origin::breeding || (s.hatched && breeding::food_tag(record.name))) &&
         s.cooldown <= breeding::cooldown && s.love_ticks <= breeding::love &&
         (!s.growth_ticks || (!s.cooldown && !s.love_ticks)) &&
@@ -113,7 +119,7 @@ std::filesystem::path save_path(const char* world_directory, int dimension) {
     return root / "mobs.dat";
 }
 
-bool load_records(const std::filesystem::path& path, int dimension, std::vector<Record>& records) {
+bool load_records(const std::filesystem::path& path, int dimension, std::vector<Record>& records, bool* defeated) {
     if (path.empty() || !records.empty()) return false;
     if (!std::filesystem::exists(path)) return true;
     const auto size = std::filesystem::file_size(path);
@@ -122,7 +128,8 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::ifstream input(path, std::ios::binary);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool traits = !std::memcmp(bytes.data(), kTraits, kMagicBytes);
+    const bool battle = !std::memcmp(bytes.data(), kBattle, kMagicBytes);
+    const bool traits = battle || !std::memcmp(bytes.data(), kTraits, kMagicBytes);
     const bool hatches = traits || !std::memcmp(bytes.data(), kHatched, kMagicBytes);
     const bool effects = hatches || !std::memcmp(bytes.data(), kEffects, kMagicBytes);
     Reader reader{bytes.data() + kMagicBytes, bytes.size() - kMagicBytes};
@@ -135,6 +142,8 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
         int stored_dimension;
         if (!reader.next(stored_dimension) || stored_dimension != dimension) return false;
     }
+    std::uint8_t killed = 0;
+    if (battle && (dimension != 2 || !defeated || !reader.next(killed) || killed > 1)) return false;
     std::uint32_t count;
     if (!reader.next(count) || count > kCapacity) return false;
     std::vector<Record> staged;
@@ -143,16 +152,26 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
         if (!decode(reader, legacy, effects, hatches, traits, staged.emplace_back())) return false;
     }
     if (reader.remaining) return false;
+    const auto bound = std::count_if(staged.begin(), staged.end(), [](const Record& r) {
+        return r.state.origin == Origin::end_battle;
+    });
+    if (bound != (battle && !killed ? 1 : 0)) return false;
+    if (defeated) *defeated = killed != 0;
     records.swap(staged);
     return true;
 }
 
-bool save_records(const std::filesystem::path& path, int dimension, const std::vector<Record>& records) {
+bool save_records(const std::filesystem::path& path, int dimension, const std::vector<Record>& records, bool defeated) {
     if (path.empty() || records.size() > kCapacity) return false;
-    if (records.empty() && dimension && !std::filesystem::exists(path)) return true;
+    const auto bound = std::count_if(records.begin(), records.end(), [](const Record& r) {
+        return r.state.origin == Origin::end_battle;
+    });
+    const bool battle = defeated || bound;
+    if (battle && (dimension != 2 || bound != (defeated ? 0 : 1))) return false;
+    if (!battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool traits = std::any_of(records.begin(),records.end(), [](const Record& row){
+    const bool traits = battle || std::any_of(records.begin(),records.end(), [](const Record& row){
         const auto& state = row.state;
         return state.cooldown || state.love_ticks || state.origin != (state.hatched ? Origin::egg : Origin::legacy);
     });
@@ -160,9 +179,10 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
+    if (battle) append(bytes, static_cast<std::uint8_t>(defeated));
     append(bytes, static_cast<std::uint32_t>(records.size()));
     for (const auto& row : records) {
         if (!valid(row)) return false;

@@ -1440,6 +1440,7 @@ void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t ent
                                              std::int64_t bed_position = 0, bool swimming = false,
                                              bool burning = false, bool glowing = false);
 
+void append_play_dragon(WriteBuffer& out, std::int32_t entity, float health, int phase);
 void append_play_mob_age(WriteBuffer& out, std::int32_t entity_id, bool baby, int chicken_variant = -1);
 void append_play_entity_flags(WriteBuffer& out, std::int32_t entity_id, std::uint8_t flags);
 

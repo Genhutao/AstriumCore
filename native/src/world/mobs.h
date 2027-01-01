@@ -55,7 +55,8 @@ enum {
     MC_MOB_FLAG_GLOWING   = 1u << 4,
     MC_MOB_FLAG_BABY      = 1u << 5,
     MC_MOB_FLAG_COLD_CHICKEN = 1u << 6,
-    MC_MOB_FLAG_WARM_CHICKEN = 1u << 7
+    MC_MOB_FLAG_WARM_CHICKEN = 1u << 7,
+    MC_MOB_DRAGON_PHASE_SHIFT = 8
 };
 
 typedef struct mc_mob_attack_event {

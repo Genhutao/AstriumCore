@@ -16,7 +16,8 @@
      overworld -> the_end` + `DIMENSION SWITCH: overworld -> the_end`；bot 收到
      Respawn(0x55) + Sync Position(0x46) 到末地平台 (0.5,100,2.5)，随后收到末地新区块
      (0x2C 增加)。
-  E. 返回：`/tp` 到末地返回门 (0.5,100,0.5)（(0,100,0) 的 end_portal，位于 5×5 黑曜石平台）
+  E. 以命令给予力量和抗性，真实攻击龙身体直至移除。常规伤害、重启和双人战斗另见 dragon_battle_probe.py。
+  F. 返回：`/tp` 到末地返回门 (0.5,100,0.5)（(0,100,0) 的 end_portal，位于 5×5 黑曜石平台）
      站立 40 tick → Respawn + Sync Position 回到进入前记录的要塞端门位置
      (base_x+0.5, fy, base_z+0.5)；日志 `the_end -> overworld`；200 tick 冷却内不重复传送。
 
@@ -49,6 +50,7 @@ from functional_probe import (  # noqa: E402
     Bot, free_port, nbt_texts, offline_uuid, read_vi, status_query,
 )
 import worldgen_probe as wp  # noqa: E402
+from dragon_battle_probe import attack, despawns, dragons, metadata  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_HOST = ROOT / 'build/native/msvc-x64-rel/mcchajian_host.exe'
@@ -182,7 +184,9 @@ def main() -> int:
     ap.add_argument('--bridge', type=Path, default=DEFAULT_BRIDGE)
     ap.add_argument('--region', type=Path, default=DEFAULT_REGION)
     ap.add_argument('--out', type=Path, default=ROOT / 'build/end-portal-r144')
-    ap.add_argument('--seconds', type=int, default=38)
+    ap.add_argument('--classes', type=Path, default=ROOT / 'java/rt/build/classes')
+    ap.add_argument('--demo', type=Path, default=ROOT / 'java/demo/build/classes')
+    ap.add_argument('--seconds', type=int, default=85)
     args = ap.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -221,7 +225,7 @@ def main() -> int:
         print('stronghold', result['stronghold'], flush=True)
 
         port = free_port()
-        classes = f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
+        classes = os.pathsep.join(map(str, (args.classes.resolve(), args.demo.resolve())))
         deps_dir = out / 'tools/codegen'
         deps_dir.mkdir(parents=True, exist_ok=True)
         (deps_dir / 'deps-cp.txt').write_bytes((ROOT / 'tools/codegen/deps-cp.txt').read_bytes())
@@ -401,6 +405,26 @@ def main() -> int:
               result['travel_end'])
         check('end_chunks_received', chunks_after_end > chunks_before_end,
               [chunks_before_end, chunks_after_end])
+
+        # The return gate now opens on a confirmed kill. Keep this geometry
+        # probe short with explicit effects instead of bypassing the fight.
+        for effect, level in [('resistance', 4), ('strength', 99)]:
+            send_cmd(bot, f'effect give {PLAYER_NAME} {effect} 90 {level}', expect='Applied effect')
+        end_fight = time.monotonic() + 36
+        while time.monotonic() < end_fight and not dragons(bot):
+            time.sleep(.05)
+        dragon, = dragons(bot)
+        root = dragon['id']
+        while time.monotonic() < end_fight and not despawns(bot, root):
+            hp, phases = metadata(bot, root)
+            if phases and phases[-1] == 6:
+                attack(bot, root + 3)
+                time.sleep(.65)
+            else:
+                time.sleep(.1)
+        hp, phases = metadata(bot, root)
+        check('dragon_defeated', hp and hp[0] == 200 and len(hp) > 1 and despawns(bot, root),
+              {'id': root, 'health': hp, 'phases': phases})
 
         # ---- D. 末地返回门：/tp 到 (0.5,100,0.5) → 回到要塞端门 ----
         st_ret = len(bot.packets)

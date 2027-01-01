@@ -497,10 +497,15 @@ public final class LootTables {
             throw new IllegalArgumentException("Loot table nesting too deep (>" + MAX_DEPTH + ") at " + id);
         }
         final JsonArray pools = array(root, "pools", id);
-        if (pools == null) throw new IllegalArgumentException("Loot table " + id + " has no pools");
+        if (pools == null && root.has("pools")) {
+            throw new IllegalArgumentException("Loot table " + id + ": field pools must be an array");
+        }
         if (!conditionsPass(root, id, rng)) return;
         final LootNumbers numbers = new LootNumbers(id, rng, visiting);
         final Functions table = Functions.of(root, id, numbers, inherited);
+        // Vanilla omits the optional list for an empty table (e.g. the End dragon).
+        // Returning a successful empty roll prevents a fallback to native drops.
+        if (pools == null) return;
         for (final JsonElement pool : pools) {
             if (!pool.isJsonObject()) throw new IllegalArgumentException("Loot table " + id + ": pool is not an object");
             evaluatePool(pool.getAsJsonObject(), id, rng, out, visiting, numbers, depth, table);

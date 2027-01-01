@@ -406,6 +406,7 @@ extern "C" double mc_entity_health(int) { return combat_result == MC_COMBAT_KILL
 extern "C" int mc_combat_attack(mc_bridge*,int,int,float) { return combat_result; }
 namespace mcchajian::bridge::hot {
 alignas(64) EntityPoolBlock g_entity_pool_block{};
+int spawn_multipart(std::uint32_t,double,double,double,double,std::uint32_t) { std::abort(); }
 }
 // These symbols serve the unrelated host-only diagnostic and arrow paths.
 // A test accidentally executing one should fail loudly.

@@ -1,6 +1,7 @@
 package com.mcchajian.rt.entity;
 
 import com.mcchajian.rt.NativeBridge;
+import com.mcchajian.rt.bukkit.McDragonBattle;
 import com.mcchajian.rt.bukkit.McWorld;
 import com.mcchajian.rt.player.PlayerRegistry;
 import java.lang.reflect.InvocationHandler;
@@ -12,6 +13,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.util.BoundingBox;
@@ -41,6 +43,7 @@ public final class CombatMob implements InvocationHandler {
     private Vector pendingVelocity;
     private org.bukkit.event.entity.EntityDamageByEntityEvent lastHit;
     private boolean dying;
+    private DragonParts dragonParts;
 
     public static void deathCallback(org.bukkit.event.entity.EntityDamageByEntityEvent hit, boolean active) {
         if (!Proxy.isProxyClass(hit.getEntity().getClass()) ||
@@ -200,6 +203,18 @@ public final class CombatMob implements InvocationHandler {
             case "getAge" -> { refresh(); yield growthTicks == 0 ? cooldown : -growthTicks; }
             case "isAdult" -> { refresh(); yield growthTicks == 0; }
             case "canBreed" -> { refresh(); yield growthTicks == 0 && cooldown == 0; }
+            case "getDragonBattle" -> McDragonBattle.of((EnderDragon)api);
+            case "getBossBar" -> {
+                var battle = api instanceof EnderDragon dragon ? McDragonBattle.of(dragon) : null;
+                yield battle == null ? null : battle.getBossBar();
+            }
+            case "getPhase" -> McDragonBattle.phaseOf((EnderDragon)api);
+            case "getDeathAnimationTicks" -> 0; // Immediate native death resolution.
+            case "getPodium" -> new Location(world, 0, 0, 0);
+            case "getParts" -> {
+                if (dragonParts == null) dragonParts = new DragonParts((EnderDragon)api);
+                yield dragonParts.parts();
+            }
             case "getBreedCause" -> breedCause();
             case "isBreedItem" -> AnimalFoods.matches(type, args[0]);
             case "isLoveMode" -> { refresh(); yield loveTicks > 0; }

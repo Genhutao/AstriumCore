@@ -20,7 +20,7 @@ using Membership = std::shared_ptr<const IdList>;
 
 struct Track {
     double x = 0, y = 0, z = 0;
-    float yaw = 0;
+    float yaw = 0, health = 0;
     std::uint32_t flags = 0;
     bool seen = false;
     int cx = 0, cz = 0;
@@ -64,6 +64,10 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
         return false;
     }
     mc::net::append_play_add_entity(frame, tpl, v.x, v.y, v.z, v.yaw, v.pitch);
+    if (v.net_type == 43) {
+        append_play_dragon(frame, static_cast<int>(v.wire_id), static_cast<float>(v.health),
+                           static_cast<int>(v.flags >> MC_MOB_DRAGON_PHASE_SHIFT));
+    }
     if (v.flags & MC_MOB_FLAG_GLOWING) {
         append_play_entity_flags(frame,static_cast<std::int32_t>(v.wire_id),kPlayEntityFlagGlowing);
     }
