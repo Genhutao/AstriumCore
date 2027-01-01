@@ -5,50 +5,104 @@
 
 using Batch = mc::net::RelativeMoveBatch;
 using Bytes = std::vector<std::uint8_t>;
+
 int main() {
     Batch b;
     constexpr Batch::Position p{0, 0, 0};
     assert(Batch::in_range(p, {64, 300, 0}, 64));
     assert(!Batch::in_range(p, {64, 0, 0.01}, 64));
-    const auto all = [](std::size_t) { return true; };
-    const auto fail = [](std::size_t, Batch::Bytes) { return false; };
-    const auto never = [](std::size_t, Batch::Position) { assert(false); };
-    Bytes a{1,2,3}, c{4,5};
-    assert(b.append(0, 3, p, a, all));
-    a[0] = 9; // 入队后原缓冲可立即复用
-    assert(b.append(1, 3, p, c, all));
-    assert(!b.append(1, 4, p, c, all));
+    const Batch::Update move{p, 4, 0, 0, Batch::Kind::move};
+    const Batch::Update turn{p, 5, -42, 15, Batch::Kind::look};
+    Bytes a{1, 2, 3}, c{4, 5};
+    assert(b.append(0, 3, move, a));
+    a[0] = 9; // original storage may immediately be reused
+    assert(b.append(1, 3, turn, c));
+    assert(!b.append(1, 4, move, c));
     std::vector<Bytes> got(3);
     std::vector<std::size_t> commits;
-    const auto written = b.flush([&](std::size_t i, Batch::Bytes x) {
-        got[i].assign(x.begin(), x.end());
-        return i != 2;
-    }, [&](std::size_t s, Batch::Position) { commits.push_back(s); });
-    assert(written == 5 && got[0] == c && got[1] == Bytes({1,2,3}));
-    assert(got[2] == Bytes({1,2,3,4,5}));
-    assert((commits == std::vector<std::size_t>{0,1}));
-    assert(b.append(0, 3, p, a, [](std::size_t i){ return i == 2; }));
-    assert(b.append(1, 3, p, c, [](std::size_t i){ return i == 0; }));
+    const auto all = [](std::size_t, std::uint32_t) { return true; };
+    const auto written = b.flush([&](std::size_t i, auto build) {
+        build(all, [&](Batch::Bytes x) {
+            got[i].assign(x.begin(), x.end());
+            return i != 2;
+        });
+    }, [&](std::size_t s, const auto& u) {
+        if (s == 1) assert(u.kind == Batch::Kind::look && u.yaw == -42 && u.pitch == 15);
+        commits.push_back(s);
+    });
+    assert(written == 5 && got[0] == c && got[1] == Bytes({1, 2, 3}));
+    assert(got[2] == Bytes({1, 2, 3, 4, 5}));
+    assert((commits == std::vector<std::size_t>{0, 1}));
+    assert(b.append(0, 3, move, a));
+    assert(b.append(1, 3, turn, c));
     commits.clear();
-    assert(b.flush([](std::size_t i, Batch::Bytes) { return i == 0; },
-        [&](std::size_t s, Batch::Position) { commits.push_back(s); }) == 2);
+    assert(b.flush([&](std::size_t i, auto build) {
+        build([&](std::size_t subject, std::uint32_t epoch) {
+            return subject == 0 ? i == 2 && epoch == 4 : i == 0 && epoch == 5;
+        }, [&](Batch::Bytes) { return i == 0; });
+    }, [&](std::size_t s, const auto&) { commits.push_back(s); }) == 2);
     assert(commits == std::vector<std::size_t>{1});
-    assert(b.append(0, 2, p, a, all));
-    assert(b.flush(fail, never) == 0);
-    assert(b.append(0, 1, p, a, all));
-    assert(b.flush(fail, never) == 0);
-    assert(!b.append(0, 65, p, a, all) && !b.append(2, 2, p, a, all));
-    assert(!b.append(0, 2, p, {}, all) && !b.append(0, 2, p, Bytes(17), all));
-    for (std::uint8_t i = 0; i < 64; ++i) {
-        assert(b.append(i, 64, {double(i),0,0}, Bytes(16, i), all));
+
+    // Epoch changed after append. The new observer must not receive an old delta.
+    assert(b.append(0, 5, move, a));
+    const auto never = [](std::size_t, const auto&) { assert(false); };
+    assert(b.flush([&](std::size_t, auto build) {
+        build([](std::size_t, std::uint32_t epoch) { return epoch == 5; },
+              [](Batch::Bytes) { assert(false); return true; });
+    }, never) == 0);
+    const auto fail = [&](std::size_t, auto build) {
+        build(all, [](Batch::Bytes) { return false; });
+    };
+    assert(b.append(0, 2, move, a) && b.flush(fail, never) == 0);
+    assert(b.append(0, 1, move, a) && b.flush(fail, never) == 0);
+    assert(!b.append(2, 2, move, a) && !b.append(0, 0, move, a));
+    assert(!b.append(0, 2, move, {}) && !b.append(0, 2, move, Bytes(17)));
+
+    // Peer count exceeds batch capacity. Compare every byte against an
+    // independent scalar fanout for mixed positions, turns and head updates.
+    std::size_t comparisons = 0;
+    for (std::size_t peers : {3u, 63u, 64u, 65u, 128u, 256u, 513u, 1024u}) {
+        std::vector<Bytes> expected(peers);
+        std::vector<std::size_t> successes, actual;
+        std::size_t bytes = 0;
+        const auto visible = [](std::size_t i, std::size_t subject, std::uint32_t epoch) {
+            return (subject * 7 + epoch + i * 3) % 9 != 2;
+        };
+        for (std::uint32_t j = 0; j < Batch::limit; ++j) {
+            const auto s = (j * 13u) % peers;
+            Bytes data(j % 16 + 1, static_cast<std::uint8_t>(j));
+            const Batch::Update u{{double(j), 3, -4}, j, 7, -8, static_cast<Batch::Kind>(j % 4)};
+            assert(b.append(s, peers, u, data));
+            bool delivered = false;
+            for (std::size_t i = 0; i < peers; ++i) {
+                if (i == s || i % 13 == 0 || !visible(i, s, j)) continue;
+                expected[i].insert(expected[i].end(), data.begin(), data.end());
+                if (i % 5 != 0) {
+                    delivered = true;
+                    bytes += data.size();
+                }
+            }
+            if (delivered) successes.push_back(j);
+        }
+        assert(b.full() && !b.append(0, peers, move, a));
+        const auto total = b.flush([&](std::size_t i, auto build) {
+            if (i % 13 == 0) return;
+            build([&](std::size_t s, std::uint32_t epoch) {
+                ++comparisons;
+                return visible(i, s, epoch);
+            }, [&](Batch::Bytes data) {
+                assert(Bytes(data.begin(), data.end()) == expected[i]);
+                expected[i].clear();
+                return i % 5 != 0;
+            });
+        }, [&](std::size_t subject, const auto& u) {
+            assert(subject == (u.epoch * 13u) % peers && u.position.x == u.epoch);
+            assert(static_cast<unsigned>(u.kind) == u.epoch % 4);
+            actual.push_back(u.epoch);
+        });
+        assert(total == bytes && successes == actual && !b.full() && b.flush(fail, never) == 0);
+        for (const auto& want : expected) assert(want.empty());
     }
-    assert(!b.append(0, 64, p, a, all));
-    std::size_t count = 0;
-    const auto total = b.flush([](std::size_t i, Batch::Bytes data) {
-        assert(data.size() == 63*16);
-        for (std::size_t j=0; j<data.size(); ++j) assert(data[j] == j/16 + (j/16 >= i));
-        return true;
-    }, [&](std::size_t s, Batch::Position pos) { assert(s == count && pos.x == double(s)); ++count; });
-    assert(total == 64*63*16 && count == 64 && b.flush(fail, never) == 0);
-    std::puts("PASS range, order, exclusion, partial/all failures, reuse, full 64-bit mask");
+    std::printf("PASS viewer batches: %zu eligibility checks, stale epochs, failures and ordered deltas\n",
+                comparisons);
 }

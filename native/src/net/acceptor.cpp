@@ -7070,14 +7070,6 @@ constexpr double kPlayTrackRangeBlocks = player_views::range_blocks;
 /** 每实体前 N 个追踪包逐条打证据行（之后限流，避免刷屏）。 */
 constexpr std::uint64_t kPlayTrackLogPacketCount = 5;
 
-bool lite_move_batch_enabled(std::size_t peers) noexcept {
-    static const bool lite = [] {
-        const char* value = std::getenv("ASTRIUM_LITE");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return lite && peers >= 3 && peers <= mc::net::RelativeMoveBatch::limit;
-}
-
 /** 追踪统计（单写者 = 宿主 tick 线程；用于周期诊断/带宽证据，不进默认输出）。 */
 struct EntityTrackingStats {
     std::uint64_t rel_move = 0;      // 0x33
@@ -7272,24 +7264,46 @@ void entity_tracking_net_tick() {
     }
     std::uint64_t tick_bytes = 0;
     std::uint64_t tick_packets = 0;
-    const bool batch_moves = lite_move_batch_enabled(slots.size());
+    const bool batch_moves = slots.size() >= 3;
     static std::uint64_t tracked_view_revision = 0; // single host tracker thread
     const bool replay_pose = tracked_view_revision != pose_snapshot;
     tracked_view_revision = pose_snapshot;
+    using Kind = RelativeMoveBatch::Kind;
     RelativeMoveBatch moves;
     const auto flush_moves = [&] {
-        tick_bytes += moves.flush([&](std::size_t i, RelativeMoveBatch::Bytes bytes) {
+        tick_bytes += moves.flush([&](std::size_t i, auto build) {
             const auto& viewer = slots[i];
+            if (!viewer || viewer->closed || !viewer->player_ready) return;
             std::lock_guard publish(viewer->mob_publish_mutex);
-            return !viewer->closed && viewer->player_ready && !viewer->portal_travel_pending &&
-                    !viewer->respawning && play_slot_send(viewer, bytes.data(), bytes.size());
-        }, [&](std::size_t i, RelativeMoveBatch::Position pos) {
+            if (viewer->respawning || viewer->portal_travel_pending || viewer->player_view.players.empty()) return;
+            build([&](std::size_t index, std::uint32_t epoch) {
+                const auto& actor = *slots[index];
+                return player_pair_locked(*viewer, actor) != 0 &&
+                       actor.player_epoch.load(std::memory_order_acquire) == epoch;
+            }, [&](RelativeMoveBatch::Bytes bytes) {
+                return play_slot_send(viewer, bytes.data(), bytes.size());
+            });
+        }, [&](std::size_t i, const RelativeMoveBatch::Update& u) {
             auto& player = *slots[i];
-            player.track_base_x = pos.x;
-            player.track_base_y = pos.y;
-            player.track_base_z = pos.z;
+            if (u.kind == Kind::move || u.kind == Kind::move_look) {
+                player.track_base_x = u.position.x;
+                player.track_base_y = u.position.y;
+                player.track_base_z = u.position.z;
+            }
+            if (u.kind == Kind::look || u.kind == Kind::move_look) {
+                player.track_last_yaw = u.yaw;
+                player.track_last_pitch = u.pitch;
+            }
+            switch (u.kind) {
+                case Kind::move: ++g_entity_track_stats.rel_move; break;
+                case Kind::move_look: ++g_entity_track_stats.move_look; break;
+                case Kind::look: ++g_entity_track_stats.look; break;
+                case Kind::head:
+                    player.track_last_head = u.yaw;
+                    ++g_entity_track_stats.head;
+                    break;
+            }
             ++player.track_packets;
-            ++g_entity_track_stats.rel_move;
             ++tick_packets;
         });
     };
@@ -7306,10 +7320,18 @@ void entity_tracking_net_tick() {
         if (replay_pose && subject->pose_replay.load(std::memory_order_acquire)) {
             (void)sync_player_pose(subject, slots, pose_snapshot);
         }
+        const auto epoch = subject->player_epoch.load(std::memory_order_acquire);
         const mc::net::PlayPosition position = play_slot_position(subject);
         ++subject->track_ticks;
         const std::int8_t yaw_packed = mc::net::play_pack_degrees(position.yaw);
         const std::int8_t pitch_packed = mc::net::play_pack_degrees(position.pitch);
+        const auto enqueue = [&](const WriteBuffer& frame, Kind kind) {
+            if (!batch_moves || subject->track_packets < kPlayTrackLogPacketCount) return false;
+            if (moves.full()) flush_moves();
+            return moves.append(index, slots.size(),
+                    {{position.x, position.y, position.z}, epoch, yaw_packed, pitch_packed, kind},
+                    RelativeMoveBatch::Bytes{frame.data(), frame.size()});
+        };
         const bool rotation_changed =
             track_angle_differs(yaw_packed, subject->track_last_yaw) ||
             track_angle_differs(pitch_packed, subject->track_last_pitch);
@@ -7406,19 +7428,9 @@ void entity_tracking_net_tick() {
                     mc::net::append_play_entity_look(frame, subject->entity_id, yaw_packed,
                                                      pitch_packed, position.on_ground);
                 }
-                bool queued = false;
-                if (batch_moves && position_changed && !rotation_changed &&
-                    subject->track_packets >= kPlayTrackLogPacketCount) {
-                    const RelativeMoveBatch::Position subject_position{position.x, position.y, position.z};
-                    queued = moves.append(
-                        index, slots.size(), subject_position,
-                        RelativeMoveBatch::Bytes{frame.data(), frame.size()},
-                        [&](std::size_t peer) {
-                            if (!slots[peer] || slots[peer]->entity_id <= 0 || slots[peer] == subject) return false;
-                            std::lock_guard publish(slots[peer]->mob_publish_mutex);
-                            return player_pair_locked(*slots[peer], *subject) != 0;
-                        });
-                }
+                const auto kind = !position_changed ? Kind::look :
+                                  rotation_changed ? Kind::move_look : Kind::move;
+                const bool queued = enqueue(frame, kind);
                 const std::uint64_t recipients = queued ? 0 : send_now(subject, frame);
                 if (recipients > 0) {
                     if (position_changed) {  // flag3：只有真的发了位置才推进 base
@@ -7466,7 +7478,7 @@ void entity_tracking_net_tick() {
         if (track_angle_differs(head_packed, subject->track_last_head)) {
             mc::net::WriteBuffer frame;
             mc::net::append_play_entity_head_rotation(frame, subject->entity_id, head_packed);
-            const std::uint64_t recipients = send_now(subject, frame);
+            const std::uint64_t recipients = enqueue(frame, Kind::head) ? 0 : send_now(subject, frame);
             if (recipients > 0) {
                 subject->track_last_head = head_packed;
                 ++subject->track_packets;
