@@ -728,6 +728,9 @@ public final class NativeBridge {
     public static native byte[] worldPersistentData(int dimension);
     public static native boolean worldSetPersistentData(int dimension, byte[] namedCompound);
     public static native byte[] worldChunkData(int dimension, int cx, int cz);
+    /** Publish one ordinary Eye of Ender. Called inside the validated hand transaction. */
+    public static native boolean launchEnderEye(int entityId, int dimension, double x, double y, double z,
+                                                int targetX, int targetY, int targetZ);
     /** Locate a map target. Returns [index into keys, block X, block Z]. */
     public static native int[] worldSearchStructures(int dimension, int x, int z, int chunkRadius,
                                                      boolean unexplored, String[] keys);

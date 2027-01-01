@@ -24,6 +24,7 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
     private final EnumSet<EntityType> allowed = EnumSet.noneOf(EntityType.class);
     private final ArrayList<String> births = new ArrayList<>();
     private int root, nether, end, admitted;
+    private boolean hunt;
     private String fault = "-";
 
     @Override public void onEnable() { getServer().getPluginManager().registerEvents(this, this); }
@@ -56,7 +57,7 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
             }
             default -> check(false, "environment");
         }
-        if (environment != Environment.NORMAL && allowed.remove(mob.getType())) {
+        if ((environment == Environment.NORMAL) == hunt && allowed.remove(mob.getType())) {
             births.add(mob.getEntityId() + "/" + environment + "/" + mob.getType() + "/" +
                     location.getX() + "/" + location.getY() + "/" + location.getZ());
         } else {
@@ -75,6 +76,10 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
             switch (args[0]) {
                 case "pair" -> {
                     allowed.add(EntityType.ZOMBIFIED_PIGLIN);
+                    allowed.add(EntityType.ENDERMAN);
+                }
+                case "hunt" -> {
+                    hunt = true;
                     allowed.add(EntityType.ENDERMAN);
                 }
                 case "blaze" -> allowed.add(EntityType.BLAZE);

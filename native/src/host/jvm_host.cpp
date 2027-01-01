@@ -4075,6 +4075,14 @@ jlongArray JNICALL mc_jni_mobSnapshot(JNIEnv* env, jclass, jint dimension, jint 
     return mob_snapshot_rows(env,dimension,wanted,false);
 }
 
+jboolean JNICALL mc_jni_launchEnderEye(JNIEnv* env, jclass, jint actor, jint dimension,
+        jdouble x, jdouble y, jdouble z, jint tx, jint ty, jint tz) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env, "launchEnderEye")) return JNI_FALSE;
+    return mc::net::launch_ender_eye(actor,dimension,x,y,z,tx,ty,tz) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_launchEnderEye", JNI_FALSE)
+}
+
 jlongArray JNICALL mc_jni_endDragonBattle(JNIEnv* env, jclass) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env, "endDragonBattle")) return nullptr;
@@ -5292,6 +5300,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("mobTrackers"), const_cast<char*>("(II)[I"), to_jni_fn(&mc_jni_mobTrackers)},
             };
             rc = env_->RegisterNatives(local, mobs, static_cast<jint>(std::size(mobs)));
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"launchEnderEye","(IIDDDIII)Z")) {
+                    JNINativeMethod eye = {const_cast<char*>("launchEnderEye"),
+                            const_cast<char*>("(IIDDDIII)Z"),to_jni_fn(&mc_jni_launchEnderEye)};
+                    rc = env_->RegisterNatives(local,&eye,1);
+                } else env_->ExceptionClear();
+            }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
                 if (env_->GetStaticMethodID(local,"endDragonBattle","()[J")) {
                     JNINativeMethod dragon[] = {

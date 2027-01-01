@@ -31,6 +31,7 @@
 #include "../world/redstone.h"      // G2：最小可用红石体系（规则/交互/延迟刻/探针）
 #include "../world/experience_orbs.h"
 #include "../world/projectiles.h"
+#include "../net/dimension_bridge.h"
 #include "../world/itemdrop_storage.h"
 #include "../world/mobs.h"          // 生物子系统：/summon、AI、刷怪、网络同步、探针
 #include "../world/worldplay.h"     // 世界模拟：流体/重力方块/随机刻/火（规则+tick）
@@ -2994,6 +2995,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "[xp] failed to load %s/experience-orbs.dat; preserving original\n",
                                  mobs_dir.c_str());
                 }
+                if (!mc::net::load_ender_eyes(mobs_dir.c_str())) {
+                    std::fprintf(stderr, "[eyes] invalid save, disabling throws: %s/ender-eyes.dat\n", mobs_dir.c_str());
+                }
                 const int arrows = mc::projectiles::load(mobs_dir.c_str());
                 if (arrows > 0) {
                     std::printf("[projectiles] restored %d projectile(s) <- %s/projectiles.dat\n", arrows, mobs_dir.c_str());
@@ -3478,6 +3482,9 @@ int main(int argc, char** argv) {
             attached_store != nullptr ? attached_store : mc_store_current();
         const std::string mobs_dir = mobs_world_dir_for(opt, mobs_store);
         if (!mobs_dir.empty()) {
+            if (!mc::net::save_ender_eyes(mobs_dir.c_str())) {
+                std::fprintf(stderr, "[eyes] save skipped or failed: %s/ender-eyes.dat\n", mobs_dir.c_str());
+            }
             const int drops = mc_itemdrop_storage_save(mobs_dir.c_str());
             if (drops > 0) {
                 std::printf("[itemdrop] saved %d drop(s) -> %s/item-drops.dat\n", drops, mobs_dir.c_str());

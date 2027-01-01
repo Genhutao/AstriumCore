@@ -176,7 +176,7 @@ final class PlayerItemUse {
     }
 
     /** An air click has no block to use. Its item decision is independent. */
-    private boolean usingContainer;
+    private boolean usingTargetedItem;
 
     String beginNetwork(EquipmentSlot hand) {
         return beginNetwork(hand, Float.NaN, Float.NaN);
@@ -184,18 +184,20 @@ final class PlayerItemUse {
 
     String beginNetwork(EquipmentSlot hand, float yaw, float pitch) {
         requireHost();
-        if (usingContainer || active != null || PlayerTeleports.transferring(owner) || owner.getHealth() <= 0) {
+        if (usingTargetedItem || active != null || PlayerTeleports.transferring(owner) || owner.getHealth() <= 0) {
             return "UNAVAILABLE";
         }
         var inventory = PlayerProtection.inventory(owner);
-        var container = inventory.liquidContainerInHand(hand);
-        if (container != null) {
-            if (cooldown(group(container.before())) > 0) return "COOLDOWN";
-            usingContainer = true;
+        var held = inventory.targetedUseInHand(hand);
+        if (held != null) {
+            if (cooldown(group(held.before())) > 0) return "COOLDOWN";
+            usingTargetedItem = true;
             try {
-                return PlayerBuckets.use(owner, inventory, container, hand, yaw, pitch);
+                if (held.before().getType() == Material.ENDER_EYE)
+                    return PlayerEnderEyes.use(owner, inventory, held, hand, yaw, pitch);
+                return PlayerBuckets.use(owner, inventory, held, hand, yaw, pitch);
             } finally {
-                usingContainer = false;
+                usingTargetedItem = false;
             }
         }
         var plugins = BukkitBridge.pluginManager();

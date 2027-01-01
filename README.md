@@ -6,6 +6,8 @@ AstriumCore 以 Minecraft 1.21.11（协议 774）为默认版本。C++ 处理区
 
 ### 服务器开发入口
 
+最新生存进度见[动物繁殖与跨维度刷怪](docs/audits/2027-01-01-animal-life.md)、[末影之眼寻路](docs/audits/2027-01-01-ender-eyes.md)和[末影龙战斗](docs/audits/2027-01-01-dragon.md)。协议 774 已分段验证要塞寻路、开门、击杀和返回。完整的新档无指令通关仍待验证。
+
 - [当前构建与交接](docs/HANDOVER.md)和[实测结果与已知边界](docs/audits/2027-01-01-release.md)
 - [版本验证工具](tools/minecraft-versions/README.md)覆盖显式启用的离线回环适配、代理路径与原生预览。分开统计可写世界、只读预览和代理转接。
 - [区块与登录压测](docs/audits/2026-12-30-play-performance.md)、[存档与世界生成](docs/audits/2026-12-29-world-storage.md)、[容器自动化与计时](docs/audits/2027-01-01-cooking.md)

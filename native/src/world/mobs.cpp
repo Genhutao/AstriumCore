@@ -671,7 +671,15 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
             if (hostile && !mc::rules::enabled(mc::rules::Id::SpawnMonsters)) continue;
             if (hostile && *hostile_near >= (fast ? 6 : kHostileCapPerPlayer)) return 0;
             if (!hostile && *passive_near >= (fast ? 4 : kPassiveCapPerPlayer)) return 0;
-            type = (hostile ? monsters : animals)[rng_next(world) % 4];
+            // Pearls must be obtainable before the first trip to the End.
+            // Give endermen a rare night slot and require three dry air cells.
+            if (hostile && night && rng_next(world) % 32u == 0) {
+                if (sy > 317 || mc_store_get(store,x,sy,z) || mc_store_get(store,x,sy+1,z) ||
+                    mc_store_get(store,x,sy+2,z)) continue;
+                type = "enderman";
+            } else {
+                type = (hostile ? monsters : animals)[rng_next(world) % 4];
+            }
         } else {
             type = cavern_spawn(world.dimension, store, x, z, p.y, sy);
             if (!type) continue;

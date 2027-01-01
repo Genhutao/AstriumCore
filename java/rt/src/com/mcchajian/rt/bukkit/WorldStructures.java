@@ -65,6 +65,32 @@ final class WorldStructures {
         return new Result(type, new Location(world, hit[1], 0, hit[2]));
     }
 
+    /** Same 100-chunk search as the item. Never generate or load the destination for its Y. */
+    Location enderEyeTarget(Location origin) {
+        if (world.dimensionId() != 0 || origin.getWorld() != world) return null;
+        var result = locate(origin, 100, false, List.of(Structure.STRONGHOLD));
+        if (result == null) return null;
+        var target = result.getLocation();
+        int cx = target.getBlockX() >> 4, cz = target.getBlockZ() >> 4;
+        // Structure search returns the chunk anchor. Astrium's ring is centred at local 8,8
+        // one block above its floor, even when the start is not loaded yet.
+        boolean generated = true;
+        if (world.isChunkLoaded(cx, cz)) {
+            for (Start start : at(cx, cz, false).starts) {
+                if (start.structure != Structure.STRONGHOLD) continue;
+                generated = start.generated;
+                double y = start.pieces.getFirst().bounds.getMinY() + (generated ? 1 : 0);
+                if (y >= world.getMinHeight() && y < world.getMaxHeight()) target.setY(y);
+                break;
+            }
+        }
+        if (generated) {
+            target.setX((cx << 4) + 8);
+            target.setZ((cz << 4) + 8);
+        }
+        return target;
+    }
+
     StructureSearchResult locate(Location origin, StructureType type, int radius, boolean unexplored) {
         Objects.requireNonNull(type, "structure type");
         return locate(origin, radius, unexplored,

@@ -2115,6 +2115,10 @@ public final class McWorld implements org.bukkit.World {
             org.bukkit.StructureType type, int radius, boolean unexplored) {
         return structures.locate(origin, type, radius, unexplored);
     }
+    org.bukkit.Location enderEyeTarget(org.bukkit.Location origin) {
+        return structures.enderEyeTarget(origin);
+    }
+
     @Override public org.bukkit.util.StructureSearchResult locateNearestStructure(org.bukkit.Location origin,
             org.bukkit.generator.structure.Structure structure, int radius, boolean unexplored) {
         return structures.locate(origin, radius, unexplored, java.util.List.of(structure));

@@ -1,0 +1,11 @@
+name: EyeProbe
+version: "1.0"
+main: probe.EyeProbe
+api-version: "1.21"
+commands:
+  eyeprobe:
+    description: Inspect eye throws in a disposable server
+    permission: eyeprobe.admin
+permissions:
+  eyeprobe.admin:
+    default: op

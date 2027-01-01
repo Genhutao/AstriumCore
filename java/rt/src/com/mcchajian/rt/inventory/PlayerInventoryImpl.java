@@ -465,13 +465,32 @@ public final class PlayerInventoryImpl implements PlayerInventory {
                 current.before.getType() != Material.SNOWBALL && current.before.getType() != Material.EGG &&
                 current.before.getType() != Material.BLUE_EGG && current.before.getType() != Material.BROWN_EGG) ||
                 (current.index != heldSlot && current.index != InventoryLayout.SLOT_OFFHAND)) return false;
+        return publishThrow(current.index, current.before, consume, publish);
+    }
+
+    /** The eye may be dropped back into the world as a plain item. Keep custom components in hand. */
+    public synchronized boolean commitEnderEye(HandSlot hand, boolean consume,
+                                               java.util.function.BooleanSupplier publish) {
+        if (hand == null || (hand.index != heldSlot && hand.index != InventoryLayout.SLOT_OFFHAND)
+                || !currentHandSlot(hand) || !plainEnderEye(slots[hand.index])) return false;
+        return publishThrow(hand.index, hand.before, consume, publish);
+    }
+
+    public static boolean plainEnderEye(ItemStack item) {
+        return item != null && item.getClass() == ItemStack.class && item.getType() == Material.ENDER_EYE
+                && !item.isModItem() && !item.hasItemMeta() && item.getAmount() > 0
+                && item.getAmount() <= item.getMaxStackSize();
+    }
+
+    private boolean publishThrow(int index, ItemStack before, boolean consume,
+                                 java.util.function.BooleanSupplier publish) {
         ItemStack remaining = null;
-        if (consume && current.before.getAmount() > 1) {
-            remaining = current.before.clone();
+        if (consume && before.getAmount() > 1) {
+            remaining = before.clone();
             remaining.setAmount(remaining.getAmount() - 1);
         }
         if (!publish.getAsBoolean()) return false;
-        if (consume) setInternalItem(current.index, remaining);
+        if (consume) setInternalItem(index, remaining);
         return true;
     }
 
@@ -522,13 +541,18 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         return true;
     }
 
-    /** Avoid copying arbitrary item components on every ordinary 0x40 packet. */
     public synchronized HandSlot liquidContainerInHand(EquipmentSlot hand) {
+        var held = targetedUseInHand(hand);
+        return held != null && held.before.getType() != Material.ENDER_EYE ? held : null;
+    }
+
+    /** Avoid copying arbitrary item components on every ordinary 0x40 packet. */
+    public synchronized HandSlot targetedUseInHand(EquipmentSlot hand) {
         int index = indexOf(hand);
         var item = slots[index];
         if (isEmpty(item) || item.isModItem() || opaqueOrigins[index] != null) return null;
         return switch (item.getType()) {
-            case BUCKET, WATER_BUCKET, LAVA_BUCKET, POWDER_SNOW_BUCKET, GLASS_BOTTLE -> handSlot(index);
+            case BUCKET, WATER_BUCKET, LAVA_BUCKET, POWDER_SNOW_BUCKET, GLASS_BOTTLE, ENDER_EYE -> handSlot(index);
             default -> null;
         };
     }

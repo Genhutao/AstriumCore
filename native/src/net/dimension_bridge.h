@@ -33,6 +33,9 @@ namespace mc::net {
 void item_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void arrow_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
+bool load_ender_eyes(const char* root) noexcept;
+bool save_ender_eyes(const char* root) noexcept;
+bool launch_ender_eye(int actor, int dimension, double x, double y, double z, int tx, int ty, int tz);
 // Only populated during the synchronous dragon bar refresh.
 const std::vector<std::int32_t>* current_dragon_viewers();
 void mob_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);

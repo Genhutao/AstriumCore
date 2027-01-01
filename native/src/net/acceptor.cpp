@@ -130,6 +130,8 @@
 #include "../world/melee_reach.h"
 #include "../world/mob_worlds.h"
 #include "../world/end_battle.h"
+#include "../world/ender_eye.h"
+#include "../world/ender_eye_storage.h"
 #include "../world/mob_storage.h"
 #include "../world/collision_shapes.h"
 #include "../world/mobs.h"        // 生物子系统：/summon、AI、网络快照（mob_net_tick）
@@ -939,6 +941,7 @@ struct PlaySlot : PlayOutbox {
     std::vector<std::int32_t> published_orbs;
     // Sorted only while holding mob_publish_mutex. Never publish before the frame is accepted.
     std::vector<std::int32_t> published_arrows;
+    std::vector<std::int32_t> published_eyes;
     bool arrow_repair = false;
     std::mutex mob_publish_mutex;
     PlayChunkScope mob_scope;
@@ -14723,6 +14726,8 @@ bool handle_play_client_command(std::uint64_t conn_index,
         runtime.slot->published_orbs.clear();
         append_play_remove_entities(frame, runtime.slot->published_arrows.data(), runtime.slot->published_arrows.size());
         runtime.slot->published_arrows.clear();
+        append_play_remove_entities(frame, runtime.slot->published_eyes.data(), runtime.slot->published_eyes.size());
+        runtime.slot->published_eyes.clear();
         runtime.slot->active_hand.store(0, std::memory_order_release);
         runtime.slot->player_epoch.fetch_add(1, std::memory_order_acq_rel);
         g_pose_view_revision.fetch_add(1, std::memory_order_release);
@@ -17532,18 +17537,23 @@ bool commit_managed_item(const ManagedPlacement& request) {
     return committed;
 }
 
-void broadcast_menu_level_event(mc::containers::Position p, int event_id, int data, int dimension) {
+void append_level_event(WriteBuffer& frame, mc::containers::Position p, int event_id, int data) {
     // PLAY 774 ClientboundLevelEventPacket: COMPOSTER_FILL=1500, SMITHING_TABLE_USE=1044。
     constexpr int kLevelEvent = 0x2D;
     const auto packed = ((static_cast<std::uint64_t>(p.x) & 0x3FFFFFFULL) << 38) |
                         ((static_cast<std::uint64_t>(p.z) & 0x3FFFFFFULL) << 12) |
                          (static_cast<std::uint64_t>(p.y) & 0xFFFULL);
-    WriteBuffer payload, frame;
+    WriteBuffer payload;
     payload.append_i32(event_id);
     payload.append_i64(static_cast<std::int64_t>(packed));
     payload.append_i32(data);
     payload.append_u8(0);
     packet_append(frame, kLevelEvent, payload.data(), payload.size());
+}
+
+void broadcast_menu_level_event(mc::containers::Position p, int event_id, int data, int dimension) {
+    WriteBuffer frame;
+    append_level_event(frame,p,event_id,data);
     (void)broadcast_play_world_frame(frame, dimension);
 }
 
@@ -22350,6 +22360,7 @@ void experience_net_tick() {
 
 // The tracker shares the host tick's private PlaySlot and combat helpers.
 #include "projectile_tick.inl"
+#include "ender_eye_tick.inl"
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -22422,6 +22433,8 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
     runtime.slot->published_orbs.clear();
     append_play_remove_entities(frame, runtime.slot->published_arrows.data(), runtime.slot->published_arrows.size());
     runtime.slot->published_arrows.clear();
+    append_play_remove_entities(frame, runtime.slot->published_eyes.data(), runtime.slot->published_eyes.size());
+    runtime.slot->published_eyes.clear();
     runtime.slot->active_hand.store(0, std::memory_order_release);
     runtime.slot->player_epoch.fetch_add(1, std::memory_order_acq_rel);
     g_pose_view_revision.fetch_add(1, std::memory_order_release);
@@ -22671,6 +22684,56 @@ void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32
     }
 }
 
+bool load_ender_eyes(const char* root) noexcept {
+    eye_tick::writable = false;
+    eye_tick::active.clear();
+    try {
+        std::vector<mc::ender_eye::Flight> rows;
+        if (!mc::ender_eye::load(root, rows) || rows.size() > eye_tick::kLimit) return false;
+        std::vector<eye_tick::Eye> restored;
+        restored.reserve(rows.size());
+        for (const auto& flight : rows) {
+            eye_tick::Eye eye{};
+            eye.flight = flight;
+            eye.pitch = .4f;
+            if (flight.life == mc::ender_eye::kLifetime) {
+                if (!flight.survives) continue;
+                eye.result = mc::ender_eye::Result::drop;
+            }
+            if (!eye_tick::assign_id(eye)) return false;
+            restored.push_back(eye);
+        }
+        eye_tick::active.swap(restored);
+        eye_tick::writable = true;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool save_ender_eyes(const char* root) noexcept {
+    if (!eye_tick::writable) return false;
+    try {
+        std::vector<mc::ender_eye::Flight> rows;
+        rows.reserve(eye_tick::active.size());
+        for (const auto& eye : eye_tick::active) {
+            if (eye.delivered || eye.result == mc::ender_eye::Result::shatter) continue;
+            auto& saved = rows.emplace_back(eye.flight);
+            if (eye.result == mc::ender_eye::Result::drop) {
+                saved.life = mc::ender_eye::kLifetime;
+                saved.survives = true;
+            }
+        }
+        return mc::ender_eye::save(root, rows);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool launch_ender_eye(int actor, int dimension, double x, double y, double z, int tx, int ty, int tz) {
+    return eye_tick::admit(actor,dimension,x,y,z,tx,ty,tz);
+}
+
 const std::vector<std::int32_t>* current_dragon_viewers() {
     return dragon_viewers;
 }
@@ -22805,6 +22868,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     // new PlaySlot position before itemdrop_net_sync_players mirrors slots to
     // the entity pool, otherwise Bukkit sees the old location for one tick.
     if (projectile_net_tick()) adopt_java_server_teleports_tick();
+    eye_tick::tick();
     // P1-10：掉落物实体（spawn 队列 drain / 物理 / 拾取 / 客户端 Add-Data-Remove 同步）。
     // 全部在宿主 tick 线程执行（itemdrop 侧车单写者 = 本线程）；无掉落物/无线上玩家时
     // 只做一次"空队列 + active=0"判断即返回（默认运行零额外成本、零输出）。

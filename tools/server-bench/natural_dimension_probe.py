@@ -257,6 +257,29 @@ def normal_range(out, args):
     return dict(directory=normal.name, ticks=ticks, state=row)
 
 
+def overworld(out, args):
+    # Start in a fresh overworld and admit just one natural enderman. An End
+    # visit must not be a prerequisite for obtaining a pearl.
+    hunt = stage(args, 'natural-night', ADMIN)
+    shutil.copytree(out / 'plugins', hunt / 'plugins')
+    with server(hunt, args, 'night', ADMIN, **FAST) as (admin, _):
+        command(admin, '/gamemode survival', 'Survival')
+        command(admin, '/time set 6000', 'Set the time to')
+        state(admin, 'hunt')
+        rule(admin, 'doMobSpawning', True)
+        day = await_state(admin, lambda row: row['root'] >= 12, 'daytime spawns')
+        check(day['admitted'] == 0 and not additions(admin), 'daytime enderman', day)
+        command(admin, '/time set 18000', 'Set the time to')
+        row = await_state(admin, lambda r: r['admitted'] == 1, 'nighttime enderman')
+        rule(admin, 'doMobSpawning', False)
+        wire, = row['births']
+        check(row['actors'] == {wire: ['NORMAL', 'ENDERMAN', 'NATURAL']}, 'night mob', row)
+        check([(entry['id'], entry['type']) for entry in additions(admin)] == [(wire, 41)],
+              'night wire', additions(admin))
+        print('PASS natural overworld enderman before any dimension travel', row, flush=True)
+        return row
+
+
 def main():
     parser = arguments(__doc__)
     parser.add_argument('--deps-cp', type=Path, help='alternate Paper dependency classpath file')
@@ -269,7 +292,8 @@ def main():
     check_save(out)
     reloaded = reload_world(out, args)
     check_save(out)
-    result = dict(protocol=774, initial=first, reloaded=reloaded, normal=normal_range(out, args))
+    result = dict(protocol=774, initial=first, reloaded=reloaded, normal=normal_range(out, args),
+                  night=overworld(out, args))
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf8')
     print('PASS', out / 'result.json')
 

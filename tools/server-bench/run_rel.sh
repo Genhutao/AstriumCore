@@ -308,7 +308,7 @@ else
   fi
   PAPER_CHECKS=(grindstone managed_dimension dimension_light chunk_api inhabited_time world_query persistent_api checkpoint recipe_api
                 ray world_handle tag_api blockdata dig_progress placement_support vertical_placement offhand_placement
-                bucket cauldron ender_chest craft_batch drop_keys menu_api tile_api oven_api breeding natural_dimension dragon_battle)
+                bucket cauldron ender_chest craft_batch drop_keys menu_api tile_api oven_api breeding natural_dimension dragon_battle eye_of_ender)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \
@@ -325,6 +325,8 @@ else
     done
     run_logged rel-dragon-events 900 python -B -X utf8 tools/server-bench/dragon_battle_probe.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/dragon-events" --events
+    run_logged rel-eye-events 900 python -B -X utf8 tools/server-bench/eye_of_ender_probe.py \
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/eye-events" --events
     run_logged rel-crafting 240 python -B -X utf8 tools/server-bench/crafting_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/crafting" --seconds 55
     run_logged rel-furnace 240 python -B -X utf8 tools/server-bench/furnace_probe.py \
@@ -373,6 +375,7 @@ else
     skip rel-play-load "host or fixture world missing"
     skip rel-play-stream "host or fixture world missing"
     skip rel-dragon-events "host or fixture world missing"
+    skip rel-eye-events "host or fixture world missing"
     skip rel-crafting "host or fixture world missing"
     skip rel-furnace "host or fixture world missing"
     skip rel-container "host or fixture world missing"
