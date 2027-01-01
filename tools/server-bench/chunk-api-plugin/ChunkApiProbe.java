@@ -275,8 +275,12 @@ public final class ChunkApiProbe extends JavaPlugin {
         check(before.getRawBiomeTemperature(2, 64, 2) == w.getTemperature(2, 64, 2)
                 && w.getBlockAt(2, 64, 2).getHumidity() == 0, "climate");
         check(!before.isSectionEmpty((220 - w.getMinHeight()) / 16), "populated section");
-        int sky = w.getEnvironment() == World.Environment.NORMAL ? 15 : 0;
-        check(before.getBlockSkyLight(2, 222, 2) == sky, "sky");
+        int sky = w.getEnvironment() == World.Environment.NETHER ? 0 : 15;
+        check(w.hasSkyLight() == (sky == 15) && w.isFixedTime() == (w.getEnvironment() != World.Environment.NORMAL),
+                "dimension light and time");
+        int liveSky = w.getBlockAt(2, 222, 2).getLightFromSky();
+        int savedSky = before.getBlockSkyLight(2, 222, 2);
+        check(liveSky == sky && savedSky == sky, "live/snapshot sky " + liveSky + "/" + savedSky);
         check(before.getBlockEmittedLight(15, 221, 2) == 14 && neighbor.getBlockEmittedLight(0, 221, 2) == 13,
                 "cross border lighting " + before.getBlockEmittedLight(15, 221, 2) + "/" + neighbor.getBlockEmittedLight(0, 221, 2));
         check(w.getBlockAt(16, 221, 2).getLightFromBlocks() == 13, "neighbor live");

@@ -1966,7 +1966,8 @@ public final class McWorld implements org.bukkit.World {
         return false;
     }
     @Override public boolean hasSkyLight() {
-        return dimension == 0;
+        // 1.21.11's End dimension has sky light despite its dark skybox and fixed time.
+        return dimension != 1;
     }
     private static WeatherChanges liveWeather() {
         if (!worldtimeNative()) throw new IllegalStateException("World weather is unavailable.");
@@ -2021,17 +2022,38 @@ public final class McWorld implements org.bukkit.World {
         return !s.raining && !s.thundering;
     }
     @Override public boolean isDayTime() {
-        // Bukkit 语义（CraftWorld.isDayTime）：time = getTime()（0..23999 当日时间），
-        // 白天 = time < 12300 || time > 23850。真实数据源：level.dat 的 DayTime。
-        final long time = getTime();
-        return time < 12300L || time > 23850L;
+        // A fixed-time dimension never counts as daytime, even under full sky light.
+        if (isFixedTime()) return false;
+        if (worldtimeNative()) {
+            try {
+                return NativeBridge.worldSkyDarken() < 4;
+            } catch (UnsatisfiedLinkError legacy) {
+                int flags = NativeBridge.worldtimeWeatherFlags();
+                return fallbackSkyDarken(getTime(), (flags & 1) != 0, (flags & 2) != 0) < 4;
+            }
+        }
+        long time = getTime();
+        LevelDat.Snapshot level = LevelDat.snapshot();
+        return fallbackSkyDarken(time, level != null && level.raining, level != null && level.thundering) < 4;
     }
+
+    /** Default 1.21.11 daylight timeline for a stand-alone JVM or older native host. */
+    static int fallbackSkyDarken(long time, boolean rain, boolean thunder) {
+        int tick = Math.floorMod(time, 24000);
+        // Interpolation spans 1,803 ticks in both directions, including the midnight wrap.
+        int twilight = tick < 133 ? 133 - tick : tick >= 22330 ? 24133 - tick
+                : Math.clamp(tick - 11867, 0, 1803);
+        float light = 15f * (1f + (twilight / 1803f) * (4f / 15f - 1f));
+        if (rain) light += (4f - light) * (thunder ? 0.52734375f : 0.3125f);
+        return (int) (15f - light);
+    }
+
     @Override public boolean isEnabled(io.papermc.paper.world.flag.FeatureDependant feature) {
         var required = feature.requiredFeatures();
         return required.isEmpty() || getFeatureFlags().containsAll(required);
     }
     @Override public boolean isFixedTime() {
-        throw new UnsupportedOperationException("not implemented: isFixedTime（缺服务器配置源：time / fixed-time 未维护，未解析 server.properties）");
+        return dimension != 0;
     }
     @Override public boolean isGameRule(String name) {
         var rule = GameRuleBindings.find(name);

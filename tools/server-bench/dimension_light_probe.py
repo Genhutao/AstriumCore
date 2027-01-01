@@ -1,4 +1,4 @@
-"""Real 774 block-light test in the two 0..255 worlds, including borders and reload."""
+"""Real 774 sky and block light in the two 0..255 worlds, including borders and reload."""
 from __future__ import annotations
 
 import json
@@ -16,10 +16,12 @@ FULL = (1 << 18) - 1
 DARK = bytes(2048)
 TORCH = {(-1, 221, -1): 14, (0, 221, -1): 13, (-1, 221, 0): 13, (0, 221, 0): 12,
          (-1, 224, -1): 11, (-1, 234, -1): 1, (-1, 235, -1): 0}
+SHADOW = {(-1, 220, -1): 0, (-1, 221, -1): 15, (-1, 219, -1): 14,
+          (-1, 162, -1): 14, (0, 220, 0): 15, (-1, 219, 0): 15, (0, 162, -1): 15}
 EDGES = {(8, 255, 8): 15, (8, 0, 8): 15}
 
 
-def update(body):
+def update(body, dim=None):
     def number():
         nonlocal pos
         value, pos = fp.read_vi(body, pos)
@@ -39,31 +41,46 @@ def update(body):
         check(value & ~FULL == 0, 'overworld bit in side light mask', hex(value))
         masks.append(value)
     sky, data, no_sky, dark = masks
-    check(not sky and not no_sky and not (data & dark) and (data | dark),
-          'invalid live light masks', masks)
-    check(number() == 0 and number() == data.bit_count(), 'light array count', masks)
-    layers = {}
-    for i in range(18):
-        if dark & (1 << i):
-            layers[i] = DARK
-        if data & (1 << i):
-            check(number() == len(DARK), 'light array length')
-            layers[i] = body[pos:pos + len(DARK)]
-            check(len(layers[i]) == len(DARK) and layers[i] != DARK, 'empty array not encoded in mask')
-            pos += len(DARK)
+    check(not (data & dark or sky & no_sky) and any(masks), 'invalid live light masks', masks)
+    if dim == 1:
+        check(not sky and not no_sky, 'Nether received sky update', masks)
+
+    def read_layers(mask, empty):
+        check(number() == mask.bit_count(), 'light array count', masks)
+        layers = {}
+        nonlocal pos
+        for i in range(18):
+            if empty & (1 << i):
+                layers[i] = DARK
+            if mask & (1 << i):
+                check(number() == len(DARK), 'light array length')
+                layers[i] = body[pos:pos + len(DARK)]
+                check(len(layers[i]) == len(DARK) and layers[i] != DARK, 'empty array not encoded in mask')
+                pos += len(DARK)
+        return layers
+
+    sky_layers = read_layers(sky, no_sky)
+    blocks = read_layers(data, dark)
     check(pos == len(body), 'light packet tail')
-    return key, layers
+    return key, blocks, sky_layers
 
 
-def full(body):
+def full(body, dim):
     parsed = parse_chunk_payload(body, decode_blocks=False, section_count=16)
-    check(parsed['sky_mask'] == 0 and parsed['sky_empty'] == FULL and not parsed['sky_arrays'],
-          'unwanted skylight')
-    data, dark = parsed['block_mask'], parsed['block_empty']
-    check((data | dark) == FULL and not (data & dark), 'incomplete block light', data, dark)
-    check(len(parsed['block_arrays']) == data.bit_count(), 'missing block array')
-    return (parsed['cx'], parsed['cz']), {i: DARK if dark & (1 << i) else parsed['block_arrays'][i]
-                                          for i in range(18)}
+
+    def layers(name):
+        data, dark = parsed[name + '_mask'], parsed[name + '_empty']
+        check((data | dark) == FULL and not (data & dark), 'incomplete light', name, data, dark)
+        arrays = parsed[name + '_arrays']
+        check(len(arrays) == data.bit_count(), 'missing array', name)
+        return {i: DARK if dark & (1 << i) else arrays[i] for i in range(18)}
+
+    sky = layers('sky')
+    if dim == 1:
+        check(not parsed['sky_mask'], 'Nether received skylight')
+    else:
+        check(sky[17] == bytes([255]) * 2048, 'End top sky border')
+    return (parsed['cx'], parsed['cz']), layers('block'), sky
 
 
 def levels(cache, markers):
@@ -75,7 +92,7 @@ def levels(cache, markers):
     return result
 
 
-def wait_lights(bot, start, want, initial=False):
+def wait_lights(bot, start, want, dim, *, initial=False, sky=False):
     cache = {}
     offset = start
     deadline = time.monotonic() + 20
@@ -83,14 +100,15 @@ def wait_lights(bot, start, want, initial=False):
         end = len(bot.packets)
         for pid, body, _ in bot.packets[offset:end]:
             if pid == (0x2c if initial else 0x2f):
-                key, layers = (full if initial else update)(body)
+                key, blocks, sun = (full if initial else update)(body, dim)
+                layers = sun if sky else blocks
                 cache.setdefault(key, {}).update(layers)
         offset = end
         actual = levels(cache, want)
         if want == actual:
             return cache
         check(time.monotonic() < deadline, bot.name, 'initial' if initial else 'live',
-              'incorrect light', want, actual, sorted(cache), bot.error)
+              'incorrect skylight' if sky else 'incorrect block light', want, actual, sorted(cache), bot.error)
         time.sleep(.025)
 
 
@@ -113,18 +131,25 @@ def phase(args, out, restart, reference):
                 starts.append(len(client.packets))
                 travel(client, dim, 4.5 if client is bot else 5.5)
             if not restart:
-                edit(bot, (-1, 220, -1), 'stone')
+                for client, start in zip((bot, near), starts):
+                    wait_lights(client, start, dict.fromkeys(SHADOW, 15 if dim == 2 else 0),
+                                dim, initial=True, sky=True)
                 starts = [len(c.packets) for c in (bot, near)]
+                edit(bot, (-1, 220, -1), 'stone')
                 edit(bot, (-1, 221, -1), 'torch')
                 for pos in EDGES:
                     edit(bot, pos, 'glowstone')
             observed = []
             for client, start in zip((bot, near), starts):
-                lit = wait_lights(client, start, TORCH | EDGES, initial=restart)
+                lit = wait_lights(client, start, TORCH | EDGES, dim, initial=restart)
                 # Compare all transmitted block-light bytes for the two affected
                 # upper sections, not only the sampled nibbles.
                 observed.append({(x, z, i): lit[x, z][i] for x in (-1, 0) for z in (-1, 0)
                                  for i in (14, 15)})
+                if dim == 2:
+                    sun = wait_lights(client, start, SHADOW, dim, initial=restart, sky=True)
+                    observed[-1].update({(x, z, -i): sun[x, z][i]
+                                         for x in (-1, 0) for z in (-1, 0) for i in (11, 12, 13, 14)})
             check(observed[0] == observed[1], 'near viewer differed', dim)
             if not restart:
                 reference[dim] = observed[0]
@@ -133,14 +158,20 @@ def phase(args, out, restart, reference):
                 starts = [len(c.packets) for c in (bot, near)]
                 edit(bot, (-1, 221, -1), 'air')
                 for client, start in zip((bot, near), starts):
-                    cleared = wait_lights(client, start, dict.fromkeys(TORCH, 0))
+                    cleared = wait_lights(client, start, dict.fromkeys(TORCH, 0), dim)
                     for x, z, i in reference[dim]:
-                        check(cleared[x, z][i] == DARK, 'old torch survived removal', x, z, i)
+                        if i > 0:
+                            check(cleared[x, z][i] == DARK, 'old torch survived removal', x, z, i)
+                if dim == 2:
+                    starts = [len(c.packets) for c in (bot, near)]
+                    edit(bot, (-1, 220, -1), 'air')
+                    for client, start in zip((bot, near), starts):
+                        wait_lights(client, start, dict.fromkeys(SHADOW, 15), dim, sky=True)
             for client, start in ((far, far_start), (other, root_start)):
                 command(client, '/list', ADMIN)
                 leaked = [update(b)[0] for p, b, _ in client.packets[start:] if p == 0x2f]
                 check(not leaked, 'received unrelated update', client.name, leaked)
-            print('PASS', label, dim, 'corner torch, y=0/255, viewers and masks', flush=True)
+            print('PASS', label, dim, 'sky, corner torch, y=0/255, viewers and masks', flush=True)
 
 
 def main():

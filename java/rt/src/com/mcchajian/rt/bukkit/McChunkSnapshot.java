@@ -53,7 +53,7 @@ final class McChunkSnapshot implements ChunkSnapshot {
         maxY = world.getMaxHeight();
         seaLevel = world.getSeaLevel();
         fullTime = world.getFullTime();
-        sky = world.dimensionId() == 0;
+        sky = world.hasSkyLight();
         this.light = light;
         this.empty = empty;
         final int blocks = (maxY - minY) * 256;

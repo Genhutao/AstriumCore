@@ -2940,60 +2940,18 @@ jobject JNICALL mc_jni_worldBiomeKey(JNIEnv* env, jclass, jint biome_id) {
     MC_JNI_GUARD_END(env, "mc_jni_worldBiomeKey", nullptr)
 }
 
-/**
- * 当前日光衰减（vanilla Level#calculateSkylightSubtracted 的等价式，0..11）。
- * 用来把「天空光」换算成本地原始亮度（Block#getLightLevel 语义：
- * max(sky - skylightSubtracted, block)）。
- *
- *   timeOfDay(dayTime) = ((d*2 + e)/3)，d = frac(dayTime/24000 - 0.25)，
- *                        e = 0.5 - cos(d*π)/2
- *   g = 1 - cos(timeOfDay*2π)*2 - 0.5（clamp 0..1）→ 1-… → 雨/雷各乘
- *   (1 - level*5/16)；skylightSubtracted = (int)(g * 11)
- *
- * 简化（如实声明）：雨/雷 level 只按 worldtime 的 0/1 标志取 0 或 1，没有 vanilla
- * 的 12000 tick 渐变（worldtime 状态机没有渐变字段）；无 worldtime 状态机时
- * 返回 0（不编造日光衰减）。默认晴天 + 正午 => 0，即露天光 15。
- *
- * 热路径：结果只随 (day_time, raining, thundering) 变化（每个 tick 至多一次），
- * 命中缓存时只做 3 次 int 比较 —— 不每格重算 cos。
- */
-struct SkyDarkenCache {
-    std::int32_t day_time = INT32_MIN;
-    std::int32_t raining = -1;
-    std::int32_t thundering = -1;
-    int value = 0;
-};
-
+// Only the host tick thread reads the clock. The bridge keeps the same
+// continuously changing weather levels as the PLAY weather packets.
 MC_HOST_FORCEINLINE int host_sky_darken() noexcept {
-    const struct mc_worldtime* const wt = g_host_worldtime.load(std::memory_order_acquire);
-    if (wt == nullptr) {
-        return 0;
-    }
-    static SkyDarkenCache cache; // tick 线程独占（JNI 入口已校验线程）
-    if (wt->day_time == cache.day_time && wt->raining == cache.raining &&
-        wt->thundering == cache.thundering) {
-        return cache.value;
-    }
-    constexpr double kPi = 3.14159265358979323846;
-    auto frac = [](double v) noexcept { return v - std::floor(v); };
-    const double d = frac(static_cast<double>(wt->day_time) / 24000.0 - 0.25);
-    const double e = 0.5 - std::cos(d * kPi) / 2.0;
-    const double f = (d * 2.0 + e) / 3.0;
-    double g = 1.0 - (std::cos(f * 2.0 * kPi) * 2.0 + 0.5);
-    g = g < 0.0 ? 0.0 : (g > 1.0 ? 1.0 : g);
-    g = 1.0 - g;
-    const double rain = (wt->raining != 0) ? 1.0 : 0.0;
-    const double thunder = (wt->thundering != 0) ? 1.0 : 0.0;
-    g *= 1.0 - rain * 5.0 / 16.0;
-    g *= 1.0 - thunder * 5.0 / 16.0;
-    g = 1.0 - g;
-    int darken = static_cast<int>(g * 11.0);
-    darken = darken < 0 ? 0 : (darken > 11 ? 11 : darken);
-    cache.day_time = wt->day_time;
-    cache.raining = wt->raining;
-    cache.thundering = wt->thundering;
-    cache.value = darken;
-    return darken;
+    const auto* wt = g_host_worldtime.load(std::memory_order_acquire);
+    return wt ? mc::net::world_sky_darken(*wt) : 0;
+}
+
+jint JNICALL mc_jni_worldSkyDarken(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    const auto* wt = worldtime_for_java(env, "worldSkyDarken()");
+    return wt ? mc::net::world_sky_darken(*wt) : 0;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSkyDarken", 0)
 }
 
 jint JNICALL mc_jni_worldSkyLightAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
@@ -3565,7 +3523,7 @@ static mc_light_chunk* host_secondary_light(HostWorldData& wd, mc_chunk_store* s
         slot.valid = reusable && after.read(store, cx, cz, false) && after == before;
         if (slot.valid) slot.stamp = after;
     }
-    // No skylight or diurnal darkening in these dimension types.
+    // Both dimensions have fixed time. The End retains its skylight layer.
     return slot.light;
 }
 
@@ -3769,7 +3727,8 @@ jshortArray JNICALL mc_jni_worldChunkSnapshot(JNIEnv* env, jclass, jint dim,
     const int sections = dim == 0 ? 24 : 16, base = dim == 0 ? 0 : 4;
     const bool biomes = (flags & 1) != 0, lights = (flags & 2) != 0;
     const int blocks = sections * 4096, quart_count = biomes ? sections * 64 : 0;
-    const int size = blocks + quart_count + (lights ? (dim ? 1 : 2) * blocks / 4 : 0);
+    const int layers = dim == 1 ? 1 : 2;
+    const int size = blocks + quart_count + (lights ? layers * blocks / 4 : 0);
     std::vector<jshort> values(static_cast<std::size_t>(size));
     if (biomes && dim == 0) (void)host_biomes_ensure(*wd);
     {
@@ -3795,7 +3754,7 @@ jshortArray JNICALL mc_jni_worldChunkSnapshot(JNIEnv* env, jclass, jint dim,
                                    : host_secondary_light(*wd, store, dim, cx, cz);
             if (!light) return nullptr;
             auto* dst = values.data() + blocks + quart_count;
-            for (int layer = 0; layer < (dim ? 1 : 2); ++layer) {
+            for (int layer = 0; layer < layers; ++layer) {
                 for (int i = 0; i < sections; ++i) {
                     const auto* data = layer ? mc_light_sky(light, base + i + 1)
                                              : mc_light_block(light, base + i + 1);
@@ -3823,6 +3782,7 @@ jint JNICALL mc_jni_worldLightInDimension(JNIEnv* env, jclass cls, jint dim, jin
     if (!store || !mc_store_chunk_is_loaded(store, cx, cz)) return MC_LIGHT_AT_NO_DATA;
     auto* light = host_secondary_light(*wd, store, dim, cx, cz);
     if (!light) return MC_LIGHT_AT_NO_DATA;
+    if (dim == 2) return mc_light_at(light, x, y, z);
     const int block = mc_light_block_at(light, x, y, z);
     return block < 0 ? block : block << 4;
     MC_JNI_GUARD_END(env, "mc_jni_worldLightInDimension", MC_LIGHT_AT_NO_DATA)
@@ -5231,6 +5191,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("requestShutdown"), const_cast<char*>("()V"), to_jni_fn(&mc_jni_requestShutdown)},
         {const_cast<char*>("blockStateString"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_blockStateString)},
         {const_cast<char*>("worldBiomeKey"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBiomeKey)},
+        {const_cast<char*>("worldSkyDarken"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldSkyDarken)},
         {const_cast<char*>("worldSkyLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldSkyLightAt)},
         {const_cast<char*>("worldBlockLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldBlockLightAt)},
         {const_cast<char*>("worldLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldLightAt)},

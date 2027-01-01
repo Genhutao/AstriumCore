@@ -718,7 +718,7 @@ bool append_play_chunk_data(WriteBuffer& out, mc_chunk_store* store, int cx, int
     }
     if (timing) timing->load_ns += elapsed();
     const bool stored = load_rc == MC_STORE_CHUNK_LOADED;
-    // B2：维度布局由 store 的 dimension 决定（nether/end = 16 段 / 无天空光）。
+    // B2：维度布局由 store 的 dimension 决定（nether/end = 16 段，仅 nether 无天空光）。
     int dimension = store != nullptr ? mc_store_dimension(store) : 0;
     if (dimension < 0 || dimension > 2) dimension = 0;
     mc_light_chunk* light = nullptr;
@@ -5125,16 +5125,19 @@ void for_affected_light_chunks(int x, int z, Visit&& visit) {
     }
 }
 
-// Block light in the two skyless dimensions never enters the overworld
-// neighbour/sky simulation. Coalesce by resident chunk, including the halo.
+// Coalesce the two 0..255 worlds separately from overworld light propagation.
+// A modified End column can cast a shadow below the local block-light halo.
 // At most two stores x 4096 resident chunks can be waiting simultaneously.
 struct SideLightQueue {
+    struct Sections {
+        std::uint32_t sky, block;
+    };
     struct Job {
         int dim, cx, cz;
-        std::uint32_t sections;
+        Sections sections;
     };
     std::mutex mutex;
-    std::unordered_map<std::uint64_t, std::uint32_t> pending;
+    std::unordered_map<std::uint64_t, Sections> pending;
     std::array<std::uint64_t, 8192> order{};
     std::size_t head = 0;
     std::atomic<std::size_t> count{0};
@@ -5146,7 +5149,8 @@ struct SideLightQueue {
                          (static_cast<std::uint64_t>(job.cx + 65536) << 17) |
                          static_cast<std::uint64_t>(job.cz + 65536);
         if (auto found = pending.find(key); found != pending.end()) {
-            found->second |= job.sections;
+            found->second.sky |= job.sections.sky;
+            found->second.block |= job.sections.block;
             return;
         }
         if (pending.size() < order.size()) {
@@ -5207,7 +5211,7 @@ void flush_side_lights(LightPropRuntime& rt) {
         std::size_t size = 0;
         if (rt.encode_buf.empty()) rt.encode_buf.resize(MC_NET_LIGHT_UPDATE_MAX_BYTES);
         if (result == MC_LIGHT_OK && mc_net_encode_side_light_update(light, job.cx, job.cz,
-                job.sections, rt.encode_buf.data(), rt.encode_buf.size(), &size) == MC_CHUNK_ENCODE_OK) {
+                job.sections.sky, job.sections.block, rt.encode_buf.data(), rt.encode_buf.size(), &size) == MC_CHUNK_ENCODE_OK) {
             rt.stats.sent_conns += play_broadcast_chunk_light(job.dim, job.cx, job.cz,
                                                              rt.encode_buf.data(), size);
             ++rt.stats.chunks_flushed;
@@ -5305,9 +5309,14 @@ void play_light_mark_change_dim(int dimension, int x, int y, int z, std::uint32_
         !mc_light_state_changes(old_state, new_state)) return;
     auto* store = mc_store_dimension_store(dimension);
     if (!store) return;
-    const int bottom = 1 + (std::max(0, y - MC_LIGHT_HALO) >> 4);
-    const int top = 1 + (std::min(255, y + MC_LIGHT_HALO) >> 4);
-    const auto sections = (1u << (top + 1)) - (1u << bottom);
+    // The two padding slices are also sent on first load, so include their
+    // dirty nibbles for edits near Y=0/255. Vertical sky rays do not attenuate.
+    const int bottom = (y + 16 - MC_LIGHT_HALO) >> 4;
+    const int top = (y + 16 + MC_LIGHT_HALO) >> 4;
+    const std::uint32_t through_top = (1u << (top + 1)) - 1u;
+    const bool sky = dimension == 2 && mc_light_sky_changes(old_state, new_state);
+    const SideLightQueue::Sections sections{
+        sky ? through_top : 0u, through_top & (0xffffffffu << bottom)};
     auto& queue = side_lights();
     std::lock_guard lock(queue.mutex);
     for_affected_light_chunks(x, z, [&](int cx, int cz, bool) {

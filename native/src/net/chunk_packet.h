@@ -135,7 +135,7 @@ struct mc_light_chunk;
 int mc_net_encode_chunk_data(struct mc_chunk_store* s, int cx, int cz,
                              uint8_t* out, size_t cap, size_t* out_len);
 
-// B2：维度版编码（0=overworld 24 段；1=nether / 2=end 16 段 y0..255 无天空光）。
+// B2：维度版编码（0=overworld 24 段；1=nether / 2=end 16 段 y0..255，仅下界无天空光）。
 // s == NULL 编码该维度的"全 air 区块"；s != NULL 编码 store 内已装载区块（维度由
 // 显式 dimension 参数给定，须与 store 维度一致）。成功返回 0。
 int mc_net_encode_chunk_data_dim(struct mc_chunk_store* s, int cx, int cz,
@@ -229,8 +229,9 @@ uint32_t mc_block_entity_type_wire_id(const char* id) noexcept;
 // Bits 1 = non-air, 2 = motion or fluid, 4 = leaves, 8 = motion only.
 const uint8_t* mc_chunk_height_flags() noexcept;
 
-// Block-only update for 0..255 dimensions. Bit 0 is the lower border, bit 1
+// Light update for 0..255 dimensions. Bit 0 is the lower border, bit 1
 // is Y=0..15, bit 16 is Y=240..255 and bit 17 is the upper border.
 int mc_net_encode_side_light_update(struct mc_light_chunk* light, int cx, int cz,
-                                    uint32_t sections, uint8_t* out, size_t cap, size_t* out_len);
+                                    uint32_t sky, uint32_t block, uint8_t* out,
+                                    size_t cap, size_t* out_len);
 #endif

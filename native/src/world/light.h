@@ -114,6 +114,8 @@ int mc_light_compute(mc_light_chunk* lc, struct mc_chunk_store* store, int cx, i
 
 // 比较两个状态的透明度、发光和遮挡。返回 1 表示光学属性变化。
 int mc_light_state_changes(uint32_t old_state, uint32_t new_state);
+// Emission alone cannot change a column's direct or scattered skylight.
+int mc_light_sky_changes(uint32_t old_state, uint32_t new_state);
 
 // -------------------------------------------------------- 网络层取数（供 chunk_packet）
 // section_index ∈ [0, 26)：返回该段 2048 字节指针；索引非法/该段无数据/lc 为空

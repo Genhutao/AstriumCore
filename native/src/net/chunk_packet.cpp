@@ -1637,7 +1637,7 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
     const bool dim_side = (dim == 1 || dim == 2);
     const int sec_base = dim_side ? 4 : 0;
     const int sec_count = dim_side ? 16 : kSections;
-    const bool has_sky = !dim_side;
+    const bool has_sky = dim != 1;
     const std::uint32_t full_mask =
         (1u << static_cast<unsigned>(sec_count + 2)) - 1u;
     // nether_wastes = 34 / the_end = 56（真实 biome 线缆顺序）；失败回退 34/56。
@@ -1655,14 +1655,13 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
     const std::uint64_t prof_total_begin = prof ? now_ns() : 0;
     std::uint64_t prof_t0 = prof ? now_ns() : 0;
 
-    // 0) 光照掩码决策。旧路径的掩码常量 = (sky 全 1, block 0)，与接线前字节一致。
-    // nether/end 无天空光：sky mask=0、sky empty=全 18 位、block 不提供（empty 全 18 位）；
-    // 客户端按维度 ambient_light 渲染，绝不伪造天空光。
+    // The End has skylight in the backend dimension registry even though
+    // its visual sky light factor is zero. Only the Nether omits sky arrays.
     const bool use_light = (light != nullptr) && (mc_light_has_data(light) != 0);
-    std::uint32_t sky_mask = has_sky ? kLightMaskAll : 0u;
+    std::uint32_t sky_mask = has_sky ? full_mask : 0u;
     std::uint32_t block_mask = 0u;
     std::uint32_t sky_empty_mask = has_sky ? 0u : full_mask;
-    std::uint32_t block_empty_mask = has_sky ? kLightMaskAll : full_mask;
+    std::uint32_t block_empty_mask = full_mask;
     if (use_light) {
         const std::uint32_t raw_sky = mc_light_sky_mask(light);
         const std::uint32_t raw_block = mc_light_block_mask(light);
@@ -1678,7 +1677,7 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         // 存档中未提供的区段保留为未指定，客户端可保留或推导它的光照。
         // The shared light domain starts at section -5 (one border below
         // the store). A 0..255 dimension starts at -1 and has 18 slices.
-        std::uint32_t sky_data = has_sky ? raw_sky & full_mask : 0u;
+        std::uint32_t sky_data = has_sky ? (raw_sky >> sec_base) & full_mask : 0u;
         std::uint32_t block_data = (raw_block >> sec_base) & full_mask;
         const std::uint64_t scan_t0 = now_ns();
         std::uint64_t scanned_arrays = 0;
@@ -1729,7 +1728,7 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         sky_mask = sky_data;
         block_mask = block_data;
         sky_empty_mask = has_sky ? zero_sky : full_mask;
-        block_empty_mask = has_sky ? zero_block : (full_mask & ~block_data);
+        block_empty_mask = dim_side ? (full_mask & ~block_data) : zero_block;
     }
 
     // 0b) 区块侧数据（biomes + block_entities）：store 只保方块状态，这两类只能
@@ -1855,7 +1854,7 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
     }
     w.put(be_wire.data(), be_wire.size());
 
-    if (!use_light && has_sky) {
+    if (!use_light && dim == 0) {
         // 3.5 旧路径光照（**逐字节冻结**：接线光照引擎之前就是这些字节）。
         // 全部是常量：4 个 BitSet（20B）+ VarInt(26) + 26 × 2050B 数组 + VarInt(0)。
         if (!w.ensure(kOldLightBytes)) {
@@ -1886,6 +1885,12 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         w.varint(static_cast<std::uint32_t>(sky_arrays));
         for (int i = 0; i < sec_count + 2; ++i) {
             if ((sky_mask & (std::uint32_t{1} << static_cast<unsigned>(i))) == 0u) {
+                continue;
+            }
+            if (!use_light) {
+                // Empty, unstored End chunk. Its 18 slices use the same full
+                // nibble value as the overworld but different wire masks.
+                w.put(kFullLightWire.bytes, kLightArrayWireBytes);
                 continue;
             }
             const std::uint8_t* arr = mc_light_sky(light, i + sec_base); // 步骤 0 已校验非空
@@ -2029,9 +2034,9 @@ extern "C" int mc_net_encode_light_update(struct mc_light_chunk* light, int cx, 
 }
 
 int mc_net_encode_side_light_update(mc_light_chunk* light, int cx, int cz,
-                                    std::uint32_t sections, std::uint8_t* out,
+                                    std::uint32_t sky, std::uint32_t block, std::uint8_t* out,
                                     std::size_t cap, std::size_t* out_len) {
-    return encode_light_update(4, light, cx, cz, 0, sections, out, cap, out_len);
+    return encode_light_update(4, light, cx, cz, sky, block, out, cap, out_len);
 }
 
 extern "C" int mc_net_encode_chunk_data(struct mc_chunk_store* s, int cx, int cz,

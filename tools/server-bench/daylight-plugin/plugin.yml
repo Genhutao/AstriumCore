@@ -1,0 +1,11 @@
+name: DaylightProbe
+main: probe.DaylightProbe
+version: "1.0"
+api-version: "1.21"
+commands:
+  dayprobe:
+    description: Verify raw sky light and effective sunlight at a given time
+    permission: dayprobe.admin
+permissions:
+  dayprobe.admin:
+    default: op

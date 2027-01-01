@@ -471,6 +471,9 @@ struct light_arrays {
     std::vector<std::uint8_t> block;
     std::uint16_t resident = 0;
     bool block_only = false;
+    // The padded store spans -64..319. In both 0..255 worlds no light may
+    // travel through the unused slices, even when the world has a sky.
+    int bottom = 0, ceiling = kDomH;
     bool neighbor_read_failed = false;
 };
 
@@ -704,8 +707,8 @@ void seed_sky_frontier(light_arrays& b, std::vector<std::uint32_t>& queue) {
     const auto* profiles = b.profiles.data();
     auto* sky = b.sky.data();
     for (int c = 0; c < kDomW * kDomW; ++c) {
-        if (floors[c] != kDomH) continue;
-        const int top = (c + 1) * kDomH - 1;
+        if (floors[c] != b.ceiling) continue;
+        const int top = c * kDomH + b.ceiling - 1;
         sky[top] = static_cast<std::uint8_t>(sky_from_above(profiles[top]));
         if (sky[top] > 1) queue.push_back(static_cast<std::uint32_t>(top));
     }
@@ -719,7 +722,7 @@ void seed_sky_frontier(light_arrays& b, std::vector<std::uint32_t>& queue) {
         for (int x = 0; x < kDomW; ++x) {
             const int c = z * kDomW + x;
             const int lo = floors[c];
-            if (lo < 0 || lo == kDomH) continue;
+            if (lo < 0 || lo == b.ceiling) continue;
             const int base = c * kDomH;
             const auto side = [&](int offset, optical::Direction dir) {
                 const int hi = floors[c + offset];
@@ -804,9 +807,12 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
         return MC_LIGHT_ERR_ARG;
     }
     const int dimension = store ? mc_store_dimension(store) : 0;
-    b.block_only = dimension == 1 || dimension == 2;
-    const int first_section = b.block_only ? 4 : 0;
-    const int end_section = b.block_only ? 20 : MC_LIGHT_WORLD_SECTIONS;
+    b.block_only = dimension == 1;
+    const bool short_world = dimension == 1 || dimension == 2;
+    b.bottom = short_world ? 64 : 0;
+    b.ceiling = short_world ? 320 : kDomH;
+    const int first_section = b.bottom / 16;
+    const int end_section = b.ceiling / 16;
     b.resident = resident_mask(has_chunk, ctx, cx, cz);
     b.neighbor_read_failed = false;
     if ((b.resident & (1u << 4)) == 0) {
@@ -858,7 +864,7 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
     }
     // Incremental light domains still need every profile, even on a flat world.
     if (uniform && !b.neighbor_read_failed && (*uniform = uniform_sky_floor(chunks)) >= 0) {
-        if (b.block_only) *uniform = kDomH;
+        *uniform = b.block_only ? kDomH : (std::max)(*uniform, b.bottom);
         return MC_LIGHT_OK;
     }
     resize_arrays(b);
@@ -884,7 +890,7 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
             }
             // Outside the actual world height light cannot travel around a
             // wall through otherwise unused negative or upper store cells.
-            if (b.block_only) {
+            if (short_world) {
                 std::memset(profiles + col, optical::kUnavailableProfile, 64);
                 std::memset(profiles + col + 64, optical::kAirProfile, 256);
                 std::memset(profiles + col + 320, optical::kUnavailableProfile, 64);
@@ -892,7 +898,7 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
                 std::memset(profiles + col, optical::kAirProfile, kDomH);
             }
             const int local = (((dz - kHalo) & 15) * 16) + ((dx - kHalo) & 15);
-            int lo = 0;
+            int lo = b.bottom;
             for (int si = first_section; si < end_section && si <= source.last_section; ++si) {
                 const auto* section = source.sections[si];
                 if (section == nullptr) {
@@ -956,8 +962,8 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
                 continue;
             }
             const int col = column * kDomH;
-            if (lo == kDomH) {
-                const int top = col + kDomH - 1;
+            if (lo == b.ceiling) {
+                const int top = col + b.ceiling - 1;
                 sky[top] = static_cast<std::uint8_t>(sky_from_above(profiles[top]));
                 if (sky[top] > 1) {
                     queue.push_back(static_cast<std::uint32_t>(top));
@@ -1236,23 +1242,24 @@ void reset_queues(IncQueue& remove, IncQueue& add) noexcept {
 }
 
 // Only the two vertical edges touching an edited voxel can change the source floor.
-int updated_source_floor(const std::uint8_t* column, int dy, int previous_floor) noexcept {
-    const auto above = dy + 1 < kDomH ? column[dy + 1] : optical::kAirProfile;
+int updated_source_floor(const std::uint8_t* column, int dy, int previous_floor,
+                         int bottom, int ceiling) noexcept {
+    const auto above = dy + 1 < ceiling ? column[dy + 1] : optical::kAirProfile;
     if (dy + 1 >= previous_floor && direct_sky_stops(above, column[dy])) {
         return dy + 1;
     }
-    if (dy + 1 >= previous_floor && dy > 0 && direct_sky_stops(column[dy], column[dy - 1])) {
+    if (dy + 1 >= previous_floor && dy > bottom && direct_sky_stops(column[dy], column[dy - 1])) {
         return dy;
     }
     if (previous_floor > dy + 1 || previous_floor < dy) {
         return previous_floor;
     }
-    for (int upper = dy - 1; upper > 0; --upper) {
+    for (int upper = dy - 1; upper > bottom; --upper) {
         if (direct_sky_stops(column[upper], column[upper - 1])) {
             return upper;
         }
     }
-    return 0;
+    return bottom;
 }
 
 bool sky_properties_differ(std::uint8_t older, std::uint8_t newer) noexcept {
@@ -1263,7 +1270,7 @@ bool sky_properties_differ(std::uint8_t older, std::uint8_t newer) noexcept {
 extern "C++" {
 template<bool Sky>
 void inc_remove_bfs(std::uint8_t* levels, IncQueue& remove, IncQueue& add,
-                    const std::uint8_t* profiles, const std::int16_t* source_floor) noexcept {
+                    const std::uint8_t* profiles, const std::int16_t* source_floor, int ceiling) noexcept {
     for (std::size_t head = 0; head < remove.len; ++head) {
         const std::uint32_t packed = remove.data[head];
         const int old_level = static_cast<int>(packed >> 21U);
@@ -1280,7 +1287,7 @@ void inc_remove_bfs(std::uint8_t* levels, IncQueue& remove, IncQueue& add,
                 levels[index] = 0;
                 inc_push(remove, static_cast<int>(pack_cell(nx, ny, nz, neighbor_level)));
                 if constexpr (Sky) {
-                    if (ny == kDomH - 1 && source_floor[nz * kDomW + nx] == kDomH) {
+                    if (ny == ceiling - 1 && source_floor[nz * kDomW + nx] == ceiling) {
                         inc_push(add, index);
                     }
                 } else if (optical::emission(profiles[index]) != 0) {
@@ -1327,7 +1334,7 @@ int mc_light_domain_apply_change(mc_light_domain* d, struct mc_chunk_store* stor
     }
     const auto t0 = std::chrono::steady_clock::now();
     light_arrays& b = d->a;
-    if (b.block_only && (y < 0 || y > 255)) return MC_LIGHT_ERR_ARG;
+    if (y - MC_LIGHT_MIN_Y < b.bottom || y - MC_LIGHT_MIN_Y >= b.ceiling) return MC_LIGHT_ERR_ARG;
     std::uint8_t* sky_l = b.sky.data();
     std::uint8_t* block_l = b.block.data();
     auto* profiles = b.profiles.data();
@@ -1365,7 +1372,7 @@ int mc_light_domain_apply_change(mc_light_domain* d, struct mc_chunk_store* stor
         block_l[idx] = 0;
         if (old_block > 0) {
             inc_push(rq, static_cast<int>(pack_cell(dx, ddy, dz, old_block)));
-            inc_remove_bfs<false>(block_l, rq, aq, profiles, b.source_floor.data());
+            inc_remove_bfs<false>(block_l, rq, aq, profiles, b.source_floor.data(), b.ceiling);
             for (std::size_t i = 0; i < aq.len; ++i) {
                 const auto seed = aq.data[i];
                 block_l[seed] = std::max(block_l[seed], optical::emission(profiles[seed]));
@@ -1389,7 +1396,7 @@ int mc_light_domain_apply_change(mc_light_domain* d, struct mc_chunk_store* stor
         reset_queues(rq, aq);
         auto& floor = b.source_floor[dz * kDomW + dx];
         const int previous = floor;
-        const int current = updated_source_floor(profiles + col_base, ddy, previous);
+        const int current = updated_source_floor(profiles + col_base, ddy, previous, b.bottom, b.ceiling);
         floor = static_cast<std::int16_t>(current);
         const int old_sky = sky_l[idx];
         // Every dropped direct source is a root. Include the edited cell itself
@@ -1404,10 +1411,10 @@ int mc_light_domain_apply_change(mc_light_domain* d, struct mc_chunk_store* stor
             }
             inc_push(rq, static_cast<int>(pack_cell(dx, ddy, dz, old_sky)));
         }
-        inc_remove_bfs<true>(sky_l, rq, aq, profiles, b.source_floor.data());
+        inc_remove_bfs<true>(sky_l, rq, aq, profiles, b.source_floor.data(), b.ceiling);
         for (std::size_t i = 0; i < aq.len; ++i) {
             const auto seed = aq.data[i];
-            if (seed % kDomH == kDomH - 1 && b.source_floor[seed / kDomH] == kDomH) {
+            if (static_cast<int>(seed % kDomH) == b.ceiling - 1 && b.source_floor[seed / kDomH] == b.ceiling) {
                 sky_l[seed] = std::max(sky_l[seed], static_cast<std::uint8_t>(sky_from_above(profiles[seed])));
             }
         }
@@ -1415,10 +1422,10 @@ int mc_light_domain_apply_change(mc_light_domain* d, struct mc_chunk_store* stor
             sky_l[col_base + yy] = 15;
             inc_push(aq, col_base + yy);
         }
-        if (current < kDomH) {
+        if (current < b.ceiling) {
             inc_push(aq, col_base + current);
         } else {
-            const int top = col_base + kDomH - 1;
+            const int top = col_base + b.ceiling - 1;
             sky_l[top] = std::max(sky_l[top], static_cast<std::uint8_t>(sky_from_above(profiles[top])));
             if (sky_l[top] > 1) {
                 inc_push(aq, top);
@@ -1540,6 +1547,11 @@ extern "C" {
 
 int mc_light_state_changes(uint32_t old_state, uint32_t new_state) {
     return optical::profile_for_state(old_state) != optical::profile_for_state(new_state);
+}
+
+int mc_light_sky_changes(uint32_t old_state, uint32_t new_state) {
+    return sky_properties_differ(optical::profile_for_state(old_state),
+                                 optical::profile_for_state(new_state));
 }
 
 mc_light_chunk* mc_light_create(void) {

@@ -521,17 +521,17 @@ def phase(p, a, expect, name, restart):
             for dim in (1, 2):
                 command(f'floor.{dim}', dim, 'setblock 10 229 9 stone', 'Changed the block')
                 command(f'torch.{dim}', dim, 'setblock 10 230 9 torch', 'Changed the block')
-                api(f'light.spawn.{dim}', f'light {dim}', 'light=14/13 sky=0')
+                api(f'light.spawn.{dim}', f'light {dim}', 'light=14/13 sky=' + ('0' if dim == 1 else '15'))
             command('torch.remove', 1, 'setblock 10 230 9 air', 'Changed the block')
             api('light.removed', 'light 1', 'light=0/0 sky=0')
-            api('light.untouched', 'light 2', 'light=14/13 sky=0')
+            api('light.untouched', 'light 2', 'light=14/13 sky=15')
             command('torch.restore', 1, 'setblock 10 230 9 torch', 'Changed the block')
 
         for dim, block in enumerate(MARKERS):
             api(f'read.{dim}', f'read {dim}', 'type=' + block)
             api(f'height.{dim}', f'height {dim}', 'top=228/228')
             api(f'biome.{dim}', f'biome {dim}', 'biome=minecraft:' + BIOMES[dim])
-            api(f'light.{dim}', f'light {dim}', 'light=14/13 sky=0' if dim else 'light=0/0')
+            api(f'light.{dim}', f'light {dim}', ('light=0/0', 'light=14/13 sky=0', 'light=14/13 sky=15')[dim])
             expect(f'command.{dim}', f'/execute in {DIMS[dim]} if block {POS} {block.lower()}',
                    'Test passed', 4.0)
         if not restart:

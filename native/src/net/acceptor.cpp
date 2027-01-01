@@ -119,6 +119,7 @@
 #include "chunk_extras.h"
 #include "../world/bans.h"       // L-P1-04：封禁 / IP 封禁 / 白名单（登录拦截，纯内存查表）
 #include "../world/playerdata.h"  // L-P1-04：玩家存档（进服读 / 退服写）
+#include "../world/gameplay_sky.h"
 #include "../world/worldtime.h"  // 世界时间/天气状态机（宿主单写；本文件只读快照）
 #include "../world/redstone.h"   // 容器内容变化 → 相邻比较器刷新（红石读数）
 #include "../world/blockupdates.h" // 发射器放置方块 → 方块更新通知（task-190）
@@ -6323,6 +6324,17 @@ void play_inventory_broadcast_changes(std::uint64_t conn_index, const char* trig
 //  对每个连接仍走 play_slot_send_frame（每槽 write_mutex），与连接线程自己的
 //  KeepAlive/区块/Pong 写不会交错破坏帧边界。
 // ---------------------------------------------------------------------------
+// These values live on the same host tick thread as world time. Keep the
+// continuous levels separately from the target flags in level.dat. A weather
+// command can reverse the fade before the next broadcast.
+thread_local mc::sky::Weather published_weather{};
+thread_local bool has_published_weather = false;
+
+void publish_sky_weather(const PlayWorldSnapshot& snapshot) noexcept {
+    published_weather = {snapshot.rain_level, snapshot.thunder_level};
+    has_published_weather = true;
+}
+
 PlayWorldSnapshot make_world_snapshot(const mc_worldtime& world_time) {
     PlayWorldSnapshot snapshot;
     // 两个时间字段**不同源**（Bukkit 语义）：field1 = 原版 gameTime；
@@ -21356,6 +21368,12 @@ void Acceptor::stop() noexcept {
 //    · 广播写 socket 走 play_slot_send_frame()（每连接 write_mutex），与连接
 //      线程自己的 KeepAlive/区块写互斥，帧边界不会交织。
 // ---------------------------------------------------------------------------
+int world_sky_darken(const ::mc_worldtime& clock) noexcept {
+    const auto weather = has_published_weather ? published_weather :
+        mc::sky::Weather{clock.raining ? 1.0f : 0.0f, clock.thundering ? 1.0f : 0.0f};
+    return mc::sky::darken(clock.day_time, weather);
+}
+
 void Acceptor::set_world_state(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
@@ -21364,6 +21382,7 @@ void Acceptor::set_world_state(const struct mc_worldtime* world_time) {
     initialize_play_weather_levels(snapshot);
     {
         std::lock_guard<std::mutex> guard(world_mutex_);
+        publish_sky_weather(snapshot);
         world_snapshot_ = snapshot;
         world_ready_ = true;
     }
@@ -23190,6 +23209,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
         } else {
             initialize_play_weather_levels(snapshot);
         }
+        publish_sky_weather(snapshot);
         world_snapshot_ = snapshot;
         world_ready_ = true;
     }

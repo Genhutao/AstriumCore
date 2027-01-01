@@ -870,6 +870,9 @@ public final class NativeBridge {
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
 
+    /** Current overworld sky darkening, independent of chunk and block position. */
+    public static native int worldSkyDarken();
+
     /** {@code (III)I} —— 方块光原始值 0..15（Bukkit {@code getLightFromBlocks} 语义）。 */
     public static native int worldBlockLightAt(int x, int y, int z);
 
