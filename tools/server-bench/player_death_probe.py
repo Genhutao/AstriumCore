@@ -240,6 +240,12 @@ def server(out: Path, args, name, *, compatibility=None, max_players=8):
             admin = join(ADMIN)
             assert fp.status_query(port)['version']['protocol'] == 774
             expect(admin, '/gamerule doMobSpawning', 'doMobSpawning is currently set to:')
+            # Combat and identity fixtures need an undamaged zombie. Exposed
+            # mobs now ignite during daylight, independently tested by sunlight_checks.
+            if any(getattr(args, opt, False) for opt in (
+                    'defense', 'mob_combat', 'knockback', 'shield', 'mob_api', 'mob_views',
+                    'mob_worlds', 'mob_death', 'hunt', 'mob_storage')):
+                expect(admin, '/time set 18000', 'Set the time to')
             yield admin, join
             admin.command('/stop')
             assert proc.wait(timeout=25) == 0, 'host did not stop cleanly'

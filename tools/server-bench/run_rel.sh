@@ -308,7 +308,11 @@ else
   fi
   PAPER_CHECKS=(grindstone managed_dimension dimension_light chunk_api inhabited_time world_query persistent_api checkpoint recipe_api
                 ray world_handle tag_api blockdata dig_progress placement_support vertical_placement offhand_placement
-                bucket cauldron ender_chest craft_batch drop_keys menu_api tile_api oven_api breeding natural_dimension dragon_battle eye_of_ender)
+                bucket cauldron ender_chest craft_batch drop_keys menu_api tile_api oven_api breeding natural_dimension
+                dragon_battle eye_of_ender end_crystal dragon_interactions dragon_collision end_gateway ghast_fireball
+                difficulty spawner_lifecycle)
+  INTERACTION_CHECKS=(mining_tool field_tool nether_portal portal_travel portal_cooldown spawner blaze_fireball
+                      creeper skeleton enderman daylight sunlight placement_receipt entity_exposure end_return)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \
@@ -323,8 +327,16 @@ else
       run_logged "rel-$name" 1200 python -B -X utf8 "tools/server-bench/${probe}_probe.py" \
         --host "$HOST_ABS" --world-dir "$WORLD" --out "$probe_out"
     done
+    for probe in "${INTERACTION_CHECKS[@]}"; do
+      name="${probe//_/-}"
+      probe_out="$(mktemp -d "$OUT/$name.XXXXXX")" || { record "rel-$name" FAIL; continue; }
+      run_logged "rel-$name" 1200 python -B -X utf8 "tools/server-bench/${probe}_checks.py" \
+        --host "$HOST_ABS" --world-dir "$WORLD" --out "$probe_out"
+    done
+    run_logged rel-crystal-events 1200 python -B -X utf8 tools/server-bench/end_crystal_probe.py \
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/crystal-events" --events
     run_logged rel-dragon-events 900 python -B -X utf8 tools/server-bench/dragon_battle_probe.py \
-      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/dragon-events" --events
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/dragon-events" --events --breath
     run_logged rel-eye-events 900 python -B -X utf8 tools/server-bench/eye_of_ender_probe.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/eye-events" --events
     run_logged rel-crafting 240 python -B -X utf8 tools/server-bench/crafting_probe.py \
@@ -372,6 +384,10 @@ else
     for probe in "${PAPER_CHECKS[@]}"; do
       skip "rel-${probe//_/-}" "host or fixture world missing"
     done
+    for probe in "${INTERACTION_CHECKS[@]}"; do
+      skip "rel-${probe//_/-}" "host or fixture world missing"
+    done
+    skip rel-crystal-events "host or fixture world missing"
     skip rel-play-load "host or fixture world missing"
     skip rel-play-stream "host or fixture world missing"
     skip rel-dragon-events "host or fixture world missing"
@@ -397,7 +413,10 @@ if [ "$WITH_WORLDGEN" -eq 1 ]; then
     run_logged worldgen 900 python -B -X utf8 tools/server-bench/worldgen_probe.py \
       --dll "$BRIDGE_ABS" --host "$HOST_ABS" --region "$WORLD" --out "$OUT/worldgen" \
       --startup-timeout 240 --bot-hold 55
+    run_logged survival-route 1200 python -B -X utf8 tools/server-bench/survival_route_probe.py \
+      --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/survival-route" --input-first --materials
   else
+    skip survival-route "bridge/host/fixture world missing"
     skip worldgen "bridge/host/fixture world missing"
   fi
 fi

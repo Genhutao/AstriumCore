@@ -1512,6 +1512,29 @@ def wait_block_drop(bot, start, pos, item, count, timeout=12.0):
         time.sleep(0.04)
 
 
+def mine_mod_block(bot, pos, sequence):
+    """Mine once with the held item and complete the accepted START.
+
+    Runtime blocks here take 30 ticks by hand. A premature STOP aborts the
+    active dig, and replaying STOP cannot start a new one. Count from the
+    server acknowledgement so time spent in the send queue is excluded.
+    """
+    start = len(bot.packets)
+    bot.player_action(0, *pos, 1, sequence)
+    ack = bot.wait_packet(lambda p: p[0] == 0x04 and fp.read_vi(p[1])[0] == sequence, 6, start)
+    if not ack:
+        raise AssertionError(('missing mod dig acknowledgement', pos, sequence))
+    until = time.monotonic() + 1.85
+    cursor = start
+    while time.monotonic() < until:
+        batch = bot.packets[cursor:]
+        cursor += len(batch)
+        if any(tuple(u['pos']) == pos and u['state'] == 0 for u in decode_block_updates(batch)):
+            return  # Instant harvest was already completed on START.
+        time.sleep(.05)
+    bot.player_action(2, *pos, 1, sequence + 1)
+
+
 def wait_hand_pickup(bot, start, pos, expected, *, require_drop=False, timeout=12.0):
     """Observe one dig through its asynchronous confirmation and inventory sync.
 
@@ -3866,9 +3889,7 @@ def run_slug(slug: str, args) -> dict:
                            and consumed_ok)
             # Break in survival (START + STOP); drop may be picked up in the same tick.
             st_brk = len(bot.packets)
-            bot.player_action(0, 0, -59, 0, 1, 102)
-            time.sleep(0.15)
-            bot.player_action(2, 0, -59, 0, 1, 103)
+            mine_mod_block(bot, (0, -59, 0), 102)
             def same_stack(w):
                 return (hotbar_slot is not None and w['mod_id'] and w['item_id'] == block_item_id
                         and w['count'] == give_count
@@ -4652,9 +4673,7 @@ def run_slug(slug: str, args) -> dict:
             hb['placed'] = placed
             hb['observe_placed'] = obs['reply'][:180]
             st_d = len(bot.packets)
-            bot.player_action(0, 1, -59, 1, 1, 202)
-            time.sleep(0.15)
-            bot.player_action(2, 1, -59, 1, 1, 203)
+            mine_mod_block(bot, (1, -59, 1), 202)
             _, drops, syncs, _, hb['pickup_wait_ms'] = wait_hand_pickup(
                 bot, st_d, (1, -59, 1),
                 lambda w: w['item_id'] == rq_id and w['count'] > 0, require_drop=True)
@@ -4763,14 +4782,7 @@ def run_slug(slug: str, args) -> dict:
             run_cmd(bot, '/gamemode survival', 'game mode to Survival mode')
             time.sleep(0.35)
             st_rb = len(bot.packets)
-            bot.player_action(0, 3, -57, 0, 1, 301)
-            for _ in range(20):
-                time.sleep(0.25)
-                bot.player_action(2, 3, -57, 0, 1, 302)
-                time.sleep(0.12)
-                if any(u['pos'] == [3, -57, 0] and u['state'] == 0
-                       for u in decode_block_updates(bot.packets[st_rb:])):
-                    break
+            mine_mod_block(bot, (3, -57, 0), 301)
             rb_adds, rb_meta, rb_ok, rb_ms = wait_block_drop(
                 bot, st_rb, (3, -57, 0), rock_id, 3)
             r_rb_air = run_cmd(bot, '/execute if block 3 -57 0 minecraft:air run say r42-rb-air',
@@ -4795,14 +4807,7 @@ def run_slug(slug: str, args) -> dict:
             run_cmd(bot, '/gamemode survival', 'game mode to Survival mode')
             time.sleep(0.35)
             st_gb = len(bot.packets)
-            bot.player_action(0, 4, -57, 0, 1, 303)
-            for _ in range(20):
-                time.sleep(0.25)
-                bot.player_action(2, 4, -57, 0, 1, 304)
-                time.sleep(0.12)
-                if any(u['pos'] == [4, -57, 0] and u['state'] == 0
-                       for u in decode_block_updates(bot.packets[st_gb:])):
-                    break
+            mine_mod_block(bot, (4, -57, 0), 303)
             gb_adds, gb_meta, gb_ok, gb_ms = wait_block_drop(
                 bot, st_gb, (4, -57, 0), grass_id, 1)
             r_gb_air = run_cmd(bot, '/execute if block 4 -57 0 minecraft:air run say r42-gb-air',
@@ -5368,6 +5373,11 @@ def run_slug(slug: str, args) -> dict:
             hostile_ai = None
             passive_ai = None
             if slug == 'the-graveyard-fabric':
+                # The imported fixture is on Easy. Assert unscaled mod damage
+                # on Normal, independently of the source world's difficulty.
+                run_cmd(bot, '/difficulty normal', 'Normal', timeout=4.0)
+                setting = run_cmd(bot, '/difficulty', 'difficulty is Normal', timeout=4.0)
+                kk['difficulty'] = setting['reply'][:140]
                 st_c = len(bot.packets)
                 r_gc = run_cmd(bot, '/give HeavyProbe graveyard:corruption 1', 'Gave 1',
                                timeout=5.0)
@@ -5629,6 +5639,7 @@ def run_slug(slug: str, args) -> dict:
                               'attack_attempts': ai['attack_logs_after'], **ai}
                 kk['checks']['hostile_ai_chase'] = chase_ok
                 kk['checks']['hostile_ai_attack_attempted'] = ai['attack_logs_after'] >= 1
+                kk['checks']['normal_damage_fixture'] = 'difficulty is Normal' in kk['difficulty']
                 kk['checks']['ghoul_hit_player'] = any(abs(event['loss'] - 4.0) < .01 for event in observed)
             if slug == 'fish-of-thieves':
                 # water_creature (MobCategory) -> passive: no chase / no melee; only random
