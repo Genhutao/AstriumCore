@@ -54,7 +54,10 @@ struct Attempt {
         at.region=biome(world,x,y,z);
         const auto& sky=world.weather;
         if (!at.region || (!at.region->monsters.total && !at.region->creatures.total) || !sky.light) return false;
-        at.light=sky.light(store,x,y,z,light_budget);
+        // Avoid building or probing a chunk light volume for exposed daytime
+        // sites. Use this lower bound only for the spawn predicates below.
+        at.light=rules::daylight_decides(sky.darkening,sky.storm) && sky.open && sky.open(store,x,y,z)
+            ? 15 : sky.light(store,x,y,z,light_budget);
         return at.light>=0;
     }
 

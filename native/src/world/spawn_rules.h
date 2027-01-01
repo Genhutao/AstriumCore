@@ -42,6 +42,13 @@ inline constexpr bool dark(int light,int darkening,bool storm,unsigned sun_roll,
            sky-(storm?10:darkening)<=static_cast<int>(threshold);
 }
 
+// Full sky alone puts the site above both the creature and monster
+// thresholds. A local block source can only raise brightness further.
+// Thunder uses a different sky correction for the monster test.
+inline constexpr bool daylight_decides(int darkening,bool storm) noexcept {
+    return !storm && darkening>=0 && 15-darkening>8;
+}
+
 inline constexpr int brightness(int light,int darkening) noexcept {
     if (light<0 || light>255) return -1;
     return std::max((light&15)-darkening,light>>4);

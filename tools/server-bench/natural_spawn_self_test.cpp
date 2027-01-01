@@ -70,6 +70,18 @@ int main(int argc,char** argv) {
             }
             assert(passes==(!block ? (32-sky)*std::max(0,8-brightness) : 0));
         }
+    for (int dim=-1;dim<=16;++dim) for (const bool storm : {false,true}) {
+        assert(s::daylight_decides(dim,storm)==(!storm && dim>=0 && dim<=6));
+        if (!s::daylight_decides(dim,storm)) continue;
+        for (int block=0;block<=15;++block) {
+            const int full=(block<<4)|15;
+            assert(s::brightness(full,dim)>8 && s::brightness(15,dim)>8);
+            for (unsigned r=0;r<256;++r) {
+                assert(!s::dark(full,dim,storm,r/8,r%8));
+                assert(!s::dark(15,dim,storm,r/8,r%8));
+            }
+        }
+    }
     struct Player { double x,y,z; };
     constexpr Player audience[]{{.5,65,.5},{40.5,65,.5}};
     assert(!s::outside_players(audience,2,24,65,0));

@@ -6779,7 +6779,14 @@ std::mutex g_itemdrop_spawn_mutex;
 std::vector<PendingItemDropSpawn> g_itemdrop_spawn_queue;
 // 以下状态**只由宿主 tick 线程访问**（无锁）。
 item_views::Registry g_item_views[3];
-std::map<std::int32_t, int> g_player_pool_slots;  // network player id -> entity pool slot
+// Owned by the pickup tick. A Java-owned slot can disappear on disconnect;
+// remember ownership with the ID so cleanup can never release a Java slot.
+struct PlayerPickupSlot {
+    int index;
+    bool owned;
+    bool seen;
+};
+std::unordered_map<std::int32_t, PlayerPickupSlot> g_player_pool_slots;
 std::uint64_t g_itemdrop_spawned_total = 0;
 std::uint64_t g_itemdrop_spawn_failed_total = 0;
 std::uint64_t g_itemdrop_picked_total = 0;
@@ -6959,11 +6966,6 @@ void entity_pool_write_position(int slot, double x, double y, double z) {
     std::memcpy(target + 24, &z, sizeof(z));
 }
 
-/** tick 线程：为每个在线玩家维护一个实体池槽（拾取 API 需要池内真实坐标）。
- * 优先复用 Java McPlayer 已登记的槽（host_player_slot），避免同一玩家占两个池槽；
- * 只有宿主映射尚未就绪时才临时新建，并在离线时由本层回收。 */
-std::unordered_set<std::int32_t> g_player_pool_owned;  // 本层新建、需本层回收的槽
-
 /** host 注入的 "entity_id → Java McPlayer 实体池槽" 查询（未注入 = nullptr）。 */
 using HostPlayerSlotProvider = int (*)(int entity_id);
 HostPlayerSlotProvider g_host_player_slot_provider = nullptr;
@@ -6974,34 +6976,31 @@ int host_player_slot(std::int32_t entity_id) {
 }
 
 void itemdrop_net_sync_players(const std::vector<PlaySlotPtr>& slots) {
-    for (const PlaySlotPtr& slot : slots) {
-        if (!slot || slot->entity_id <= 0) {
-            continue;
-        }
-        const mc::net::PlayPosition position = play_slot_position(slot);
-        const int host_slot = host_player_slot(slot->entity_id);
-        auto found = g_player_pool_slots.find(slot->entity_id);
+    // Mark during the position pass, then reclaim missing IDs in one scan.
+    // Looking up every old slot in the online list was quadratic each tick.
+    for (const auto& slot : slots) {
+        if (!slot || slot->closed || slot->entity_id <= 0) continue;
+        const auto position = play_slot_position(slot);
+        const auto id = slot->entity_id;
+        const int host_slot = host_player_slot(id);
+        auto found = g_player_pool_slots.find(id);
         if (host_slot >= 0) {
-            // Java 侧槽是权威：位置由 player_registry_on_move 同步，这里只登记映射
-            // 供默认（非 Lite）拾取路径使用；绝不重复 spawn。
-            if (found == g_player_pool_slots.end() ||
-                found->second != host_slot) {
-                if (found != g_player_pool_slots.end() &&
-                    g_player_pool_owned.erase(slot->entity_id) != 0) {
-                    mc_entity_despawn(found->second);
-                }
-                g_player_pool_slots[slot->entity_id] = host_slot;
+            if (found == g_player_pool_slots.end()) {
+                g_player_pool_slots.emplace(id, PlayerPickupSlot{host_slot, false, true});
+            } else {
+                auto& entry = found->second;
+                if (entry.owned && entry.index != host_slot) mc_entity_despawn(entry.index);
+                entry = {host_slot, false, true};
             }
             entity_pool_write_position(host_slot, position.x, position.y, position.z);
             continue;
         }
-        if (found == g_player_pool_slots.end()) {
+        if (found == g_player_pool_slots.end() || !found->second.owned) {
             const int pool_slot = mc_entity_spawn(
                 static_cast<std::uint32_t>(mc_entity_type_player), position.x,
                 position.y, position.z, 20.0);
             if (pool_slot >= 0) {
-                g_player_pool_slots.emplace(slot->entity_id, pool_slot);
-                g_player_pool_owned.insert(slot->entity_id);
+                g_player_pool_slots.insert_or_assign(id, PlayerPickupSlot{pool_slot, true, true});
                 log_net_hot("play itemdrop: player entity_id=%d -> temporary entity pool slot=%d "
                         "pos=(%.2f,%.2f,%.2f) (host mapping not ready; pickup only)",
                         slot->entity_id, pool_slot, position.x, position.y,
@@ -7012,25 +7011,17 @@ void itemdrop_net_sync_players(const std::vector<PlaySlotPtr>& slots) {
                         "(不伪造坐标/不静默丢物品)");
             }
         } else {
-            entity_pool_write_position(found->second, position.x, position.y,
-                                       position.z);
+            found->second.seen = true;
+            entity_pool_write_position(found->second.index, position.x, position.y, position.z);
         }
     }
     // 离线玩家：只回收本层创建的槽；Java 槽由 player_registry_on_leave 负责。
     for (auto it = g_player_pool_slots.begin(); it != g_player_pool_slots.end();) {
-        bool online = false;
-        for (const PlaySlotPtr& slot : slots) {
-            if (slot && slot->entity_id == it->first) {
-                online = true;
-                break;
-            }
-        }
-        if (online) {
+        if (it->second.seen) {
+            it->second.seen = false;
             ++it;
         } else {
-            if (g_player_pool_owned.erase(it->first) != 0) {
-                mc_entity_despawn(it->second);
-            }
+            if (it->second.owned) mc_entity_despawn(it->second.index);
             it = g_player_pool_slots.erase(it);
         }
     }
@@ -9579,7 +9570,7 @@ void itemdrop_net_tick() {
             [](const auto& registry) { return !registry.entries.empty() || registry.deferred; });
     if (batch.empty() && !any_known && mc_itemdrop_active_count() == 0) {
         // 无掉落物：不做 tick/拾取/扫描（默认运行/无破坏时零额外成本）。
-        if (!lite_pickup && !slots.empty()) {
+        if (!lite_pickup && (!slots.empty() || !g_player_pool_slots.empty())) {
             itemdrop_net_sync_players(slots);  // 玩家池槽仍需懒创建（首 tick 一次）
         }
         return;
@@ -9629,7 +9620,7 @@ void itemdrop_net_tick() {
             } else {
                 const auto found = g_player_pool_slots.find(slot->entity_id);
                 if (found == g_player_pool_slots.end()) continue;
-                picked = mc_itemdrop_pickup_with_events(found->second, id,
+                picked = mc_itemdrop_pickup_with_events(found->second.index, id,
                                                         kItemDropPickupRange, events, &event_count);
             }
             if (event_count) publish_item_pickups(slots, slot, {events, event_count});
