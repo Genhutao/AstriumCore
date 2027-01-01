@@ -173,12 +173,8 @@ void check_sign(Client& client, int p, int packet, int block_entity) {
     const std::string escaped = "中文\xed\xa0\xbc\xed\xbc\x8d\\u0000\\\"\\\\";
     for (const bool front : {true, false}) {
         const auto input = sign(774, 7, front, source);
-        if (p < 763 && !front) {
-            convert(client, 0x06, input, -1);
-        } else {
-            const auto expected = sign(p, block_entity, front, p < 770 ? escaped : source);
-            require(convert(client, 0x06, input, packet) == expected, "wrong sign text encoding");
-        }
+        const auto expected = sign(p, block_entity, front, p < 770 ? escaped : source);
+        require(convert(client, 0x06, input, packet) == expected, "wrong sign text encoding");
     }
     if (p < 770) {
         for (const auto* bad : {"\xed\xa0\xbc", "\xed\xbc\x8d", "\xc1\x80", "\xf0\x9f\x8c\x8d",
@@ -202,6 +198,30 @@ void check_end(int p, const std::filesystem::path& directory) {
     Client client(tables);
     const auto mapped = [&](int id) { return p == 773 ? id : tables->client(Registry::clientbound, id); };
     check_sign(client, p, mapped(0x06), p == 773 ? 7 : tables->client(Registry::block_entity, 7));
+    if (p == 778) {
+        const auto commands = [](bool modern, const std::string& registry) {
+            WriteBuffer tree;
+            tree.append_varint(4);
+            tree.append_u8(0); tree.append_varint(3); tree.append_varint(1); tree.append_varint(2); tree.append_varint(3);
+            tree.append_u8(22); tree.append_varint(0); tree.append_string("advancement");
+            tree.append_varint(modern ? 43 : 47); tree.append_string(registry);
+            if (modern) tree.append_varint(0);
+            else tree.append_string("minecraft:ask_server");
+            tree.append_u8(6); tree.append_varint(0); tree.append_string("time");
+            tree.append_varint(modern ? 58 : 43);
+            if (modern) tree.append_u8(1);
+            tree.append_i32(1);
+            tree.append_u8(6); tree.append_varint(0); tree.append_string("location");
+            tree.append_varint(modern ? 61 : 10);
+            if (modern) tree.append_u8(1);
+            tree.append_varint(0);
+            return tree.raw();
+        };
+        const std::string advancement = "minecraft:advancement";
+        require(convert(client, 0x10, commands(false, advancement), mapped(0x10)) == commands(true, advancement),
+                "26.4 command parser or time bounds");
+        convert(client, 0x10, commands(false, "unhandled:key"), -1);
+    }
     if (p >= 777) {
         for (int front : {0, 1}) {
             auto update = fields({0,0,0,0,0,0,0,0,1,'a',0,0,2,'b','c',front});

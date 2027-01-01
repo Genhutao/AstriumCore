@@ -71,6 +71,7 @@
 #include "dragon_egg.h"
 #include "end_gateway.h"
 #include "blaze_spawner.h"
+#include "sign_text.h"
 #include "nether_fortress.h"
 #include "nether_portal.h"
 #include "forceload.h"
@@ -1118,6 +1119,37 @@ inline bool portal_support(std::uint32_t before) noexcept {
     return before==obsidian || portal_block(before);
 }
 
+bool publish_sign(mc::chunkdata::Snapshot& extra, mc::chunkdata::Sign sign) {
+    if (extra.invalid_signs) return false;
+    auto next = std::make_shared<mc::chunkdata::Signs>();
+    if (extra.signs) *next = *extra.signs;
+    auto iter = mc::signs::locate(*next, {sign.x, sign.y, sign.z});
+    if (iter == next->end()) {
+        if (next->size() >= mc::signs::kMaxRows) return false;
+        next->push_back(std::move(sign));
+    } else *iter = std::move(sign);
+    std::size_t size = 32;
+    for (const auto& row : *next) {
+        if (row.data) size += row.data->size();
+        if (size > mc::signs::kLimit) return false;
+    }
+    extra.signs = std::move(next);
+    return true;
+}
+
+void note_sign_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, int z,
+                      std::uint32_t before, std::uint32_t after) {
+    // Rotation and waterlogging retain the row. A replacement creates a
+    // fresh immutable identity, even if the text was already empty.
+    if (mc_reg_block_of_state_exact(before) == mc_reg_block_of_state_exact(after)) return;
+    mc::chunkdata::Sign sign{x, y, z, {}, {}, false, true};
+    if (mc::signs::ordinary(after) && !mc::signs::initial({x, y, z}, sign)) return;
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (mc_store_get(store, x, y, z) == after && publish_sign(extra, std::move(sign)))
+        extra.replace_signs = true;
+}
+
 void note_special_cell_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, int z,
                      std::uint32_t before, std::uint32_t after) {
     if (portal_block(after))
@@ -1125,6 +1157,8 @@ void note_special_cell_change(mc_chunk_store* store, store_chunk* chunk, int x, 
     if (portal_support(before)) mc::nether_portal::changed(store,{x,y,z});
     if (before == mc::gateways::state() || after == mc::gateways::state())
         note_gateway_change(store, chunk, x, y, z, after);
+    if (mc::signs::ordinary(before) || mc::signs::ordinary(after))
+        note_sign_change(store, chunk, x, y, z, before, after);
     if (before && before != after && before == mc::spawners::state()) {
         std::unique_lock guard(store->metadata.mutex);
         auto& extra = chunk->extras;
@@ -1891,6 +1925,7 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
         if (old_state != new_state && yi >= kMinY && yi <= kMaxY &&
             (portal_support(old_state) || portal_block(new_state) || new_state == mc::gateways::state() || old_state == mc::gateways::state() ||
              old_state == mc::spawners::state() || new_state == egg || old_state == egg ||
+             mc::signs::ordinary(old_state) || mc::signs::ordinary(new_state) ||
              s->has_dragon_eggs.load(std::memory_order_relaxed))) {
             if (auto* ch = lookup_chunk(s, xi >> kChunkShift, zi >> kChunkShift))
                 note_special_cell_change(s, ch, xi, yi, zi, old_state, new_state);
@@ -2117,6 +2152,50 @@ bool mc::chunkdata::set_gateway(mc_chunk_store* store, int x, int y, int z, cons
     if (mc_world_dirty_mark_chunk_dim(dim, x >> 4, z >> 4) != MC_WS_OK) return false;
     extra.gateways = std::move(replacement);
     extra.replace_gateways = true;
+    return true;
+}
+
+bool mc::signs::read(mc_chunk_store* store, Pos p, std::uint32_t state, Sign& out) {
+    if (!store || !valid(p) || !ordinary(state)) return false;
+    auto* chunk = lookup_chunk(store, p.x >> 4, p.z >> 4);
+    if (!chunk) return false;
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.invalid_signs || mc_store_get(store, p.x, p.y, p.z) != state) return false;
+    if (extra.signs) {
+        const auto it = locate(*extra.signs, p);
+        if (it != extra.signs->end()) {
+            if (!it->data || !it->display) return false;
+            out = *it;
+            return true;
+        }
+    }
+    // Block-only signs in older saves have no row. Supply the blank editor
+    // view without scheduling a save merely because a player looked at it.
+    if (!initial(p, out)) return false;
+    out.changed = false;
+    return publish_sign(extra, out);
+}
+
+bool mc::signs::write(mc_chunk_store* store, std::uint32_t state, const Sign& expected, Sign proposal) {
+    const Pos p{expected.x, expected.y, expected.z};
+    if (!store || !valid(p) || !ordinary(state) || !expected.editable || !expected.data ||
+        !proposal.changed || !proposal.data || !proposal.display || !proposal.editable ||
+        p != Pos{proposal.x, proposal.y, proposal.z}) return false;
+    auto* chunk = lookup_chunk(store, p.x >> 4, p.z >> 4);
+    if (!chunk) return false;
+    const int dim = mc_store_dimension(store);
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (!extra.signs || extra.invalid_signs || mc_store_get(store, p.x, p.y, p.z) != state) return false;
+    const auto it = locate(*extra.signs, p);
+    if (it == extra.signs->end() || it->data != expected.data || !it->editable) return false;
+    if (*it->data == *proposal.data) return true;
+    auto next = extra;
+    if (!publish_sign(next, std::move(proposal)) ||
+        mc_world_dirty_mark_chunk_dim(dim, p.x >> 4, p.z >> 4) != MC_WS_OK) return false;
+    extra.signs = std::move(next.signs);
+    extra.replace_signs = true;
     return true;
 }
 

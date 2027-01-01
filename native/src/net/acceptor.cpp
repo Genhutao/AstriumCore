@@ -134,6 +134,7 @@
 #include "../world/dragon_egg.h"
 #include "../world/end_gateway.h"
 #include "../world/blaze_spawner.h"
+#include "../world/sign_text.h"
 #include "../world/nether_portal.h"
 #include "../world/large_fireball.h"
 #include "../../gen/mob_attributes.gen.h"
@@ -913,7 +914,21 @@ struct PassengerView {
 };
 
 struct PlayRuntime;
+struct SignEditor {
+    mc::chunkdata::Sign expected;
+    std::uint32_t state, dimension_epoch;
+    std::uint64_t teleport;
+    int dimension;
+    bool front;
+    std::chrono::steady_clock::time_point expires;
+};
+struct SignSubmission {
+    std::shared_ptr<const SignEditor> editor;
+    PlaySignUpdate input;
+};
 struct PlaySlot : PlayOutbox {
+    // A connection can submit only the exact editor already granted to it.
+    std::atomic<std::shared_ptr<const SignEditor>> sign_editor{};
     std::weak_ptr<PlayRuntime> runtime; // Assigned before publishing the slot.
     std::shared_ptr<PlayWriterPool> writers;
     std::int32_t entity_id = 0;            // Join Game 的 entity_id（广播 Teleport 用）
@@ -1481,6 +1496,7 @@ struct ManagedPlacement {
     std::uint8_t vertical_hit = 0;
     struct Activation { int hand; float x, y, z; };
     std::optional<Activation> activation{};
+    std::shared_ptr<const SignSubmission> sign{};
 };
 
 std::mutex managed_placement_mutex;
@@ -17746,7 +17762,7 @@ void correct_managed_placement(const PlaySlotPtr& slot, mc::containers::Position
 }
 
 bool enqueue_managed_placement(ManagedPlacement request) {
-    if (request.after != 0 && !request.activation && !request.compost) {
+    if (request.after != 0 && !request.activation && !request.compost && !request.sign) {
         const auto [x, y, z] = request.position;
         if (request.pair) {
             const auto& pair = *request.pair;
@@ -18008,6 +18024,7 @@ bool try_open_end_portal(mc_chunk_store* s, int fx, int fy, int fz, int dim,
 
 #include "end_structures.inl"
 #include "end_crystals.inl"
+#include "sign_edit.inl"
 
 bool handle_play_use_item_on(std::uint64_t conn_index,
                              const mc::net::PacketView& packet, PlayRuntime& runtime,
@@ -18226,6 +18243,15 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     //  不再放置"。箱子/熔炉/工作台等容器方块在这里消费本次右键；旧实现只接拉杆/
     //  按钮，其余方块一律走放块路径 → 右键箱子会在箱顶再放一个箱子、GUI 永远打不开。
     const auto hit_state = mc::net::play_store_read_block(store, use.x, use.y, use.z);
+    if (!secondary_held && runtime.slot && mc::signs::ordinary(hit_state)) {
+        ManagedPlacement request{store, {use.x, use.y, use.z}, 0, hit_state, hit_state,
+            runtime.slot->entity_id, use.face, use.sequence, 0, false};
+        request.activation = ManagedPlacement::Activation{use.hand, use.cursor_x, use.cursor_y, use.cursor_z};
+        if (action_gamemode < 2 && enqueue_managed_placement(std::move(request))) return true;
+        reply_block_interaction(runtime.slot, store, use.x, use.y, use.z, use.face, use.sequence, true, nullptr);
+        sign_edit::correct(runtime.slot, store, {use.x, use.y, use.z});
+        return true;
+    }
     if (!secondary_held && (handle_composter(runtime, store, use, hit_state, action_gamemode) ||
                             handle_play_block_interaction(conn_index, runtime, store, use, hit_state))) {
         return true;
@@ -18372,7 +18398,8 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
         return true;
     }
     if (managed_placement_enabled.load(std::memory_order_acquire) &&
-        (mc::containers::kind_of_state(held_state) != mc::containers::Kind::none ||
+        (mc::signs::ordinary(held_state) ||
+         mc::containers::kind_of_state(held_state) != mc::containers::Kind::none ||
          mc::containers::kind_of_state(target_state) != mc::containers::Kind::none)) {
         const mc::containers::Position pos{px, py, pz};
         const auto generation = mc::containers::block_generation(store, pos);
@@ -18384,6 +18411,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
             !place_store_fail_injected()) {
             ManagedPlacement request{store, pos, generation, target_state, state,
                 runtime.slot->entity_id, managed_face, use.sequence, preview, instabuild};
+            if (mc::signs::ordinary(state)) request.held_preview |= kPlaceCheckSupport;
             if (mc::containers::chest_kind(mc::containers::kind_of_state(state))) {
                 auto& chest = request.chest.emplace();
                 chest.yaw = runtime.position.yaw;
@@ -19582,42 +19610,12 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
         return true;
     }
 
-    // Serverbound Update Sign(0x3B)：玩家完成告示牌编辑 → Clientbound Tile Entity
-    // Data(0x06) 回给编辑者（与 Paper 行为一致：只在写牌后发 1 条，见 fullbot
-    // run7 抓包 seq 343/349）。服务端没有内存方块实体子系统，本路径是唯一能产生
-    // "新方块实体 NBT" 的入口；只接受 store 里**确实是告示牌**的坐标，否则明确
-    // 拒绝并**不发包**（append_play_sign_tile_entity_data 负责校验并给 why）。
+    // Decode on the connection, then revalidate the one-shot editor and
+    // compare the immutable sign identity on the authoritative world tick.
     if (packet.id == mc::net::kPlayServerboundUpdateSign) {
         mc::net::PlaySignUpdate update{};
-        if (!mc::net::parse_play_update_sign(packet, update, why)) {
-            return false;
-        }
-        mc_chunk_store* sign_store = mc_store_current();
-        WriteBuffer sign_frame;
-        std::string sign_reject;
-        if (mc::net::append_play_sign_tile_entity_data(sign_frame, sign_store, update,
-                                                       sign_reject)) {
-            if (!play_slot_send_frame(runtime.slot, sign_frame)) {
-                why = "play: send Tile Entity Data(0x06) failed";
-                return false;
-            }
-            log_net("play conn=%llu Update Sign(0x%X) pos=(%d,%d,%d) front=%d "
-                    "texts=[%s|%s|%s|%s] -> Tile Entity Data(0x%X) "
-                    "(%zu bytes)",
-                    static_cast<unsigned long long>(conn_index),
-                    static_cast<unsigned>(mc::net::kPlayServerboundUpdateSign), update.x,
-                    update.y, update.z, update.front_text ? 1 : 0, update.texts[0].c_str(),
-                    update.texts[1].c_str(), update.texts[2].c_str(),
-                    update.texts[3].c_str(),
-                    static_cast<unsigned>(mc::net::kPlayClientboundTileEntityData),
-                    sign_frame.size());
-        } else {
-            log_net("play conn=%llu Update Sign(0x%X) pos=(%d,%d,%d) REJECTED: %s "
-                    "(no Tile Entity Data sent)",
-                    static_cast<unsigned long long>(conn_index),
-                    static_cast<unsigned>(mc::net::kPlayServerboundUpdateSign), update.x,
-                    update.y, update.z, sign_reject.c_str());
-        }
+        if (!mc::net::parse_play_update_sign(packet, update, why)) return false;
+        sign_edit::submit(runtime, std::move(update));
         return true;
     }
 
@@ -20280,7 +20278,15 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
         if (!store || mc_store_dimension(store) != dim) store = mc_store_dimension_store(dim);
         if (!store || store != request.store || !still_here()) continue;
         const auto [x, y, z] = request.position;
+        if (request.sign) {
+            sign_edit::commit(slot, store, *request.sign);
+            continue;
+        }
         if (request.activation) {
+            if (mc::signs::ordinary(request.before)) {
+                sign_edit::activate(slot, request);
+                continue;
+            }
             const auto* pair = request.pair ? &*request.pair : nullptr;
             const bool changed = play_store_read_block(store, x, y, z) == request.before &&
                 (!pair || pair->matches(store)) && allow_block_open(request) && still_here() &&
@@ -20451,6 +20457,9 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
             WriteBuffer ack;
             append_play_block_changed_ack(ack, request.sequence);
             (void)play_slot_send_frame(slot, ack);
+            if (mc::signs::ordinary(request.after)) {
+                sign_edit::open(slot, store, {x, y, z}, request.after, true);
+            }
             if (!request.creative) {
                 (void)inventory_sync_slot_to_player(request.entity_id,
                     inventory_place_slot(request.held_preview), "managed placement");

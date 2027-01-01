@@ -2096,23 +2096,11 @@ std::uint32_t play_default_place_state(std::string* name_out);
 void append_play_block_update(WriteBuffer& out, int x, int y, int z,
                               std::uint32_t state_id);
 
-// Tile Entity Data(0x06)：i64(packed BlockPos) + VarInt(BLOCK_ENTITY_TYPE id) + 网络 NBT。
-//
-// 只编码"告示牌编辑"这一条**有真实数据源**的路径：服务端的方块实体数据在 region
-// 文件的区块 NBT 里（本仓库尚无内存方块实体子系统），玩家的 update_sign 是唯一
-// 能在运行期产生新 NBT 的入口。为此本函数先校验 store 里该坐标确实是告示牌
-// （registry 反查 block 名），不是牌就**不发包并给出 why**（绝不伪造 0x06）。
-//
-// NBT 结构与 Paper 1.21.11 抓包**逐字段一致**（front_text/is_waxed/back_text，
-// messages 是 4 条字符串的 TAG_List，背面 4 条空串）；顶层是无名 any-tag。
-// 注意：当前实现**不把文本写回 region 文件**（无方块实体写回）；换连接/重进世界后
-// 客户端从区块 NBT 重读仍是旧文本 —— 这是已知边界，见 why 之外的文档说明。
-//
-// @return true = 已追加 0x06 帧；false = 拒绝（why 说明原因：非告示牌 / store 未挂载 /
-//         BLOCK_ENTITY_TYPE 表不可用），调用方**不得**再发包。
-bool append_play_sign_tile_entity_data(WriteBuffer& out, mc_chunk_store* store,
-                                       const PlaySignUpdate& update,
-                                       std::string& why);
+// Ordinary signs. Encode only validated player text and a sanitised view
+// constructed from the authoritative snapshot. Never send the disk row.
+std::string play_sign_line_nbt(const std::string& text);
+void append_play_sign_data(WriteBuffer& out, int x, int y, int z, const std::vector<std::uint8_t>& view);
+void append_play_open_sign_editor(WriteBuffer& out, int x, int y, int z, bool front);
 // Block Changed Ack(0x04)：VarInt(sequence)（回给操作者，防预测卡住）。
 void append_play_block_changed_ack(WriteBuffer& out, std::int32_t sequence);
 // Block Destruction(0x05)：VarInt(entity_id) + i64(packed BlockPos) + i8(destroyStage)。

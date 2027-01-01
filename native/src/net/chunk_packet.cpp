@@ -55,6 +55,7 @@
 #include "store.h"
 #include "end_gateway.h"
 #include "blaze_spawner.h"
+#include "sign_text.h"
 #include "worldgen.h"  // P0：生成区块的群系（worldgen → 0x2C biome cells）
 // 区块 NBT（biomes / block_entities）：store 只保存方块状态，群系/方块实体只能
 // 从区块 NBT 读；NBT 解压/解析走 bridge/nbt.{h,cpp}（与 attrs/anvil 同一实现）。
@@ -1087,7 +1088,7 @@ bool build_gateway_overlay(const mc_chunk_store* s, int cx, int cz, const ChunkS
     mc::chunkdata::Snapshot snapshot;
     if (!mc::chunkdata::read(s, cx, cz, snapshot)) return false;
     const auto& rows = snapshot.gateways;
-    if (!rows && !snapshot.spawners && mc_store_dimension(s) != 2) return false;
+    if (!rows && !snapshot.spawners && !snapshot.signs && mc_store_dimension(s) != 2) return false;
     std::vector<BlockEntityWire> merged;
     bool active = false;
     auto put = [&](mc::gateways::Pos p, const mc::chunkdata::Bytes& bytes) {
@@ -1120,6 +1121,20 @@ bool build_gateway_overlay(const mc_chunk_store* s, int cx, int cz, const ChunkS
             auto wire = mc::spawners::wire(row);
             if (!wire.empty()) merged.push_back({xz, static_cast<std::int16_t>(row.y),
                                                  mc::spawners::kType, std::move(wire)});
+        }
+    }
+    if (!snapshot.invalid_signs && snapshot.signs) {
+        for (const auto& row : *snapshot.signs) {
+            if ((row.x >> 4) != cx || (row.z >> 4) != cz || (row.data && !row.display)) continue;
+            if (!active && side) merged = side->block_entities;
+            active = true;
+            const auto xz = static_cast<std::uint8_t>(((row.x & 15) << 4) | (row.z & 15));
+            std::erase_if(merged, [&](const auto& entry) {
+                return entry.packed_xz == xz && entry.y == row.y && entry.type_id == mc::signs::kType;
+            });
+            if (row.display && mc::signs::ordinary(mc_store_get(s, row.x, row.y, row.z))) {
+                merged.push_back({xz, static_cast<std::int16_t>(row.y), mc::signs::kType, *row.display});
+            }
         }
     }
     if (!snapshot.invalid_gateways && mc_store_dimension(s) == 2) {

@@ -205,12 +205,12 @@ class Payload {
         return false;
     }
 
-    bool block_entity(bool update = false) {
+    bool block_entity() {
         int kind{};
         if (!field(Registry::block_entity, 0, &kind) || in_.empty()) return false;
         if (!*in_.current()) return bytes(1);
-        if (update && kind == 7 && tables_.protocol() < 770)
-            return sign_acknowledgement(in_, out_, tables_.format());
+        if (kind == 7 && tables_.protocol() < 770)
+            return sign_projection(in_, out_, tables_.format());
         if (kind == 22 && tables_.protocol() <= 765) return classic_gateway();
         return nbt();
     }
@@ -1265,6 +1265,18 @@ class Payload {
             out_.append_varint(types[mode]);
             return true;
         }
+        if (parser == 47 && tables_.protocol() == 778) {
+            // 26.4 AdvancementCommands uses ResourceArgument.resource
+            // (REGISTRY_STREAM_CODEC), replacing ResourceKeyArgument.key.
+            // The server-side advancement registry still asks the server
+            // for suggestions. Do not guess a parser for other keys.
+            const int resource = tables_.client(Registry::argument, 46);
+            std::string key;
+            if (resource < 0 || in_.read_string(key, 128) != ok || key != "minecraft:advancement") return false;
+            out_.append_varint(resource);
+            out_.append_string(key);
+            return true;
+        }
         const int mapped = tables_.client(Registry::argument, parser);
         if (mapped < 0) return false;
         out_.append_varint(mapped);
@@ -1276,7 +1288,18 @@ class Payload {
         }
         if (parser == 5) return number(parser, 2);
         if (parser == 6 || parser == 31) return bytes(1);
-        if (parser == 43) return bytes(4);
+        if (parser == 10 && tables_.protocol() == 778) {
+            // TeleportCommand uses Vec3Argument.vec3(), whose newly
+            // serialized centerCorrect flag defaults to true.
+            out_.append_u8(1);
+            return true;
+        }
+        if (parser == 43) {
+            // TimeArgument's 26.4 MinMaxBounds uses a bit mask plus optional
+            // signed 32-bit bounds. The 774 wire value is the minimum.
+            if (tables_.protocol() == 778) out_.append_u8(1);
+            return bytes(4);
+        }
         if (parser >= 44 && parser <= 48) return text();
         return true;
     }
@@ -1296,7 +1319,17 @@ class Payload {
             case 2: if (!text() || !argument()) return false; break;
             default: return false;
             }
-            if ((flags & 16U) && !text()) return false;
+            if (flags & 16U) {
+                if ((flags & 3U) != 2U) return false;
+                if (tables_.protocol() == 778) {
+                    // SerializableCustomSuggestion now uses a registry
+                    // entry. 26.4 command_suggestion_type/ask_server is 0.
+                    std::string provider;
+                    if (in_.read_string(provider, 128) != ok || provider != "minecraft:ask_server")
+                        return false;
+                    out_.append_varint(0);
+                } else if (!text()) return false;
+            }
         }
         return value() && in_.empty();
     }
@@ -1625,7 +1658,7 @@ public:
         }
         if (full_tables_) {
             switch (id) {
-            case 0x06: return bytes(8) && block_entity(true) && in_.empty();
+            case 0x06: return bytes(8) && block_entity() && in_.empty();
             case 0x07: return bytes(10) && field(Registry::block) && in_.empty();
             case 0x08: return bytes(8) && field(Registry::state) && in_.empty();
             case 0x0d: return tables_.append_biomes(in_, out_);

@@ -3765,116 +3765,16 @@ void append_play_sound_effect(WriteBuffer& out, std::int32_t sound_registry_id,
 }
 
 // ===========================================================================
-//  0x06 tile_entity_data —— 告示牌编辑确认（update_sign 的唯一真实数据源）
-//
-//  背景：0x06 在 774 里由服务端在方块实体 NBT 变化时下发；Paper 在 fullbot
-//  run7 里只在 3 种场景发过它（写牌 / 结构方块 / jigsaw）。本仓库服务端没有
-//  内存方块实体子系统（方块实体数据只在 region 文件的区块 NBT 里，chunk_packet
-//  的 blockEntities 段已经按真实 NBT 下发），**运行期唯一能产生新方块实体 NBT
-//  的入口就是玩家的 update_sign(0x3B)**；其它方块实体（箱子内容/结构方块配置）
-//  没有数据源，不做。
-//
-//  线缆形态（铁律第四条：Paper 真实抓包逐字节反推，不是记忆值）
-//  ---------------------------------------------------------------------------
-//  payload = i64(packed BlockPos) + VarInt(BLOCK_ENTITY_TYPE 注册 id) + 网络 NBT
-//    · 编解码依据：protocol.json play.toClient.types.packet_tile_entity_data
-//      （position + action VarInt + anonOptionalNbt）；
-//    · 真实抓包（build/tmp/fullbot/run7 paper conn01，写牌后）：
-//        hex = 06 | 0000027fffffdfc5 | 07 | 0a 0a 000a "front_text" …
-//      ⇒ action=7（BLOCK_ENTITY_TYPE 注册顺序 = sign，见 chunk_packet.cpp 表），
-//        NBT 是**无名 any-tag**：0x0A 根 compound 直接跟条目，**没有** presence bool、
-//        **没有**根名；每个嵌套 compound 以 0x00(TAG_End) 结束。
-//    · NBT 结构（与 Paper 完全一致；本实现的字节已用脚本与 Paper 抓包逐字节比对
-//      通过，见下方 nbt_sign_text_compound）：
-//        front_text { has_glowing_text:0B, color:"black",
-//                     messages:["t1","t2","t3","t4"] }   ← 4 条字符串，可含空串
-//        is_waxed:0B
-//        back_text  { 同上，4 条全空串 }（编辑背面时反过来）
-//    · 文本为**普通字符串**（162 个 hex 字符的 Paper 消息 = "fullbot"/"sign-test"，
-//      不是 JSON），与 update_sign 的 String 字段一致。
-//
-//  已知边界（诚实）：本函数只把新文本**发给客户端**，没有写回 region 文件
-//  （仓库没有方块实体写回路径）；退出重进后客户端从区块 NBT 重读仍是旧文本。
+//  Ordinary sign edits. The host orders permission checks and world writes
+//  on the tick thread. 0x06 and 0x2C share the exact same public NBT bytes.
 // ===========================================================================
-namespace {
-
-// 无名网络 NBT 的条目名 = u16 大端长度 + UTF-8（无命名空间前缀）。
-void nbt_entry_name(WriteBuffer& out, const char* name) noexcept {
-    const std::uint16_t len = static_cast<std::uint16_t>(std::strlen(name));
-    out.append_u16(len);
-    out.append(name, len);
-}
-
-void nbt_string_payload(WriteBuffer& out, const std::string& text) {
+std::string play_sign_line_nbt(const std::string& text) {
     // Sign Update carries validated UTF-8. StringTag.write uses Java
     // writeUTF instead, so a supplementary character occupies six bytes.
-    append_java_modified_utf(out, text);
+    WriteBuffer encoded;
+    append_java_modified_utf(encoded, text);
+    return std::string(reinterpret_cast<const char*>(encoded.data() + 2), encoded.size() - 2);
 }
-
-// 一个 compound 条目：TAG_String(0x08) + 名 + 值。
-void nbt_string_entry(WriteBuffer& out, const char* name, const std::string& text) {
-    out.append_u8(0x08);
-    nbt_entry_name(out, name);
-    nbt_string_payload(out, text);
-}
-
-// 一个 compound 条目：TAG_Compound(0x0A) + 名（payload 由调用方写，末尾 0x00 收）。
-void nbt_compound_start(WriteBuffer& out, const char* name) noexcept {
-    out.append_u8(0x0A);
-    nbt_entry_name(out, name);
-}
-
-// 告示牌侧文本 compound 的 payload（不含外层 0x0A/名/结束 0x00）。
-// 字段顺序与 Paper 抓包一致：has_glowing_text -> color -> messages。
-void nbt_sign_text_compound(WriteBuffer& out, const std::string texts[4]) {
-    out.append_u8(0x01);  // TAG_Byte
-    nbt_entry_name(out, "has_glowing_text");
-    out.append_u8(0x00);
-    // color：Paper 默认 "black"（IntegerArgumentType/颜色枚举名）；编辑不改颜色。
-    nbt_string_entry(out, "color", "black");
-    out.append_u8(0x09);  // TAG_List
-    nbt_entry_name(out, "messages");
-    out.append_u8(0x08);  // 元素类型 = TAG_String
-    out.append_i32(4);
-    for (int i = 0; i < 4; ++i) {
-        nbt_string_payload(out, texts[i]);
-    }
-}
-
-// store 里该坐标是否告示牌 → 线缆 BLOCK_ENTITY_TYPE 名（sign / 不支持则 nullptr）。
-const char* sign_block_entity_type_name(mc_chunk_store* store, int x, int y, int z,
-                                        std::string& why) {
-    if (store == nullptr) {
-        why = "no store attached (block data unavailable)";
-        return nullptr;
-    }
-    const std::uint32_t state = play_store_read_block(store, x, y, z);
-    const std::uint32_t block = mc_reg_block_of_state(state);
-    if (block >= mc_reg_block_count()) {
-        why = "state " + std::to_string(state) + " has no block in registry";
-        return nullptr;
-    }
-    const char* name = mc_reg_block_name(block);
-    if (name == nullptr) {
-        why = "block name unavailable (state " + std::to_string(state) + ")";
-        return nullptr;
-    }
-    // 吊牌需要 rotation/wood/grounded 等额外 NBT 字段才能正确渲染，本轮没有该
-    // 数据源 → 明确拒绝（不伪造一个渲染错误的 0x06）。
-    if (std::strstr(name, "hanging_sign") != nullptr) {
-        why = std::string("hanging sign (") + name +
-              ") tile-entity NBT (rotation/wood) is not implemented";
-        return nullptr;
-    }
-    if (std::strstr(name, "_sign") == nullptr) {
-        why = std::string("block at (") + std::to_string(x) + "," + std::to_string(y) +
-              "," + std::to_string(z) + ") is not a sign (" + name + ")";
-        return nullptr;
-    }
-    return "minecraft:sign";  // 普通牌 / 墙牌共用同一个 BlockEntityType（id 7）
-}
-
-}  // namespace
 
 bool parse_play_update_sign(const PacketView& packet, PlaySignUpdate& out,
                             std::string& why) {
@@ -3895,6 +3795,10 @@ bool parse_play_update_sign(const PacketView& packet, PlaySignUpdate& out,
         return false;
     }
     unpack_block_pos(packed_pos, out.x, out.y, out.z);
+    if (is_front > 1) {
+        why = "update_sign: invalid sign face";
+        return false;
+    }
     out.front_text = (is_front != 0);
     for (int i = 0; i < 4; ++i) {
         // 牌面单行上限按 chat 同一条安全线（768 字节）执行；空行合法（牌就是这样）。
@@ -3917,42 +3821,19 @@ bool parse_play_update_sign(const PacketView& packet, PlaySignUpdate& out,
     return true;
 }
 
-bool append_play_sign_tile_entity_data(WriteBuffer& out, mc_chunk_store* store,
-                                       const PlaySignUpdate& update, std::string& why) {
-    const char* type_name = sign_block_entity_type_name(store, update.x, update.y,
-                                                        update.z, why);
-    if (type_name == nullptr) {
-        why = "tile_entity_data: " + why;
-        return false;
-    }
-    const std::uint32_t type_id = mc_block_entity_type_wire_id(type_name);
-    if (type_id == 0xFFFFFFFFu) {
-        why = "tile_entity_data: BLOCK_ENTITY_TYPE id for " + std::string(type_name) +
-              " unavailable (registry table mismatch)";
-        return false;
-    }
-
-    const std::string empty[4] = {"", "", "", ""};
-    const std::string* front = update.front_text ? update.texts : empty;
-    const std::string* back = update.front_text ? empty : update.texts;
-
+void append_play_sign_data(WriteBuffer& out, int x, int y, int z, const std::vector<std::uint8_t>& view) {
     WriteBuffer payload;
-    payload.append_i64(pack_block_pos(update.x, update.y, update.z));
-    payload.append_varint(static_cast<std::int32_t>(type_id));
-    // 无名 any-tag：根 TAG_Compound(0x0A)，无 presence bool、无根名。
-    payload.append_u8(0x0A);
-    nbt_compound_start(payload, "front_text");
-    nbt_sign_text_compound(payload, front);
-    payload.append_u8(0x00);  // front_text compound 结束
-    payload.append_u8(0x01);  // TAG_Byte
-    nbt_entry_name(payload, "is_waxed");
-    payload.append_u8(0x00);
-    nbt_compound_start(payload, "back_text");
-    nbt_sign_text_compound(payload, back);
-    payload.append_u8(0x00);  // back_text compound 结束
-    payload.append_u8(0x00);  // 根 compound 结束（TAG_End）
+    payload.append_i64(pack_block_pos(x, y, z));
+    payload.append_varint(static_cast<std::int32_t>(mc_block_entity_type_wire_id("minecraft:sign")));
+    payload.append(view.data(), view.size());
     packet_append(out, kPlayClientboundTileEntityData, payload.data(), payload.size());
-    return true;
+}
+
+void append_play_open_sign_editor(WriteBuffer& out, int x, int y, int z, bool front) {
+    WriteBuffer payload;
+    payload.append_i64(pack_block_pos(x, y, z));
+    payload.append_u8(front ? 1 : 0);
+    packet_append(out, 0x3a, payload.data(), payload.size());
 }
 
 // ===========================================================================

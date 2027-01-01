@@ -23,6 +23,18 @@ struct Gateway {
 };
 using Gateways = std::vector<Gateway>;
 
+// Ordinary standing and wall signs. The identical immutable data pointer
+// acts as a revision token. Breaking and replacing even a blank sign must
+// invalidate the previous editor. Only the public text is sent over PLAY.
+struct Sign {
+    int x = 0, y = 0, z = 0;
+    std::shared_ptr<const Bytes> data;
+    std::shared_ptr<const Bytes> display;
+    bool editable = false;
+    bool changed = false;
+};
+using Signs = std::vector<Sign>;
+
 // Spawner timers are mutable during play. Keep the full source row immutable
 // so advancing a countdown never re-encodes NBT or loses custom fields.
 struct Spawner {
@@ -42,6 +54,7 @@ struct Snapshot {
     std::shared_ptr<const Bytes> structures;
     std::shared_ptr<const Gateways> gateways;
     std::shared_ptr<const Spawners> spawners;
+    std::shared_ptr<const Signs> signs;
     std::int64_t inhabited = 0;
     bool invalid_values = false;
     bool invalid_time = false;
@@ -53,8 +66,11 @@ struct Snapshot {
     bool replace_gateways = false;
     bool invalid_spawners = false;
     bool replace_spawners = false;
+    bool invalid_signs = false;
+    bool replace_signs = false;
     bool changed() const noexcept {
-        return replace_values || replace_time || replace_structures || replace_gateways || replace_spawners;
+        return replace_values || replace_time || replace_structures || replace_gateways ||
+               replace_spawners || replace_signs;
     }
 };
 

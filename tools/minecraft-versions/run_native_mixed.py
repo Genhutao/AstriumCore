@@ -117,11 +117,15 @@ class Player:
         require(self.join['game_mode'] == 1 and self.join['max_players'] == 3, 'wrong room fixture')
         return self
 
+    def receive(self):
+        """Allow focused mixed-version probes to inspect additional packets."""
+        return self.wire.receive()
+
     def pump(self):
         cb, p, row = self.cb, self.protocol, self.row
         self.packets += 1
         require(self.packets <= 16384, 'PLAY budget exhausted')
-        kind, data = self.wire.receive()
+        kind, data = self.receive()
         if kind == cb['DISCONNECT']:
             raise ValueError(f'PLAY disconnect {bytes(data.data[data.offset:])[:160]!r}')
         if kind == cb['LOGIN']:

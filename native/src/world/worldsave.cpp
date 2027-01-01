@@ -59,6 +59,7 @@
 #include "chunk_extras.h"
 #include "end_gateway.h"
 #include "blaze_spawner.h"
+#include "sign_text.h"
 #include "structure_starts.h"
 
 namespace {
@@ -1671,6 +1672,8 @@ bool apply_chunk_extras(mc_nbt_tag* root, const mc::chunkdata::Snapshot& extra) 
         !mc::gateways::apply(chunk_data_node(root), *extra.gateways))) return false;
     if (extra.replace_spawners && (extra.invalid_spawners || !extra.spawners ||
         !mc::spawners::apply(chunk_data_node(root), *extra.spawners))) return false;
+    if (extra.replace_signs && (extra.invalid_signs || !extra.signs ||
+        !mc::signs::apply(chunk_data_node(root), *extra.signs))) return false;
     return (!extra.replace_values || apply(kValues, extra.values)) &&
            (!extra.replace_structures || apply(mc::structures::kRoot, extra.structures));
 }

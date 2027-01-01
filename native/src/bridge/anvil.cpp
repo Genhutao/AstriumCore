@@ -12,6 +12,7 @@
 #include "chunk_extras.h"
 #include "../world/end_gateway.h"
 #include "../world/blaze_spawner.h"
+#include "../world/sign_text.h"
 #include "structure_starts.h"
 
 #include <algorithm>
@@ -1437,6 +1438,9 @@ bool scan_root(Reader& r, root_scan& info, mc::chunkdata::Snapshot* extras = nul
             if (have_entities || ct != TAG_LIST ||
                 !mc::spawners::capture({r.data() + start, r.pos() - start}, *extras))
                 extras->invalid_spawners = true;
+            if (have_entities || ct != TAG_LIST ||
+                !mc::signs::capture({r.data() + start, r.pos() - start}, *extras))
+                extras->invalid_signs = true;
             have_entities = true;
         } else if (!structures_only && klen == sizeof(mc::chunkdata::kValues) - 1 &&
             std::memcmp(key, mc::chunkdata::kValues, klen) == 0) {
