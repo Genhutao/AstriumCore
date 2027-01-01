@@ -709,6 +709,30 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         }
     }
 
+    // The native session owns the countdown. A retained handle must not access its replacement
+    // after logout, even if a network entity ID has been reused.
+    private int livePortalCooldown(int ticks) {
+        int wire = this.networkEntityId;
+        if (wire <= 0 || !online || com.mcchajian.rt.player.PlayerRegistry.get(wire) != this) return -1;
+        try {
+            return com.mcchajian.rt.NativeBridge.playerPortalCooldown(wire, ticks);
+        } catch (UnsatisfiedLinkError legacy) {
+            return -1;
+        }
+    }
+
+    @Override public int getPortalCooldown() {
+        int current = livePortalCooldown(-1);
+        return current >= 0 ? current : super.getPortalCooldown();
+    }
+
+    @Override public void setPortalCooldown(int ticks) {
+        // A non-positive Bukkit cooldown permits immediate travel. Never send a negative query
+        // sentinel as a setter. Synthetic test players and detached handles retain local state.
+        int applied = livePortalCooldown(Math.max(0, ticks));
+        super.setPortalCooldown(applied >= 0 ? applied : ticks);
+    }
+
     /** 断线标记（{@link com.mcchajian.rt.player.PlayerRegistry#onLeave(int)} 调用）：{@code isOnline()=false}。 */
     public void markOffline() {
         invalidateActiveHand();

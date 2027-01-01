@@ -24,6 +24,7 @@ public final class PortalTravelProbe extends JavaPlugin implements Listener {
     private Location resolved;
     private int panels, frames, radius, creation, cancelled;
     private World source, destination;
+    private Player retained;
 
     @Override public void onEnable() { getServer().getPluginManager().registerEvents(this, this); }
 
@@ -158,7 +159,29 @@ public final class PortalTravelProbe extends JavaPlugin implements Listener {
                 p.getInventory().setItemInMainHand(new ItemStack(Material.FLINT_AND_STEEL));
                 p.updateInventory();
             }
-            if (args.length == 2) {
+            Player queried = null;
+            if ((args.length == 2 || args.length == 3) &&
+                    (args[0].equals("cooldown") || args[0].equals("retain") || args[0].equals("stale"))) {
+                queried = Bukkit.getPlayerExact(args[1]);
+                if (queried == null) throw new IllegalArgumentException("No online player");
+                boolean stale = args[0].equals("stale");
+                if (args[0].equals("retain")) retained = queried;
+                if (stale) {
+                    check(retained != null && retained != queried && !retained.isOnline() &&
+                            retained.getUniqueId().equals(queried.getUniqueId()), "stale-identity");
+                }
+                if (args.length == 3) {
+                    int old = queried.getPortalCooldown();
+                    int value = Integer.parseInt(args[2]);
+                    if (stale) {
+                        retained.setPortalCooldown(value);
+                        check(queried.getPortalCooldown() == old, "stale-write");
+                    } else {
+                        queried.setPortalCooldown(value);
+                        check(queried.getPortalCooldown() == Math.max(0, value), "cooldown-write");
+                    }
+                }
+            } else if (args.length == 2) {
                 mode = args[0];
                 actor = args[1];
                 order = "";
@@ -166,12 +189,15 @@ public final class PortalTravelProbe extends JavaPlugin implements Listener {
                 panels = frames = radius = creation = cancelled = 0;
                 source = destination = null;
             }
-            var target = Bukkit.getPlayerExact(actor);
+            var target = queried != null ? queried : Bukkit.getPlayerExact(actor);
             sender.sendMessage("PT mode=" + mode + " order=" + (order.isEmpty() ? "-" : order) +
                     " before=" + before + " scaled=" + scaled + " actual=" + actual +
                     " pos=" + (target == null ? "-" : at(target.getLocation())) +
                     " gate=" + gate + " side=" + side + " panels=" + panels + " frames=" + frames +
                     " radius=" + radius + " creation=" + creation + " cancelled=" + cancelled +
+                    " cooldown=" + (target == null ? -1 : target.getPortalCooldown()) +
+                    " now=" + Bukkit.getCurrentTick() + " online=" + (target != null && target.isOnline()) +
+                    " retained=" + (retained != null && retained.isOnline()) +
                     " errors=" + errors + " end");
         } catch (RuntimeException | LinkageError failure) {
             failure.printStackTrace();

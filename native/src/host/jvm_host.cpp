@@ -4172,6 +4172,13 @@ jboolean JNICALL mc_jni_worldIgnitePortal(JNIEnv* env, jclass, jint dim, jintArr
     MC_JNI_GUARD_END(env, "mc_jni_worldIgnitePortal", JNI_FALSE)
 }
 
+jint JNICALL mc_jni_playerPortalCooldown(JNIEnv* env,jclass,jint player,jint value) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"playerPortalCooldown")) return -1;
+    return mc::net::player_portal_cooldown(player,value);
+    MC_JNI_GUARD_END(env,"mc_jni_playerPortalCooldown",-1)
+}
+
 jboolean JNICALL mc_jni_endermanAction(JNIEnv* env,jclass,jint wire,jint op,jint target) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env,"endermanAction")) return JNI_FALSE;
@@ -5543,6 +5550,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_worldIgnitePortal)}
                     };
                     rc = env_->RegisterNatives(local,portal,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"playerPortalCooldown","(II)I")) {
+                    JNINativeMethod cooldown={const_cast<char*>("playerPortalCooldown"),const_cast<char*>("(II)I"),
+                                              to_jni_fn(&mc_jni_playerPortalCooldown)};
+                    rc=env_->RegisterNatives(local,&cooldown,1);
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

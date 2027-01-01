@@ -953,6 +953,7 @@ struct PlaySession {
     int dimension = 0;
     std::int64_t world_age = kPlayDefaultWorldAge;    // Set Time.game_time
     std::int64_t world_time = kPlayDefaultWorldTime;  // 未接线时首帧 Set Time.day_time 的回退值
+    std::int32_t portal_cooldown = 0;
     PlayDeathLocation last_death{};
 };
 

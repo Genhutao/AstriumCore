@@ -1021,6 +1021,18 @@ struct PlaySlot : PlayOutbox {
     double end_return_y = 0.0;
     double end_return_z = 0.0;
     std::atomic<bool> end_return_valid{false};
+    // Player cooldown is a remaining, persisted counter. Command, gateway
+    // and cancelled-event retry deadlines stay local to this host.
+    static constexpr int portal_delay=10;
+    std::atomic<std::int32_t> portal_cooldown{0};
+    bool portal_waiting(bool inside) noexcept {
+        auto remaining=portal_cooldown.load(std::memory_order_acquire);
+        if (remaining>0 && !portal_travel_pending && player_ready) {
+            const int next=inside ? portal_delay : remaining-1;
+            if (next!=remaining) portal_cooldown.compare_exchange_strong(remaining,next);
+        }
+        return remaining>0;
+    }
     std::atomic<std::int32_t> portal_cooldown_until{0};  // 宿主 tick 序号（0=无冷却）
     // 维度切换代次：连接线程每次切换 +1；tick 线程据此重置摔落/传送门/环境状态。
     std::atomic<std::uint32_t> dimension_epoch{0};
@@ -20699,6 +20711,10 @@ int play_save_player_data(int entity_id, int dimension, double x, double y, doub
         mc_playerdata_session_set_selected_slot(held) || mc_playerdata_session_set_game_type(mode) ||
         mc_playerdata_session_set_dimension(dimension) || mc_playerdata_session_set_pos(x, y, z) ||
         mc_playerdata_session_set_rotation(yaw, pitch)) return MC_PD_ERR_ARG;
+    if (const auto peer=play_slot_by_entity(entity_id)) {
+        if (mc_playerdata_session_set_portal_cooldown(peer->portal_cooldown.load(std::memory_order_acquire)))
+            return MC_PD_ERR_ARG;
+    }
     if (!player_registry_capture_points(entity_id) ||
         !player_registry_capture_document(entity_id, MC_PD_BUKKIT_VALUES) ||
         !player_registry_capture_document(entity_id, MC_PD_ABILITIES) ||
@@ -21716,6 +21732,7 @@ void survival_tick() {
         }
         const bool water_bridge = bridge.env && bridge.jni.water_tick_method;
         const bool water_pending = response >= 0 && (response & 0x20000);
+        if (gm==3 && !dead && health>0.) (void)slot->portal_waiting(false);
         if (dead || !(health > 0.0) || gm == 1 || gm == 3) {
             t.next_fire = t.next_burn = t.next_lava = t.next_drown = t.next_void = t.next_freeze = 0;
             status.fire_until_tick = 0;
@@ -21795,8 +21812,12 @@ void survival_tick() {
             const bool in_nether_portal = (feet == "nether_portal" || head == "nether_portal");
             const bool in_end_portal = (feet == "end_portal" || head == "end_portal");
             const std::int32_t cooldown = slot->portal_cooldown_until.load(std::memory_order_acquire);
-            const bool ready = cooldown <= static_cast<std::int32_t>(now) &&
-                !slot->portal_travel_pending.load(std::memory_order_acquire);
+            const bool pending=slot->portal_travel_pending.load(std::memory_order_acquire);
+            // Keep the receiving frame latched until the player steps out,
+            // including the first tick after a restart inside the portal.
+            const bool ready = !slot->portal_waiting(in_nether_portal) &&
+                cooldown <= static_cast<std::int32_t>(now) && !pending &&
+                slot->player_ready;
             bool handled = false;
             if (ready && (feet == "end_gateway" || head == "end_gateway")) {
                 t.portal_ticks = 0;
@@ -21812,7 +21833,7 @@ void survival_tick() {
                     ++t.portal_ticks;
                 } else {
                     const bool ok=portal_events::cross(slot,pdim,
-                        {bx,feet=="nether_portal"?by:eye_y,bz},static_cast<int>(now));
+                        {bx,feet=="nether_portal"?by:eye_y,bz});
                     if (!ok && !slot->portal_travel_pending && slot->dimension==pdim)
                         slot->portal_cooldown_until.store(static_cast<std::int32_t>(now+20),std::memory_order_release);
                     t.portal_ticks=0;
@@ -22498,7 +22519,7 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
     info.sea_level = mc::net::play_join_game_sea_level(runtime.session);
     info.dimension = target_dim;
     info.data_to_keep = respawn && runtime.slot->keep_on_respawn.load(std::memory_order_acquire) ? 1 : 0;
-    info.portal_cooldown = 0;
+    info.portal_cooldown = runtime.slot->portal_cooldown.load(std::memory_order_acquire);
     mc::net::PlaySession sync_session = runtime.session;
     sync_session.teleport_id = runtime.next_teleport_id;
     sync_session.start_x = x;
@@ -22813,6 +22834,14 @@ void fireball_snapshots(int dim, int wire, std::vector<double>& out) {
             b.velocity.x,b.velocity.y,b.velocity.z,b.power,static_cast<double>(b.age),b.fire?1.:0.,
             static_cast<double>(b.type())});
     }
+}
+
+int player_portal_cooldown(int player,int value) {
+    if (player<=0 || value< -1) return -1;
+    const auto slot=play_slot_by_entity(player);
+    if (!slot || slot->closed) return -1;
+    if (value>=0) slot->portal_cooldown.store(value,std::memory_order_release);
+    return slot->portal_cooldown.load(std::memory_order_acquire);
 }
 
 bool enderman_action(int wire,int op,int target) {
@@ -24051,6 +24080,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 const bool pd_available = mc_playerdata_session_snapshot(&pd_snapshot) == 1;
                 if (pd_available) {
                     (void)apply_playerdata_start_state(play_session, pd_snapshot, index);
+                    play_session.portal_cooldown=mc_playerdata_session_portal_cooldown();
                 }
                 join_dim = (play_session.dimension >= 0 && play_session.dimension <= 2)
                                ? play_session.dimension : 0;
@@ -24219,6 +24249,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     slot->mob_scope = {play_runtime.chunk_view.center_cx, play_runtime.chunk_view.center_cz,
                                        play_runtime.chunk_view.view_distance};
                     g_pose_view_revision.fetch_add(1, std::memory_order_release);
+                    slot->portal_cooldown.store(play_session.portal_cooldown,std::memory_order_release);
                     slot->restored_dead = pd_available && pd_snapshot.has_health && pd_snapshot.health <= 0;
                     slot->codec = codec;  // P2-01：广播写 socket 走同一压缩/加密流
                     if (codec && !codec->compatibility && !codec->encrypted && codec->compression_enabled() &&
@@ -24400,6 +24431,9 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
         snapshot_ok &= mc_playerdata_session_set_rotation(play_runtime.position.yaw,
                                                           play_runtime.position.pitch) == MC_PD_OK;
         snapshot_ok &= mc_playerdata_session_set_dimension(play_runtime.dimension) == MC_PD_OK;
+        if (play_runtime.slot)
+            snapshot_ok &= mc_playerdata_session_set_portal_cooldown(
+                play_runtime.slot->portal_cooldown.load(std::memory_order_acquire))==MC_PD_OK;
         // fix-reconnect-state（A3/A4）：退服前把**Java 真实背包 / 手持槽**回填进存档
         // 会话（下一行的 mc_playerdata_session_end 才真正落盘）。必须在
         // player_registry_on_leave（会注销 per-player 背包）之前读取。

@@ -211,6 +211,9 @@ int mc_playerdata_session_set_selected_slot(int slot);
 int mc_playerdata_session_set_game_type(int game_type);
 // B2：退服写回 Dimension（0=overworld / 1=the_nether / 2=the_end）。
 int mc_playerdata_session_set_dimension(int dimension_id);
+// Vanilla PortalCooldown is a remaining tick count, not a host tick number.
+int mc_playerdata_session_portal_cooldown(void);
+int mc_playerdata_session_set_portal_cooldown(int ticks);
 // The server-local recipeBook payload includes the compound's TAG_End and excludes its
 // tag type and name. Returns 1 for a usable saved tag, 0 if absent, or a negative error.
 // The returned byte span belongs to the session until end/abort.

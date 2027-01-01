@@ -109,7 +109,7 @@ bool safe(mc_chunk_store* store,const PortalTravelTarget& target) {
     return true;
 }
 
-bool cross(const PlaySlotPtr& player,int from,portals::Pos hit,int now) {
+bool cross(const PlaySlotPtr& player,int from,portals::Pos hit) {
     auto* source=mc_store_dimension_store(from);
     const int to=1-from;
     auto* store=mc_store_dimension_store(to);
@@ -135,7 +135,8 @@ bool cross(const PlaySlotPtr& player,int from,portals::Pos hit,int now) {
     if (!block || !exit_event(entry,target) ||
         mc_store_get(store,landing.x,landing.y,landing.z)!=block ||
         !safe(store,target) || !entry.valid()) return false;
-    player->queue_portal_target(target,now+200);
+    player->portal_cooldown.store(PlaySlot::portal_delay,std::memory_order_release);
+    player->queue_portal_target(target,0);
     log_net_hot("play portal travel requested: player=%d %s -> %s pos=(%.2f,%.2f,%.2f) -> (%.2f,%.2f,%.2f)",
         player->entity_id,from==0?"overworld":"the_nether",to==1?"the_nether":"overworld",
         pos.x,pos.y,pos.z,target.x,target.y,target.z);

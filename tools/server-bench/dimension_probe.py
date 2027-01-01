@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import math
 import shutil
 import struct
 import sys
@@ -312,10 +313,19 @@ def run(host, region, out, args, ck):
                  bool(resp == (3, 'minecraft:the_nether') and sync is not None and
                       'DIMENSION SWITCH: minecraft:overworld -> minecraft:the_nether' in log_t),
                  f'respawn={resp} sync={sync}')
+        # Portal search scales the origin, then selects a safe column within
+        # the creation radius. Its actual coordinates may differ from (0,0).
+        arrival = tuple(math.floor(v) for v in sync[1:4]) if sync else (0, 0, 0)
+        ax, ay, az = arrival
+        safe_frame = run_cmd(bot, f'/execute if block {ax} {ay - 1} {az} obsidian '
+                            f'if block {ax} {ay} {az} nether_portal '
+                            f'if block {ax} {ay + 1} {az} nether_portal '
+                            f'if block {ax} {ay + 3} {az} obsidian', 'Test passed')
         ck.check('dim.nether_sync_position_scaled_and_placed',
-                 bool(sync is not None and abs(sync[1] - 0.5) < 0.2 and
-                      abs(sync[3] - 0.5) < 0.2 and 3 <= sync[2] <= 120),
-                 f'sync={sync}')
+                 bool(sync and abs(ax - math.floor(5.5 / 8)) <= 16 and abs(az - math.floor(5.5 / 8)) <= 16
+                      and sync[1:4] == (ax + .5, ay, az + .5) and 2 <= ay <= 123
+                      and 'Test passed, count: 1' in safe_frame),
+                 f'sync={sync} frame={safe_frame[:90]!r}')
         ck.check('dim.nether_full_chunk_batch_worldgen',
                  bool(len(chunk_sizes) == 49 and max(chunk_sizes) > 10000 and
                       sum(chunk_sizes) > 400000),
@@ -323,14 +333,16 @@ def run(host, region, out, args, ck):
                  f'max={max(chunk_sizes) if chunk_sizes else 0} sum={sum(chunk_sizes)}')
         if sync is not None:
             oy = int(round(sync[2]))
-        # place stone in the nether: click top obsidian of the frame (0, oy+3, 0) UP
-        # -> target (0, oy+4, 0) which is air above the portal.
-        tx_place, ty_place, tz_place = 0, (oy + 4) if oy is not None else 0, 0
+        # Click the actual top frame above the arrival panel, not the
+        # unadjusted dimension transform. Check the receiving chunk too.
+        tx_place, ty_place, tz_place = ax, ay + 4, az
+        before_marker = command_edit_wire(bot, st1, (tx_place, ty_place, tz_place))
+        ck.check('dim.nether_placement_target_air', before_marker == [0], before_marker)
         if oy is not None:
             hold(bot, 1)
             st_p = len(bot.packets)
             SEQ += 1
-            bot.use_item_on(0, oy + 3, 0, 1, SEQ)
+            bot.use_item_on(ax, ay + 3, az, 1, SEQ)
             time.sleep(0.9)
             placed = [parse_block_update(p[1]) for p in bot.packets[st_p:] if p[0] == 0x08]
             log_p = log1.read_text(encoding='utf-8', errors='replace')
@@ -534,6 +546,10 @@ def run(host, region, out, args, ck):
                  bool(resp_r == (3, 'minecraft:the_nether') and sync_r is not None and
                       'DIMENSION SWITCH: minecraft:overworld -> minecraft:the_nether' in log_t),
                  f'respawn={resp_r} sync={sync_r} chunks={len(chunks_r)}')
+        ck.check('dim.portal_return_same_frame',
+                 sync is not None and sync_r is not None and sync_r[2] == ay and
+                 abs(sync_r[1] - sync[1]) + abs(sync_r[3] - sync[3]) <= 1.0,
+                 f'first={sync} second={sync_r}')
         nether_cells = biome_cells(bot, st4)
         ck.check('fillbiome.nether_on_arrival', nether_cells == [21],
                  f'nether forest wire={nether_cells}')
@@ -586,6 +602,10 @@ def run(host, region, out, args, ck):
                 except Exception:
                     pass
         ck.check('dim.playerdata_dimension_saved', pd_dim, f'playerdata_dir={pd_dir}')
+        portal_tag = b'\x03\x00\x0ePortalCooldown' + struct.pack('>i', 10)
+        ck.check('dim.playerdata_cooldown_saved', any(
+                 gzip.decompress(f.read_bytes()).count(portal_tag) == 1 for f in pd_dir.glob('*.dat')),
+                 f'playerdata_dir={pd_dir}')
 
         ck.check('fillbiome.separate_sidecars', all(
                  (world / name / 'biomes.dat').read_bytes().startswith(b'MCBIOME1')
@@ -610,6 +630,16 @@ def run(host, region, out, args, ck):
                      bool(join_ok and 'Join Game(0x30)' in log2_t and
                           'dim=minecraft:the_nether (type=3)' in log2_t),
                      f'join_dim={join_dim} log={"dim=minecraft:the_nether (type=3)" in log2_t}')
+            position = next((parse_sync_pos(p[1]) for p in bot2.packets if p[0] == 0x46), None)
+            ck.check('dim.rejoin_at_return_panel',
+                     position and sync_r and position[1:] == sync_r[1:],
+                     f'rejoin={position} before_disconnect={sync_r}')
+            # The original arrival remains inside an active frame. Rejoin
+            # and stay there for longer than one full ten-tick cooldown.
+            time.sleep(.8)
+            still = run_cmd(bot2, '/execute if dimension minecraft:the_nether', 'Test passed')
+            ck.check('dim.no_rejoin_bounce', 'Test passed' in still and find_packet(bot2, 0, 0x50) is None,
+                     still[:120])
             loaded_edits = command_edit_wire(bot2, 0, edit_pos)
             ck.check('dim.command_edit.rejoin_nether.chunk',
                      bool(loaded_edits) and all(state == nether_state > 0 for state in loaded_edits), loaded_edits)
@@ -677,11 +707,15 @@ def run(host, region, out, args, ck):
                 reply = run_cmd(bot2, '/locate structure minecraft:' + key, msg)
                 ck.check('locate.nether_excludes_' + key,
                          msg in reply and 'flat world' not in reply, reply[:210])
-            for key, name, x, z, distance in (
-                    ('fortress', 'fortress', 0, 8, 8),
-                    ('nether_fortress', 'fortress', 0, 8, 8),
-                    ('bastion_remnant', 'bastion_remnant', 87, 87, 123),
-                    ('nether_fossil', 'nether_fossil', 229, 133, 265)):
+            # The structure coordinates come from the seed. Distance is measured
+            # from the player's block on the return panel, including negative Z.
+            px, pz = (math.floor(sync_r[1]), math.floor(sync_r[3])) if sync_r else (0, 0)
+            for key, name, x, z in (
+                    ('fortress', 'fortress', 0, 8),
+                    ('nether_fortress', 'fortress', 0, 8),
+                    ('bastion_remnant', 'bastion_remnant', 87, 87),
+                    ('nether_fossil', 'nether_fossil', 229, 133)):
+                distance = math.floor(math.hypot(x - px, z - pz) + .5)
                 reply = run_cmd(bot2, '/locate structure minecraft:' + key, 'The nearest')
                 msg = f'The nearest minecraft:{name} is at [{x}, ~, {z}] ({distance} blocks away)'
                 ck.check('locate.nether_' + key, msg in reply, reply[:190])

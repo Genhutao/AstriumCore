@@ -205,6 +205,7 @@ enum SlotId {
     SLOT_XP_TOTAL,
     SLOT_GAME_TYPE,
     SLOT_DIMENSION,
+    SLOT_PORTAL_COOLDOWN,
     SLOT_BUKKIT_FIRST_PLAYED,
     SLOT_BUKKIT_LAST_PLAYED,
     SLOT_BUKKIT_LAST_NAME,
@@ -244,6 +245,7 @@ struct Slots {
     bool saturation_named = false;
     bool exhaustion_named = false;
     bool food_timer_named = false;
+    int cooldown_names = 0;
     bool xp_p_named = false;
     bool xp_total_named = false;
     std::size_t exhaustion_type = 0;
@@ -581,6 +583,14 @@ bool scan_known_slots(const std::uint8_t* data, std::size_t size, Slots& slots) 
             s->exhaustion_type = tag_start;
             if (!cursor.skip_bytes(4)) return false;
             continue;
+        }
+        if (name_is("PortalCooldown")) {
+            ++s->cooldown_names;
+            if (type==MC_NBT_INT) {
+                record(SLOT_PORTAL_COOLDOWN);
+                if (!cursor.skip_bytes(4)) return false;
+                continue;
+            }
         }
         const bool timer_name = name_is("foodTickTimer");
         s->food_timer_named |= timer_name;
@@ -1111,7 +1121,7 @@ struct Metabolism {
 };
 
 bool build_new_player_nbt(const mc_player_profile& profile, std::vector<std::uint8_t>& nbt,
-                          std::string& err, const Metabolism* food) {
+                          std::string& err, const Metabolism* food, int cooldown) {
     NbtGuard root(mc_nbt_new_compound(nullptr));
     if (root.t == nullptr) {
         err = "内存不足（新玩家 NBT 模板）";
@@ -1190,6 +1200,7 @@ bool build_new_player_nbt(const mc_player_profile& profile, std::vector<std::uin
                 ? static_cast<float>(profile.food_saturation) : 5.0f)) ||
         !need(mc_nbt_new_float("foodExhaustionLevel", food ? food->exhaustion : 0.f)) ||
         !need(mc_nbt_new_int("foodTickTimer", food ? food->timer : 0)) ||
+        (cooldown>=0 && !need(mc_nbt_new_int("PortalCooldown",cooldown))) ||
         !need(mc_nbt_new_int("XpLevel", profile.xp_level)) ||
         !need(mc_nbt_new_float("XpP", static_cast<float>(profile.xp_p))) ||
         !need(mc_nbt_new_int("XpTotal", profile.xp_total)) ||
@@ -2094,7 +2105,7 @@ int patch_recipe_book(std::vector<std::uint8_t>& nbt,
 // 写回复验：重新解析补丁后的 NBT，检查标签数与已写字段回读一致。
 bool verify_patched(const std::vector<std::uint8_t>& nbt, const mc_player_profile& expected,
                     std::int32_t expected_tag_count, std::string& err,
-                    const Metabolism* food, const mc_pd_points* points) {
+                    const Metabolism* food, const mc_pd_points* points,int cooldown) {
     mc_nbt_tag* root = mc_nbt_parse(nbt.data(), nbt.size());
     if (root == nullptr) {
         err = "写回后不是合法 NBT";
@@ -2107,6 +2118,14 @@ bool verify_patched(const std::vector<std::uint8_t>& nbt, const mc_player_profil
         mc_nbt_free(root);
         err = "Respawn or LastDeathLocation did not round-trip";
         return false;
+    }
+    if (cooldown>=0) {
+        std::int64_t ticks=0;
+        if (!read_int_field(root,"PortalCooldown",ticks) || ticks!=cooldown) {
+            mc_nbt_free(root);
+            err="PortalCooldown did not round-trip";
+            return false;
+        }
     }
     if (food) {
         double exhaustion = 0;
@@ -2220,7 +2239,8 @@ int write_profile(const std::string& path, mc_player_profile& profile,
                   const InventoryPayloads* baseline_payloads = nullptr,
                   const std::vector<std::uint8_t>* recipe_book = nullptr,
                   const Metabolism* food = nullptr, const mc_pd_points* points = nullptr,
-                  const DocumentChanges* documents = nullptr, PlayerImage* written = nullptr) {
+                  const DocumentChanges* documents = nullptr, PlayerImage* written = nullptr,
+                  int cooldown = -1) {
     std::vector<std::uint8_t> nbt;
     std::int32_t expected_tag_count = -1;
     if (existing_raw != nullptr && existing_slots != nullptr && !existing_raw->empty()) {
@@ -2244,6 +2264,12 @@ int write_profile(const std::string& path, mc_player_profile& profile,
             return MC_PD_ERR_NBT;
         }
         if (resized) existing_slots = &shifted;
+        if (cooldown>=0) {
+            if (!existing_slots->cooldown_names) append_scalar(MC_NBT_INT,"PortalCooldown",cooldown);
+            else if (existing_slots->cooldown_names==1 && existing_slots->present[SLOT_PORTAL_COOLDOWN])
+                patch_i32(nbt,*existing_slots,SLOT_PORTAL_COOLDOWN,cooldown);
+            else cooldown=-1; // Preserve ambiguous foreign tags without duplicating them.
+        }
         if (profile.has_game_type && !existing_slots->present[SLOT_GAME_TYPE]) {
             append_scalar(MC_NBT_INT, "playerGameType", profile.game_type);
         }
@@ -2352,7 +2378,7 @@ int write_profile(const std::string& path, mc_player_profile& profile,
         if (payloads != nullptr) {
             template_profile.inventory_count = 0;
         }
-        if (!build_new_player_nbt(template_profile, nbt, nbt_err, food)) {
+        if (!build_new_player_nbt(template_profile, nbt, nbt_err, food,cooldown)) {
             std::snprintf(profile.error, sizeof(profile.error),
                           "内部错误：新档模板构造失败: %s", nbt_err.c_str());
             return MC_PD_ERR_NBT;
@@ -2411,7 +2437,7 @@ int write_profile(const std::string& path, mc_player_profile& profile,
             }
         }
     }
-    if (!verify_patched(nbt, profile, expected_tag_count, err, food, points)) {
+    if (!verify_patched(nbt, profile, expected_tag_count, err, food, points,cooldown)) {
         std::snprintf(profile.error, sizeof(profile.error), "写回校验失败: %s", err.c_str());
         return MC_PD_ERR_VERIFY;
     }
@@ -2580,6 +2606,7 @@ struct Session {
     InventoryPayloads inventory_payloads;
     bool authoritative_inventory = false;
     bool food_changed = false;
+    int portal_cooldown = -1;
     Metabolism food;
     mc_pd_points points{};
     std::vector<std::uint8_t> updated_recipe_book;
@@ -3522,6 +3549,24 @@ extern "C" int mc_playerdata_session_set_points(const mc_pd_points* points) {
     return MC_PD_OK;
 }
 
+extern "C" int mc_playerdata_session_portal_cooldown(void) {
+    const auto& s=tls_session();
+    if (!s.active) return 0;
+    if (s.portal_cooldown>=0) return s.portal_cooldown;
+    if (!s.raw || s.slots.cooldown_names!=1 || !s.slots.present[SLOT_PORTAL_COOLDOWN]) return 0;
+    return (std::max)(0,static_cast<int>(read_be<std::int32_t>(
+        s.raw->data()+s.slots.offset[SLOT_PORTAL_COOLDOWN])));
+}
+
+extern "C" int mc_playerdata_session_set_portal_cooldown(int ticks) {
+    auto& s=tls_session();
+    if (!s.active) return MC_PD_ERR_STATE;
+    if (ticks<0) return MC_PD_ERR_ARG;
+    // Avoid adding a tag to unchanged legacy profiles outside a portal.
+    s.portal_cooldown=(ticks || s.slots.cooldown_names) ? ticks : -1;
+    return MC_PD_OK;
+}
+
 extern "C" int mc_playerdata_session_read_metabolism(float* exhaustion, int* timer) {
     const Session& session = tls_session();
     if (!session.active) return MC_PD_ERR_STATE;
@@ -3890,7 +3935,7 @@ extern "C" int mc_playerdata_session_end(mc_player_profile* out_after) {
         session.authoritative_inventory ? &session.baseline_payloads : nullptr,
         session.updated_recipe_book.empty() ? nullptr : &session.updated_recipe_book,
         session.food_changed ? &session.food : nullptr,
-        session.points.changed ? &session.points : nullptr, &session.documents, written.get());
+        session.points.changed ? &session.points : nullptr, &session.documents, written.get(),session.portal_cooldown);
     if (rc != MC_PD_OK) pd_set_error(session.profile.error);
     else if (session.online) session.online->latest = std::move(written);
     return rc;

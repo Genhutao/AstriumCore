@@ -126,7 +126,6 @@ def run(args):
             denied(danger, 'ST')
 
         bot, mark = enter('reuse')
-        began = time.monotonic()
         point = arrival(bot, mark, 'the_nether', (-102.25, 33.5))
         row = wait_order(admin, 'STA')
         check(coordinate(row['actual']) == point and row['panels'] == '0' and row['radius'] == '16',
@@ -134,12 +133,36 @@ def run(args):
         report['reuse'] = row
         print('PASS reuse', row, flush=True)
 
-        # Keep standing inside for the real post-transfer cooldown.
-        paper(admin, 'return ' + bot.name, order='-')
+        # Stay on the panel beyond the former 200-tick timeout. Only stepping
+        # away lets the player's ten-tick counter run down.
         mark = len(bot.packets)
+        initial = paper(admin, 'return ' + bot.name, order='-', cooldown=10)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            time.sleep(.65)
+            inside = paper(admin, order='-', cooldown=10)
+            if int(inside['now']) - int(initial['now']) > 200:
+                break
+        else:
+            raise AssertionError(('server clock stalled on panel', initial, inside))
+        check(not any(p[0] == 0x50 for p in bot.packets[mark:]), 'bounced on panel', inside)
+        # A diagonal step leaves both X- and Z-oriented panels.
+        outside = (point[0] + 1., point[1], point[2] + 1.)
+        bot.move(*outside)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            free = paper(admin, order='-')
+            if free['cooldown'] == '0':
+                break
+            time.sleep(.06)
+        else:
+            raise AssertionError(('cooldown did not expire off panel', inside, free))
+        check(coordinate(free['pos']) == outside and int(free['now']) - int(inside['now']) >= 9,
+              'travel delay after leaving', outside, inside, free)
+        check(not any(p[0] == 0x50 for p in bot.packets[mark:]), 'bounced after leaving', free)
+        bot.move(*point)
         dest = arrival(bot, mark, 'overworld', (137.5, -21.))
         row = wait_order(admin, 'STA')
-        check(time.monotonic() - began >= 8, 'early return before portal cooldown', row)
         check(dest == (20.5, -59., 9.5) and row['panels'] == '0' and row['radius'] == '128' and
               coordinate(row['before']) == point and coordinate(row['scaled']) ==
               (point[0] * 8, point[1], point[2] * 8), 'return geometry', row, dest, point)

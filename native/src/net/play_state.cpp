@@ -406,7 +406,7 @@ bool append_play_join_game(WriteBuffer& out, const PlaySession& session, std::st
     std::size_t length = 0;
     const auto& death = session.last_death;
     const int rc = encode_join_game_with_death(&params, death.dimension,
-        pack_block_pos(death.x, death.y, death.z), payload, sizeof(payload), &length);
+        pack_block_pos(death.x, death.y, death.z), payload, sizeof(payload), &length, session.portal_cooldown);
     if (rc != MC_JOIN_GAME_OK) {
         err = "play: Join Game encode failed (rc=" + std::to_string(rc) + ")";
         return false;

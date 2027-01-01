@@ -42,6 +42,7 @@ void publish_end_gateway(int dim, int x, int y, int z);
 void publish_spawner(int dim, int x, int y, int z);
 void fireball_snapshots(int dimension, int wire, std::vector<double>& out);
 void fireball_trackers(int dimension, int wire, std::vector<std::int32_t>& out);
+int player_portal_cooldown(int player,int value);
 bool enderman_action(int wire,int op,int target);
 bool creeper_action(int dimension, int wire, int op, int value, int revision);
 bool fireball_action(int wire, int operation, const double* values, int count);
