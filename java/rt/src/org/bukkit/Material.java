@@ -425,7 +425,9 @@ public enum Material implements org.bukkit.Keyed, org.bukkit.Translatable, net.k
     public boolean isBurnable() {
         return com.mcchajian.rt.inventory.FireProps.isBurnable(this);
     }
-    public boolean isFuel() { throw new UnsupportedOperationException("not implemented: Material.isFuel（缺该分类/行为数据：native 注册表未提供（不编造值））"); }
+    public boolean isFuel() {
+        return com.mcchajian.rt.inventory.FuelValues.burnTime(this) > 0;
+    }
     public boolean isOccluding() {
         return com.mcchajian.rt.bukkit.BlockDataFlags.isOccluding(this);
     }

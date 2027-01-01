@@ -1,4 +1,5 @@
 #include "protocol_compat.h"
+#include "protocol_compat_765.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@ class Payload {
     bool full_tables_;
     Reader in_;
     WriteBuffer& out_;
+    std::array<std::uint8_t, 8>* settings_;
     unsigned tags_left_ = 32768;
     // Only a recipe-book suggestion can be omitted. Actual inventory
     // contents and world entities must never be dropped or substituted.
@@ -64,6 +66,13 @@ class Payload {
             return true;
         }
         const auto source = input - prefix;
+        // A named recipe consumes 774's display but sends only a verified
+        // recipe key. Pre-component clients have no component ID table.
+        if (in_book_entry_ && type == Registry::component && !tables_.format().item_components()) {
+            if (source >= 104) return false;
+            if (backend_id) *backend_id = source;
+            return true;
+        }
         const auto mapped = to_backend_ ? tables_.backend(type, source) : tables_.client(type, source);
         if (mapped < 0 && in_book_entry_ && type == Registry::item && source > 0 && source < 1505) {
             omit_entry_ = true;
@@ -129,6 +138,16 @@ class Payload {
         return true;
     }
 
+    // Before 1.21.5 several components carried an individual tooltip flag.
+    // The older hidden state cannot be discarded on a creative write.
+    bool tooltip() {
+        if (tables_.protocol() >= 770) return true;
+        std::uint8_t visible{};
+        if (to_backend_) return in_.read_u8(visible) == ok && visible == 1;
+        out_.append_u8(1);
+        return true;
+    }
+
     bool component(int backend_id, unsigned depth) {
         std::int32_t n{};
         std::uint8_t present{};
@@ -136,7 +155,8 @@ class Payload {
         case 0: case 6: case 9: return nbt();  // custom data, custom name, item name
         case 1: case 2: case 3: case 12: case 19: case 31: case 44: case 46: case 61: case 71:
             return value();
-        case 4: case 20: case 34: return true;
+        case 4: return tooltip();
+        case 20: case 22: case 34: return true;  // unit values, including intangible_projectile
         case 10: case 35: case 69: return text();
         case 11:  // Lore
             if (!number(n, 256)) return false;
@@ -145,8 +165,11 @@ class Payload {
         case 13: case 41:  // Applied or stored enchantments
             if (!number(n, 43)) return false;
             for (int i = 0; i < n; ++i) if (!field(Registry::enchantment) || !value()) return false;
-            return true;
+            return tooltip();
         case 17:  // Custom model data lists: floats, booleans, strings, colors
+            // Earlier custom model data is just a single integer. Never
+            // misinterpret that integer as a list length on creative writes.
+            if (tables_.protocol() <= 768) return false;
             if (!number(n, 4096) || !bytes(4U * n) || !number(n, 4096) ||
                 !bytes(static_cast<unsigned>(n)) || !number(n, 4096)) return false;
             for (int i = 0; i < n; ++i) if (!text()) return false;
@@ -157,20 +180,42 @@ class Payload {
             return true;
         case 21: return boolean(present);
         case 25: return stack(depth + 1);
-        case 42: case 43: case 50: return bytes(4);
+        case 42: return bytes(4) && tooltip();
+        case 43: case 50: return bytes(4);
         case 47: case 48: case 73:
             if (!number(n, 256)) return false;
             for (int i = 0; i < n; ++i) if (!stack(depth + 1)) return false;
             return true;
         case 49:  // Ordinary potion with no custom effects
-            return boolean(present) && (!present || value()) &&
-                   boolean(present) && (!present || bytes(4)) && number(n, 0) &&
-                   boolean(present) && (!present || text());
+            if (!boolean(present) || (present && !value()) ||
+                !boolean(present) || (present && !bytes(4)) || !number(n, 0)) return false;
+            if (tables_.protocol() < 768) {
+                if (to_backend_) out_.append_u8(0);  // no custom potion suffix
+                else if (in_.read_u8(present) != ok || present) return false;
+                return true;
+            }
+            return boolean(present) && (!present || text());
         case 51:  // suspicious stew: effect holder and duration per entry
             if (!number(n, 256)) return false;
             for (int i = 0; i < n; ++i) if (!field(Registry::effect) || !value()) return false;
             return true;
-        case 54: return value() && value();  // synchronized trim registries have identical IDs
+        case 54:
+            // Before 1.21.4 the material list ends at redstone. The 766
+            // vanilla pack also lacks bolt and flow (holder indices 1, 5).
+            if (tables_.protocol() == 766) {
+                if (!number(n, 10) || n == 0 || in_.read_varint(n) != ok || n <= 0) return false;
+                if (to_backend_) {
+                    if (n > 16) return false;
+                    out_.append_varint(n < 4 ? n + 1 : n + 2);
+                } else {
+                    if (n > 18 || n == 1 || n == 5) return false;
+                    out_.append_varint(n < 5 ? n - 1 : n - 2);
+                }
+                return tooltip();
+            }
+            if (tables_.protocol() <= 768)
+                return number(n, 10) && n > 0 && number(n, 18) && n > 0 && tooltip();
+            return value() && value() && tooltip();
         case 74:  // Block state properties
             if (!number(n, 64)) return false;
             for (int i = 0; i < n; ++i) if (!text() || !text()) return false;
@@ -180,6 +225,10 @@ class Payload {
     }
 
     bool stack(unsigned depth = 0, bool display_template = false) {
+        if (!tables_.format().item_components() && !in_book_entry_) {
+            return to_backend_ ? nbt765::read_item(tables_, in_, out_, false)
+                               : nbt765::write_item(tables_, in_, out_);
+        }
         std::int32_t count{}, added{}, removed{};
         if (depth > 8 || in_.read_varint(count) != ok || count < 0 || count > 127) return false;
         // ItemStackTemplate was introduced in the display codecs. Its
@@ -203,6 +252,20 @@ class Payload {
     }
 
     bool hashed() {
+        if (!tables_.format().item_components()) return nbt765::read_item(tables_, in_, out_, true);
+        if (!tables_.format().hashed_clicks()) {
+            // Pre-1.21.5 predictions are complete optional ItemStacks. The
+            // empty component patch has an exact representation on both
+            // wires. Never invent hashes for an unverified populated patch.
+            std::int32_t count{}, added{}, removed{};
+            if (in_.read_varint(count) != ok || count < 0 || count > 127) return false;
+            out_.append_u8(count ? 1 : 0);
+            if (!count) return true;
+            int item{};
+            if (!field(Registry::item, 0, &item) || !item) return false;
+            out_.append_varint(count);
+            return number(added, 0) && number(removed, 0);
+        }
         std::uint8_t present{};
         if (!boolean(present)) return false;
         if (!present) return true;
@@ -215,22 +278,85 @@ class Payload {
         return true;
     }
 
+    bool window() {
+        if (!tables_.format().pre_1_21_2()) return value();
+        // Old menus use one byte. In particular, -1 and -2 are reserved
+        // Set Slot channels, never a valid click/close target.
+        std::uint8_t id{};
+        return byte(id) && id <= 127;
+    }
+
     bool click() {
         std::int32_t n{};
-        if (!value() || !value() || !bytes(3) || !value() || !number(n, 128)) return false;
+        if (!window() || !value() || !bytes(3) || !value() || !number(n, 128)) return false;
         for (int i = 0; i < n; ++i) if (!bytes(2) || !hashed()) return false;
         return hashed();
     }
 
-    bool metadata() {
+    bool metadata(int tracked) {
         if (!value()) return false;
         for (int i = 0; i <= 255; ++i) {
             std::uint8_t index{};
-            if (!byte(index)) return false;
-            if (index == 0xff) return true;
+            if (in_.read_u8(index) != ok) return false;
+            if (index == 0xff) {
+                out_.append_u8(index);
+                return true;
+            }
             std::int32_t serializer{};
             std::uint8_t present{};
-            if (!number(serializer, 64)) return false;
+            if (in_.read_varint(serializer) != ok || serializer < 0 || serializer > 64) return false;
+            if (serializer == 27) {
+                // The pinned CONFIG tables agree on cold, temperate, warm.
+                // Serializer IDs follow registration order, not field order.
+                std::int32_t variant{};
+                if (index != 17 || in_.read_varint(variant) != ok || variant < 0 || variant > 2) return false;
+                if (tables_.protocol() < 770) {
+                    if (tracked != 26) return false;
+                    continue;  // Older chickens have no variant. Keep the baby flag.
+                }
+                out_.append_u8(index);
+                out_.append_varint(modern_ ? 30 : tables_.protocol() < 773 ? 28 : 27);
+                out_.append_varint(variant);
+                continue;
+            }
+            if (tracked == 39 && index == 8) {
+                // A thrown blue/brown egg may use the old projectile's
+                // default appearance. A real inventory item never takes
+                // this branch, nor can such a stack travel back to 774.
+                Reader probe = in_;
+                std::int32_t count{}, item{}, added{}, removed{};
+                if (serializer != 7 || probe.read_varint(count) != ok) return false;
+                if (count == 1 && probe.read_varint(item) == ok && (item == 1032 || item == 1033)) {
+                    if (probe.read_varint(added) != ok || added ||
+                        probe.read_varint(removed) != ok || removed) return false;
+                    in_ = probe;
+                    continue;
+                }
+            }
+            if ((tracked == 6 || tracked == 123 || tracked == 135) && index >= 8) {
+                // 767 AbstractArrow has only the shared flags and piercing
+                // bytes. Its subclasses start at 10, not 11. An in-ground
+                // boolean sent as a colour would corrupt the old data map.
+                if (index == 10) {
+                    if (serializer != 8 || in_.read_u8(present) != ok || present > 1) return false;
+                    continue;  // The old simulation uses the position and velocity updates.
+                }
+                if (index < 10) {
+                    if (serializer != 0) return false;
+                } else {
+                    const bool colour = tracked == 6 && index == 11 && serializer == 1;
+                    const bool trident = tracked == 135 && ((index == 11 && serializer == 0) ||
+                                                              (index == 12 && serializer == 8));
+                    if (!colour && !trident) return false;
+                    --index;
+                }
+            }
+            out_.append_u8(index);
+            // 1.20.5–1.21.8 have both the compound-tag and particle-list
+            // serializers between block state and optional integer / pose.
+            const bool shifted = (serializer == 19 || serializer == 20) &&
+                                 tables_.protocol() >= 766 && tables_.protocol() < 773;
+            out_.append_varint(serializer + (shifted ? 1 : 0));
             switch (serializer) {
             case 0: case 8: if (!bytes(1)) return false; break;
             case 1: case 12: case 19: case 20:
@@ -254,6 +380,22 @@ class Payload {
         return false;
     }
 
+    bool resin_cut() {
+        // 1.21.2/3 lack the entire resin input group. Only skip the four
+        // single-input displays, never a partial list for a usable input:
+        // menu buttons are numbered within the selected input's group.
+        auto probe = in_;
+        std::int32_t size{}, input{}, kind{}, count{}, item{}, added{}, removed{};
+        if (probe.read_varint(size) != ok || size != 2 ||
+            probe.read_varint(input) != ok || input != 414 ||
+            probe.read_varint(kind) != ok || kind != 3 ||
+            probe.read_varint(count) != ok || probe.read_varint(item) != ok ||
+            item < 415 || item > 418 || count != (item == 416 ? 2 : 1) ||
+            probe.read_varint(added) != ok || added != 0 ||
+            probe.read_varint(removed) != ok || removed != 0) return false;
+        return in_.advance(probe.position() - in_.position());
+    }
+
     bool recipes() {
         std::int32_t properties{}, recipes{};
         if (!number(properties, 128)) return false;
@@ -272,17 +414,56 @@ class Payload {
             out_.append_varint(count);
             if (!items.empty()) out_.append(items.data(), items.size());
         }
-        if (!number(recipes, 8192)) return false;
+        if (in_.read_varint(recipes) != ok || recipes < 0 || recipes > 8192) return false;
+        const bool filter = tables_.protocol() <= 768;
+        const auto start = out_.size();
+        if (!filter) out_.append_varint(recipes);
+        std::int32_t accepted = 0;
         for (int i = 0; i < recipes; ++i) {
+            if (filter && resin_cut()) continue;
             if (!ingredient() || !slot_display()) return false;
+            ++accepted;
+        }
+        if (filter) {
+            WriteBuffer size;
+            size.append_varint(accepted);
+            out_.raw().insert(out_.raw().begin() + static_cast<std::ptrdiff_t>(start),
+                              size.raw().begin(), size.raw().end());
         }
         return true;
+    }
+
+    bool item_tag() {
+        if (tables_.protocol() >= 770) return text();
+        std::int32_t n{};
+        if (in_.read_varint(n) != ok || n < 1 || n > 32767 ||
+            static_cast<unsigned>(n) > in_.remaining()) return false;
+        const std::string_view key(reinterpret_cast<const char*>(in_.current()), static_cast<unsigned>(n));
+        if (tables_.protocol() <= 768 && key == "minecraft:pale_oak_logs") {
+            // A winter-drop experiment in 1.21.2/3. The vanilla pack
+            // has no such item tag to bind in a recipe display.
+            if (!in_book_entry_) return false;
+            omit_entry_ = true;
+        }
+        if (key == "minecraft:eggs") {
+            // Vanilla cake and pumpkin pie used one ordinary egg until
+            // 1.21.5 introduced blue/brown eggs and the eggs item tag.
+            // Both TagSlotDisplay -> ItemSlotDisplay and a singleton
+            // ingredient use the one-byte discriminator 2 followed by ID.
+            const int egg = tables_.client(Registry::item, 1031);
+            if (egg < 1 || out_.empty()) return false;
+            out_.raw().back() = 2;
+            out_.append_varint(egg);
+            return in_.advance(key.size());
+        }
+        out_.append_varint(n);
+        return bytes(key.size());
     }
 
     bool ingredient() {
         std::int32_t n{};
         if (!number(n, 4097)) return false;
-        if (!n) return text();  // tag key, otherwise the size is encoded as n+1
+        if (!n) return item_tag();  // tag key, otherwise the size is encoded as n+1
         for (int i = 1; i < n; ++i) if (!field(Registry::item)) return false;
         return true;
     }
@@ -301,8 +482,23 @@ class Payload {
             // TagSlotDisplay now carries a HolderSet<Item>. Zero selects
             // its named-tag form before the original item tag identifier.
             if (tables_.format().since_26_3()) out_.append_varint(0);
-            return text();
-        case 5: return slot_display(depth + 1) && slot_display(depth + 1) && value();  // trim
+            return item_tag();
+        case 5: { // SmithingTrim
+            if (!slot_display(depth + 1) || !slot_display(depth + 1)) return false;
+            if (tables_.format().named_recipes() || tables_.protocol() >= 770) return value();
+            // The 1.21.4 third field is a SlotDisplay of the template
+            // item. Later versions send a trim-pattern holder (id + 1).
+            // Indexed by pinned 774 pattern order, verified by the exporter.
+            constexpr std::array templates{
+                1444,1429,1428,1432,1443,1442,1441,1436,1427,
+                1439,1440,1435,1437,1434,1433,1431,1438,1430};
+            if (in_.read_varint(n) != ok || n <= 0 || static_cast<unsigned>(n) > templates.size()) return false;
+            const int item = tables_.client(Registry::item, templates[static_cast<unsigned>(n - 1)]);
+            if (item <= 0) return false;
+            out_.append_varint(2);
+            out_.append_varint(item);
+            return true;
+        }
         case 6: return slot_display(depth + 1) && slot_display(depth + 1);  // remainder
         case 7:  // composite
             if (!number(n, 4096)) return false;
@@ -325,38 +521,106 @@ class Payload {
         return type != 2 || (value() && bytes(4));
     }
 
+    void named_header(int action, int count) {
+        // 767 INIT(0), ADD(1) and REMOVE(2) all carry the recipe settings.
+        out_.append_varint(action);
+        out_.append(settings_->data(), settings_->size());
+        out_.append_varint(count);
+    }
+
+    bool named_settings() {
+        if (!settings_ || in_.remaining() != settings_->size()) return false;
+        for (auto& setting : *settings_)
+            if (in_.read_u8(setting) != ok || setting > 1) return false;
+        // An empty ADD applies all settings and leaves the book intact.
+        named_header(1, 0);
+        return true;
+    }
+
+    bool named_remove() {
+        std::int32_t count{}, accepted{};
+        if (!settings_ || in_.read_varint(count) != ok || count < 0 || count > 8192) return false;
+        WriteBuffer keys;
+        for (int i = 0; i < count; ++i) {
+            std::int32_t display{};
+            if (in_.read_varint(display) != ok || display < 0) return false;
+            const auto& name = tables_.recipe_name(display);
+            if (name.empty()) continue;
+            keys.append_string(name);
+            ++accepted;
+        }
+        if (!in_.empty()) return false;
+        named_header(2, accepted);
+        if (!keys.empty()) out_.append(keys.data(), keys.size());
+        return true;
+    }
+
+    bool named_action(bool placement) {
+        std::string key;
+        if ((placement && !window()) || in_.read_string(key, 192) != ok) return false;
+        const int display = tables_.recipe_display(key);
+        if (display < 0) return false;
+        out_.append_varint(display);
+        std::uint8_t all{};
+        return (!placement || boolean(all)) && in_.empty();
+    }
+
     bool book() {
         std::int32_t count{}, accepted{};
         if (in_.read_varint(count) != ok || count < 0 || count > 8192) return false;
-        WriteBuffer entries;
+        const bool named = tables_.format().named_recipes();
+        WriteBuffer entries, highlights;
+        int highlighted = 0;
         for (int i = 0; i < count; ++i) {
-            std::uint8_t has_requirements{};
+            std::uint8_t has_requirements{}, flags{};
+            std::int32_t display{};
             in_book_entry_ = true;
             omit_entry_ = false;
-            if (!value() || !recipe_display() || !value() || !value() || !boolean(has_requirements))
+            if (!number(display) || !recipe_display() || !value() || !value() || !boolean(has_requirements))
                 return false;
             if (has_requirements) {
                 std::int32_t n{};
                 if (!number(n, 81)) return false;
                 for (int j = 0; j < n; ++j) if (!ingredient()) return false;
             }
-            if (!bytes(1)) return false;  // notification/highlight flags
+            if (!byte(flags)) return false;
             in_book_entry_ = false;
-            if (!omit_entry_) {
+            if (named) {
+                // The old client already has the actual stock recipe. It
+                // needs only a verified key, not our 774 display data.
+                const auto& name = tables_.recipe_name(display);
+                if (!name.empty()) {
+                    entries.append_string(name);
+                    ++accepted;
+                    if (flags & 2U) {
+                        highlights.append_string(name);
+                        ++highlighted;
+                    }
+                }
+            } else if (!omit_entry_) {
                 entries.append(out_.data(), out_.size());
                 ++accepted;
             }
             out_.clear();
         }
-        out_.append_varint(accepted);
-        if (!entries.empty()) out_.append(entries.data(), entries.size());
         std::uint8_t replace{};
-        return boolean(replace);
+        if (in_.read_u8(replace) != ok || replace > 1) return false;
+        if (named) {
+            if (!settings_) return false;
+            named_header(replace ? 0 : 1, accepted);
+        } else out_.append_varint(accepted);
+        if (!entries.empty()) out_.append(entries.data(), entries.size());
+        if (!named) out_.append_u8(replace);
+        else if (replace) {
+            out_.append_varint(highlighted);
+            if (!highlights.empty()) out_.append(highlights.data(), highlights.size());
+        }
+        return true;
     }
 
     bool advancements() {
-        // Only display icons are ItemStacks. Identifiers, criteria, times
-        // and the final notification flag have the same wire representation.
+        // Only display icons are ItemStacks. Preserve identifiers,
+        // criteria and times, even if the client has no notification flag.
         std::uint8_t flag{};
         std::int32_t count{};
         if (!boolean(flag) || !number(count, 8192)) return false;
@@ -382,16 +646,47 @@ class Payload {
             // and onto PositionedAdvancement, even for hidden recipe nodes.
             if (tables_.format().since_26_3()) out_.append_i64(coordinates);
         }
+        if (tables_.protocol() < 770) {
+            if (!number(count, 8192)) return false;
+            for (int i = 0; i < count; ++i) if (!text()) return false;
+            if (!number(count, 8192)) return false;
+            for (int i = 0; i < count; ++i) {
+                std::int32_t criteria{};
+                if (!text() || !number(criteria, 8192)) return false;
+                for (int j = 0; j < criteria; ++j)
+                    if (!text() || !boolean(flag) || (flag && !bytes(8))) return false;
+            }
+            return in_.read_u8(flag) == ok && flag <= 1 && in_.empty();
+        }
         return tail();
     }
 
+    bool attribute_modifier(int attribute) {
+        if (tables_.protocol() >= 767) return text() && bytes(9);
+        // 1.20.5/6 ServerPlayer uses stable modifier UUIDs in the network
+        // codec. An unknown resource key cannot be converted to a UUID.
+        std::string id;
+        if (in_.read_string(id, 256) != ok) return false;
+        if (attribute == 10 && id == "minecraft:creative_mode_entity_range") {
+            out_.append_i64(std::bit_cast<std::int64_t>(0x98491ef697b14584ULL));
+            out_.append_i64(std::bit_cast<std::int64_t>(0xae8271a8cc85cf73ULL));
+        } else if (attribute == 6 && id == "minecraft:creative_mode_block_range") {
+            out_.append_i64(std::bit_cast<std::int64_t>(0x736565d2e1a7403dULL));
+            out_.append_i64(std::bit_cast<std::int64_t>(0xa3f81aeb3e302542ULL));
+        } else return false;
+        std::uint8_t operation{};
+        return bytes(8) && byte(operation) && operation <= 2;
+    }
+
     bool attributes() {
+        if (!tables_.format().item_components()) return nbt765::attributes(tables_, in_, out_);
         std::int32_t count{};
         if (!value() || !number(count, 1024)) return false;
         for (int i = 0; i < count; ++i) {
             std::int32_t modifiers{};
-            if (!field(Registry::attribute) || !bytes(8) || !number(modifiers, 4096)) return false;
-            for (int j = 0; j < modifiers; ++j) if (!text() || !bytes(9)) return false;
+            int attribute{};
+            if (!field(Registry::attribute, 0, &attribute) || !bytes(8) || !number(modifiers, 4096)) return false;
+            for (int j = 0; j < modifiers; ++j) if (!attribute_modifier(attribute)) return false;
         }
         return in_.empty();
     }
@@ -408,7 +703,17 @@ class Payload {
         // for a debug generator that cannot be represented.
         std::uint8_t mode{}, previous{}, debug{}, flag{};
         const bool keep_world_flags = tables_.protocol() < 778;
-        if (!value() || !text() || !(keep_world_flags ? bytes(8) : in_.advance(8)) ||
+        if (!tables_.format().known_packs()) {
+            // The combined registry refers to dimension types by resource
+            // key. The four holder indices are pinned by the generator.
+            constexpr std::array dimensions{"minecraft:overworld", "minecraft:overworld_caves",
+                                            "minecraft:the_end", "minecraft:the_nether"};
+            std::int32_t index{};
+            if (in_.read_varint(index) != ok || index < 0 ||
+                static_cast<unsigned>(index) >= dimensions.size()) return false;
+            out_.append_string(dimensions[static_cast<unsigned>(index)]);
+        } else if (!value()) return false;
+        if (!text() || !(keep_world_flags ? bytes(8) : in_.advance(8)) ||
             in_.read_u8(mode) != ok || mode > 3 ||
             in_.read_u8(previous) != ok || (previous != 255 && previous > 3) ||
             in_.read_u8(debug) != ok || debug > (keep_world_flags ? 1 : 0)) return false;
@@ -420,10 +725,97 @@ class Payload {
             out_.append_u8(previous);
         }
         if (keep_world_flags) out_.append_u8(debug);
-        if (!boolean(flag) || !boolean(flag) || (flag && (!text() || !bytes(8))) ||
-            !value() || !value()) return false;
+        if (!boolean(flag) || !boolean(flag) || (flag && (!text() || !bytes(8))) || !value()) return false;
+        // Sea level was added to CommonPlayerSpawnInfo in 1.21.2.
+        if (tables_.format().pre_1_21_2()) {
+            std::int32_t sea_level{};
+            if (in_.read_varint(sea_level) != ok) return false;
+        } else if (!value()) return false;
         if (!respawn && tables_.format().session_id()) out_.append_u8(0); // offline mode since 26.2
+        if (!respawn && !tables_.format().known_packs())
+            return in_.read_u8(flag) == ok && flag == 0 && in_.empty(); // no secure chat flag
         return bytes(1) && in_.empty();
+    }
+
+    bool classic_chat() {
+        // On the offline listener the 774 chat packet has no signature or
+        // history. 765 uses a direct chat type ID, not the holder's ID+1.
+        std::int32_t index{}, channel{};
+        std::uint8_t optional{};
+        if (in_.read_varint(index) != ok || index < 0 || !bytes(16) || !number(index, 0) ||
+            !boolean(optional) || optional || !text() || !bytes(16) || !number(index, 0) ||
+            !boolean(optional) || (optional && !nbt()) || !number(index, 0) ||
+            in_.read_varint(channel) != ok || channel < 1 || channel > 7) return false;
+        out_.append_varint(channel - 1);
+        return nbt() && boolean(optional) && (!optional || nbt()) && in_.empty();
+    }
+
+    bool classic_effect() {
+        // 765 uses a signed byte amplifier and a trailing optional factor
+        // compound. Sending no factor leaves the stock effect default.
+        std::int32_t level{};
+        if (!value() || !field(Registry::effect) || in_.read_varint(level) != ok ||
+            level < 0 || level > 127) return false;
+        out_.append_u8(static_cast<std::uint8_t>(level));
+        if (!value() || !bytes(1) || !in_.empty()) return false;
+        out_.append_u8(0);
+        return true;
+    }
+
+    bool classic_time() {
+        std::int64_t day{};
+        std::uint8_t running{};
+        if (!bytes(8) || in_.read_i64(day) != ok || day < 0 || in_.read_u8(running) != ok ||
+            running > 1 || !in_.empty()) return false;
+        // Older ClientboundSetTimePacket encodes frozen time by negating
+        // the day count. Frozen zero has the special representation -1.
+        out_.append_i64(running ? day : day ? -day : -1);
+        return true;
+    }
+
+    bool classic_position() {
+        std::int32_t teleport{}, flags{};
+        if (in_.read_varint(teleport) != ok || teleport < 0 || !bytes(24)) return false;
+        // Only a zero velocity can be carried by the old player pose.
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            std::int64_t speed{};
+            if (in_.read_i64(speed) != ok || std::bit_cast<double>(speed) != 0.0) return false;
+        }
+        if (!bytes(8) || in_.read_i32(flags) != ok || (flags & ~255) || !in_.empty()) return false;
+        out_.append_u8(static_cast<std::uint8_t>(flags & 31));
+        out_.append_varint(teleport);
+        return true;
+    }
+
+    bool classic_slot(bool cursor) {
+        std::int32_t slot = -1;
+        if (!cursor && (in_.read_varint(slot) != ok || slot < 0 || slot > 40)) return false;
+        out_.append_u8(cursor ? 0xff : 0xfe);  // cursor or player inventory
+        out_.append_varint(0);
+        out_.append_u16(static_cast<std::uint16_t>(slot));
+        return stack() && in_.empty();
+    }
+
+    bool classic_input() {
+        std::int32_t x{}, z{};
+        std::uint8_t flags{};
+        if (in_.read_i32(x) != ok || in_.read_i32(z) != ok || in_.read_u8(flags) != ok ||
+            flags > 3 || !in_.empty()) return false;
+        const auto left = std::bit_cast<float>(x);
+        const auto forward = std::bit_cast<float>(z);
+        if (!std::isfinite(left) || !std::isfinite(forward) ||
+            std::abs(left) > 1.0f || std::abs(forward) > 1.0f) return false;
+        out_.append_u8(static_cast<std::uint8_t>((flags << 4U) |
+                      (left > 0 ? 4 : left < 0 ? 8 : 0) | (forward > 0 ? 1 : forward < 0 ? 2 : 0)));
+        return true;
+    }
+
+    bool classic_use_on() {
+        std::int32_t hand{}, face{}, sequence{};
+        std::uint8_t inside{};
+        if (!number(hand, 1) || !bytes(8) || !number(face, 5) || !bytes(12) || !boolean(inside)) return false;
+        out_.append_u8(0);  // worldBorderHit was added in 1.21.2
+        return number(sequence) && in_.empty();
     }
 
     bool clocks() {
@@ -677,15 +1069,122 @@ class Payload {
     }
 
 public:
-    Payload(const Tables& tables, PacketView packet, WriteBuffer& output, bool to_backend)
+    Payload(const Tables& tables, PacketView packet, WriteBuffer& output, bool to_backend,
+            std::array<std::uint8_t, 8>* settings = nullptr)
         : tables_(tables), to_backend_(to_backend), modern_(tables.format().modern()),
-          full_tables_(tables.format().full_tables()), in_(packet.payload, packet.length), out_(output) {
+          full_tables_(tables.format().full_tables()), in_(packet.payload, packet.length), out_(output),
+          settings_(settings) {
         out_.clear();
     }
 
-    bool rewrite(int id, bool& changed, int source = -1) {
+    // EntityPositionSync was introduced after 767. Send the corresponding
+    // absolute teleport and the velocity packet in the same ordered batch.
+    bool classic_entity_pose(bool has_flags, WriteBuffer& frames) {
+        const auto position_id = tables_.client(Registry::clientbound, 0x7b);
+        const auto motion_id = tables_.client(Registry::clientbound, 0x63);
+        std::int32_t entity{}, flags{};
+        if (position_id < 0 || motion_id < 0 || !number(entity) || !bytes(24)) return false;
+        std::array<double, 3> speed{};
+        for (auto& axis : speed) {
+            std::int64_t bits{};
+            if (in_.read_i64(bits) != ok || !std::isfinite(axis = std::bit_cast<double>(bits))) return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            std::int32_t bits{};
+            if (in_.read_i32(bits) != ok) return false;
+            const auto angle = std::bit_cast<float>(bits);
+            if (!std::isfinite(angle)) return false;
+            const double turns = std::fmod(static_cast<double>(angle), 360.0) * (256.0 / 360.0);
+            out_.append_u8(static_cast<std::uint8_t>(static_cast<int>(std::floor(turns))));
+        }
+        std::uint8_t ground{};
+        if ((has_flags && (in_.read_i32(flags) != ok || flags)) || !boolean(ground) || !in_.empty()) return false;
+        packet_append(frames, position_id, out_.raw());
+        out_.clear();
+        out_.append_varint(entity);
+        if (!fixed_velocity(speed)) return false;
+        packet_append(frames, motion_id, out_.raw());
+        return true;
+    }
+
+    bool classic_use_item(float yaw, float pitch) {
+        // Before 1.21 only hand and sequence are sent. Use the current,
+        // server-accepted rotation, including any intervening teleport.
+        std::int32_t n{};
+        if (!number(n, 1) || !number(n) || !in_.empty() ||
+            !std::isfinite(yaw) || !std::isfinite(pitch)) return false;
+        out_.append_i32(std::bit_cast<std::int32_t>(yaw));
+        out_.append_i32(std::bit_cast<std::int32_t>(pitch));
+        return true;
+    }
+
+    bool classic_orb(bool spawn, Reader& batch, WriteBuffer& result) {
+        // The regular server emits Add Entity + DATA_VALUE in one ordered
+        // batch, followed by a normal velocity packet. Older clients need
+        // one dedicated spawn; there is no metadata field for value updates.
+        std::int32_t entity{}, value{}, serializer{};
+        std::uint8_t index{}, end{};
+        if (in_.read_varint(entity) != ok || entity <= 0) return false;
+        if (spawn) {
+            std::int32_t kind{}, data{};
+            std::array<double, 3> velocity{};
+            out_.append_varint(entity);
+            if (!in_.advance(16) || in_.read_varint(kind) != ok || kind != 49 ||
+                !bytes(24) || !lp_vector(velocity) || velocity != std::array<double, 3>{} ||
+                !in_.advance(3) || in_.read_varint(data) != ok || data != 0 || !in_.empty()) return false;
+            PacketView metadata;
+            if (packet_next(batch, metadata) != FrameStatus::ok || metadata.id != 0x61) return false;
+            in_.reset(metadata.payload, metadata.length);
+            if (in_.read_varint(data) != ok || data != entity) return false;
+        }
+        if (in_.read_u8(index) != ok || index != 8 || in_.read_varint(serializer) != ok || serializer != 1 ||
+            in_.read_varint(value) != ok || value <= 0 || in_.read_u8(end) != ok || end != 255 ||
+            !in_.empty()) return false;
+        if (spawn) {
+            // The display count is a signed short. The server's actual
+            // reward stays intact and is applied on authoritative pickup.
+            out_.append_u16(static_cast<std::uint16_t>(std::min(value, 32767)));
+            packet_append(result, 0x02, out_.raw());
+        }
+        return true;
+    }
+
+    bool classic_command(int own_entity, std::uint8_t previous, int& kind) {
+        std::int32_t entity{}, action{}, argument{};
+        if (in_.read_varint(entity) != ok || entity < 0 || entity != own_entity ||
+            in_.read_varint(action) != ok || action < 0 || action > 8 ||
+            in_.read_varint(argument) != ok || argument < 0 || !in_.empty()) return false;
+        if (action < 2) {
+            if (argument) return false;
+            // PRESS_SHIFT_KEY and RELEASE_SHIFT_KEY precede STOP_SLEEPING
+            // on the older wire. 774 receives them as PlayerInput.
+            kind = 0x2a;
+            out_.append_u8(static_cast<std::uint8_t>(action ? previous & ~32U : previous | 32U));
+            return true;
+        }
+        out_.append_varint(entity);
+        out_.append_varint(action - 2);
+        out_.append_varint(argument);
+        return true;
+    }
+
+    bool rewrite(int id, bool& changed, int source = -1, int tracked = 0) {
         changed = true;
         if (to_backend_) {
+            if (tables_.format().pre_1_21_2()) {
+                switch (id) {
+                case 0x0d:  // Client Information, no particle setting
+                    if (in_.remaining() > 95 || !tail()) return false;
+                    out_.append_u8(0);
+                    return true;
+                case 0x12: return window() && in_.empty();
+                case 0x26: return named_action(true);
+                case 0x2a: return classic_input();
+                case 0x2e: return named_action(false);
+                case 0x3f: return classic_use_on();
+                default: break;
+                }
+            }
             if (modern_) {
                 if (id == 0x00) return acknowledgement();
                 if (source == 0x01) {  // 26.x Attack -> 774 Interact(ATTACK)
@@ -703,10 +1202,39 @@ public:
             }
             if (id == 0x37) return bytes(2) && stack() && in_.empty();
             if (id == 0x11) return click() && in_.empty();
+            if (tables_.protocol() < 770 && (id == 0x08 || id == 0x07)) {
+                // The old last-seen list ends with its 20-bit bitmap. The
+                // offline 774 decoder also expects an optional checksum.
+                if (!tail()) return false;
+                out_.append_u8(0);
+                return true;
+            }
             changed = false;
             return id >= 0 && id <= 0x41;
         }
         std::int32_t n{};
+        if (tables_.format().pre_1_21_2()) {
+            switch (id) {
+            case 0x11: return window() && in_.empty();
+            case 0x13: return window() && bytes(4) && in_.empty();
+            case 0x3d: return false;  // no named ghost recipe without an unambiguous resource key
+            case 0x44: return !in_.empty() && !(*in_.current() & 0xc0U) && tail();
+            case 0x46: return classic_position();
+            case 0x49: return named_remove();
+            case 0x4a: return named_settings();
+            case 0x5e: return classic_slot(true);
+            case 0x67: return number(n, 8) && in_.empty();
+            case 0x6a: return classic_slot(false);
+            case 0x6f: return classic_time();
+            case 0x83: {
+                const auto catalog = tables_.recipe_catalog();
+                if (catalog.empty() || in_.empty()) return false;
+                out_.append(catalog.data(), catalog.size());
+                return true;
+            }
+            default: break;
+            }
+        }
         if (full_tables_) {
             switch (id) {
             case 0x06: return bytes(8) && field(Registry::block_entity) && tail();
@@ -722,8 +1250,25 @@ public:
             case 0x34: return entity_move(8);  // position + rotation
             case 0x36: return entity_move(2);  // rotation
             case 0x39: return value() && field(Registry::menu) && tail();
+            case 0x3f: // Pre-1.21.5 Player Chat starts directly with the sender UUID.
+                if (tables_.protocol() <= 765) return classic_chat();
+                if (tables_.protocol() < 770)
+                    return in_.read_varint(n) == ok && n >= 0 && in_.remaining() >= 16 && tail();
+                break;
             case 0x50: return play_login(true);
             case 0x52: return section_updates();
+            case 0x54:
+                if (tables_.protocol() <= 765) {
+                    // Before 1.20.5 the secure-chat bit was part of Server
+                    // Data. Compatibility sessions are offline loopback only.
+                    std::uint8_t icon{};
+                    if (!nbt() || !boolean(icon) ||
+                        (icon && (!number(n, 1048576) || !bytes(static_cast<std::size_t>(n)))) ||
+                        !in_.empty()) return false;
+                    out_.append_u8(0);
+                    return true;
+                }
+                break;
             case 0x5f:
                 if (tables_.format().fixed_velocity()) return default_spawn();
                 break;
@@ -735,6 +1280,9 @@ public:
                 break;
             case 0x6f: if (modern_) return clocks(); break;
             case 0x81: return attributes();
+            case 0x82:
+                if (tables_.protocol() <= 765) return classic_effect();
+                break;
             default: break;
             }
         }
@@ -742,13 +1290,27 @@ public:
         case 0x01: return add_entity();
         case 0x03: return stats() && in_.empty();
         case 0x12:  // Set Content
-            if (!value() || !value() || !number(n, 4096)) return false;
+            if (!window() || !value() || !number(n, 4096)) return false;
             for (int i = 0; i <= n; ++i) if (!stack()) return false;  // plus carried item
             return in_.empty();
-        case 0x14: return value() && value() && bytes(2) && stack() && in_.empty();
+        case 0x14: return window() && value() && bytes(2) && stack() && in_.empty();
         case 0x19: return value() && field(Registry::damage) && tail();
         case 0x2e:  // LevelParticles: ITEM and block-state options carry registry references
-            if (!bytes(46)) return false;
+            if (tables_.protocol() <= 765) {
+                // 765 places the particle type before overrideLimiter.
+                const auto* header = in_.current();
+                if (!in_.advance(46) || header[0] > 1 || header[1] > 1 ||
+                    !field(Registry::particle, 0, &n)) return false;
+                out_.append_u8(header[0]);
+                out_.append(header + 2, 44);
+                if (n == 1 || n == 2 || n == 29 || n == 109 || n == 113)
+                    return field(Registry::state) && in_.empty();
+                return n == 47 ? stack() && in_.empty() : in_.empty();
+            } else if (tables_.protocol() < 769) {
+                // The old packet has only overrideLimiter, not alwaysShow.
+                std::uint8_t force{}, always{};
+                if (!boolean(force) || in_.read_u8(always) != ok || always > 1 || !bytes(44)) return false;
+            } else if (!bytes(46)) return false;
             if (full_tables_) {
                 if (!field(Registry::particle, 0, &n)) return false;
                 if (n == 1 || n == 2 || n == 29 || n == 109 || n == 113)
@@ -759,7 +1321,7 @@ public:
         case 0x48: return book() && in_.empty();
         case 0x4c: case 0x82: return value() && field(Registry::effect) && tail();
         case 0x5e: return stack() && in_.empty();
-        case 0x61: return metadata() && in_.empty();
+        case 0x61: return metadata(tracked) && in_.empty();
         case 0x64: {  // Set Equipment
             if (!value()) return false;
             for (int index = 0; index < 16; ++index) {
@@ -786,7 +1348,7 @@ public:
 };
 }  // namespace
 
-bool Client::incoming(PacketView& packet, std::string& why) {
+bool Client::incoming(PacketView& packet, std::string& why, int own_entity, float yaw, float pitch) {
     bool changed{};
     int id = packet.id;
     if (tables_->format().fixed_velocity()) id = tables_->backend(Registry::serverbound, packet.id);
@@ -795,7 +1357,23 @@ bool Client::incoming(PacketView& packet, std::string& why) {
         id = packet.id == 0x01 ? 0x19 : packet.id == 0x2e && tables_->format().since_26_3() ? 0x3c :
              tables_->backend(Registry::serverbound, packet.id);
     }
-    if (id < 0 || !Payload(*tables_, packet, incoming_, true).rewrite(id, changed, packet.id)) {
+    Payload payload(*tables_, packet, incoming_, true);
+    bool valid;
+    if (protocol() < 767 && id == 0x40) {
+        changed = true;
+        valid = payload.classic_use_item(yaw, pitch);
+    } else if (protocol() < 771 && id == 0x29) {
+        changed = true;
+        valid = payload.classic_command(own_entity, input_flags_, id);
+    } else {
+        valid = id >= 0 && payload.rewrite(id, changed, packet.id);
+    }
+    if (valid && protocol() < 771 && id == 0x2a) {
+        const auto* flags = changed ? incoming_.data() : packet.payload;
+        valid = (changed ? incoming_.size() : packet.length) == 1 && flags && *flags <= 0x7f;
+        if (valid) input_flags_ = *flags;
+    }
+    if (!valid) {
         why = "unsupported or malformed " + std::to_string(protocol()) +
               " serverbound PLAY packet " + std::to_string(packet.id);
         return false;
@@ -804,6 +1382,42 @@ bool Client::incoming(PacketView& packet, std::string& why) {
     if (changed) {
         packet.payload = incoming_.data();
         packet.length = incoming_.size();
+    }
+    return true;
+}
+
+bool Client::classic_entity(const PacketView& frame, int& tracked) {
+    // Called only by the ordered writer for the old entity layout. Track
+    // only affected types, and retire them on id reuse, removal or respawn.
+    Reader input(frame.payload, frame.length);
+    std::int32_t entity{}, type{}, count{};
+    switch (frame.id) {
+    case 0x01:
+        if (input.read_varint(entity) != ok || !input.advance(16) || input.read_varint(type) != ok) return false;
+        classic_entities_.erase(entity);
+        if (type == 26 || type == 39 || type == 49 ||
+            (tables_->format().pre_1_21_2() && (type == 6 || type == 123 || type == 135))) {
+            if (classic_entities_.size() >= 16384) return false;
+            classic_entities_.emplace(entity, type);
+            if (type == 49) tracked = type;
+        }
+        break;
+    case 0x4b:
+        if (input.read_varint(count) != ok || count < 0 || count > 65536) return false;
+        for (int i = 0; i < count; ++i) {
+            if (input.read_varint(entity) != ok) return false;
+            classic_entities_.erase(entity);
+        }
+        return input.empty();
+    case 0x50:
+        classic_entities_.clear();
+        break;
+    case 0x61:
+        if (input.read_varint(entity) != ok) return false;
+        if (auto it = classic_entities_.find(entity); it != classic_entities_.end())
+            tracked = it->second;
+        break;
+    default: break;
     }
     return true;
 }
@@ -820,8 +1434,39 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             return false;
         }
         bool changed{};
-        const int id = tables_->format().full_tables() ? tables_->client(Registry::clientbound, frame.id) : frame.id;
-        if (id < 0 || !Payload(*tables_, frame, payload_, false).rewrite(frame.id, changed) ||
+        int type = frame.id;
+        int tracked = 0;
+        Payload payload(*tables_, frame, payload_, false, &book_settings_);
+        if (tables_->format().separate_orb_spawn()) {
+            if (!classic_entity(frame, tracked)) {
+                why = "invalid entity lifecycle for " + std::to_string(protocol());
+                return false;
+            }
+            if (tracked == 49) {
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                if (!payload.classic_orb(frame.id == 0x01, input, outgoing_)) {
+                    why = "invalid experience-orb spawn or value for " + std::to_string(protocol());
+                    return false;
+                }
+                copied = input.position();
+                continue;
+            }
+        }
+        if (tables_->format().pre_1_21_2()) {
+            if (frame.id == 0x23 || frame.id == 0x7b) {
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                if (!payload.classic_entity_pose(frame.id == 0x7b, outgoing_)) {
+                    why = "invalid or relative entity synchronization for " + std::to_string(protocol());
+                    return false;
+                }
+                copied = input.position();
+                continue;
+            }
+            if (frame.id == 0x5e || frame.id == 0x6a) type = 0x14;
+            if (frame.id == 0x49 || frame.id == 0x4a) type = 0x48;
+        }
+        const int id = tables_->format().full_tables() ? tables_->client(Registry::clientbound, type) : type;
+        if (id < 0 || !payload.rewrite(frame.id, changed, -1, tracked) ||
             (changed && payload_.size() + varint_size(id) > kMaxPacketLength)) {
             why = "unsupported 774 clientbound PLAY packet or value for " + std::to_string(protocol()) +
                   ": " + std::to_string(frame.id);

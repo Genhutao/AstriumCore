@@ -220,6 +220,7 @@ bool prepare_click(const container_slots::Snapshot& native_snapshot, container_s
     if ((options.full_payloads && snapshot.menu != MenuKind::smithing &&
          snapshot.menu != MenuKind::enchanting && snapshot.menu != MenuKind::anvil &&
          snapshot.menu != MenuKind::grindstone && snapshot.menu != MenuKind::chest &&
+         snapshot.menu != MenuKind::hopper && snapshot.menu != MenuKind::dispenser &&
          snapshot.menu != MenuKind::inventory && snapshot.menu != MenuKind::crafting) ||
         (snapshot.menu == MenuKind::brewing && !options.brewing_slot) ||
         descriptors.size() != kDescriptorInts || snapshot.top_count < 0 ||
@@ -237,7 +238,7 @@ bool prepare_click(const container_slots::Snapshot& native_snapshot, container_s
         identities.encode(snapshot.top[i]);
     }
     const Rules rules{player_limit, options.top_limit, &policy, may_take, may_place, nullptr,
-                      can_write};
+                      can_write, options.creative};
     const Transaction planned = plan_click(snapshot, rules, click);
     if (planned.outcome == Outcome::rejected) {
         output.transaction.rejection = planned.rejection;

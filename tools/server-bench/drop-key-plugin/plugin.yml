@@ -1,0 +1,7 @@
+name: DropKeys
+version: '1'
+main: probe.DropKeys
+api-version: '1.21'
+commands:
+  dropkeys:
+    usage: /dropkeys <seed|read|remove>

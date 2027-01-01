@@ -76,7 +76,10 @@ public final class DamageCommand implements BuiltinCommand {
             return CommandSupport.error(sender, "Player not found: " + args[0]);
         }
         int damaged = 0;
-        for (final Player target : targets) {
+        for (final Player selected : targets) {
+            // @s can be a network capture or /execute wrapper; event identity,
+            // damage protection and the client health packet all use the live player.
+            final Player target = CommandSupport.targetPlayer(selected);
             final double before;
             try {
                 before = target.getHealth();
@@ -103,6 +106,11 @@ public final class DamageCommand implements BuiltinCommand {
                 after = target.getHealth();
             } catch (RuntimeException ex) {
                 after = Math.max(0.0d, before - amount.doubleValue());
+            }
+            // Command damage bypasses the native melee health broadcast.
+            // Lethal damage is synchronized by the death/respawn path.
+            if (after > 0 && after < before && target instanceof com.mcchajian.rt.bukkit.McPlayer live) {
+                live.sendHealthUpdate();
             }
             damaged++;
             final StringBuilder line = new StringBuilder("Damaged ")

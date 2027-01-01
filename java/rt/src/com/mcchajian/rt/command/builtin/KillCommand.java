@@ -64,7 +64,7 @@ public final class KillCommand implements BuiltinCommand {
         try {
             final double health = target.getHealth();
             if (health > 0.0d && !com.mcchajian.rt.player.PlayerDamage.command(
-                    target, org.bukkit.damage.DamageType.GENERIC_KILL, health, true)) {
+                    CommandSupport.targetPlayer(target), org.bukkit.damage.DamageType.GENERIC_KILL, health, true)) {
                 return CommandSupport.error(sender, "Could not kill " + target.getName());
             }
         } catch (IllegalStateException ex) {

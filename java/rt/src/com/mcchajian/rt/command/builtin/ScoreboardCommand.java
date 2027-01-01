@@ -6,7 +6,6 @@ import java.util.Locale;
 
 import org.bukkit.Server;
 import org.bukkit.command.CommandSender;
-import org.bukkit.entity.Player;
 import org.bukkit.scoreboard.DisplaySlot;
 import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Score;
@@ -23,7 +22,7 @@ import com.mcchajian.rt.command.CommandResults;
  * （0x68 set_objective / 0x60 set_display_objective / 0x6C set_score / 0x4D reset_score）。
  *
  * <p>子命令：{@code objectives add|remove|list|setdisplay}、
- * {@code players set|add|remove|get|reset|list}；{@code teams ...} 转发到
+ * {@code players set|add|remove|get|reset|list|enable|operation}；{@code teams ...} 转发到
  * {@link TeamCommand}（/team 同一执行器）。
  *
  * <p>权限：{@code minecraft.command.scoreboard}（默认 OP）。
@@ -33,7 +32,7 @@ public final class ScoreboardCommand implements BuiltinCommand {
     private static final List<String> OBJECTIVE_ACTIONS =
             List.of("add", "remove", "list", "setdisplay");
     private static final List<String> PLAYER_ACTIONS =
-            List.of("set", "add", "remove", "get", "reset", "list");
+            List.of("set", "add", "remove", "get", "reset", "list", "enable", "operation");
     private static final List<String> SLOTS = List.of("list", "sidebar", "below_name");
 
     @Override
@@ -54,7 +53,7 @@ public final class ScoreboardCommand implements BuiltinCommand {
     @Override
     public String usage() {
         return "/scoreboard objectives <add|remove|list|setdisplay> ..."
-                + " | /scoreboard players <set|add|remove|get|reset|list> ..."
+                + " | /scoreboard players <set|add|remove|get|reset|list|enable|operation> ..."
                 + " | /scoreboard teams ...";
     }
 
@@ -218,10 +217,34 @@ public final class ScoreboardCommand implements BuiltinCommand {
                                    final String[] args) {
         if (args.length < 2) {
             return CommandSupport.error(sender,
-                    "Usage: /scoreboard players <set|add|remove|get|reset|list> ...");
+                    "Usage: /scoreboard players <set|add|remove|get|reset|list|enable|operation> ...");
         }
         final String action = CommandSupport.lower(args[1]);
         switch (action) {
+            case "operation":
+                return ScoreOperations.run(sender, board, args);
+            case "enable": {
+                if (args.length != 4) return CommandSupport.error(sender,
+                        "Usage: /scoreboard players enable <targets> <objective>");
+                final Objective objective = board.getObjective(args[3]);
+                if (objective == null) return CommandSupport.error(sender,
+                        "Unknown scoreboard objective: " + args[3]);
+                if (!"trigger".equals(objective.getCriteria())) return CommandSupport.error(sender,
+                        "Objective '" + args[3] + "' is not a trigger objective");
+                final List<String> entries = resolveEntries(sender, board, args[2]);
+                if (entries.isEmpty()) return false;
+                int changed = 0;
+                for (String entry : entries) {
+                    Score score = objective.getScore(entry);
+                    if (score.isTriggerable()) continue;
+                    score.setTriggerable(true);
+                    changed++;
+                }
+                if (changed == 0) return CommandSupport.error(sender, "Trigger is already enabled: " + args[3]);
+                CommandResults.report(changed);
+                CommandSupport.send(sender, "Enabled trigger '" + args[3] + "' for " + changed + " score holder(s)");
+                return true;
+            }
             case "set":
             case "add":
             case "remove": {
@@ -238,11 +261,12 @@ public final class ScoreboardCommand implements BuiltinCommand {
                 if (value == null) {
                     return CommandSupport.error(sender, "Invalid score: " + args[4]);
                 }
-                final List<String> entries = resolveEntries(sender, args[2]);
-                if (entries == null || entries.isEmpty()) {
+                final List<String> entries = resolveEntries(sender, board, args[2]);
+                if (entries.isEmpty()) {
                     return false;
                 }
                 int changed = 0;
+                int result = 0;
                 for (final String entry : entries) {
                     try {
                         final Score score = objective.getScore(entry);
@@ -261,6 +285,7 @@ public final class ScoreboardCommand implements BuiltinCommand {
                             continue;
                         }
                         score.setScore((int) next);
+                        result += (int) next;
                         changed++;
                         if ("set".equals(action)) {
                             CommandSupport.send(sender, "Set " + entry + "'s score on '"
@@ -279,6 +304,7 @@ public final class ScoreboardCommand implements BuiltinCommand {
                                 + " on '" + objective.getName() + "': " + ex.getMessage());
                     }
                 }
+                CommandResults.report(result);
                 return changed > 0;
             }
             case "get": {
@@ -291,11 +317,11 @@ public final class ScoreboardCommand implements BuiltinCommand {
                     return CommandSupport.error(sender,
                             "Unknown scoreboard objective: " + args[3]);
                 }
-                final String entry = args[2];
-                final Score score = objective.getScore(entry);
-                if (!score.isScoreSet()) {
-                    CommandResults.report(0);
-                    CommandSupport.send(sender, "Score for " + entry + " on '"
+                final String entry = singleEntry(sender, board, args[2]);
+                if (entry == null) return false;
+                final Score score = ScoreHolders.existing(objective, entry);
+                if (score == null) {
+                    return CommandSupport.error(sender, "Score for " + entry + " on '"
                             + objective.getName() + "' is not set");
                 } else {
                     CommandResults.report(score.getScore());
@@ -309,11 +335,10 @@ public final class ScoreboardCommand implements BuiltinCommand {
                     return CommandSupport.error(sender,
                             "Usage: /scoreboard players reset <targets> [objective]");
                 }
-                final List<String> entries = resolveEntries(sender, args[2]);
-                if (entries == null || entries.isEmpty()) {
+                final List<String> entries = resolveEntries(sender, board, args[2]);
+                if (entries.isEmpty()) {
                     return false;
                 }
-                int reset = 0;
                 if (args.length == 4) {
                     final Objective objective = board.getObjective(args[3]);
                     if (objective == null) {
@@ -321,10 +346,9 @@ public final class ScoreboardCommand implements BuiltinCommand {
                                 "Unknown scoreboard objective: " + args[3]);
                     }
                     for (final String entry : entries) {
-                        final Score score = objective.getScore(entry);
-                        if (score.isScoreSet()) {
+                        final Score score = ScoreHolders.existing(objective, entry);
+                        if (score != null) {
                             score.resetScore();
-                            reset++;
                             CommandSupport.send(sender, "Reset score for " + entry + " on '"
                                     + objective.getName() + "'");
                         } else {
@@ -336,12 +360,12 @@ public final class ScoreboardCommand implements BuiltinCommand {
                     for (final String entry : entries) {
                         final int before = board.getScores(entry).size();
                         board.resetScores(entry);
-                        reset += before;
                         CommandSupport.send(sender, "Reset all scores for " + entry
                                 + " (" + before + " score(s))");
                     }
                 }
-                return reset > 0 || !entries.isEmpty();
+                CommandResults.report(entries.size());
+                return true;
             }
             case "list": {
                 if (args.length > 3) {
@@ -349,16 +373,19 @@ public final class ScoreboardCommand implements BuiltinCommand {
                             "Usage: /scoreboard players list [target]");
                 }
                 if (args.length == 3) {
-                    final String entry = args[2];
+                    final String entry = singleEntry(sender, board, args[2]);
+                    if (entry == null) return false;
                     final List<String> out = new ArrayList<>();
                     for (final Score score : board.getScores(entry)) {
                         out.add(score.getObjective().getName() + "=" + score.getScore());
                     }
+                    CommandResults.report(out.size());
                     CommandSupport.send(sender, "Scores for " + entry + ": "
                             + (out.isEmpty() ? "(none)" : String.join(", ", out)));
                     return true;
                 }
-                final List<String> entries = new ArrayList<>(board.getEntries());
+                final List<String> entries = ScoreHolders.tracked(board);
+                CommandResults.report(entries.size());
                 if (entries.isEmpty()) {
                     CommandSupport.send(sender, "There are no tracked entries");
                 } else {
@@ -373,84 +400,22 @@ public final class ScoreboardCommand implements BuiltinCommand {
         }
     }
 
-    /**
-     * 解析目标：选择器 → 在线玩家名；普通 token → 直接作为计分板 entry（vanilla 支持
-     * 离线/虚拟玩家名，真实写入同一份主计分板 entry 表）。
-     */
-    /**
-     * round 141：{@code /execute store score} 写入 —— 把 value 写入 targets 在 objective 的分数。
-     * targets 支持选择器（{@code @s}/{@code @a}/...，按分支执行者解析）与字面记分持有者名；
-     * 成功返回 null，失败返回错误文本（不发送聊天）。
-     */
-    static String storeScore(final CommandSender resolver, final String targetsToken,
-                             final String objectiveName, final int value) {
-        final Server server = CommandSupport.server(resolver);
-        if (server == null || server.getScoreboardManager() == null) {
-            return "Scoreboard is unavailable.";
+    private static List<String> resolveEntries(CommandSender sender, Scoreboard board, String token) {
+        try {
+            var entries = ScoreHolders.resolve(sender, board, token);
+            if (entries.isEmpty()) CommandSupport.error(sender, "No score holder matched " + token);
+            return entries;
+        } catch (IllegalArgumentException invalid) {
+            CommandSupport.error(sender, invalid.getMessage());
+            return List.of();
         }
-        final Scoreboard board = server.getScoreboardManager().getMainScoreboard();
-        if (board == null) {
-            return "Main scoreboard is unavailable.";
-        }
-        final Objective objective = board.getObjective(objectiveName);
-        if (objective == null) {
-            return "Unknown scoreboard objective: " + objectiveName;
-        }
-        final List<String> entries = new ArrayList<>();
-        if (targetsToken.startsWith("@")) {
-            try {
-                final List<Player> players = CommandSupport.playerTargets(resolver, targetsToken);
-                if (players.isEmpty()) {
-                    return "No player was found matching " + targetsToken;
-                }
-                for (final Player player : players) {
-                    if (player != null && player.getName() != null) {
-                        entries.add(player.getName());
-                    }
-                }
-            } catch (final IllegalArgumentException ex) {
-                return ex.getMessage();
-            }
-        } else {
-            entries.add(targetsToken);
-        }
-        if (entries.isEmpty()) {
-            return "No player was found matching " + targetsToken;
-        }
-        int changed = 0;
-        for (final String entry : entries) {
-            try {
-                objective.getScore(entry).setScore(value);
-                changed++;
-            } catch (final RuntimeException ex) {
-                return "Unable to update score for " + entry + " on '" + objective.getName()
-                        + "': " + ex.getMessage();
-            }
-        }
-        return changed > 0 ? null : "No score holder matched " + targetsToken;
     }
 
-    private static List<String> resolveEntries(final CommandSender sender, final String token) {
-        if (token == null || token.isEmpty()) {
-            CommandSupport.error(sender, "Target cannot be empty");
-            return null;
-        }
-        if (token.startsWith("@")) {
-            try {
-                final List<Player> players = CommandSupport.playerTargets(sender, token);
-                final List<String> names = new ArrayList<>();
-                for (final Player player : players) {
-                    if (player != null && player.getName() != null) {
-                        names.add(player.getName());
-                    }
-                }
-                return names;
-            } catch (IllegalArgumentException ex) {
-                CommandSupport.error(sender, ex.getMessage());
-                return null;
-            }
-        }
-        return List.of(token);
+    private static String singleEntry(CommandSender sender, Scoreboard board, String token) {
+        var entries = resolveEntries(sender, board, token);
+        if (entries.size() == 1) return entries.getFirst();
+        if (!entries.isEmpty()) CommandSupport.error(sender, "Only one score holder is allowed");
+        return null;
     }
 
     private static DisplaySlot parseSlot(final String raw) {
@@ -490,16 +455,15 @@ public final class ScoreboardCommand implements BuiltinCommand {
             return List.of("objectives", "players", "teams");
         }
         final String group = CommandSupport.lower(args[0]);
+        if ("teams".equals(group)) {
+            return new TeamCommand().tabComplete(sender, java.util.Arrays.copyOfRange(args, 1, args.length));
+        }
         if (args.length == 2) {
             if ("objectives".equals(group)) {
                 return OBJECTIVE_ACTIONS;
             }
             if ("players".equals(group)) {
                 return PLAYER_ACTIONS;
-            }
-            if ("teams".equals(group)) {
-                return List.of("add", "remove", "list", "join", "leave", "empty",
-                        "prefix", "suffix", "color", "friendlyfire", "option");
             }
             return List.of();
         }
@@ -518,16 +482,21 @@ public final class ScoreboardCommand implements BuiltinCommand {
                 return objectiveNames(board);
             }
         }
-        if ("players".equals(group) && args.length == 3) {
-            return List.of("get", "reset", "list").contains(CommandSupport.lower(args[1]))
-                    ? CommandSupport.tabPlayerTargets(sender) : List.of();
-        }
-        if ("players".equals(group) && args.length == 4) {
-            if ("set".equalsIgnoreCase(args[1]) || "add".equalsIgnoreCase(args[1])
-                    || "remove".equalsIgnoreCase(args[1]) || "get".equalsIgnoreCase(args[1])) {
-                return objectiveNames(board);
+        if ("players".equals(group)) {
+            final String action = CommandSupport.lower(args[1]);
+            boolean operation = "operation".equals(action);
+            if (args.length == 3 || (operation && args.length == 6)) {
+                var names = new java.util.LinkedHashSet<>(CommandSupport.tabPlayerTargets(sender));
+                if (!"get".equals(action) && !"list".equals(action)) names.add("*");
+                names.addAll(ScoreHolders.tracked(board));
+                return List.copyOf(names);
             }
-            if ("reset".equalsIgnoreCase(args[1])) {
+            if (operation && args.length == 5) return ScoreOperations.SIGNS;
+            if ("enable".equals(action) && args.length == 4) {
+                return board.getObjectives().stream().filter(obj -> "trigger".equals(obj.getCriteria()))
+                        .map(Objective::getName).toList();
+            }
+            if (args.length == 4 && !"list".equals(action) || operation && args.length == 7) {
                 return objectiveNames(board);
             }
         }

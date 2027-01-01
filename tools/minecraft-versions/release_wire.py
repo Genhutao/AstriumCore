@@ -526,6 +526,13 @@ def exchange(wire, port, profile, username, timestamp, report, *, local_control=
     report['phase'] = 'complete'
 
 
+def player_loaded_marker(row):
+    # 1.21.2/3 have no Player Loaded packet. A translated client still
+    # uses the 774 ViaProxy backend and must satisfy the existing yes check.
+    direct = row.get('enums', {}).get('source') == 'official server report'
+    return 'player_loaded=no' if direct and row['protocol'] < 769 else 'player_loaded=yes'
+
+
 def probe(port, profile, username, timeout, trace_path, *, game=None, known_core=None):
     stamp = time.time_ns() // 1000000
     start = time.monotonic()

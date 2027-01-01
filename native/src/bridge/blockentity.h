@@ -127,6 +127,7 @@ int mc_container_command_copy(const struct mc_chunk_store* store, int x, int y, 
 #include <array>
 #include <compare>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -200,6 +201,9 @@ struct Snapshot {
     int brew_fuel = 0;          // 剩余可酿造次数（烈焰粉每次充能 20）
     // A hopper's private cooldown is persisted, but not part of its menu. The incarnation
     // is the first unique token; every slot mutation (including A -> B -> A) replaces it.
+    // Null on ordinary storage. Slot/timer changes share this immutable
+    // document. An open listener changing a name or lock replaces it.
+    std::shared_ptr<const std::vector<std::uint8_t>> presentation;
     Revision slot_revision = 0;
     Revision menu_revision() const noexcept {
         return kind == Kind::hopper ? (slot_revision ? slot_revision : incarnation) : revision;
@@ -254,6 +258,43 @@ struct ContainerTickChange {
 int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out);
 
 struct SlotEdit { int slot; Stack after; };
+// A tile update owns only the fields selected here. Unrecognized chunk tags
+// and unedited item stacks remain byte-for-byte in the repository.
+struct TilePatch {
+    static constexpr int persistent_data = 1, custom_name = 2, lock = 4;
+    static constexpr int furnace_timers = 8, cooldown = 16, brewing_time = 32, fuel = 64;
+    static constexpr int metadata = persistent_data | custom_name | lock;
+    int fields = 0;
+    std::vector<std::uint8_t> values;
+    FurnaceTimers timers{};
+    int transfer_cooldown = 0;
+    int brew_time = 0;
+    int brew_fuel = 0;
+};
+
+struct TilePart {
+    Position position{};
+    std::uint32_t state = 0;
+    Revision revision = 0, incarnation = 0, slot_revision = 0;
+    int size = 0;
+    std::vector<std::uint8_t> entity;
+};
+
+struct TileView {
+    std::array<TilePart, 2> parts{};
+    int count = 0;  // 0 = unchanged version poll
+};
+
+struct TileRequest {
+    bool joined = false;
+    std::array<Revision, 2> revisions{}, incarnations{}, slot_revisions{};
+    std::span<SlotEdit> slots;
+    const TilePatch* change = nullptr;  // nullptr = read
+};
+
+Status tile_inventory(const mc_chunk_store* store, Position hit, const TileRequest& request,
+                      TileView& result);
+
 struct Edit {
     Position position;
     Revision expected;
@@ -266,6 +307,7 @@ struct Edit {
     // task-193：brewing_stand 计时（BrewTime short / Fuel byte）。
     const int* brew_time = nullptr;
     const int* brew_fuel = nullptr;
+    const TilePatch* tile = nullptr;
 };
 
 // Read a matching authoritative block. Retain the returned revision for commit. Revisions are allocated by the repository and expire

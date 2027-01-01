@@ -488,6 +488,12 @@ def phase(p, a, expect, name, restart):
     try:
         fp.wait_initial_sync(b, timeout=100.0)
         api('handles', 'handles', 'handles=3 names=ok ids=ok keys=ok')
+        base = 'enchants=43 curses=2 trades=40 discoverable=40 treasure='
+        api('enchants.pack', 'enchants', base + '1 sharpness=true mending=false')
+        expect('enchants.disable', '/datapack disable handles', 'Disabled data pack handles')
+        api('enchants.default', 'enchants', base + '7 sharpness=false mending=true')
+        expect('enchants.enable', '/datapack enable handles first', 'Enabled data pack handles')
+        api('enchants.restore', 'enchants', base + '1 sharpness=true mending=false')
         api('players.initial', 'players', players(0))
         for dim in (1, 2, 0):
             travel(dim)
@@ -544,6 +550,10 @@ def run(p, args):
     for dim in DIMS:
         (predicates / (dim + '.json')).write_text(json.dumps({
             'condition': 'location_check', 'predicate': {'dimension': 'minecraft:' + dim}}), encoding='utf8')
+    tags = pack / 'data' / 'minecraft' / 'tags' / 'enchantment'
+    tags.mkdir(parents=True)
+    (tags / 'treasure.json').write_text(json.dumps({'replace': True, 'values': ['minecraft:sharpness']}),
+                                        encoding='utf8')
     modifiers = predicates.with_name('item_modifier')
     modifiers.mkdir()
     (modifiers / 'the_nether.json').write_text(json.dumps({

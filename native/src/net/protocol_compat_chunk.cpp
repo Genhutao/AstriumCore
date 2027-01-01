@@ -10,6 +10,14 @@ constexpr auto ok = CodecError::none;
 constexpr unsigned kCells = 4096;
 constexpr unsigned kQuarts = 64;
 
+// Through 1.21.4 the length in longs is present even for the empty data
+// array of a single-valued palette. Entries never straddle a word.
+void word_count(WriteBuffer& out, const Tables& tables, unsigned width, unsigned entries) {
+    if (!tables.format().counted_palettes()) return;
+    const unsigned per = width == 0 ? 1 : 64U / width;
+    out.append_varint(width ? static_cast<int>((entries + per - 1) / per) : 0);
+}
+
 // The source palettes have already been decoded from the writable 774
 // store. Direct palettes contain four IDs per word in both layouts:
 // 15-bit IDs through 26.2 and 16-bit IDs in 26.3 and 26.4.
@@ -44,6 +52,7 @@ bool blocks(Reader& in, WriteBuffer& out, const Tables& tables) {
         } else out.append_u16(count);
         out.append_u8(0);
         out.append_varint(ids[0]);
+        word_count(out, tables, 0, kCells);
         return true;
     }
     const auto start = out.size();
@@ -57,6 +66,7 @@ bool blocks(Reader& in, WriteBuffer& out, const Tables& tables) {
         out.append_varint(size);
         for (int i = 0; i < size; ++i) out.append_varint(ids[i]);
     }
+    word_count(out, tables, target, kCells);
     const auto* words = in.current();
     const auto before = in.position();
     const unsigned per_word = 64U / width;
@@ -115,6 +125,7 @@ bool biomes(Reader& in, WriteBuffer& out, const Tables& tables) {
     if (!width) {
         out.append_u8(0);
         out.append_varint(palette[0]);
+        word_count(out, tables, 0, kQuarts);
         return true;
     }
     std::array<std::uint8_t, kQuarts> values{}, entries{};
@@ -139,14 +150,15 @@ bool biomes(Reader& in, WriteBuffer& out, const Tables& tables) {
     }
     const bool per_block = tables.format().block_biomes();
     const bool direct = !per_block && unique > 8;
-    const unsigned target = direct ? 7U : std::bit_width(unique - 1U);
+    const unsigned target = direct ? tables.format().direct_biome_bits() : std::bit_width(unique - 1U);
     out.append_u8(static_cast<std::uint8_t>(target));
     if (!direct) {
         if (target) out.append_varint(static_cast<int>(unique));
         for (unsigned i = 0; i < unique; ++i) out.append_varint(entries[i]);
     }
-    if (target == 0) return true;
     const auto samples = per_block ? kCells : kQuarts;
+    word_count(out, tables, target, samples);
+    if (target == 0) return true;
     for (unsigned cell = 0; cell < samples;) {
         std::uint64_t word{};
         for (unsigned j = 0; j < 64U / target && cell < samples; ++j, ++cell) {
@@ -180,19 +192,38 @@ bool sections(Reader& input, WriteBuffer& out, const Tables& tables, bool includ
 }  // namespace
 
 bool Tables::append_chunk_sections(Reader& input, WriteBuffer& out) const {
+    constexpr std::array<std::string_view, 6> keys{
+        "WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG",
+        "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"};
+    const bool nbt_heights = format().counted_palettes();
     const auto* start = input.current();
     const auto offset = input.position();
     std::int32_t maps{};
     if (!input.advance(8) || input.read_varint(maps) != ok || maps < 0 || maps > 6) return false;
+    if (nbt_heights) {
+        out.append(start, 8);
+        out.append_u8(10); // anonymous network TAG_Compound
+    }
     unsigned seen = 0;
     for (int i = 0; i < maps; ++i) {
         std::int32_t type{}, size{};
         if (input.read_varint(type) != ok || type < 0 || type > 5 || (seen & (1U << type)) ||
-            input.read_varint(size) != ok || size < 0 || size > 64 ||
-            !input.advance(static_cast<unsigned>(size) * 8U)) return false;
+            input.read_varint(size) != ok || size < 0 || size > 64) return false;
+        const auto* values = input.current();
+        const auto bytes = static_cast<unsigned>(size) * 8U;
+        if (!input.advance(bytes)) return false;
+        if (nbt_heights) {
+            const auto key = keys[static_cast<unsigned>(type)];
+            out.append_u8(12); // TAG_Long_Array
+            out.append_u16(static_cast<std::uint16_t>(key.size()));
+            out.append(reinterpret_cast<const std::uint8_t*>(key.data()), key.size());
+            out.append_i32(size);
+            if (bytes) out.append(values, bytes);
+        }
         seen |= 1U << type;
     }
-    out.append(start, input.position() - offset);
+    if (nbt_heights) out.append_u8(0);
+    else out.append(start, input.position() - offset);
     return sections(input, out, *this, true);
 }
 

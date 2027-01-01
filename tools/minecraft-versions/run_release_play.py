@@ -21,7 +21,7 @@ from play393 import MAX_NBT_BYTES, MAX_NBT_TAGS, _skip_nbt_payload
 from probe_release_status import BACKEND_PROTOCOL, prepare, query
 from release_chunks import require
 from release_packets import profile_for, read_packet_tables
-from release_wire import exchange, offline_id, probe
+from release_wire import exchange, offline_id, player_loaded_marker, probe
 from run_play393_dual import (bounded_int, sha256_file, start_process, stop_process,
                              tree_snapshot, wait_for_port, write_json)
 from verify_references import verify
@@ -86,14 +86,33 @@ def saved_position(player_file):
     return position
 
 
+def net_log(log):
+    # Two writers can emit their fixed prefix before either formats its
+    # message. Only collapse identical markers at the start of a line.
+    log = re.sub(r'^(?:\[net\] ){2,}', '[net] ', log, flags=re.M)
+    # On Windows a Java demo join line can interrupt the native registry
+    # write. Reassemble that one record only if the entire result parses.
+    interrupted = (r'^(\[net\] play conn=\d+ player registry: [^\n]{0,140}?)'
+                   r'(\[demo\] join player=[A-Za-z0-9_]{1,16} event=PlayerJoinEvent)\r?\n([^\n]{1,200})$')
+    def repair(match):
+        record = match[1] + match[3]
+        if re.fullmatch(r'\[net\] play conn=\d+ player registry: entity_id=\d+ name="[A-Za-z0-9_]{1,16}" '
+                        r'onJoin=registered \(per-connection McPlayer \+ isolated inventory\)\r?', record):
+            return match[2] + '\n' + record
+        return match[0]
+    return re.sub(interrupted, repair, log, flags=re.M)
+
+
 def host_evidence(log, row, world):
+    log = net_log(log)
     name = re.escape(row['username'])
     ids = re.findall(r'\[net\] play conn=(\d+) player registry: entity_id=\d+ name="' +
                      name + r'" onJoin=registered', log)
     require(len(ids) == 1, f'expected one registered session for {name}, got {ids}')
     conn = ids[0]
-    play = [line for line in log.splitlines() if line.startswith(f'[net] play conn={conn} ')]
-    summary = next((line for line in log.splitlines()
+    lines = log.splitlines()
+    play = [line for line in lines if line.startswith(f'[net] play conn={conn} ')]
+    summary = next((line for line in lines
                     if line.startswith(f'[net] conn={conn} play stats:')), '')
     require(summary, f'missing play stats for connection {conn}')
     kept = re.search(r'keepalive sent=(\d+) answered=(\d+) pending=0', summary)
@@ -104,7 +123,7 @@ def host_evidence(log, row, world):
     require(commands and int(commands[2]) >= 1, 'backend did not execute /list')
     require(any('Accept Teleportation' in line and ' ok ' in line for line in play),
             'backend did not confirm teleport')
-    require('client_info=yes locale="en_us" view_distance=4 player_loaded=yes' in summary,
+    require('client_info=yes locale="en_us" view_distance=4 ' + player_loaded_marker(row) in summary,
             'backend did not finish player initialization')
     if row['protocol'] >= 764:
         require(f'[net] config conn={conn} Client Information(0x0) locale="en_us" view_distance=4'
@@ -126,7 +145,7 @@ def host_evidence(log, row, world):
 def wait_log(path, text, process, seconds):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        log = path.read_text(encoding='utf-8', errors='replace')
+        log = net_log(path.read_text(encoding='utf-8', errors='replace'))
         if text in log:
             return log
         if process.poll() is not None:
@@ -163,7 +182,7 @@ def start_backend(args, server, backend, log_path, sessions, *, compatibility=No
                '--hold-seconds', str(hold), '--net-port', str(backend), '--bind-ip', LOOPBACK,
                '--server-properties', str(server / 'server.properties')]
     for protocol, tables in (compatibility or {}).items():
-        require(protocol in (770, 771, 772, 773, 775, 776, 777, 778), 'unrecognized direct adapter')
+        require(protocol in range(765, 774) or protocol in range(775, 779), 'unrecognized direct adapter')
         command.extend([f'--compat-{protocol}', str(tables.resolve(strict=True))])
     return start_process(command, server, env, log_path, 'Astrium')
 

@@ -158,13 +158,12 @@ final class EnchantingData {
     static final String[] CONFLICTS = {
             "", "breach,density,impaling,sharpness,smite", "",
             "fire_protection,projectile_protection,protection",
-            "bane_of_arthropods,density,impaling,sharpness,smite", "loyalty",
+            "bane_of_arthropods,density,impaling,sharpness,smite", "riptide",
             "bane_of_arthropods,breach,impaling,sharpness,smite", "frost_walker", "", "", "",
             "blast_protection,projectile_protection,protection", "", "silk_touch", "depth_strider",
-            "bane_of_arthropods,breach,density,sharpness,smite", "mending", "", "", "channeling", "",
-            "", "", "infinity", "piercing", "multishot", "",
-            "blast_protection,fire_protection,protection",
-            "blast_protection,fire_protection,projectile_protection", "", "", "", "",
+            "bane_of_arthropods,breach,density,sharpness,smite", "mending", "", "", "riptide", "", "",
+            "", "infinity", "piercing", "multishot", "", "blast_protection,fire_protection,protection",
+            "blast_protection,fire_protection,projectile_protection", "", "", "", "channeling,loyalty",
             "bane_of_arthropods,breach,density,impaling,smite", "fortune",
             "bane_of_arthropods,breach,density,impaling,sharpness", "", "", "", "", "", "", "",
     };

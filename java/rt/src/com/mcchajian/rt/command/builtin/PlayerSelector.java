@@ -9,6 +9,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
@@ -55,7 +56,14 @@ final class PlayerSelector {
         }
     }
 
-    private record Hit<T extends Entity>(T entity, double distance) {}
+    // The sign of key encodes nearest/furthest. Keep input order on ties,
+    // including the cutoff where a bounded heap replaces its worst element.
+    private record Hit<T>(T entity, double key, int order) implements Comparable<Hit<T>> {
+        @Override public int compareTo(Hit<T> other) {
+            int compared = Double.compare(key, other.key);
+            return compared != 0 ? compared : Integer.compare(order, other.order);
+        }
+    }
 
     private final char type;
     private final Set<String> unique = new HashSet<>();
@@ -67,6 +75,7 @@ final class PlayerSelector {
     private final Map<String, int[]> scores = new LinkedHashMap<>();
     private List<String> predicates;
     private List<Text> entityTypes;
+    private Class<? extends Entity> family;
     private boolean playerType;
     private String sort;
     private int limit;
@@ -96,7 +105,8 @@ final class PlayerSelector {
     static List<? extends Entity> entities(CommandSender sender, String target) {
         PlayerSelector selector = parse(target, true);
         if (selector.playersOnly()) return selector.select(sender);
-        return selector.query(sender, EntityQueries.candidates(sender, selector.spatial(), selector.includesPlayers()));
+        return selector.query(sender, EntityQueries.candidates(sender, selector.spatial(),
+                selector.includesPlayers(), selector.family));
     }
 
     private boolean includesPlayers() {
@@ -240,6 +250,7 @@ final class PlayerSelector {
                     if (entityTypes == null) entityTypes = new ArrayList<>();
                     entityTypes.add(new Text(id, inverted));
                     playerType = !inverted && id.equals("minecraft:player");
+                    if (!inverted && !playerType) family = EntityQueries.family(id);
                 }
                 case "team" -> teams.add(text);
                 case "gamemode" -> {
@@ -343,7 +354,16 @@ final class PlayerSelector {
             }
         }
         int dimension = spatial ? ExecuteCommand.commandDimension(sender) : 0;
-        List<Hit<T>> hits = new ArrayList<>();
+        boolean random = sort.equals("random"), reverse = sort.equals("furthest");
+        boolean single = limit == 1;
+        int count = 0;
+        T best = null;
+        double bestKey = 0;
+        var results = single ? null : new ArrayList<T>(Math.min(Math.min(candidates.size(), limit), 64));
+        // Avoid materializing a ranked list for the common @p/@n and @a cases.
+        // When a limited ordered selection overflows, retain just its best k.
+        var ordered = !single && byDistance ? new ArrayList<Hit<T>>() : null;
+        PriorityQueue<Hit<T>> top = null;
         for (T candidate : candidates) {
             // Non-player candidates were enumerated only in the requested worlds.
             if (spatial && candidate instanceof Player player
@@ -352,29 +372,72 @@ final class PlayerSelector {
             if (!matches(candidate, board)) continue;
             if (bounds != null && !bounds.overlaps(candidate.getBoundingBox())) continue;
             double squared = 0;
-            if (distance != null || byDistance || pitch != null || yaw != null) {
+            if (pitch != null || yaw != null) {
                 Location pos = candidate.getLocation();
                 if (pitch != null && !pitch.angle(pos.getPitch())) continue;
                 if (yaw != null && !yaw.angle(pos.getYaw())) continue;
-                double a = pos.getX() - ox, b = pos.getY() - oy, c = pos.getZ() - oz;
-                squared = a * a + b * b + c * c;
-                if (distance != null && !distance.contains(Math.sqrt(squared))) continue;
+                squared = squared(pos.getX() - ox, pos.getY() - oy, pos.getZ() - oz);
+            } else if (distance != null || byDistance) {
+                squared = distanceSquared(candidate, ox, oy, oz);
             }
+            if (distance != null && !distance.contains(Math.sqrt(squared))) continue;
             // Entity selectors evaluate a predicate at the candidate, even when
             // an outer execute has moved its command origin or switched dimensions.
             if (filter != null && (!(candidate instanceof Player player)
                     || !CommandPredicates.evaluate(filter, player))) continue;
-            hits.add(new Hit<>(candidate, squared));
-            if (hits.size() == limit && sort.equals("arbitrary")) break;
+            count++;
+            double key = reverse ? -squared : squared;
+            if (single) {
+                if (!byDistance && !random) return List.of(candidate);
+                if (best == null || (random ? ThreadLocalRandom.current().nextInt(count) == 0
+                        : Double.compare(key, bestKey) < 0)) {
+                    best = candidate;
+                    bestKey = key;
+                }
+            } else if (!byDistance) {
+                if (count <= limit) {
+                    results.add(candidate);
+                    if (!random && count == limit) break;
+                } else {
+                    // Reservoir sampling keeps the subset uniform without retaining rejected hits.
+                    int index = ThreadLocalRandom.current().nextInt(count);
+                    if (index < limit) results.set(index, candidate);
+                }
+            } else if (count <= limit) {
+                ordered.add(new Hit<>(candidate, key, count));
+            } else {
+                if (top == null) {
+                    top = new PriorityQueue<>(limit, Comparator.reverseOrder());
+                    top.addAll(ordered);
+                    ordered.clear();
+                }
+                // A later tie cannot displace a previous match.
+                if (Double.compare(key, top.element().key()) < 0) {
+                    top.remove();
+                    top.add(new Hit<>(candidate, key, count));
+                }
+            }
         }
-        if (hits.size() > 1) {
-            if (byDistance) {
-                Comparator<Hit<T>> comparator = Comparator.comparingDouble(Hit::distance);
-                hits.sort(sort.equals("nearest") ? comparator : comparator.reversed());
-            } else if (sort.equals("random")) Collections.shuffle(hits, ThreadLocalRandom.current());
+        if (single) return best == null ? List.of() : List.of(best);
+        if (byDistance) {
+            if (top != null) ordered.addAll(top);
+            ordered.sort(null);
+            for (Hit<T> hit : ordered) results.add(hit.entity());
+        } else if (random) {
+            Collections.shuffle(results, ThreadLocalRandom.current());
         }
-        return hits.stream().limit(limit).map(Hit::entity).toList();
+        return List.copyOf(results);
     }
+
+    static double distanceSquared(Entity candidate, double x, double y, double z) {
+        if (candidate instanceof com.mcchajian.rt.bukkit.McPlayer actual) {
+            return squared(actual.getX() - x, actual.getY() - y, actual.getZ() - z);
+        }
+        Location pos = candidate.getLocation();
+        return squared(pos.getX() - x, pos.getY() - y, pos.getZ() - z);
+    }
+
+    private static double squared(double a, double b, double c) { return a * a + b * b + c * c; }
 
     private BoundingBox bounds(double x, double y, double z) {
         double a = dx == null ? 0 : dx, b = dy == null ? 0 : dy, c = dz == null ? 0 : dz;
@@ -412,8 +475,8 @@ final class PlayerSelector {
         for (var filter : scores.entrySet()) {
             Objective objective = board.getObjective(filter.getKey());
             if (objective == null) return false;
-            Score score = objective.getScore(scoreHolder);
-            if (!score.isScoreSet() || !inside(score.getScore(), filter.getValue())) return false;
+            Score score = ScoreHolders.existing(objective, scoreHolder);
+            if (score == null || !inside(score.getScore(), filter.getValue())) return false;
         }
         return true;
     }

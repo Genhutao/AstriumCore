@@ -6,6 +6,7 @@ import com.mcchajian.rt.command.builtin.FillBiomeCommand;
 import com.mcchajian.rt.command.builtin.PlaceCommand;
 import com.mcchajian.rt.recipe.RecipeBook;
 import com.mcchajian.rt.recipe.RecipeBookDisplays;
+import com.mcchajian.rt.recipe.RecipeRegistry;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -397,6 +398,35 @@ public final class CommandExecutionSelfTest {
                 "sbprobe=6");
         expectContains(allowed, "scoreboard.players reset", "/scoreboard players reset FakePlayer sbprobe",
                 "Reset score for FakePlayer on 'sbprobe'");
+        expectContains(allowed, "scoreboard.operation.source", "/scoreboard players set Right sbprobe 3",
+                "to 3");
+        for (var row : new String[][] {{"=", "3"}, {"+=", "-4"}, {"-=", "-10"}, {"*=", "-21"},
+                {"/=", "-3"}, {"%=", "2"}, {"<", "-7"}, {">", "3"}, {"><", "3"}}) {
+            dispatch(allowed, "/scoreboard players set Left sbprobe -7");
+            expectContains(allowed, "scoreboard.operation " + row[0],
+                    "/scoreboard players operation Left sbprobe " + row[0] + " Right sbprobe", "to " + row[1]);
+            check("scoreboard.operation.result " + row[0], CommandResults.lastSuccess()
+                    && CommandResults.lastOrDefault(false) == Integer.parseInt(row[1]),
+                    String.valueOf(CommandResults.last()));
+        }
+        expectContains(allowed, "scoreboard.operation.swap.source", "/scoreboard players get Right sbprobe",
+                "is -7");
+        expectContains(allowed, "scoreboard.operation.alias", "/scoreboard players operation Left sbprobe += Left sbprobe",
+                "to 6");
+        expectContains(allowed, "scoreboard.operation.zero", "/scoreboard players operation Left sbprobe /= Absent sbprobe",
+                "Cannot divide by zero");
+        check("scoreboard.operation.zero failed", !CommandResults.lastSuccess(), String.valueOf(CommandResults.last()));
+        expectContains(allowed, "scoreboard.operation.zero.unchanged", "/scoreboard players get Left sbprobe", "is 6");
+        expectContains(allowed, "scoreboard.operation.zero.no source", "/scoreboard players get Absent sbprobe", "not set");
+        expectContains(allowed, "scoreboard.operation.reject", "/scoreboard players operation Left sbprobe ^= Right sbprobe",
+                "Invalid operation");
+        expectContains(allowed, "scoreboard.enable.reject", "/scoreboard players enable Right sbprobe",
+                "not a trigger objective");
+        dispatch(allowed, "/scoreboard players set Right sbprobe 1");
+        dispatch(allowed, "/scoreboard players set Left sbprobe 2147483647");
+        expectContains(allowed, "scoreboard.operation.wrap", "/scoreboard players operation Left sbprobe += Right sbprobe",
+                "to -2147483648");
+        expectContains(allowed, "scoreboard.operation.wildcard reset", "/scoreboard players reset * sbprobe", "Reset score");
         expectContains(allowed, "scoreboard.objectives setdisplay",
                 "/scoreboard objectives setdisplay sidebar sbprobe",
                 "Set display slot sidebar to objective 'sbprobe'");
@@ -415,8 +445,7 @@ public final class CommandExecutionSelfTest {
                 "Set option nametagvisibility of team 'red' to never");
         expectContains(allowed, "team.list names", "/team list", "red(0)");
         expectContains(allowed, "team.list detail", "/team list red", "Team 'red':");
-        expectContains(allowed, "team.join missing player", "/team join red Nobody",
-                "No player was found matching Nobody");
+        checkTeamModifiers(allowed);
         expectContains(allowed, "team.remove", "/team remove red", "Removed team 'red'");
 
         expectContains(allowed, "damage.unknown cause", "/damage Nobody 4 bogus",
@@ -2420,6 +2449,8 @@ public final class CommandExecutionSelfTest {
             check("loot.evaluate random_chance=0 yields nothing", lootD.isEmpty(),
                     "n=" + lootD.size());
             checkLootNumbers();
+            checkLootSmelting();
+            checkLootResources(pack.resolve("data/r19test/loot_table"));
             // Entity loot table (round 31). Round 48 bundles vanilla loot tables
             // (java/rt/resources/vanilla-data.zip): unknown ids still return null, while
             // minecraft:zombie now resolves to the real vanilla entity table.
@@ -3389,6 +3420,70 @@ public final class CommandExecutionSelfTest {
     }
 
     // ------------------------------------------------------------ 工具
+
+    private static void checkTeamModifiers(TestSender allowed) {
+        var command = new com.mcchajian.rt.command.builtin.TeamCommand();
+        check("team.modify.complete", command.tabComplete(allowed, new String[]{"modify", "red", ""})
+                .containsAll(List.of("friendlyFire", "color", "displayName", "seeFriendlyInvisibles")),
+                "missing modern options");
+        var options = new com.mcchajian.rt.command.builtin.ScoreboardCommand().tabComplete(allowed,
+                new String[]{"teams", "modify", "red", "collisionRule", ""});
+        check("team.alias.complete", options.contains("pushOtherTeams")
+                && !options.contains("hideForOtherTeams"), options.toString());
+        expectContains(allowed, "team.modify.display", "/team modify red displayName Red Raiders",
+                "to 'Red Raiders'");
+        expectContains(allowed, "team.modify.component",
+                "/team modify red prefix {\"text\":\"Captain \",\"color\":\"red\"}", "to 'Captain '");
+        expectContains(allowed, "team.modify.suffix", "/team modify red suffix \"!\"", "to '!'");
+        expectContains(allowed, "team.modify.component.reject", "/team modify red prefix {bad", "Unable to set prefix");
+        expectContains(allowed, "team.modify.badadd", "/team add invalidteam {bad", "Unable to add team");
+        expectContains(allowed, "team.modify.no badadd", "/team list invalidteam", "Unknown team: invalidteam");
+        expectContains(allowed, "team.modify.invisible", "/team modify red seeFriendlyInvisibles false",
+                "seefriendlyinvisibles of team 'red' to false");
+        expectContains(allowed, "team.modify.fire", "/team modify red friendlyFire true", "to true");
+        expectContains(allowed, "team.modify.invalidBool", "/team modify red friendlyFire yes", "Invalid friendlyfire");
+        expectContains(allowed, "team.modify.color", "/team modify red color reset", "to reset");
+        expectContains(allowed, "team.modify.collision", "/team modify red collisionRule pushOwnTeam", "to pushownteam");
+        expectContains(allowed, "team.modify.name", "/team modify red nametagVisibility hideForOtherTeams",
+                "to hideforotherteams");
+        expectContains(allowed, "team.modify.death", "/scoreboard teams modify red deathMessageVisibility never",
+                "to never");
+        expectContains(allowed, "team.modify.badPush", "/team modify red nametagVisibility pushOtherTeams",
+                "Unknown team option value");
+        expectContains(allowed, "team.modify.badHide", "/team modify red collisionRule hideForOwnTeam",
+                "Unknown team option value");
+        expectContains(allowed, "team.modify.invalidExtra", "/team modify red color aqua extra",
+                "Expected one value");
+        var team = allowed.getServer().getScoreboardManager().getMainScoreboard().getTeam("red");
+        check("team.modify.postconditions", team.getDisplayName().equals("Red Raiders") && !team.hasColor()
+                && !team.canSeeFriendlyInvisibles() && team.allowFriendlyFire()
+                && team.prefix().color() == net.kyori.adventure.text.format.NamedTextColor.RED
+                && team.getSuffix().equals("!")
+                && team.getOption(org.bukkit.scoreboard.Team.Option.COLLISION_RULE)
+                        == org.bukkit.scoreboard.Team.OptionStatus.FOR_OWN_TEAM
+                && team.getOption(org.bukkit.scoreboard.Team.Option.NAME_TAG_VISIBILITY)
+                        == org.bukkit.scoreboard.Team.OptionStatus.FOR_OTHER_TEAMS
+                && team.getOption(org.bukkit.scoreboard.Team.Option.DEATH_MESSAGE_VISIBILITY)
+                        == org.bukkit.scoreboard.Team.OptionStatus.NEVER, team.getPrefix());
+        expectContains(allowed, "team.join.console", "/team join red", "A player or explicit team member is required");
+        expectContains(allowed, "team.join missing player", "/team join red Staged @a[name=Nobody]",
+                "No entity was found matching @a[name=Nobody]");
+        check("team.join.stage", team.getSize() == 0, team.getEntries().toString());
+        expectContains(allowed, "team.join.offline", "/team join red Nobody Nobody Other",
+                "Added Other to team 'red'");
+        check("team.join.deduplicated", team.getEntries().equals(java.util.Set.of("Nobody", "Other"))
+                && CommandResults.lastOrDefault(false) == 2,
+                team.getEntries().toString());
+        expectContains(allowed, "team.transfer.add", "/team add transfer", "Added team 'transfer'");
+        expectContains(allowed, "team.transfer", "/team join transfer Nobody", "Added Nobody to team 'transfer'");
+        expectContains(allowed, "team.transfer.prior", "/team list red", "members=[Other]");
+        check("team.list.amount", CommandResults.lastOrDefault(false) == 1, String.valueOf(CommandResults.last()));
+        expectContains(allowed, "team.legacy.leave.refuse", "/team leave red Nobody", "is not in team 'red'");
+        expectContains(allowed, "team.leave.target", "/team leave Nobody", "Removed Nobody from team 'transfer'");
+        expectContains(allowed, "team.leave.none", "/team leave Nobody", "is not in any team");
+        expectContains(allowed, "team.legacy.leave", "/team leave red Other", "Removed Other from team 'red'");
+        expectContains(allowed, "team.transfer.remove", "/team remove transfer", "Removed team 'transfer'");
+    }
 
     private static void checkBoundedNbt() {
         final Nbt.ListTag size = new Nbt.ListTag(Nbt.TAG_INT, List.of(
@@ -4526,6 +4621,11 @@ public final class CommandExecutionSelfTest {
     }
 
     private static void writeLootNumberFixtures(Path path) throws java.io.IOException {
+        writeText(path.resolve("smelt.json"), """
+                {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:bedrock","functions":[
+                  {"function":"minecraft:set_count","count":4},
+                  {"function":"minecraft:furnace_smelt"}]}]}]}
+                """);
         writeText(path.resolve("counts.json"), """
                 {"pools":[{"rolls":{"type":"minecraft:binomial","n":2,"p":1},
                   "entries":[{"type":"minecraft:item","name":"minecraft:stick","functions":[
@@ -4567,6 +4667,165 @@ public final class CommandExecutionSelfTest {
                 {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:stone","functions":[
                   {"function":"minecraft:limit_count","limit":{"min":44,"max":1}}]}]}]}
                 """);
+    }
+
+    private static int registeredRecipes() {
+        int count = 0;
+        var all = RecipeRegistry.iterator();
+        while (all.hasNext()) {
+            all.next();
+            ++count;
+        }
+        return count;
+    }
+
+    private static void checkLootSmelting() {
+        String id = "r19test:smelting_override";
+        var raw = new org.bukkit.inventory.ItemStack(org.bukkit.Material.BEDROCK);
+        var tagged = raw.clone();
+        tagged.addUnsafeEnchantment(org.bukkit.enchantments.Enchantment.SILK_TOUCH, 1);
+        var first = new org.bukkit.inventory.FurnaceRecipe(id,
+                new org.bukkit.inventory.ItemStack(org.bukkit.Material.EMERALD, 2), raw.getType());
+        var second = new org.bukkit.inventory.FurnaceRecipe(id,
+                new org.bukkit.inventory.ItemStack(org.bukkit.Material.IRON_INGOT),
+                new org.bukkit.inventory.RecipeChoice.ExactChoice(tagged));
+        int initial = registeredRecipes();
+        boolean added = RecipeRegistry.addRecipe(first, false);
+        check("loot.smelting recipe registered", added && registeredRecipes() == initial + 1, id);
+        if (!added) return;
+        try {
+            var smelted = LootTables.evaluate("r19test:smelt");
+            check("loot.smelting preserves original count", smelted.size() == 1
+                    && smelted.getFirst().getType() == org.bukkit.Material.EMERALD
+                    && smelted.getFirst().getAmount() == 4, "stacks=" + smelted);
+            var copy = RecipeRegistry.smeltingResult(raw);
+            if (copy != null) copy.setAmount(12);
+            var fresh = RecipeRegistry.smeltingResult(raw);
+            check("loot.smelting returns independent results", fresh != null && fresh.getAmount() == 2
+                    && first.getResult().getAmount() == 2, "fresh=" + fresh);
+            check("loot.smelting duplicate key denied", !RecipeRegistry.addRecipe(second, false)
+                    && RecipeRegistry.getRecipeById(id) == first, id);
+            check("loot.smelting override replaces all indexes", RecipeRegistry.addRecipe(second, true)
+                    && registeredRecipes() == initial + 1 && RecipeRegistry.getRecipeById(id) == second
+                    && !RecipeRegistry.getRecipesFor(first.getResult()).contains(first)
+                    && RecipeRegistry.getRecipesFor(second.getResult()).contains(second), id);
+            var matched = RecipeRegistry.smeltingResult(tagged);
+            check("loot.smelting exact choice tests components", matched != null
+                    && matched.getType() == org.bukkit.Material.IRON_INGOT
+                    && RecipeRegistry.smeltingResult(raw) == null, "matched=" + matched);
+            var unprocessed = LootTables.evaluate("r19test:smelt");
+            check("loot.smelting unmatched preserves input", unprocessed.size() == 1
+                    && unprocessed.getFirst().getType() == raw.getType()
+                    && unprocessed.getFirst().getAmount() == 4, "stacks=" + unprocessed);
+        } finally {
+            RecipeRegistry.removeRecipeById(id);
+        }
+        check("loot.smelting removal invalidates cache", registeredRecipes() == initial
+                && RecipeRegistry.smeltingResult(tagged) == null, id);
+    }
+
+    private static void checkLootResources(Path root) throws java.io.IOException {
+        Path block = root.resolve("blocks/cachecheck.json");
+        String source = """
+                {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:diamond",
+                  "conditions":[{"condition":"minecraft:block_state_property","block":"r19test:cachecheck",
+                    "properties":{"facing":"west"}}]}]}]}
+                """;
+        String changed = source.replace("minecraft:diamond", "minecraft:emerald");
+        String key = "r19test:cachecheck";
+        var west = java.util.Map.of("facing", "west");
+        var east = java.util.Map.of("facing", "east");
+        CommandFunctions.invalidateTagCache();
+        check("loot.cache missing root", LootTables.evaluateBlock(key, west, null) == null, key);
+        writeText(block, source);
+        check("loot.cache manual sees newly written table", LootTables.commandRoll(null, ignored -> false,
+                () -> LootTables.evaluateBlock(key, west, null)).getFirst().getType() == org.bukkit.Material.DIAMOND, key);
+        CommandFunctions.invalidateTagCache();
+        var first = LootTables.evaluateBlock(key, west, null);
+        first.getFirst().setAmount(15);
+        check("loot.cache fresh output per evaluation", LootTables.evaluateBlock(key, west, null)
+                .getFirst().getAmount() == 1, key);
+        check("loot.cache reads new block properties", LootTables.evaluateBlock(key, east, null).isEmpty(), key);
+        writeText(block, changed);
+        check("loot.cache world snapshot", LootTables.evaluateBlock(key, west, null).getFirst().getType()
+                == org.bukkit.Material.DIAMOND, key);
+        CommandFunctions.invalidateTagCache();
+        check("loot.cache reload refreshes world", LootTables.evaluateBlock(key, west, null).getFirst().getType()
+                == org.bukkit.Material.EMERALD, key);
+        Files.delete(block);
+        CommandFunctions.invalidateTagCache();
+        check("loot.cache reload forgets deleted file", LootTables.evaluateBlock(key, west, null) == null, key);
+
+        Path path = root.resolve("multicast.json");
+        String id = "r19test:multicast";
+        String old = """
+                {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}]}
+                """;
+        String replacement = old.replace("stick", "torch");
+        writeText(path, old);
+        CommandResults.begin();
+        try {
+            check("loot.cache enter fork", CommandResults.reserveForks(2, 64), id);
+            var prepared = LootTables.prepare(id);
+            prepared.get().getFirst().setAmount(8);
+            writeText(path, replacement);
+            check("loot.cache recipients do not share stacks", prepared.get().getFirst().getAmount() == 1, id);
+            check("loot.cache same root retains fork plan", LootTables.evaluate(id).getFirst().getType()
+                    == org.bukkit.Material.STICK, id);
+            CommandFunctions.invalidateTagCache();
+            check("loot.cache reload within fork", LootTables.evaluate(id).getFirst().getType()
+                    == org.bukkit.Material.TORCH, id);
+            writeText(path, old);
+        } finally {
+            CommandResults.end(true);
+        }
+        check("loot.cache next manual command rereads", LootTables.evaluate(id).getFirst().getType()
+                == org.bukkit.Material.STICK, id);
+        writeText(root.resolve("entity/fallback.json"), old);
+        check("loot.cache legacy entity path", LootTables.evaluateEntity("r19test:fallback", true, 0)
+                .getFirst().getType() == org.bukkit.Material.STICK, id);
+        writeText(root.resolve("entities/fallback.json"), replacement);
+        CommandFunctions.invalidateTagCache();
+        check("loot.cache preferred entity path", LootTables.evaluateEntity("r19test:fallback", false, 0)
+                .getFirst().getType() == org.bukkit.Material.TORCH, id);
+        writeText(root.resolve("blocks/loop.json"), """
+                {"pools":[{"entries":[{"type":"minecraft:loot_table","value":"r19test:blocks/loop"}]}]}
+                """);
+        for (int i = 0; i < 2; ++i) {
+            String issue = "";
+            try {
+                LootTables.evaluateBlock("r19test:loop");
+            } catch (IllegalArgumentException expected) {
+                issue = expected.getMessage();
+            }
+            check("loot.cache rejects repeated cyclic graph " + i, issue.contains("cycle detected"), issue);
+        }
+        writeText(root.resolve("large.json"), " ".repeat(1024 * 1024 + 1));
+        String issue = "";
+        try {
+            LootTables.evaluate("r19test:large");
+        } catch (IllegalArgumentException expected) {
+            issue = expected.getMessage();
+        }
+        check("loot.cache rejects oversized source", issue.contains("input limit"), issue);
+        Files.delete(root.resolve("large.json"));
+        for (var bad : new String[][]{
+                {"{pools:[]}", "Malformed loot table JSON"},
+                {"{} true", "Malformed loot table JSON"},
+                {"[".repeat(65) + "]".repeat(65), "JSON nesting limit"},
+                {"[" + "0,".repeat(65_535) + "0]", "JSON work limit"}}) {
+            writeText(root.resolve("bounded.json"), bad[0]);
+            issue = "";
+            try {
+                LootTables.evaluate("r19test:bounded");
+            } catch (IllegalArgumentException expected) {
+                issue = expected.getMessage();
+            }
+            check("loot.cache rejects invalid definition " + bad[1], issue.contains(bad[1]), issue);
+        }
+        String special = new com.google.gson.Gson().toJson("[,{}\\\"".repeat(100));
+        writeText(root.resolve("bounded.json"), "{\"comment\":" + special + ",\"pools\":[]}");
+        check("loot.cache accepts repaired source with quoted delimiters", LootTables.evaluate("r19test:bounded").isEmpty(), special);
     }
 
     private static void checkLootNumbers() {

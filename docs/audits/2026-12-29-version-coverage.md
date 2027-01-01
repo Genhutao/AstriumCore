@@ -357,6 +357,95 @@ q140 + java-q93 另跑同服三人测试。1.21.10 和 1.21.11 分别与 26.1.2�
 
 [背包合成及跨版重启](../../build/tmp/continuation/versions/native-pocket-q140/run/report.json) · [八个适配版本的官方复核](../../build/tmp/continuation/versions/native-pocket-q140/verify/report.json)
 
+## q146 原生 771、772 与 774 共用可写世界
+
+以 q146 + java-q99 做直连测试，协议 771 和 772 分别需要 `--compat-771` 与 `--compat-772`，默认监听器仍只接受 774。每份本地生成的数据包括 19 组双向编号、完整与省略核心 NBT 两种 CONFIG 注册表和原版标签。两版均有 27,946 个方块状态，1.21.6 的 21 张动态表为 361 项，1.21.7/8 为 363 项。固定 JAR 的静态报告、动态注册表、标签、包编号和最终摘要均要匹配。1.21.6 的 CONFIG 注册表和物品编号不包含 1.21.7/8 新增的画作和唱片。
+
+| 版本 | 全部直接 PLAY 会话（含 774 对照） | 对应版本原始 JAR 复核 | 证据 |
+|---|---:|---|---|
+| 1.21.6 | 10 | 1,198 帧、702 区块 | [运行](../../build/tmp/continuation/versions/native771-q146/run/report.json) · [复核](../../build/tmp/continuation/versions/native771-q146/verify/report.json) · [拒绝](../../build/tmp/continuation/versions/native771-q146/guards/report.json) |
+| 1.21.7、1.21.8 | 11 | 1.21.7 独立移动与保存 203 帧、117 区块。1.21.8 共 1,199 帧、702 区块 | [运行](../../build/tmp/continuation/versions/native772-q146/run/report.json) · [复核](../../build/tmp/continuation/versions/native772-q146/verify/report.json) · [拒绝](../../build/tmp/continuation/versions/native772-q146/guards/report.json) |
+
+三套原版类库逐节反序列化合计 36,504 个区块节，每节核对 4,096 个方块、64 个群系样点和非空气方块计数。旧版速度使用三个有符号短整数，实体生成时还要调整速度字段位置。出生点去掉同维度标识与俯仰角。铁链按原始轴向和含水属性对应旧链条，铜链等不可表示的 1,725 个方块状态不会回退到空气。C++ 回归以直接 15 位调色板、边界编号、错误长度的速度和出生点包检验这些分支。真实世界回归包含建造、破坏、箱子、跨协议背包读写、移动以及两次进程重启。每个协议另有 12 个启动拒绝用例。
+
+两次三人同时在线的回环均使用普通 774 控制账户和 26.4 账户。第三账户分别使用 1.21.6 与 1.21.8，均收到 1,391 条配方提示。核对双方聊天、实体、移动、建造和破坏，并在 26.4 尝试写入未映射物品后切换 774 复查保存内容。无法表示的物品没有覆盖原物品。三人实验只对先前 1.21.7/8 中的 1.21.8 进行。
+
+- 1.21.6 的原版回放为 228 帧，26.4 为 237 帧。[三人运行](../../build/tmp/continuation/versions/native-mixed771-q146/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-mixed771-q146/verify/report.json)
+- 1.21.8 的原版回放为 228 帧，26.4 为 238 帧。[三人运行](../../build/tmp/continuation/versions/native-mixed772-q146/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-mixed772-q146/verify/report.json)
+
+## q146 和 q148 十二版背包与组件存档
+
+从 1.21.6 至 26.4 共 12 个发行版依次登入同一个普通 774 服务，七份适配表同时启用。每次正常停服后，每个 UUID 改用另一个协议重登。每轮包含 24 条真实 PLAY 连接及 24 份落盘的玩家文件，原生 774 由 Python 回放。其余 22 条连接按 11 个实际发行版分别由各自原始 JAR 复核，每轮读取 2,574 个区块及 61,776 个区块节。本次没有进行 12 人并发压力测试，也未启动桌面客户端。
+
+| 场景 | 复核帧数 | 完整背包同步 | 证据 |
+|---|---:|---:|---|
+| q146 原木、木板、木棍、快捷栏交换、过期修订和逐槽更新 | 4,630 | 132 | [运行](../../build/tmp/continuation/versions/native-pocket-q146/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-pocket-q146/verify/report.json) |
+| q148 + java-q103 可疑炖菜与组件 51 | 4,464 | 88 | [运行](../../build/tmp/continuation/versions/native-stew-q148/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-stew-q148/verify/report.json) |
+
+第二轮严格校验碗、棕色蘑菇和红色蘑菇进格后的普通蘑菇煲预览。补上滨菊后，预览切换为再生效果的可疑炖菜。取出结果时只消耗一次原料，清空网格与光标，物品栏只剩一份成品。组件 51 按版本重编为 44、51、53、55 或 56，逐条检查网络中效果 9、持续 140 刻，以及玩家 NBT 中的 `minecraft:suspicious_stew_effects` 列表与 `minecraft:regeneration` 键。切换协议和重启后重新验证相同的数据。尚未在此实验中验证食用动画或其他花卉。
+
+## q150 原生 770 与 q153、q157 原生 769
+
+单协议启动都显式传入对应的 `--compat-<协议>` 参数。两版各做了 12 个启动拒绝用例，分别和普通 1.21.11 在同一存档做三轮建造、破坏、箱子转移、跨协议重登与移动保存。每个协议各有 10 场直接 PLAY，其中各自的 6 场适配连接均通过原始 JAR 的双向包和逐节区块复核。
+
+| 协议 | 固定表 | 原版回放 | 证据 |
+|---|---|---|---|
+| 770，1.21.5 | 20 个动态表、357 项、12 个标签表，27,914 个方块状态 | q150 + java-q105，1,192 帧、702 区块、16,848 节 | [运行](../../build/tmp/continuation/versions/native770-q150/run/report.json) · [原版](../../build/tmp/continuation/versions/native770-q150/verify/report.json) · [拒绝](../../build/tmp/continuation/versions/native770-q150/guards/report.json) |
+| 769，1.21.4 | 12 个动态表、325 项、13 个标签表，27,866 个旧状态中 12 个无法无损映射 | q153 + java-q108，1,145 帧、702 区块、16,848 节 | [运行](../../build/tmp/continuation/versions/native769-q153/run/report.json) · [原版](../../build/tmp/continuation/versions/native769-q153/verify/report.json) · [拒绝](../../build/tmp/continuation/versions/native769-q153/guards/report.json) |
+
+1.21.5 的位置加视角包是 0x1d，创造物品输入为 0x36，与 1.21.6 的 0x1e、0x37 不同。1.21.4 还需把高度图还原为 NBT 的各命名长数组，为每种调色板补上数组长度，改写聊天头、确认位图校验和及进度通知字段。1.21.4 容器点击中的预测槽和光标为完整物品栈。无组件的预测栈可精确转成 774 的空组件摘要，带组件的非空预测暂时拒绝。服务端创建和下发的可疑炖菜组件另有独立实测。旧版嘎枝之心的布尔属性和新版三态属性无法一一对应，这类区块会终止对应连接。
+
+三人同时在线的复核抓到了仅靠建造测试未暴露的配方差异。原始 1.21.4 JAR 中蛋糕和南瓜派配方使用普通鸡蛋，1.21.5 起才有 `#minecraft:eggs`。旧版锻造纹饰显示的第三项为模板物品槽，774 则是图案编号。修复后按 18 个图案验证原版模板编号。两组三人试验均包含 774 控制帐号、26.4 帐号、对应旧版帐号、三方建造与聊天、同一 UUID 切回 774 的存档检查。
+
+- 1.21.5 收到 1,358 条配方提示。两版原始 JAR 分别复核 227 和 237 帧。[q150 运行](../../build/tmp/continuation/versions/native-mixed770-q150/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-mixed770-q150/verify/report.json)
+- 1.21.4 收到 1,355 条配方提示。两版原始 JAR 分别复核 218 和 237 帧。[q157 运行](../../build/tmp/continuation/versions/native-mixed769-q157/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-mixed769-q157/verify/report.json)
+
+## q157 十四个发行版的完整直连验收
+
+[运行脚本](../../tools/minecraft-versions/run_native_matrix.py)搭配 q157 宿主和 java-q110，复用逐版由本机原始 JAR 生成并重新校验的表。以 `--minimum 769 --full` 串行执行 29 个检查组，全部通过。普通 774 和九个显式适配协议覆盖 1.21.4 至 26.4。完整报告和关键日志、玩家存档、世界区域、原版转录已在去除服务端目录后的本机证据副本上逐项复查。[汇总报告](../../build/tmp/continuation/versions/native-matrix-q157/report.json)
+
+| 组别 | 真实成功 PLAY 连接 | 其中原始适配 JAR 复核的连接 | 包帧 | 区块 | 区块节 |
+|---|---:|---:|---:|---:|---:|
+| [木料合成](../../build/tmp/continuation/versions/native-matrix-q157/runs/pocket/report.json) | 28 | 26 | 5,416 | 3,042 | 73,008 |
+| [可疑炖菜](../../build/tmp/continuation/versions/native-matrix-q157/runs/stew/report.json) | 28 | 26 | 5,220 | 3,042 | 73,008 |
+| 九个协议各自三轮进程启停的世界测试 | 93 | 57 | 11,582 | 6,669 | 160,056 |
+| 八组三人同服与切协议重登 | 32 | 16 | 3,700 | 1,872 | 44,928 |
+| [存档保护的原生 774 正向对照](../../build/tmp/continuation/versions/native-matrix-q157/runs/inventory/report.json) | 2 | 0 | — | — | — |
+| 合计 | 183 | 125 | 25,918 | 14,625 | 351,000 |
+
+原生 774 对照由 Python 双向转录复核，表内帧数只统计适配版本原版复核。另有 107 个启动拒绝和三种拒绝登录后逐字节未变的玩家数据，均未计入成功 PLAY。1.21.4 的合成试验使用无组件预测值，炖菜的效果在服务端预览、支付、存档及重启读取中验证。没有测试所有带组件的客户端预测、全量生物、第三方注册表、桌面操作或在线认证。
+
+## q161 原生 768 与 16 版轮换
+
+1.21.2 和 1.21.3 通过 `--compat-768` 接入普通世界。两份原版报告对应 12 张动态注册表和 323 项。27,318 个旧状态中有 9 个嘎枝之心状态无法唯一还原。此类状态和多出的苍白之园群系不能写成另一个编号。原版 768 有 64 种群系，直接调色板按 6 位编码。切石机提示中去掉该版本缺少的树脂材料及关联的 4 个配方。直连不等待 768 未定义的 Player Loaded。
+
+- q161 与 java-q112 执行三轮宿主启停，共 11 条成功 PLAY 连接，另有 12 项启动拒绝。1.21.3 原版编解码器读取其中 7 条转录共 1,133 帧、702 个区块、16,848 节。1.21.2 另读该版本的完整 MoveA 转录，194 帧、117 个区块、2,808 节。[运行](../../build/tmp/continuation/versions/native768-q161/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native768-q161/verify/report.json) · [拒绝保护](../../build/tmp/continuation/versions/native768-q161/guards/report.json)
+- 1.21.3、1.21.11 和 26.4 同时在线，验证聊天、实体移动、放置和破坏。26.4 尝试提交无法映射的物品，随后换用 774 重登复核。原版两端分别读取 218 和 238 帧，确认收到 1,337 和 1,458 条配方提示。[三人运行](../../build/tmp/continuation/versions/native-mixed768-q161/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-mixed768-q161/verify/report.json)
+- 以 `--minimum 768` 跑 16 版快速矩阵通过 3 组。木料和炖菜各 32 条 PLAY，包括各自两条普通 774 对照。其余共 60 条按发行版用对应原版类读取，木料 6,199 帧、炖菜 5,989 帧，两组共 7,020 个区块、168,480 节。额外存档保护组另有两条 774 对照。没有把 q157 的完整逐协议矩阵重新计入本轮。[汇总](../../build/tmp/continuation/versions/native-matrix-q161/report.json)
+- `protocol778_selftest --charged <协议> <表目录>` 对 768–773、775–778 逐一检查弩的装填物品列表、无形弹射物标记、嵌套物品编号、重复组件和截断拒绝。这是独立的 C++ 编解码测试。
+
+## q164 原生 767 与 q166 混合服
+
+1.21 和 1.21.1 通过 `--compat-767` 进入普通 1.21.11 世界。两份本地原版服务端各自导出并核对 11 张同步表、313 项、13 张标签表、26,684 个方块状态和 1,290 个具名配方。[导出源码](../../native/tests/registry_767_mojang.java)执行原版资料包加载、注册表网络读入、物品标签绑定及整包配方编解码。[生成脚本](../../tools/minecraft-versions/generate_native773.py)再核对 774 的固定配方显示捕获。两个发行版的完整与简化 CONFIG、规范化标签、配方键和配方包一致。最终适配表 340,262 字节，SHA-256 为 `053e3bb0344d3e093fca98a4d19a9b465777f929a83c836422db312a0ef68d5b`，只从本机制品重新生成。
+
+- q164 与 java-q118 实测 12 个启动拒绝、三次宿主启停共 11 个成功 PLAY 会话，包括普通 774 对照。1.21.1 的官方类复核其中 6 个会话，1,131 帧、702 个区块、16,848 节。1.21 独立复核 MoveA，193 帧、117 个区块、2,808 节。测试覆盖接收真实区块、传送确认、心跳、移动、放置、破坏、共享箱存取与跨版重启读取。[运行](../../build/tmp/continuation/versions/native767-q164/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native767-q164/verify/report.json) · [拒绝保护](../../build/tmp/continuation/versions/native767-q164/guards/report.json)
+- q166 与 java-q119 的 `run_native_mixed.py --old-protocol 767 --controls` 在同一进程使用 1.21.1、1.21.11 和 26.4。1.21.1 和 1.21.11 分别蹲下、起立、疾跑和停止，另两端各自确认对应玩家的标志和姿态。客户端互见、移动、聊天、金块交替放置与破坏通过。26.4 提交无法表示的新物品后换原生 774 重登，金块与坐标保留。1.21.1 回应具名配方已读并设置界面开关，第二次以完整注册表重登，确认原 UUID、金块、坐标、两项界面设置与 1,275 条高亮，唯一取消高亮的是橡木板。1.21.1 和 26.4 的官方类分别复核 402 和 245 帧，共 351 区块、8,424 节。[运行](../../build/tmp/continuation/versions/native-mixed767-q166/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-mixed767-q166/verify/report.json)
+- 767–770 将旧 PlayerCommand 的按下与松开 Shift 转为带原方向键状态的 PlayerInput，先检查本人实体 ID。其后 7 个动作减去旧版前置的 2 个动作。767 的同步位姿按顺序拆成实体传送和速度，同步玩家位姿保留传送编号。旧 Set Slot 的 -1、-2 窗口分别表示鼠标与玩家背包。
+- 767 可关联 1,276 个旧配方键。服务器实际存档和物品编号仍以 774 为准。旧版的 14 个特殊配方没有一一对应的 774 显示，本轮未测试自动摆放材料，不能表达的辅助配方、未知组件或带组件的预测点击继续拒绝。没有按单一编号猜测旧船只颜色或药水类型。
+- 另用 [C++ 自测](../../native/tests/protocol778_selftest.cpp) 的 `--profile 767` 逐一检查状态正反映射、直接群系调色板、旧配方与输入边界。按两版官方类字段表区分 767 的 AbstractArrow 两项 Byte 与 768 起附加的 Boolean。767 发送旧式位置与速度，移去新版的 in_ground 字段，复核箭色、三叉戟字段偏移以及移除和重用实体编号。
+
+- q166 与 java-q119 的 18 个发行版各完成木料与可疑炖菜合成，服务端重启后以另一协议和同一 UUID 再次登录，共 72 次真实 PLAY。每组 2 次普通 774 对照由 Python 复核。其余 17 版的原版类合并读取每版 4 份独立转录，共 68 次会话、13,688 帧、340 个完整背包、7,956 个区块、190,944 节。[木料](../../build/tmp/continuation/versions/native-pockets-q166/runs/pocket/report.json) · [炖菜](../../build/tmp/continuation/versions/native-pockets-q166/runs/stew/report.json) · [原版复核](../../build/tmp/continuation/versions/native-pockets-q166/stock/report.json)
+
+## q175 原生 766 和 20 版背包切换
+
+使用 `--compat-766` 显式接入 1.20.5 和 1.20.6，主世界、玩家存档、容器和玩法仍走 774 普通服务。仅允许回环离线监听。两份 JAR 不提供包编号报告，[原版导出助手](../../native/tests/registry_766_catalog.java)从两版各自的配置和游戏编解码器提取真实编号并验证连续性，另按原版功能开关排除实验特性。两版的 8 张动态表、196 项、13 张标签表、1,175 个具名配方和注册表整包经过独立导出核对。适配表 283,324 字节，SHA-256 为 `1967b22800031a42c0c322eca990c5e52f0c4b081d1db6821695db5a4e9a2efa`。
+
+- 766 的附魔仍是静态编号。未开启的 72 种物品、57 种方块、5 种实体、3 种附魔与 3 种方块实体没有可写映射。26,684 个原版方块状态中 24,276 个可双向转换，其余 2,408 个属于实验内容。组件测试覆盖附魔、纹饰、弩装填物、隐藏提示和无效编号。实际使用物品时从已接受的玩家位置取朝向。原版包重读曾检出属性修饰符仍需要 UUID，修复时核实两个发行版的创造模式交互距离常量，未识别的名称拒绝转换。
+- q175 和 java-q122 通过 12 个启动拒绝用例与三轮独立宿主启停，共 11 次成功 PLAY。真实执行方块放置、破坏、箱子存取、移动、传送确认与心跳，验证发行版切换后的存档。1.20.6 的原版类重读 6 次会话，1,113 帧、702 个区块、16,848 节。1.20.5 额外重读 1 次移动会话，189 帧、117 个区块、2,808 节。其余 4 次是普通 774 对照。[运行](../../build/tmp/continuation/versions/native766-q175/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native766-q175/verify/report.json) · [门禁](../../build/tmp/continuation/versions/native766-q175/guards/report.json)
+- 1.20.6、1.21.11 与 26.4 在同一监听器同时在线，核对移动、聊天、姿态、金块交替放置与破坏和断线清理。26.4 写入未知物品被拒绝后以同一 UUID 切到 774 恢复。1.20.6 按名称确认橡木板配方已读，重登时恢复同一位置、3 个金块、两项界面设置和 1,161 个配方键，其中其他 1,160 条仍高亮。1.20.6 和 26.4 的原版类分别读回 396、245 帧，共 351 个区块、8,424 节。[三人运行](../../build/tmp/continuation/versions/native-mixed766-q175/run/report.json) · [原版复核](../../build/tmp/continuation/versions/native-mixed766-q175/verify/report.json)
+- 1.20.5 到 26.4 的 20 版各完成两组跨协议背包合成和重启，80 次实际 PLAY。19 份适配发行版的官方类以 `--paired-stew` 模式校验 76 次，15,212 帧、380 个完整背包、8,892 个区块、213,408 节。普通 774 的 4 次使用协议脚本复核。[木料](../../build/tmp/continuation/versions/native-pockets-q175/runs/pocket/report.json) · [炖菜](../../build/tmp/continuation/versions/native-pockets-q175/runs/stew/report.json) · [原版复核](../../build/tmp/continuation/versions/native-pockets-q175/stock/report.json)
+- [复现说明](../../tools/minecraft-versions/README.md)列出表生成、独立实服、`--controls` 与合并重读选项。测试用新的世界副本。保留日志、玩家文件、必要的区域文件、报告和双向转录，省去宿主副本后再次校验摘要和证据。这里的 20 版只表示此次背包专项覆盖，不代表所有物品、插件和世界类型均已实测。
+
 ## 可写世界的多版本玩法
 
 本节固定使用 ViaProxy 3.5.0、q42 普通 774 后端和 java-q24，复用同一清单此前校验过的 106 份本地制品记录。两个测试各使用新的 774 超平坦世界副本。每个标签分配独立的普通玩家、方块坐标和操作数量。只有独立的关服账号有 OP 权限。测试账号以快捷栏包和方块交互包操作，`/list` 用于确认最后的消息已被后端处理。

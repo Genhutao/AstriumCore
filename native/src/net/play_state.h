@@ -158,6 +158,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -673,7 +674,32 @@ inline constexpr std::int32_t kPlayInventoryMenuShieldSlot = 45;
 
 // 本地背包槽（0..40）-> 774 Container Set Content(0x12) 的 InventoryMenu 菜单槽（0..45）；
 // 越界返回 -1。映射表见上一个注释块（与 java InventoryLayout.menuSlotOf 完全一致）。
-int play_inventory_menu_slot(int local_slot);
+inline constexpr int play_inventory_menu_slot(int local_slot) {
+    // 774 InventoryMenu 菜单槽序（反汇编实证，见 play_state.h 注释）。
+    if (local_slot < 0 || local_slot >= static_cast<int>(kPlayInventoryLocalSlots)) {
+        return -1;
+    }
+    if (local_slot < 9) {
+        return kPlayInventoryMenuHotbarSlotStart + local_slot;  // 0..8 -> 36..44
+    }
+    if (local_slot < 36) {
+        return kPlayInventoryMenuInvSlotStart + (local_slot - 9);  // 9..35 -> 9..35
+    }
+    switch (local_slot) {
+        case 36:
+            return 8;  // 靴  -> menu 8 (ARMOR_SLOT_START + 3)
+        case 37:
+            return 7;  // 腿  -> menu 7
+        case 38:
+            return 6;  // 胸  -> menu 6
+        case 39:
+            return 5;  // 头  -> menu 5 (ARMOR_SLOT_START + 0)
+        case 40:
+            return kPlayInventoryMenuShieldSlot;  // 副手 -> menu 45
+        default:
+            return -1;  // 不可达：本地槽只有 0..40
+    }
+}
 
 // Serverbound Player Action 的 action 枚举（774 实测 ordinal；0..7 全部合法）。
 //   客户端 `hio.java`（MultiPlayerGameMode）发送点：
@@ -1411,7 +1437,10 @@ void append_play_set_entity_data_player(WriteBuffer& out, std::int32_t entity_id
 void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t entity_id,
                                              bool sneaking, bool sprinting,
                                              bool fall_flying, int sleep_update = -1,
-                                             std::int64_t bed_position = 0, bool swimming = false);
+                                             std::int64_t bed_position = 0, bool swimming = false,
+                                             bool burning = false, bool glowing = false);
+
+void append_play_entity_flags(WriteBuffer& out, std::int32_t entity_id, std::uint8_t flags);
 
 void append_play_player_air(WriteBuffer& out, std::int32_t entity_id, std::int32_t air);
 
@@ -1420,6 +1449,7 @@ inline constexpr std::uint8_t kPlayEntityFlagOnFire = 1U << 0;     // flag 0
 inline constexpr std::uint8_t kPlayEntityFlagSneaking = 1U << 1;   // flag 1
 inline constexpr std::uint8_t kPlayEntityFlagSprinting = 1U << 3;  // flag 3
 inline constexpr std::uint8_t kPlayEntityFlagSwimming = 1U << 4;
+inline constexpr std::uint8_t kPlayEntityFlagGlowing = 1U << 6;
 inline constexpr std::uint8_t kPlayEntityFlagGliding = 1U << 7;     // flag 7
 /** Pose.id（BY_ID / STREAM_CODEC 的 VarInt 值）。 */
 inline constexpr std::int32_t kPlayPoseStanding = 0;
@@ -1720,6 +1750,12 @@ struct PlayWindowClick {
     // 的拒绝回滚语义），不再整窗 0x12 重发。解析时按 changed_slots 截断，最多 128。
     std::int32_t changed_slot_indices[128] = {};
     bool cursor_empty = true;
+    // Internal only. Never taken from the wire. A plugin observing a click on
+    // the tick thread must not authorize moving a subsequently replaced item.
+    std::int64_t expected_inventory_revision = 0;
+    bool creative = false;
+    std::span<const std::int32_t> drag_slots{};
+    std::span<const std::uint8_t> drag_cursor{};
 };
 bool parse_play_window_click(const PacketView& packet, PlayWindowClick& out,
                              std::string& why);
@@ -2324,6 +2360,10 @@ void append_play_inventory_item(WriteBuffer& out, std::int32_t count,
 struct PlayInventoryItem {
     std::int32_t count = 0;              // <=0 表示空槽
     std::int32_t item_registry_id = 0;   // count>0 时有效
+    // nullopt: legacy caller, look up components by local slot. An engaged
+    // value belongs to this exact count and ID. Empty vector means patch 0,0.
+    std::optional<std::vector<std::uint8_t>> components{};
+    bool operator==(const PlayInventoryItem&) const = default;
 };
 
 // Clientbound Set Held Slot(0x67)：VarInt(slot)。

@@ -38,7 +38,7 @@ package com.mcchajian.rt.bukkit;
  * 见 {@link com.mcchajian.rt.chat.MessageBridge} 类注释 target 语义）。
  */
 public final class McPlayer extends com.mcchajian.rt.entity.McEntity
-        implements org.bukkit.entity.Player {
+        implements org.bukkit.entity.Player, com.mcchajian.rt.permission.PermissionService.Revisioned {
 
     // L-P2-04：定向发包用到的 774 clientbound 包 ID / payload 编码器（只读别名，
     // 避免每个 send* 方法里重复写长全限定名；MessageBridge.sendTo 已就绪）。
@@ -142,6 +142,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * 并在构造时注册到 {@link com.mcchajian.rt.inventory.InventoryBridge} 供网络层读取。
      */
     private final org.bukkit.inventory.PlayerInventory inventory;
+    private final com.mcchajian.rt.inventory.PlayerMenus menus =
+            new com.mcchajian.rt.inventory.PlayerMenus(this);
     private final com.mcchajian.rt.inventory.EnderChestInventory enderChest =
             new com.mcchajian.rt.inventory.EnderChestInventory(this);
     private volatile long lastMeleeTick = Long.MIN_VALUE;
@@ -168,6 +170,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     /** 网络实体 id（{@code >0} = 真实连接；{@code 0} = 合成回退玩家）。 */
     private final int networkEntityId;
+    private final PlayerSaveGate saveGate = new PlayerSaveGate();
 
     @Override
     public org.bukkit.World getWorld() {
@@ -336,6 +339,11 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     final PlayerItemUse itemUse = new PlayerItemUse(this);
     private final PlayerHands hands = new PlayerHands(this);
 
+    public boolean dropMenuStack(int local, org.bukkit.inventory.ItemStack expected, int amount,
+                                 java.util.function.BooleanSupplier debit) {
+        return hands.menuDrop(local, expected, amount, debit);
+    }
+
     public String applyHandAction(int action, long expires) {
         return hands.network(action, expires);
     }
@@ -351,7 +359,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
                 org.bukkit.inventory.EquipmentSlot.HAND, yaw, pitch);
     }
 
-    public void releaseUsingItem() { itemUse.clear(true); }
+    public void releaseUsingItem() { itemUse.release(); }
 
     /** Called on the connection thread. No plugin callbacks or packet writes here. */
     public void invalidateActiveHand() { itemUse.invalidate(); }
@@ -1228,6 +1236,18 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     @Override
     public void showTitle(net.md_5.bungee.api.chat.BaseComponent[] p0) {
         showTitle(p0, null, -1, -1, -1);
+    }
+
+    /** Called only by PlayerRegistry's connection-worker save notification. */
+    public void recordDisconnectSave(boolean completed, int result) {
+        saveGate.disconnect(completed, result);
+    }
+
+    void saveForServer(long deadlineNanos) {
+        final int result = saveGate.checkpoint(this::saveData,
+                () -> Thread.holdsLock(this) || Thread.holdsLock(inventory)
+                        || Thread.holdsLock(enderChest) || Thread.holdsLock(abilities), deadlineNanos);
+        if (result != 0) throw profileError("save", result);
     }
 
     @Override
@@ -2314,6 +2334,15 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         movement.change(PlayerMovement.SPRINT, enabled, true);
     }
 
+    @Override public boolean isGlowing() {
+        return super.isGlowing() || hasPotionEffect(org.bukkit.potion.PotionEffectType.GLOWING);
+    }
+
+    @Override public void setGlowing(boolean enabled) {
+        super.setGlowing(enabled);
+        movement.change(PlayerMovement.GLOW, enabled, true);
+    }
+
     @Override public void setSneaking(boolean enabled) {
         requirePlayerActionThread();
         movement.change(PlayerMovement.SNEAK, enabled, true);
@@ -2496,8 +2525,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public java.util.Collection getEnderPearls() {
-        // 合理空集合：末影珍珠在投掷后被跟踪；本实现无投掷/网络会话，故列表确实为空。
-        return java.util.Collections.emptyList();
+        return PlayerPearls.owned(this);
     }
 
     @Override
@@ -3756,7 +3784,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.inventory.InventoryView getOpenInventory() {
-        throw new UnsupportedOperationException("not implemented: getOpenInventory（缺 GUI/容器界面子系统：无 InventoryView 实现）");
+        return menus.current();
     }
 
     @Override
@@ -3784,18 +3812,20 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         return enderChest;
     }
 
+    public com.mcchajian.rt.inventory.PlayerMenus menuController() { return menus; }
+
     public com.mcchajian.rt.inventory.EnderChestInventory personalStorage() {
         return enderChest;
     }
 
     @Override
     public void openInventory(org.bukkit.inventory.InventoryView p0) {
-        // no-op
+        menus.open(p0);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openInventory(org.bukkit.inventory.Inventory p0) {
-        throw new UnsupportedOperationException("not implemented: openInventory（缺 GUI/容器界面子系统：无 InventoryView 实现）");
+        return menus.open(p0);
     }
 
     @Override
@@ -3823,7 +3853,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean setWindowProperty(org.bukkit.inventory.InventoryView.Property p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: setWindowProperty（缺 GUI/容器界面子系统：无 InventoryView 实现）");
+        return menus.current().setProperty(p0, p1);
     }
 
     @Override
@@ -3844,7 +3874,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.inventory.ItemStack getItemOnCursor() {
-        throw new UnsupportedOperationException("not implemented: getItemOnCursor（缺鼠标光标物品状态：无客户端界面会话）");
+        return menus.current().getCursor();
     }
 
     @Override
@@ -4054,17 +4084,17 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason p0) {
-        // no-op
+        menus.close(p0);
     }
 
     @Override
     public void closeInventory() {
-        throw new UnsupportedOperationException("not implemented: closeInventory（缺 GUI/容器界面子系统：无 InventoryView 实现）");
+        menus.close(org.bukkit.event.inventory.InventoryCloseEvent.Reason.PLUGIN);
     }
 
     @Override
     public void setItemOnCursor(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException("not implemented: setItemOnCursor（缺鼠标光标物品状态：无客户端界面会话）");
+        menus.current().setCursor(p0);
     }
 
     @Override
@@ -5282,17 +5312,17 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.entity.Projectile launchProjectile(java.lang.Class p0) {
-        throw new UnsupportedOperationException("not implemented: launchProjectile（缺投射物实体子系统：native 无投射物生成/AI）");
+        return PlayerArrows.launch(this, p0, null, null);
     }
 
     @Override
     public org.bukkit.entity.Projectile launchProjectile(java.lang.Class p0, org.bukkit.util.Vector p1) {
-        throw new UnsupportedOperationException("not implemented: launchProjectile（缺投射物实体子系统：native 无投射物生成/AI）");
+        return PlayerArrows.launch(this, p0, p1, null);
     }
 
     @Override
     public org.bukkit.entity.Projectile launchProjectile(java.lang.Class p0, org.bukkit.util.Vector p1, java.util.function.Consumer p2) {
-        throw new UnsupportedOperationException("not implemented: launchProjectile（缺投射物实体子系统：native 无投射物生成/AI）");
+        return PlayerArrows.launch(this, p0, p1, p2);
     }
 
     @Override
@@ -5596,6 +5626,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
             }
         }
         return local;
+    }
+
+    /** Command tree and completions share the same permission snapshot. */
+    @Override
+    public long commandPermissionRevision() {
+        return permissible().permissionRevision();
     }
 
     @Override

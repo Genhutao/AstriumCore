@@ -37,7 +37,7 @@
 //        +44 u32 reserved    （0）
 //
 //      extra 数组（stride = 64 B，并行 SoA）：
-//        +0  i32 item_id      （**网络物品 registry id**，774 协议 id；1..1504）
+//        +0  i32 item_id      （**网络物品 registry id**，774 原版 1..1504 或服务端已注册的扩展 id）
 //        +4  i32 count        （1..max_stack(64)）
 //        +8  u32 pickup_delay （剩余不可拾取 tick；方块破坏/World.dropItem = 10，
 //                             玩家主动 Q 丢 = 40，见 MC_ITEMDROP_THROWN_PICKUP_DELAY）
@@ -354,8 +354,11 @@ public:
     mc_itemdrop_batch(const mc_itemdrop_batch&) = delete;
     mc_itemdrop_batch& operator=(const mc_itemdrop_batch&) = delete;
 
+    // Only the menu/storage bridge has a Java runtime registry. Other callers
+    // keep the base protocol bounds. Validation finishes before any pool claim.
+    using ExtensionLookup = bool (*)(int) noexcept;
     int reserve(double x, double y, double z, const mc_itemdrop_batch_entry* entries,
-                uint32_t size) noexcept;
+                uint32_t size, ExtensionLookup registered = nullptr, int dimension = 0) noexcept;
     void publish() noexcept;
     void publish(int dimension) noexcept;
     void cancel() noexcept;
@@ -363,6 +366,7 @@ public:
 private:
     int slots_[MC_ITEMDROP_CAPACITY];
     uint32_t size_ = 0;
+    int dimension_ = 0;  // A queued menu return can settle after a dimension change.
 };
 
 #include <cstddef>

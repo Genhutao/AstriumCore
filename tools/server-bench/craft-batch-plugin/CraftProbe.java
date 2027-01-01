@@ -181,6 +181,14 @@ public final class CraftProbe extends JavaPlugin implements Listener {
                         + player.getFoodLevel() + "/" + Math.round(player.getSaturation() * 10));
                     return true;
                 }
+                case "retag" -> {
+                    var stack = inventory.getItem(0);
+                    var meta = (Damageable) stack.getItemMeta();
+                    meta.setDamage(Integer.parseInt(args[1]));
+                    check(stack.setItemMeta(meta), "alias patch change");
+                    sender.sendMessage("CRAFT retag ok");
+                    return true;
+                }
                 case "stew" -> {
                     checkStew(inventory.getItem(0), args[1], Integer.parseInt(args[2]));
                     inventory.setHeldItemSlot(0);

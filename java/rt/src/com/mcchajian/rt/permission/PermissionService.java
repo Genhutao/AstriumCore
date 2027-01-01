@@ -25,6 +25,11 @@ public final class PermissionService {
     private static volatile OpsJsonSource ops;
     private static volatile PermissionsYml groups;
 
+    /** Senders exposing this stamp can invalidate cached command lists immediately. */
+    public interface Revisioned {
+        long commandPermissionRevision();
+    }
+
     private PermissionService() {
     }
 

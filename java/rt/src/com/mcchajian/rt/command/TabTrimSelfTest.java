@@ -164,6 +164,10 @@ public final class TabTrimSelfTest {
         check("perf warm complete <= 5000ns/op", warmNs <= 5000.0d, fmt(warmNs) + "ns");
         check("perf warm prefix <= 5000ns/op", warmPrefixNs <= 5000.0d, fmt(warmPrefixNs) + "ns");
 
+        verifyPrefixes(op, map, opRoot);
+        verifyPrefixes(nonOp, map, nonOpRoot);
+        verifyChanges(server, map, nonOp);
+
         final boolean ok = failed == 0;
         System.out.println("[tabtrim] RESULT: " + (ok ? "PASS" : "FAIL")
                 + " (" + (total - failed) + "/" + total + ")");
@@ -259,6 +263,142 @@ public final class TabTrimSelfTest {
         return filtered.size();
     }
 
+    private static void verifyPrefixes(CommandSender sender, SimpleCommandMap map, List<String> names) {
+        var prefixes = new java.util.HashSet<>(List.of("does-not-exist", "MiNeCrAfT:", "i", "\uffff"));
+        for (String name : names) {
+            for (int end = 1; end <= name.length(); ++end) {
+                prefixes.add(name.substring(0, end).toUpperCase(java.util.Locale.ENGLISH));
+            }
+        }
+        var all = BuiltinCommands.distinct(names);
+        for (String prefix : prefixes) {
+            String key = prefix.toLowerCase(java.util.Locale.ENGLISH);
+            var expected = all.stream().filter(x -> x.toLowerCase(java.util.Locale.ENGLISH).startsWith(key))
+                    .limit(TabCompletion.DEFAULT_LIMIT).toList();
+            var result = TabCompletion.complete(sender, "/" + prefix, null, map);
+            if (result.start != 1 || result.length != prefix.length() || !expected.equals(result.candidates)) {
+                check("prefix filtering", false, prefix + " got " + result.candidates + " expected " + expected);
+                return;
+            }
+        }
+        check(sender.getName() + " prefixes agree with a linear scan (" + prefixes.size() + ")", true, "");
+    }
+
+    private static Command probeCommand(String name, String permission) {
+        var command = new Command(name) {
+            @Override public boolean execute(CommandSender sender, String label, String[] args) {
+                return testPermissionSilent(sender);
+            }
+        };
+        command.setPermission(permission);
+        return command;
+    }
+
+    private static final class AttachmentSender extends TestSender
+            implements com.mcchajian.rt.permission.PermissionService.Revisioned {
+        final org.bukkit.permissions.PermissibleBase base = new org.bukkit.permissions.PermissibleBase(null);
+
+        AttachmentSender(Server server) {
+            super("Attachments", false, server);
+        }
+
+        @Override public long commandPermissionRevision() { return base.permissionRevision(); }
+        @Override public boolean hasPermission(String name) { return base.hasPermission(name); }
+    }
+
+    private static void verifyChanges(Server server, SimpleCommandMap map, CommandSender nonOp) {
+        String name = "tabsecret", permission = "test.tab.secret";
+        var command = probeCommand(name, permission);
+        var sender = new AttachmentSender(server);
+        var plugin = (Plugin) java.lang.reflect.Proxy.newProxyInstance(Plugin.class.getClassLoader(),
+                new Class<?>[] { Plugin.class }, (proxy, method, args) -> switch (method.getName()) {
+                    case "isEnabled" -> true;
+                    case "getName", "toString" -> "TabTrimProbe";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> args[0] == proxy;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        try {
+            map.register("probe", command);
+            var visible = (java.util.function.Predicate<Boolean>) allowed ->
+                    CommandRegistry.tabComplete(sender, "/TABSEC", null).contains(name) == allowed
+                    && CommandRegistry.tabComplete(sender, "/probe:", null).contains("probe:" + name) == allowed
+                    && containsLiteral(NetworkCommandTree.networkTreeText(sender), name) == allowed;
+            check("no grant", visible.test(false), "");
+            var publicFallback = new Permission("minecraft.command." + name,
+                    org.bukkit.permissions.PermissionDefault.TRUE);
+            var manager = server.getPluginManager();
+            var dynamic = new Permission("minecraft.command.tabunbound",
+                    org.bukkit.permissions.PermissionDefault.TRUE);
+            try {
+                manager.addPermission(publicFallback);
+                manager.addPermission(dynamic);
+                check("fallback names never bypass a registered command's permission", visible.test(false), "");
+                check("new permission-only command visible", CommandRegistry.tabComplete(nonOp,
+                        "/tabunbound", null).contains("tabunbound"), "");
+                dynamic.setDefault(org.bukkit.permissions.PermissionDefault.OP);
+                check("default changes evict permission-only suggestions", CommandRegistry.tabComplete(nonOp,
+                        "/tabunbound", null).isEmpty(), "");
+                dynamic.setDefault(org.bukkit.permissions.PermissionDefault.TRUE);
+                check("default re-grant observed", CommandRegistry.tabComplete(nonOp,
+                        "/tabunbound", null).contains("tabunbound"), "");
+            } finally {
+                manager.removePermission(dynamic);
+                manager.removePermission(publicFallback);
+            }
+            check("removed fallback no longer visible", CommandRegistry.tabComplete(nonOp,
+                    "/tabunbound", null).isEmpty(), "");
+            var grant = sender.base.addAttachment(plugin, permission, true);
+            check("grant reflected immediately in tree and suggestions", visible.test(true), "");
+            grant.setPermission(permission, false);
+            check("revoke reflected immediately in tree and suggestions", visible.test(false), "");
+            grant.setPermission(permission, true);
+            check("second grant", visible.test(true), "");
+            sender.base.removeAttachment(grant);
+            check("attachment removal", visible.test(false), "");
+            command.setPermission(null);
+            check("changed command permission", visible.test(true), "");
+            command.setPermission(permission);
+            check("restored command permission", visible.test(false), "");
+
+            int count = map.getKnownCommands().size();
+            map.register("probe", probeCommand(name, null));
+            check("equal-size namespace replacement", count == map.getKnownCommands().size()
+                    && CommandRegistry.tabComplete(sender, "/probe:", null).contains("probe:" + name)
+                    && CommandRegistry.tabComplete(sender, "/tabsec", null).isEmpty(), "");
+        } finally {
+            sender.base.clearPermissions();
+            CommandRegistry.clear();
+        }
+        var first = new SimpleCommandMap(server);
+        var second = new SimpleCommandMap(server);
+        first.register("", probeCommand(name, null));
+        second.register("", probeCommand(name, permission));
+        check("same sender and size, different command maps",
+                TabCompletion.complete(nonOp, "/tabsec", null, first).candidates.contains(name)
+                && TabCompletion.complete(nonOp, "/tabsec", null, second).candidates.isEmpty(), "");
+
+        var backing = new java.util.HashMap<String, Command>();
+        var large = new SimpleCommandMap(server, backing);
+        for (int i = 0; i < TabCompletion.DEFAULT_LIMIT + 4; i++) {
+            String label = "testcase" + i;
+            backing.put(label, probeCommand(label, null));
+        }
+        backing.put("TESTCASE0", backing.get("testcase0"));
+        backing.put("testcase0" + (char) 0xffff, backing.get("testcase0"));
+        var result = TabCompletion.complete(nonOp, "/TESTCASE", null, large).candidates;
+        check("limit after case folding and duplicate removal", result.size() == TabCompletion.DEFAULT_LIMIT
+                && result.get(0).equals("TESTCASE0") && result.get(1).equals("testcase0" + (char) 0xffff), "");
+        check("prefix ending in highest UTF-16 unit",
+                TabCompletion.complete(nonOp, "/testcase0" + (char) 0xffff, null, large).candidates.size() == 1, "");
+        try {
+            result.clear();
+            check("immutable result", false, "was mutable");
+        } catch (UnsupportedOperationException expected) {
+            check("immutable result", true, "");
+        }
+    }
+
     private static String fmt(final double value) {
         return String.format(java.util.Locale.ROOT, "%.1f", value);
     }
@@ -288,7 +428,7 @@ public final class TabTrimSelfTest {
     // ------------------------------------------------------------ 测试 sender
 
     /** 最小真实 {@link CommandSender}：权限 = 构造参数（OP/非 OP 两种视角）。 */
-    private static final class TestSender implements CommandSender {
+    private static class TestSender implements CommandSender {
         private final String name;
         private final boolean allow;
         private final Server server;

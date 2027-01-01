@@ -1681,7 +1681,7 @@ void append_play_set_entity_data_player(WriteBuffer& out, std::int32_t entity_id
 // 线缆依据见 play_state.h 的 fix-recv-more C4 段注释（index 0/serializer 0 BYTE；
 // index 6/serializer 20 POSE；0xFF 终止符）。sanitize：
 //   · entity_id <= 0 → 不发（不编造实体）；
-//   · flags 只写本运行时建模的 3 位（on_fire 恒 0，绝不伪造着火/隐身等未建模状态）。
+//   · shared flags include current motion, fire and glowing sources.
 void append_play_player_air(WriteBuffer& out, std::int32_t entity_id, std::int32_t air) {
     if (entity_id <= 0) return;
     WriteBuffer payload;
@@ -1693,10 +1693,22 @@ void append_play_player_air(WriteBuffer& out, std::int32_t entity_id, std::int32
     packet_append(out, kPlayClientboundSetEntityData, payload.data(), payload.size());
 }
 
+void append_play_entity_flags(WriteBuffer& out, std::int32_t entity_id, std::uint8_t flags) {
+    if (entity_id <= 0) return;
+    WriteBuffer payload;
+    payload.append_varint(entity_id);
+    payload.append_u8(0); // Entity.DATA_SHARED_FLAGS_ID
+    payload.append_varint(0);
+    payload.append_u8(flags);
+    payload.append_u8(0xff);
+    packet_append(out,kPlayClientboundSetEntityData,payload.data(),payload.size());
+}
+
 void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t entity_id,
                                              bool sneaking, bool sprinting,
                                              bool fall_flying, int sleep_update,
-                                             std::int64_t bed_position, bool swimming) {
+                                             std::int64_t bed_position, bool swimming, bool burning,
+                                             bool glowing) {
     if (entity_id <= 0) {
         return;  // 无有效实体：不发半包
     }
@@ -1711,6 +1723,8 @@ void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t ent
         flags |= kPlayEntityFlagGliding;
     }
     if (swimming) flags |= kPlayEntityFlagSwimming;
+    if (burning) flags |= kPlayEntityFlagOnFire;
+    if (glowing) flags |= kPlayEntityFlagGlowing;
     // A crouch key can remain held while gliding. Keep its bit and the
     // active flying pose, which controls the lower eye and hitbox.
     const std::int32_t pose = sleep_update > 0 ? kPlayPoseSleeping : fall_flying ? kPlayPoseFallFlying
@@ -4629,6 +4643,23 @@ void append_play_inventory_item_with_patch(int entity_id, WriteBuffer& out, std:
     append_item_component_patch(out, entity_id, local_slot, menu_slot);
 }
 
+static void append_snapshot_item(int entity, WriteBuffer& out, const PlayInventoryItem& item,
+                                 int slot, bool menu_slot) {
+    if (item.count <= 0) {
+        out.append_varint(0);
+        return;
+    }
+    out.append_varint(item.count);
+    out.append_varint(item.item_registry_id);
+    if (!item.components) {
+        append_item_component_patch(out, entity, slot, menu_slot);
+    } else if (item.components->empty()) {
+        out.append_u16(0); // two zero VarInts
+    } else {
+        out.append(item.components->data(), item.components->size());
+    }
+}
+
 void append_play_set_held_slot(WriteBuffer& out, std::int32_t slot) {
     WriteBuffer payload;
     payload.append_varint(slot);
@@ -4653,9 +4684,7 @@ void append_play_container_set_content_for(std::int32_t entity_id, WriteBuffer& 
     payload.append_varint(state_id);
     payload.append_varint(static_cast<std::int32_t>(count));
     for (std::size_t i = 0; i < count; ++i) {
-        append_play_inventory_item_with_patch(
-            static_cast<int>(entity_id), payload, items[i].count, items[i].item_registry_id,
-            static_cast<int>(i), true);
+        append_snapshot_item(entity_id, payload, items[i], static_cast<int>(i), true);
     }
     // 光标物品（carried）：本运行时恒空；无槽可查 → 保持既有"无组件"字节。
     append_play_inventory_item(payload, carried.count, carried.item_registry_id);
@@ -4672,8 +4701,7 @@ void append_play_set_player_inventory_for(std::int32_t entity_id, WriteBuffer& o
                                           std::int32_t slot, const PlayInventoryItem& item) {
     WriteBuffer payload;
     payload.append_varint(slot);
-    append_play_inventory_item_with_patch(static_cast<int>(entity_id), payload, item.count,
-                                          item.item_registry_id, slot, false);
+    append_snapshot_item(entity_id, payload, item, slot, false);
     packet_append(out, kPlayClientboundSetPlayerInventory, payload.data(), payload.size());
 }
 
@@ -4691,9 +4719,7 @@ void append_play_window_set_slot_for(std::int32_t entity_id, WriteBuffer& out,
     payload.append_varint(container_id);
     payload.append_varint(state_id);
     payload.append_u16(static_cast<std::uint16_t>(static_cast<std::int16_t>(slot)));
-    append_play_inventory_item_with_patch(static_cast<int>(entity_id), payload, item.count,
-                                          item.item_registry_id,
-                                          static_cast<int>(local_slot), menu_slot);
+    append_snapshot_item(entity_id, payload, item, local_slot, menu_slot);
     packet_append(out, kPlayClientboundContainerSetSlot, payload.data(), payload.size());
 }
 
@@ -4896,9 +4922,7 @@ void append_play_window_items_local_slots(WriteBuffer& out, std::int32_t entity_
         // 组件补丁按"该窗口槽属于哪个玩家本地槽"路由（本地槽 -1 = 容器槽/空槽，
         // count<=0 时编码器在写补丁前就返回，不会越界）。
         const std::int32_t local_slot = (local_slots != nullptr) ? local_slots[i] : -1;
-        append_play_inventory_item_with_patch(
-            static_cast<int>(entity_id), payload, items[i].count,
-            items[i].item_registry_id, static_cast<int>(local_slot), /*menu_slot=*/false);
+        append_snapshot_item(entity_id, payload, items[i], local_slot, false);
     }
     append_play_inventory_item(payload, carried.count, carried.item_registry_id);
     packet_append(out, kPlayClientboundContainerSetContent, payload.data(), payload.size());
@@ -4917,8 +4941,7 @@ void append_play_stored_window_contents(WriteBuffer& out, std::int32_t entity_id
     for (std::size_t i = 0; i < count; ++i) {
         const auto& item = items[i];
         if (i >= top_patches.size()) {
-            append_play_inventory_item_with_patch(entity_id, payload, item.count,
-                                                  item.item_registry_id, local_slots[i], false);
+            append_snapshot_item(entity_id, payload, item, local_slots[i], false);
         } else if (item.count <= 0) {
             payload.append_varint(0);
         } else {
@@ -5038,33 +5061,6 @@ bool parse_play_set_creative_mode_slot(const PacketView& packet,
         return false;
     }
     return true;
-}
-
-int play_inventory_menu_slot(int local_slot) {
-    // 774 InventoryMenu 菜单槽序（反汇编实证，见 play_state.h 注释）。
-    if (local_slot < 0 || local_slot >= static_cast<int>(kPlayInventoryLocalSlots)) {
-        return -1;
-    }
-    if (local_slot < 9) {
-        return kPlayInventoryMenuHotbarSlotStart + local_slot;  // 0..8 -> 36..44
-    }
-    if (local_slot < 36) {
-        return kPlayInventoryMenuInvSlotStart + (local_slot - 9);  // 9..35 -> 9..35
-    }
-    switch (local_slot) {
-        case 36:
-            return 8;  // 靴  -> menu 8 (ARMOR_SLOT_START + 3)
-        case 37:
-            return 7;  // 腿  -> menu 7
-        case 38:
-            return 6;  // 胸  -> menu 6
-        case 39:
-            return 5;  // 头  -> menu 5 (ARMOR_SLOT_START + 0)
-        case 40:
-            return kPlayInventoryMenuShieldSlot;  // 副手 -> menu 45
-        default:
-            return -1;  // 不可达：本地槽只有 0..40
-    }
 }
 
 bool play_command_dispatch_available(std::string* why) {

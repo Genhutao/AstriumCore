@@ -17,6 +17,7 @@ import org.bukkit.inventory.ItemStack;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.mcchajian.rt.command.EnchantmentTags;
 import com.mcchajian.rt.command.Snbt;
 import com.mcchajian.rt.inventory.ItemComponentDefaults;
 import com.mcchajian.rt.inventory.Nbt;
@@ -28,6 +29,7 @@ import com.mcchajian.rt.inventory.Nbt;
 public final class ItemModifiers {
     private static final String KIND = "item_modifier";
     private final CommandJson resources = new CommandJson("Item modifier");
+    private final EnchantmentTags enchantmentTags = new EnchantmentTags();
     private final Map<String, JsonElement> definitions = new HashMap<>();
     private final Set<String> active = new HashSet<>();
     private int remaining = 128;
@@ -175,6 +177,15 @@ public final class ItemModifiers {
                 yield (item, sender) -> item.count = Math.clamp((add ? item.count : 0) + count.integer(), 0, item.max());
             }
             case "minecraft:limit_count" -> limit(fn.get("limit"));
+            case "minecraft:enchant_randomly", "minecraft:enchant_with_levels" -> {
+                var options = enchantmentTags.compile(fn);
+                NumberValue levels = key.endsWith("with_levels") ? number(fn.get("levels"), "levels") : null;
+                yield (item, sender) -> {
+                    var roll = options.roll(item.finish(), levels == null ? null : levels.integer(),
+                            ThreadLocalRandom.current());
+                    if (!roll.isEmpty()) setLevels(item, roll, false, true);
+                };
+            }
             default -> patch(key, fn);
         };
         if (!fn.has("conditions")) return edit;
@@ -256,33 +267,46 @@ public final class ItemModifiers {
         }
         boolean add = flag(fn, "add");
         return (item, sender) -> {
-            final boolean plain = item.material() == Material.BOOK;
-            final boolean book = plain || item.material() == Material.ENCHANTED_BOOK;
-            final String field = book ? "minecraft:stored_enchantments" : "minecraft:enchantments";
-            // Prefer stored levels. Only migrate an old active-only book when no stored patch
-            // exists, and never merge unrelated active and stored components on a modern book.
-            final boolean migrate = book && item.components.get(field) == null
-                    && item.components.get("minecraft:enchantments") != null;
-            final String source = migrate ? "minecraft:enchantments" : field;
-            Nbt.CompoundTag result = new Nbt.CompoundTag();
-            if (item.components.get(source) instanceof Nbt.CompoundTag old) {
-                result.entries().putAll(old.entries());
-            }
-            levels.forEach((key, value) -> {
-                int before = add && result.get(key) instanceof Nbt.IntTag old ? old.value() : 0;
-                int after = Math.clamp(before + value.integer(), 0, 255);
-                if (after == 0) result.entries().remove(key);
-                else result.putInt(key, after);
-            });
-            if (plain && !result.isEmpty()) {
-                // A slot cannot hold the converted book and a stack of the unused books.
-                if (item.count != 1) throw invalid("set_enchantments requires a single book");
-                item.type(new ItemStack(Material.ENCHANTED_BOOK, 1));
-            }
-            if (migrate) item.components.entries().remove(source);
-            if (result.isEmpty()) item.components.entries().remove(field);
-            else item.components.put(field, result);
+            Map<String, Integer> rolled = new LinkedHashMap<>();
+            levels.forEach((name, value) -> rolled.put(name, value.integer()));
+            setLevels(item, rolled, add, false);
         };
+    }
+
+    public static ItemStack applyLootEnchantments(ItemStack stack, Map<String, Integer> rolled) {
+        if (rolled.isEmpty()) return stack;
+        ItemArgument item = ItemArgument.copy(stack);
+        setLevels(item, rolled, false, true);
+        return item.finish();
+    }
+
+    private static void setLevels(ItemArgument item, Map<String, Integer> levels, boolean add, boolean upgrade) {
+        final boolean plain = item.material() == Material.BOOK;
+        final boolean book = plain || item.material() == Material.ENCHANTED_BOOK;
+        final String field = book ? "minecraft:stored_enchantments" : "minecraft:enchantments";
+        // Prefer stored levels. Only migrate an old active-only book when no stored patch
+        // exists, and never merge unrelated active and stored components on a modern book.
+        final boolean migrate = book && item.components.get(field) == null
+                && item.components.get("minecraft:enchantments") != null;
+        final String source = migrate ? "minecraft:enchantments" : field;
+        Nbt.CompoundTag result = new Nbt.CompoundTag();
+        if (item.components.get(source) instanceof Nbt.CompoundTag old) {
+            result.entries().putAll(old.entries());
+        }
+        levels.forEach((key, value) -> {
+            int before = result.get(key) instanceof Nbt.IntTag old ? old.value() : 0;
+            int after = Math.clamp(upgrade ? Math.max(before, value) : add ? before + value : value, 0, 255);
+            if (after == 0) result.entries().remove(key);
+            else result.putInt(key, after);
+        });
+        if (plain && !result.isEmpty()) {
+            // A slot cannot hold the converted book and a stack of the unused books.
+            if (item.count != 1) throw invalid("set_enchantments requires a single book");
+            item.type(new ItemStack(Material.ENCHANTED_BOOK, 1));
+        }
+        if (migrate) item.components.entries().remove(source);
+        if (result.isEmpty()) item.components.entries().remove(field);
+        else item.components.put(field, result);
     }
 
     private static Transform components(JsonObject fn) {

@@ -1,5 +1,6 @@
 package com.mcchajian.rt.command.builtin;
 
+import com.mcchajian.rt.command.CommandResults;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -10,15 +11,11 @@ import org.bukkit.scoreboard.Score;
 import org.bukkit.scoreboard.Scoreboard;
 
 /**
- * {@code /trigger <objective> [add|set] [value]} —— 玩家触发计分板 trigger 目标。
+ * {@code /trigger <objective> [add|set <value>]} —— 玩家触发计分板 trigger 目标。
  *
- * <p><b>真实路径</b>：读取玩家当前计分板（{@link Player#getScoreboard()}）的
- * {@link Objective}，要求 criteria 为 {@code trigger} 且可写，然后用
- * {@link Objective#getScore(String)} + {@link Score#setScore(int)} 真实改分
- * （{@code McScore} / {@code McScoreboard} 同步下发 0x6C 更新）。
- *
- * <p>语义对齐 vanilla：无 {@code add|set} 时默认 {@code add 1}；只给 action 时 value
- * 默认 1。发送者必须是玩家；控制台明确报错。
+ * <p>游戏命令使用主计分板，不受插件给玩家设置的显示板影响。
+ * 每次成功触发消耗一次授权，重新调用需管理员执行 scoreboard players enable。
+ * 无参数时加一，指定 add 或 set 时需要整数。
  *
  * <p>权限：{@code minecraft.command.trigger}（默认所有人）。
  */
@@ -41,12 +38,18 @@ public final class TriggerCommand implements BuiltinCommand {
 
     @Override
     public String usage() {
-        return "/trigger <objective> [add|set] [value]";
+        return "/trigger <objective> [add|set <value>]";
     }
 
     @Override
     public String description() {
         return "触发计分板 trigger 目标（真实改分）";
+    }
+
+    private static Scoreboard board(CommandSender sender) {
+        var server = CommandSupport.server(sender);
+        var manager = server == null ? null : server.getScoreboardManager();
+        return manager == null ? null : manager.getMainScoreboard();
     }
 
     @Override
@@ -58,7 +61,7 @@ public final class TriggerCommand implements BuiltinCommand {
         if (player == null) {
             return CommandSupport.error(sender, "Only players can use /" + name() + ".");
         }
-        Scoreboard board = player.getScoreboard();
+        Scoreboard board = board(sender);
         if (board == null) {
             return CommandSupport.error(sender, "Scoreboard is unavailable for " + player.getName());
         }
@@ -82,6 +85,7 @@ public final class TriggerCommand implements BuiltinCommand {
                         + " (expected add|set)");
             }
         }
+        if (args.length == 2) return CommandSupport.usage(sender, this);
         if (args.length == 3) {
             final Integer parsed = CommandSupport.parseInt(args[2]);
             if (parsed == null) {
@@ -89,18 +93,23 @@ public final class TriggerCommand implements BuiltinCommand {
             }
             value = parsed.intValue();
         }
-        final Score score = objective.getScore(player.getName());
-        final int current = score.isScoreSet() ? score.getScore() : 0;
+        final Score score = ScoreHolders.existing(objective, player.getName());
+        if (score == null || !score.isTriggerable()) {
+            return CommandSupport.error(sender, "Trigger is not enabled: " + args[0]);
+        }
+        final int current = score.getScore();
         final long next = "set".equals(action) ? (long) value : (long) current + (long) value;
         if (next > Integer.MAX_VALUE || next < Integer.MIN_VALUE) {
             return CommandSupport.error(sender, "Trigger value out of integer range: " + next);
         }
         try {
             score.setScore((int) next);
+            score.setTriggerable(false);
         } catch (RuntimeException ex) {
             return CommandSupport.error(sender, "Unable to trigger objective '" + args[0]
                     + "': " + ex.getMessage());
         }
+        CommandResults.report((int) next);
         CommandSupport.send(sender, "Triggered objective '" + objective.getName() + "' for "
                 + player.getName() + ": " + current + " -> " + next);
         return true;
@@ -116,14 +125,15 @@ public final class TriggerCommand implements BuiltinCommand {
             if (player == null) {
                 return List.of();
             }
-            final Scoreboard board = player.getScoreboard();
+            final Scoreboard board = board(sender);
             if (board == null) {
                 return List.of();
             }
             final List<String> names = new ArrayList<>();
             for (final Objective objective : board.getObjectives()) {
                 if (objective != null && "trigger".equalsIgnoreCase(objective.getCriteria())) {
-                    names.add(objective.getName());
+                    Score score = ScoreHolders.existing(objective, player.getName());
+                    if (score != null && score.isTriggerable()) names.add(objective.getName());
                 }
             }
             return names;

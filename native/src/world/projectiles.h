@@ -1,0 +1,92 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+struct mc_chunk_store;
+
+namespace mc::projectiles {
+
+// The host tick owns projectile state, including admission. Network workers
+// only retain the wire IDs of entities published to their connection.
+constexpr std::size_t kCapacity = 2048;
+constexpr int kGroundLifetime = 1200;
+constexpr int kMaxAge = 72000;
+constexpr int kArrowType = 6, kPearlType = 44, kBottleType = 48, kSpectralArrowType = 123;
+constexpr int kPickup = 1, kCreativePickup = 2, kCritical = 4, kBurning = 8;
+constexpr int kGround = 16, kNoGravity = 32, kLeftShooter = 64;
+constexpr int kPearl = 128, kCrossbow = 256;
+constexpr int kPierceShift = 9, kPierceMask = 127 << kPierceShift;
+constexpr int kSpentShift = 16, kSpentMask = 127 << kSpentShift;
+constexpr int kSpectral = 1 << 23, kBottle = 1 << 24;
+constexpr int kAllFlags = (kCrossbow * 2 - 1) | kPierceMask | kSpentMask | kSpectral | kBottle;
+constexpr std::size_t kWords = 22;
+using Words = std::array<std::int64_t, kWords>;
+using Uuid = std::array<std::uint8_t, 16>;
+
+struct Arrow {
+    std::int32_t id{}, dimension{};
+    Uuid uuid{}, shooter{};
+    double x{}, y{}, z{}, vx{}, vy{}, vz{}, damage{2};
+    int flags{}, punch{}, age{}, life{}, block_x{}, block_y{}, block_z{}, state{}, shake{};
+    // Upper 32 bits of word 13, zero for legacy arrows and pearls.
+    int glow_ticks{};
+    // Publication state and removal are deliberately transient.
+    bool removed{}, changed{true}, fresh{true}, metadata_dirty{true};
+    bool bottle_effect{};
+    int collector{};
+    // The remaining penetration budget survives restart. Wire IDs are specific
+    // to a process, and only needed to avoid hitting one body several times.
+    std::vector<int> pierced;
+    bool clear_pierce{};
+    int pierce_level() const noexcept { return (flags & kPierceMask) >> kPierceShift; }
+    int penetrated() const noexcept { return (flags & kSpentMask) >> kSpentShift; }
+    bool struck(int target) const noexcept;
+    bool penetrate(int target);
+
+    bool grounded() const noexcept { return (flags & kGround) != 0; }
+    bool pearl() const noexcept { return (flags & kPearl) != 0; }
+    bool bottle() const noexcept { return (flags & kBottle) != 0; }
+    bool throwable() const noexcept { return (flags & (kPearl | kBottle)) != 0; }
+    bool spectral() const noexcept { return (flags & kSpectral) != 0; }
+    int type() const noexcept { return pearl() ? kPearlType : bottle() ? kBottleType : spectral() ? kSpectralArrowType : kArrowType; }
+    Words encode() const noexcept;
+};
+
+struct Impact {
+    double t{1};
+    int x{}, y{}, z{}, face{-1}, state{};
+};
+
+// One reserve/finish pair covers the Bukkit event chain. Callbacks may launch
+// another projectile without relocating existing arrows or overbooking the pool.
+int reserve();
+bool finish(int id, const Words* proposed);
+std::span<Arrow> active() noexcept;
+Arrow* by_id(int id) noexcept;
+bool update(int id, const Words* update);
+struct QueryBox {
+    double x0, y0, z0, x1, y1, z1;
+    bool anchors;
+    bool includes(const Arrow& shot) const noexcept;
+};
+void snapshot(int dimension, int id, std::vector<std::int64_t>& out, const QueryBox* bounds = nullptr);
+void snapshot_uuid(int dimension, std::int64_t high, std::int64_t low, std::vector<std::int64_t>& out);
+void compact();
+void discard_pearls(const std::uint8_t owner[16]);
+int load(const char* world_dir);
+int save(const char* world_dir);
+
+// Advances no part of the trajectory when an intervening chunk is unloaded.
+// Bottles integrate gravity and drag before the segment is clipped. No
+// acceleration or movement is committed when that segment is not loaded.
+bool bottle_sweep(Arrow& a, const mc_chunk_store* store, Impact& hit, bool water);
+bool sweep(const Arrow& a, const mc_chunk_store* store, Impact& hit);
+double contact(const Arrow& a, double x, double y, double z, double width, double height);
+void fly(Arrow& a, bool in_water);
+void stick(Arrow& a, const Impact& hit);
+void unstick(Arrow& a);
+} // namespace mc::projectiles

@@ -703,6 +703,8 @@ public class SimplePluginManager implements PluginManager {
         }
         if (dirty) {
             dirtyPermissibles();
+        } else {
+            com.mcchajian.rt.command.CommandRegistry.permissionDefaultsChanged();
         }
     }
 
@@ -758,6 +760,7 @@ public class SimplePluginManager implements PluginManager {
      * <p>注：当前 {@link PluginManager} 接口未声明该方法，故不加 {@code @Override}。
      */
     public void dirtyPermissibles() {
+        com.mcchajian.rt.command.CommandRegistry.permissionDefaultsChanged();
         // 快照：重算过程中订阅表可能被再次写入（WeakHashMap），不能边迭代边改。
         // 两个 OP 桶的订阅者都要重算（NOT_OP/TRUE 等非 OP 用户同样受影响）。
         final java.util.List<Permissible> targets = new ArrayList<>();

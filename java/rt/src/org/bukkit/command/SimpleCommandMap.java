@@ -49,6 +49,17 @@ public class SimpleCommandMap implements CommandMap {
     protected final Map<String, Command> knownCommands;
 
     private final Server server;
+    private final Map<String, Command> knownView;
+    private final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Used by the network command tree, including direct registrations outside CommandRegistry. */
+    public final long commandRevision() {
+        return revision.get();
+    }
+
+    final void invalidateCommands() {
+        revision.incrementAndGet();
+    }
 
     public SimpleCommandMap(final Server server) {
         this(server, new ConcurrentHashMap<String, Command>());
@@ -57,6 +68,7 @@ public class SimpleCommandMap implements CommandMap {
     public SimpleCommandMap(final Server server, final Map<String, Command> backing) {
         this.server = server;
         this.knownCommands = (backing != null) ? backing : new ConcurrentHashMap<String, Command>();
+        this.knownView = Collections.unmodifiableMap(knownCommands);
         setDefaultCommands();
     }
 
@@ -157,7 +169,11 @@ public class SimpleCommandMap implements CommandMap {
         }
 
         // 3) 把 command.commandMap 指向本表（失败说明它已属于另一张表）
-        command.register(this);
+        try {
+            command.register(this);
+        } finally {
+            invalidateCommands();
+        }
         return registered;
     }
 
@@ -209,6 +225,7 @@ public class SimpleCommandMap implements CommandMap {
             command.unregister(this);
         }
         knownCommands.clear();
+        invalidateCommands();
         setDefaultCommands();
     }
 
@@ -387,7 +404,7 @@ public class SimpleCommandMap implements CommandMap {
 
     @Override
     public Map<String, Command> getKnownCommands() {
-        return Collections.unmodifiableMap(knownCommands);
+        return knownView;
     }
 
     /**
@@ -418,6 +435,7 @@ public class SimpleCommandMap implements CommandMap {
                 it.remove();
             }
         }
+        if (!removed.isEmpty()) invalidateCommands();
         for (final Command command : removed) {
             command.unregister(this);
         }

@@ -35,6 +35,7 @@ def content(body):
         return value
 
     def item():
+        nonlocal offset
         count = varint()
         if not count:
             return EMPTY
@@ -47,6 +48,12 @@ def content(body):
             require(kind not in patch, 'duplicate component', kind)
             if kind in (3, 19):
                 patch[kind] = varint()
+            elif kind == 6:
+                from smithing_probe import Reader
+                reader = Reader(body)
+                reader.off = offset
+                patch[kind] = reader.text_component()
+                offset = reader.off
             elif kind == 51:
                 patch[kind] = [(varint(), varint()) for _ in range(varint())]
             elif kind in (13, 41):

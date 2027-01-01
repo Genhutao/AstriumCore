@@ -11,18 +11,26 @@ from play393 import MAX_NBT_TAGS
 from release_chunks import bounded, require
 from release_gameplay import TARGETS, field_name, read_menu, read_stack, saved_inventory
 from release_wire import list_command, offline_id, probe, replay
-from run_native773 import (RELEASE_PROTOCOL, TABLES, TARGET, captured_config, config_sections, hashed, profile_for)
+from run_native773 import (RELEASE_PROTOCOL, TABLES, TARGET, captured_config, config_sections, predicted_stack,
+                           profile_for)
 from run_native_mixed import connection, creative
 from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapshot, write_json
 from run_release_play import ROOT, check_status, free_ports, stage, start_backend, stop_host, wait_log
 from verify_native773 import SOURCES, official
 from viaproxy import check_java, encode_varint
 
-VERSIONS = ('1.21.5', '1.21.6', '1.21.7', '1.21.8', '1.21.9', '1.21.10', '1.21.11',
+VERSIONS = ('1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1', '1.21.2', '1.21.3', '1.21.4', '1.21.5', '1.21.6',
+            '1.21.7', '1.21.8',
+            '1.21.9', '1.21.10', '1.21.11',
             '26.1', '26.1.1', '26.1.2', '26.2', '26.3', '26.4')
 # oak_log, oak_planks, birch_planks, stick, oak_button, iron_pickaxe. These
 # are the numeric item IDs in the pinned server reports for each release.
 ITEMS = {
+    765: (131, 36, 38, 844, 683, 831),
+    766: (132, 36, 38, 847, 684, 834),
+    767: (132, 36, 38, 848, 684, 835),
+    768: (134, 36, 38, 870, 698, 857),
+    769: (134, 36, 38, 879, 707, 866),
     770: (134, 36, 38, 888, 714, 875),
     771: (134, 36, 38, 905, 715, 892), 772: (134, 36, 38, 905, 715, 892),
     773: (134, 36, 38, 946, 751, 933), 774: (134, 36, 38, 946, 751, 933),
@@ -31,12 +39,12 @@ ITEMS = {
 }
 
 
-def click(state, slot, button=0, mode=0, *, carried=None, changed=()):
+def click(protocol, state, slot, button=0, mode=0, *, carried=None, changed=()):
     body = b'\0' + encode_varint(state) + struct.pack('>hB', slot, button) + encode_varint(mode)
     body += encode_varint(len(changed))
     for index, stack in changed:
-        body += struct.pack('>h', index) + hashed(stack)
-    return body + hashed(carried)
+        body += struct.pack('>h', index) + predicted_stack(stack, protocol)
+    return body + predicted_stack(carried, protocol)
 
 
 class Pocket:
@@ -73,7 +81,12 @@ class Pocket:
         if self.awaiting_list:
             return  # the close response is checked in the save and the next login
         phase = self.stage
-        if kind == cb['CONTAINER_SET_SLOT']:
+        cursor = kind == cb.get('SET_CURSOR_ITEM')
+        if self.p < 768 and kind == cb['CONTAINER_SET_SLOT'] and data.data[data.offset:data.offset + 1] == b'\xff':
+            require(data.unpack('>b')[0] == -1 and data.varint() == 0 and data.unpack('>h')[0] == -1,
+                    'unexpected old cursor slot')
+            cursor = True
+        if kind == cb['CONTAINER_SET_SLOT'] and not cursor:
             require(self.waiting and phase in ('start', 'reload', 'out', 'back'), f'{phase} unexpected differential packet')
             require(data.varint() == 0, 'wrong player inventory ID')
             state = bounded(data, 32767, 'inventory revision')
@@ -93,7 +106,7 @@ class Pocket:
             self.delta[slot] = read_stack(data, self.p, [MAX_NBT_TAGS])
             data.finish()
             return
-        if kind == cb['SET_CURSOR_ITEM']:
+        if cursor:
             require(phase in ('out', 'back') and self.waiting and read_stack(data, self.p, [MAX_NBT_TAGS]) is None,
                     f'{phase} unexpected cursor')
             data.finish()
@@ -125,7 +138,7 @@ class Pocket:
             return
         if phase == 'start':
             for slot, (item, count) in self.slots['seed'].items():
-                wire.send(sb['SET_CREATIVE_MODE_SLOT'], struct.pack('>h', slot) + creative(item, count)[2:])
+                wire.send(sb['SET_CREATIVE_MODE_SLOT'], struct.pack('>h', slot) + creative(item, count, self.p)[2:])
         if phase == 'logs':
             self.old_state = state
         next_phase, slot, button, mode = {
@@ -137,7 +150,7 @@ class Pocket:
         revision = 32767 if phase == 'start' else self.old_state if phase == 'take' else state
         changed = [(slot, self.slots[next_phase].get(slot)) for slot in (9, 37)] if next_phase in ('out', 'back') else []
         carried = self.cursor if next_phase in ('take', 'stale') else None
-        wire.send(sb['CONTAINER_CLICK'], click(revision, slot, button, mode, carried=carried, changed=changed))
+        wire.send(sb['CONTAINER_CLICK'], click(self.p, revision, slot, button, mode, carried=carried, changed=changed))
         self.stage, self.waiting = next_phase, True
 
 
@@ -145,18 +158,23 @@ class Pocket:
 # suspicious_stew_effects component. The oxeye daisy gives regeneration
 # (numeric effect 9 on each of these versions) for 140 ticks.
 STEW_IDS = {
+    765: (845, 233, 234, 226, 1183, 'effects'),
+    766: (848, 234, 235, 227, 1190, 32),
+    767: (799, 234, 235, 227, 1193, 32),
+    768: (821, 241, 242, 234, 1234, 42),
+    769: (830, 243, 244, 236, 1244, 42),
     770: (839, 247, 248, 240, 1255, 44),
     771: (856, 247, 248, 240, 1274, 44), 772: (856, 247, 248, 240, 1275, 44),
     773: (892, 247, 248, 240, 1323, 44), 774: (892, 247, 248, 240, 1340, 51),
     775: (893, 248, 249, 241, 1341, 53), 776: (920, 275, 276, 268, 1371, 53),
     777: (1006, 317, 318, 310, 1492, 55), 778: (1029, 329, 330, 322, 1518, 56),
 }
-MUSHROOM_STEW = {770: 889, 771: 906, 772: 906, 773: 947, 774: 947,
+MUSHROOM_STEW = {765: 846, 766: 849, 767: 849, 768: 871, 769: 880, 770: 889, 771: 906, 772: 906, 773: 947, 774: 947,
                  775: 948, 776: 975, 777: 1061, 778: 1084}
 
 
-def saved_stew(data):
-    require(data.unpack('>B')[0] == 9 and field_name(data) == b'minecraft:suspicious_stew_effects' and
+def saved_stew(data, key=b'minecraft:suspicious_stew_effects'):
+    require(data.unpack('>B')[0] == 9 and field_name(data) == key and
             data.unpack('>Bi') == (10, 1), 'missing or extra stew effects')
     value = {}
     while kind := data.unpack('>B')[0]:
@@ -212,11 +230,28 @@ class Stew:
                 elif step == 5:
                     expected[0] = (self.items[4], 1)
             for slot in range(46):
-                count = data.varint()
-                item = data.varint() if count else None
+                if self.p < 766:
+                    present = data.unpack('>B')[0]
+                    require(present <= 1, 'bad NBT stack flag')
+                    item = data.varint() if present else None
+                    count = data.unpack('>b')[0] if present else 0
+                    require(not present or count > 0, 'bad NBT stack count')
+                else:
+                    count = data.varint()
+                    item = data.varint() if count else None
                 require(((item, count) if count else None) == expected.get(slot),
                         f'step {step} slot {slot}: expected {expected.get(slot)}, saw {(item, count)}')
-                if item == self.items[4]:
+                if self.p < 766 and count:
+                    if item == self.items[4]:
+                        require(data.unpack('>B')[0] == 10, 'missing network stew tag')
+                        saved_stew(data, b'effects')
+                        row.setdefault('stew', []).append([step, slot, item, self.items[5], 9, 140])
+                    elif item == ITEMS[self.p][-1]:
+                        require(data.unpack('>BB')[0:2] == (10, 3) and field_name(data) == b'Damage'
+                                and data.unpack('>iB') == (0, 0), 'unexpected pickaxe default NBT')
+                    else:
+                        require(data.unpack('>B')[0] == 0, 'unexpected ingredient NBT')
+                elif item == self.items[4]:
                     values = [data.varint() for _ in range(6)]
                     require(values == [1, 0, self.items[5], 1, 9, 140], f'bad stew patch {values}')
                     row.setdefault('stew', []).append([step, slot, item, self.items[5], 9, 140])
@@ -240,12 +275,12 @@ class Stew:
             return
         if not step:
             for i, item in enumerate(self.items[:4]):
-                wire.send(sb['SET_CREATIVE_MODE_SLOT'], struct.pack('>h', 36 + i) + creative(item, 1)[2:])
-            wire.send(sb['CONTAINER_CLICK'], click(32767, 0))
+                wire.send(sb['SET_CREATIVE_MODE_SLOT'], struct.pack('>h', 36 + i) + creative(item, 1, self.p)[2:])
+            wire.send(sb['CONTAINER_CLICK'], click(self.p, 32767, 0))
         elif step <= 4:
-            wire.send(sb['CONTAINER_CLICK'], click(self.state, step, step - 1, 2))
+            wire.send(sb['CONTAINER_CLICK'], click(self.p, self.state, step, step - 1, 2))
         else:
-            wire.send(sb['CONTAINER_CLICK'], click(self.state, 0, 0, 2))
+            wire.send(sb['CONTAINER_CLICK'], click(self.p, self.state, 0, 0, 2))
         self.waiting = True
         self.next_step += 1
 
@@ -279,7 +314,7 @@ def session(tables, folder, row, readback, role, release, nonce, log, stew):
     player = role + nonce
     trace = folder / (role + '.bin.gz')
     data = folder / (role + '.dat')
-    core = release if readback and TARGET.get(protocol) == release else None
+    core = release if protocol >= 766 and readback and TARGET.get(protocol) == release else None
     require(row['username'] == player and row['uuid'] == str(offline_id(player)) and
             row['protocol'] == protocol and row['release'] == release and row['pass'] and
             row['trace_sha256'] == sha256_file(trace) and row['saved'] == read_saved(data, stew) and
@@ -320,15 +355,21 @@ def archive(tables, out, report):
                                            report.get('stew', False)))
     return traces
 
-def stock(args, traces, tables, out):
+def stock(args, traces, tables, out, paired=None):
     destination = args.stock_out.resolve()
     require(args.references and args.java and args.java25, 'expected references and both Java runtimes')
     for source in (*tables.values(), args.references, out):
         require(not destination.is_relative_to(source.resolve(strict=True)), 'output inside inputs')
+    if paired is not None:
+        require(not destination.is_relative_to(paired), 'output inside paired archive')
     destination.mkdir(parents=True)
     runtimes = {773: check_java(args.java), 775: check_java(args.java25)}
     results = {'schema': 'astrium.direct-pocket.stock.v1', 'source': sha256_file(out / 'report.json'),
                'stock': {}, 'pass': False}
+    if paired is not None:
+        results.update(schema='astrium.direct-pocket.stock-pair.v1', stew_source=sha256_file(paired / 'report.json'))
+    expected_sessions = 4 if paired is not None else 2
+    expected_inventories = 20 if paired is not None else 8 if args.stew else 12
     try:
         for release, pairs in traces.items():
             protocol = RELEASE_PROTOCOL[release]
@@ -337,8 +378,8 @@ def stock(args, traces, tables, out):
             java, version = runtimes[773 if protocol <= 773 else 775]
             count = sum(int(core) for _, core in pairs)
             values = official(java, args.references, release, [path for path, _ in pairs], destination,
-                              expected=(2 - count, count, 0))
-            require(values['inventories'] == (8 if args.stew else 12), 'missing stock full snapshots')
+                              expected=(expected_sessions - count, count, 0))
+            require(values['inventories'] == expected_inventories, 'missing stock full snapshots')
             results['stock'][release] = dict(values, java=version, adapter_sha256=sha256_file(SOURCES[protocol]))
             print(f'PASS {release} stock frames={values["frames"]} inventories={values["inventories"]}', flush=True)
         results['pass'] = True
@@ -350,13 +391,29 @@ def run(args):
     out = args.out.resolve()
     tables = {p: path.resolve(strict=True) for p in TABLES if (path := getattr(args, f'tables{p}'))}
     versions = versions_for(tables)
+    paired = getattr(args, 'paired_stew', None)
+    require(paired is None or (args.replay and not args.stew and args.stock_out),
+            '--paired-stew needs a wood --replay and --stock-out')
     if args.replay:
         report = json.loads((out / 'report.json').read_text('utf8'))
         require(report['pass'] and report.get('stew', False) == args.stew, 'failed source or incorrect --stew')
         traces = archive(tables, out, report)
+        if paired is not None:
+            # Reuse the pinned stock JVM for the same release across both
+            # archived scenarios. Each trace still gets a fresh registry
+            # negotiation, PLAY sequence and complete section decoding.
+            paired = paired.resolve(strict=True)
+            other = json.loads((paired / 'report.json').read_text('utf8'))
+            require(other['pass'] and other['stew'] and
+                    all(other[field] == report[field] for field in ('source', 'host', 'bridge', 'tables')),
+                    'paired recordings use different builds or incomplete fixtures')
+            second = archive(tables, paired, other)
+            for release, files in traces.items():
+                require(len(files) == len(second[release]) == 2, 'missing craft/restart pair')
+                files.extend(second[release])
         print('PASS pocket grid offline replay', flush=True)
         if args.stock_out:
-            stock(args, traces, tables, out)
+            stock(args, traces, tables, out, paired)
         return
     require(all((args.host, args.classes, args.demo, args.world)) and not args.stock_out, 'need live host inputs')
     for source in (*tables.values(), args.world, args.classes, args.demo, args.host.parent):
@@ -386,7 +443,7 @@ def run(args):
             for role, release in variants(readback, versions):
                 protocol = RELEASE_PROTOCOL[release]
                 profile = profile_for(tables.get(protocol, tables[773]), release)
-                core = release if readback and TARGET.get(protocol) == release else None
+                core = release if protocol >= 766 and readback and TARGET.get(protocol) == release else None
                 player = role + nonce
                 path = folder / (role + '.bin.gz')
                 status = check_status(port, protocol, motd)
@@ -429,4 +486,5 @@ if __name__ == '__main__':
     parser.add_argument('--startup-timeout', type=bounded_int(30, 300), default=120)
     parser.add_argument('--replay', action='store_true')
     parser.add_argument('--stew', action='store_true', help='craft and persist a component-bearing suspicious stew')
+    parser.add_argument('--paired-stew', type=Path, help='replay both recorded scenarios in one stock JVM per release')
     run(parser.parse_args())

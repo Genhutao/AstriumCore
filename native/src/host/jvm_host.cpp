@@ -42,6 +42,7 @@ std::uint32_t mc_reg_runtime_extend_states(uint32_t block_index, uint32_t count)
 std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 }
 #include "../world/experience_orbs.h"
+#include "../world/projectiles.h"
 #include "../world/mob_worlds.h"
 #include "../world/mob_types.h"
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
@@ -63,6 +64,8 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "attrs.h" // P1-12：mc_attrs_biome / mc_attrs_biome_name（群系数据）
 #include "command_blocks.h"
 #include "store.h" // P1-12：mc_store_has_chunk / mc_store_chunk_bounds（光照/群系数据源）
+#include "../net/tile_inventory.h"
+#include "../world/furnace_rules.h"
 #include "../bridge/blockentity.h" // round 134：mc_be_data_snbt（/data get block）
 #include "mcchajian/bridge/natives.h"
 #include "mcchajian/registry/state.h"
@@ -2446,6 +2449,41 @@ mc_chunk_store* command_container_store(JNIEnv* env, const char* caller, jint di
     return locate_store(world_data_for_java(env, caller), dim);
 }
 
+jboolean JNICALL mc_jni_canCook(JNIEnv* env, jclass, jint item, jint kind) {
+    MC_JNI_GUARD_BEGIN
+    return furnace_item_is_smeltable_id(item, kind) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_canCook", JNI_FALSE)
+}
+
+jbyteArray JNICALL mc_jni_worldTileInventory(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                           jboolean joined, jlong first, jlong second, jbyteArray updates) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = command_container_store(env, "worldTileInventory", dim, x, y, z);
+    if (!store || first < 0 || second < 0 || (second && !joined)) return nullptr;
+    mc::containers::TileRequest request{};
+    request.joined = joined != JNI_FALSE;
+    request.revisions = {static_cast<mc::containers::Revision>(first),
+                         static_cast<mc::containers::Revision>(second)};
+    std::optional<mc::net::tile::EditBuffer> buffer;
+    if (updates) {
+        const jsize n = env->GetArrayLength(updates);
+        if (n <= 0 || static_cast<std::size_t>(n) > mc::net::tile::kEditLimit) return nullptr;
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(n));
+        env->GetByteArrayRegion(updates, 0, n, reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck() || !buffer.emplace().decode(bytes, request)) return nullptr;
+    }
+    mc::containers::TileView view;
+    if (mc::containers::tile_inventory(store, {x, y, z}, request, view) != mc::containers::Status::ok)
+        return nullptr;
+    mc::net::WriteBuffer encoded;
+    if (!mc::net::tile::encode(view, encoded)) return nullptr;
+    const jsize n = static_cast<jsize>(encoded.size());
+    auto result = env->NewByteArray(n);
+    if (result && n) env->SetByteArrayRegion(result, 0, n, reinterpret_cast<const jbyte*>(encoded.data()));
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldTileInventory", nullptr)
+}
+
 jstring read_block_data(JNIEnv* env, jint dim, jint x, jint y, jint z, jlongArray version) {
     auto* store = command_container_store(env, "worldBlockData", dim, x, y, z);
     if (!store) return nullptr;
@@ -3852,6 +3890,65 @@ jintArray JNICALL mc_jni_itemDropTrackers(JNIEnv* env, jclass, jint dimension, j
     MC_JNI_GUARD_END(env, "mc_jni_itemDropTrackers", nullptr)
 }
 
+jint JNICALL mc_jni_reserveArrow(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return world_data_for_java(env, "reserveArrow") ? mc::projectiles::reserve() : 0;
+    MC_JNI_GUARD_END(env, "mc_jni_reserveArrow", 0)
+}
+
+jboolean JNICALL mc_jni_writeArrow(JNIEnv* env, jclass, jint id, jboolean launch, jlongArray fields) {
+    MC_JNI_GUARD_BEGIN
+    if (id <= 0 || !world_data_for_java(env, "writeArrow")) return JNI_FALSE;
+    mc::projectiles::Words words{};
+    if (fields) {
+        if (env->GetArrayLength(fields) != static_cast<jsize>(words.size())) return JNI_FALSE;
+        env->GetLongArrayRegion(fields, 0, static_cast<jsize>(words.size()), words.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
+    }
+    const bool accepted = launch ? mc::projectiles::finish(id, fields ? &words : nullptr)
+                                 : mc::projectiles::update(id, fields ? &words : nullptr);
+    return accepted ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_writeArrow", JNI_FALSE)
+}
+
+static jlongArray projectile_snapshot_rows(JNIEnv* env, const std::vector<std::int64_t>& rows) {
+    if (rows.empty()) return nullptr;
+    const auto count = static_cast<jsize>(rows.size());
+    auto result = env->NewLongArray(count);
+    if (result) env->SetLongArrayRegion(result, 0, count, rows.data());
+    return result;
+}
+
+jlongArray JNICALL mc_jni_arrowSnapshot(JNIEnv* env, jclass, jint dimension, jint wanted) {
+    MC_JNI_GUARD_BEGIN
+    if (wanted < 0 || dimension < -1 || dimension > 2 ||
+        !world_data_for_java(env, "arrowSnapshot")) return nullptr;
+    std::vector<std::int64_t> rows;
+    mc::projectiles::snapshot(dimension, wanted, rows);
+    return projectile_snapshot_rows(env,rows);
+    MC_JNI_GUARD_END(env, "mc_jni_arrowSnapshot", nullptr)
+}
+
+jlongArray JNICALL mc_jni_projectileByUuid(JNIEnv* env, jclass, jint dimension, jlong high, jlong low) {
+    MC_JNI_GUARD_BEGIN
+    if (dimension < 0 || dimension > 2 || !world_data_for_java(env,"projectileByUuid")) return nullptr;
+    std::vector<std::int64_t> rows;
+    mc::projectiles::snapshot_uuid(dimension,high,low,rows);
+    return projectile_snapshot_rows(env,rows);
+    MC_JNI_GUARD_END(env, "mc_jni_projectileByUuid", nullptr)
+}
+
+jlongArray JNICALL mc_jni_projectilesInBox(JNIEnv* env, jclass, jint dimension, jdouble x0, jdouble y0,
+                                          jdouble z0, jdouble x1, jdouble y1, jdouble z1, jboolean anchors) {
+    MC_JNI_GUARD_BEGIN
+    if (dimension < 0 || dimension > 2 || !world_data_for_java(env,"projectilesInBox")) return nullptr;
+    const mc::projectiles::QueryBox bounds{x0,y0,z0,x1,y1,z1,anchors == JNI_TRUE};
+    std::vector<std::int64_t> rows;
+    mc::projectiles::snapshot(dimension,0,rows,&bounds);
+    return projectile_snapshot_rows(env,rows);
+    MC_JNI_GUARD_END(env, "mc_jni_projectilesInBox", nullptr)
+}
+
 jlongArray JNICALL mc_jni_orbSnapshot(JNIEnv* env, jclass, jint dimension, jint wanted, jint hint) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env, "orbSnapshot")) return nullptr;
@@ -3877,6 +3974,21 @@ jlongArray JNICALL mc_jni_orbsInBox(JNIEnv* env, jclass, jint dimension, jdouble
     if (result) env->SetLongArrayRegion(result, 0, count, rows.data());
     return result;
     MC_JNI_GUARD_END(env, "mc_jni_orbsInBox", nullptr)
+}
+
+jintArray JNICALL mc_jni_arrowTrackers(JNIEnv* env, jclass, jint dimension, jint entity_id) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env, "arrowTrackers")) return nullptr;
+    std::vector<std::int32_t> players;
+    mc::net::arrow_tracking_players(dimension, entity_id, players);
+    const auto count = static_cast<jsize>(players.size());
+    auto result = env->NewIntArray(count);
+    if (result && count) {
+        const std::vector<jint> ids(players.begin(), players.end());
+        env->SetIntArrayRegion(result, 0, count, ids.data());
+    }
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_arrowTrackers", nullptr)
 }
 
 jintArray JNICALL mc_jni_orbTrackers(JNIEnv* env, jclass, jint dimension, jint entity_id) {
@@ -4967,6 +5079,17 @@ bool JvmHost::bind_bridge(std::string& error) {
         }
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "worldTileInventory", "(IIIIZJJ[B)[B")) {
+            JNINativeMethod tiles[] = {
+                {const_cast<char*>("canCook"), const_cast<char*>("(II)Z"), to_jni_fn(&mc_jni_canCook)},
+                {const_cast<char*>("worldTileInventory"), const_cast<char*>("(IIIIZJJ[B)[B"), to_jni_fn(&mc_jni_worldTileInventory)},
+            };
+            rc = env_->RegisterNatives(local, tiles, static_cast<jint>(std::size(tiles)));
+        } else {
+            env_->ExceptionClear(); // Runtime predates tile inventory views.
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
         if (env_->GetStaticMethodID(local, "worldChunkData", "(III)[B")) {
             JNINativeMethod extras[] = {
                 {const_cast<char*>("worldChunkData"), const_cast<char*>("(III)[B"), to_jni_fn(&mc_jni_worldChunkData)},
@@ -4977,6 +5100,40 @@ bool JvmHost::bind_bridge(std::string& error) {
             rc = env_->RegisterNatives(local, extras, static_cast<jint>(std::size(extras)));
         } else {
             env_->ExceptionClear(); // Older runtime without chunk metadata support.
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "arrowTrackers", "(II)[I")) {
+            JNINativeMethod tracker[] = {
+                {const_cast<char*>("arrowTrackers"), const_cast<char*>("(II)[I"), to_jni_fn(&mc_jni_arrowTrackers)},
+            };
+            rc = env_->RegisterNatives(local, tracker, static_cast<jint>(std::size(tracker)));
+        } else {
+            env_->ExceptionClear();
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "reserveArrow", "()I")) {
+            JNINativeMethod arrows[] = {
+                {const_cast<char*>("reserveArrow"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_reserveArrow)},
+                {const_cast<char*>("writeArrow"), const_cast<char*>("(IZ[J)Z"), to_jni_fn(&mc_jni_writeArrow)},
+                {const_cast<char*>("arrowSnapshot"), const_cast<char*>("(II)[J"), to_jni_fn(&mc_jni_arrowSnapshot)},
+            };
+            rc = env_->RegisterNatives(local, arrows, static_cast<jint>(std::size(arrows)));
+        } else {
+            env_->ExceptionClear(); // Runtime without the projectile lifecycle.
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local,"projectilesInBox","(IDDDDDDZ)[J") &&
+            env_->GetStaticMethodID(local,"projectileByUuid","(IJJ)[J")) {
+            JNINativeMethod query[] = {
+                {const_cast<char*>("projectilesInBox"), const_cast<char*>("(IDDDDDDZ)[J"), to_jni_fn(&mc_jni_projectilesInBox)},
+                {const_cast<char*>("projectileByUuid"), const_cast<char*>("(IJJ)[J"), to_jni_fn(&mc_jni_projectileByUuid)},
+            };
+            rc = env_->RegisterNatives(local, query, static_cast<jint>(std::size(query)));
+        } else {
+            env_->ExceptionClear(); // Older runtimes filter full projectile snapshots.
         }
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {

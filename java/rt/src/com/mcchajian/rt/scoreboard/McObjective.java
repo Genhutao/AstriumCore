@@ -203,8 +203,15 @@ public final class McObjective implements Objective {
     }
 
     /** 已存在的 {@link Score}（不创建）；无 → {@code null}（内部/诊断用）。 */
-    McScore scoreOrNull(final String entry) {
+    public McScore scoreOrNull(final String entry) {
+        requireRegistered();
         return scores.get(entry);
+    }
+
+    void addScoredEntries(final Set<String> destination) {
+        for (final McScore score : scores.values()) {
+            if (score.isScoreSet()) destination.add(score.getEntry());
+        }
     }
 
     /** 所有 {@link Score} 的快照（含未设置的）。 */

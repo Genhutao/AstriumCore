@@ -49,7 +49,7 @@ import org.bukkit.block.data.BlockData;
  * 光照等级、掉落物、legacy MaterialData/rawData、逐状态 suffocating
  * 均无数据源 → 明确 {@link UnsupportedOperationException}。
  */
-public final class McBlockState implements BlockState {
+public class McBlockState implements BlockState {
 
     /** 快照所在世界；{@code null} = unplaced（Bukkit {@code isPlaced()==false}）。 */
     private final World world;

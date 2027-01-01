@@ -15,11 +15,13 @@ Flow (survival op ProbeA, temp world copy):
      (sharpness 2+2 -> 3, anvilCost 1*3); take: XP 39 -> 36, both inputs consumed;
   7. conflict: clear, two swords -> sharpness 1 + smite 1 -> no result (slot 2 empty,
      data[0] == -1);
-  8. host log: "play anvil took result: cost=1 ... onlyRename=1" and cost=3.
+  8. trident: loyalty + channeling allowed, both reject riptide;
+  9. host log: "play anvil took result: cost=1 ... onlyRename=1" and cost=3.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import struct
 import sys
@@ -29,7 +31,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from functional_probe import Bot, free_port, item_id, offline_uuid, vi
+from functional_probe import Bot, free_port, item_id, offline_uuid, read_vi, vi
+from grindstone_probe import content, EMPTY
 from enchanting_probe import (Checks, connect, start_host, latest_window, latest_state,
                               parse_data_all, parse_set_experience, click_wait, open_window,
                               find_region, setup_command, menu_snapshot)
@@ -67,7 +70,7 @@ def run(host, region, out, args, ck):
     ops.write_text('[{"uuid": "%s", "name": "ProbeA", "level": 4, '
                    '"bypassesPlayerLimit": false}]'
                    % uuid.UUID(bytes=offline_uuid('ProbeA')), encoding='utf8')
-    classes = f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
+    classes = args.classes or os.pathsep.join(str(ROOT / 'java' / part / 'build/classes') for part in ('rt', 'demo'))
     result = {'checks': {}}
     SWORD = item_id('DIAMOND_SWORD')
     TX, TY, TZ = 2, -59, 2
@@ -203,6 +206,38 @@ def run(host, region, out, args, ck):
                      f"result={r2} cost={data.get(0)}")
             bot.container_close(win)
             time.sleep(0.4)
+        # A tag excludes its declaring enchantment from the members, not each member from all others.
+        trident = item_id('TRIDENT')
+        wire = {'channeling': 5, 'loyalty': 19, 'riptide': 32}
+        for seq, (left, right, cost) in enumerate((('loyalty', 'channeling', 8),
+                                                   ('riptide', 'loyalty', -1),
+                                                   ('channeling', 'riptide', -1)), 5):
+            setup_command(bot, 'clear ProbeA')
+            for slot, enchant in enumerate((left, right)):
+                setup_command(bot, f'item replace entity ProbeA hotbar.{slot} with '
+                                   f'minecraft:trident[enchantments={{{enchant}:1}}]')
+            trident_menu = open_window(bot, TX, TY, TZ, seq)
+            if not trident_menu.get('window_id'):
+                raise RuntimeError('trident anvil did not open')
+            win = trident_menu['window_id']
+            for slot in (30, 0, 31, 1):
+                start = len(bot.packets)
+                _, data = click_wait(bot, win, slot, 0, 0)
+            # The compact menu header reader deliberately stops at the first
+            # component. Decode both enchanted inputs and the offered result.
+            body = next(pkt[1] for pkt in reversed(bot.packets[start:])
+                        if pkt[0] == 0x12 and read_vi(pkt[1])[0] == win)
+            _, _, slots, cursor = content(body)
+            result_slot = slots[2]
+            expected = ((result_slot[:2] == (1, trident)
+                         and result_slot[2].get(13) == {wire[left]: 1, wire[right]: 1})
+                        if cost > 0 else result_slot == EMPTY)
+            inputs = all(slots[i][:2] == (1, trident) and slots[i][2].get(13) == {wire[key]: 1}
+                         for i, key in enumerate((left, right)))
+            ck.check(f'anvil.trident.{left}.{right}', inputs and cursor == EMPTY and expected and data.get(0) == cost,
+                     f'inputs={slots[:2]} result={result_slot} cost={data.get(0)}')
+            bot.container_close(win)
+            time.sleep(0.3)
         bot.command('stop')
         proc.wait(timeout=45)
         bot.close()
@@ -229,6 +264,7 @@ def main():
     ap.add_argument('--host', type=Path,
                     default=ROOT / 'build' / 'native' / 'msvc-x64-rel' / 'mcchajian_host.exe')
     ap.add_argument('--region', type=Path, default=None)
+    ap.add_argument('--classes', help='Runtime classpath, including any isolated test overlays')
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'anvil-probe')
     ap.add_argument('--seconds', type=int, default=22)
     args = ap.parse_args()

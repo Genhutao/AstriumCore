@@ -382,32 +382,16 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
      */
     @Override
     public org.bukkit.block.BlockState getState() {
-        return stateSnapshot();
+        return getState(true);
     }
 
-    /**
-     * P0-03：取状态快照（{@code useSnapshot} 变体）。
-     *
-     * <p>paper-api：{@code getState(boolean useSnapshot)} —— {@code true} 取创建时刻的快照，
-     * {@code false} 返回"随世界实时读取"的句柄。本运行时的 BlockState 实现在两种取值下
-     * <b>都返回创建时刻的真实快照</b>：没有"live 视图"这一形态的真实数据通路
-     * （{@link McBlockState} 持不可变坐标 + 可变 stateId，读方法都走快照字段）。
-     * 这是<b>形态差异而非错误值</b>：两者的 {@code getType()} 在调用时刻相同；差异只会在
-     * "取快照后世界被别的插件改了、随后读旧句柄"的场景出现，此时 {@code useSnapshot=false}
-     * 在 CraftBukkit 会看到新值而本实现看到旧值。此差异已在 P0-03 报告中登记，
-     * 消除它需要"live BlockState"第二形态（当前无调用方需求）。
-     *
-     * @param useSnapshot 是否取快照（本实现忽略，两种取值都返回真实快照）
-     * @return 真实状态快照（永不 null）
-     */
     @Override
     public org.bukkit.block.BlockState getState(final boolean useSnapshot) {
-        return stateSnapshot();
-    }
-
-    /** 读当前 state → 构造真实状态快照（{@link #getType()} 同源读路径）。 */
-    private org.bukkit.block.BlockState stateSnapshot() {
         final int state = stateId();
+        if (world instanceof McWorld target) {
+            var tile = com.mcchajian.rt.inventory.ContainerState.capture(target, x, y, z, state, useSnapshot);
+            if (tile != null) return tile;
+        }
         return new McBlockState(world, x, y, z, state);
     }
     /** P1-12：真实群系（native 存档 sections[].biomes；与 {@link McWorld#getBiome} 同源）。 */

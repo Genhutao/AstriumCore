@@ -64,6 +64,18 @@ public final class RecipeRegistry {
         final List<Recipe> all;
         final Map<Material, List<Recipe>> byResult;
         final Map<String, Recipe> byId;
+        private volatile SmeltingIndex smelting;
+
+        SmeltingIndex smeltingIndex() {
+            SmeltingIndex index = smelting;
+            if (index == null) {
+                synchronized (this) {
+                    index = smelting;
+                    if (index == null) smelting = index = new SmeltingIndex(all);
+                }
+            }
+            return index;
+        }
 
         State(final boolean mounted, final RecipeTable table, final List<Recipe> all,
               final Map<Material, List<Recipe>> byResult, final Map<String, Recipe> byId) {
@@ -381,6 +393,11 @@ public final class RecipeRegistry {
 
     // ---------------------------------------------------------------- Bukkit API 面（McServer 委派）
 
+    /** Query only the active furnace recipes. Every registry mutation publishes a new State. */
+    public static ItemStack smeltingResult(final ItemStack input) {
+        return ensure().smeltingIndex().find(input);
+    }
+
     /** 表是否挂载（宿主加载了 datapack 配方表）。 */
     public static boolean mounted() {
         return ensure().mounted;
@@ -453,7 +470,7 @@ public final class RecipeRegistry {
      * {@code Server#addRecipe} 的实现（真实插入到运行期配方表）。
      *
      * @param recipe 配方（必须实现 {@link KeyedRecipe} 以提供键）
-     * @return true = 已加入；false = 同 id 已存在（Bukkit 语义）
+     * @return 成功注册时返回 true；本内部单参入口沿用已有同键替换行为
      */
     public static boolean addRecipe(final Recipe recipe) {
         return addRecipe(recipe, true);
@@ -489,14 +506,8 @@ public final class RecipeRegistry {
         }
         synchronized (LOCK) {
             final State current = ensure();
-            if (current.byId.containsKey(id)) {
-                if (!override) {
-                    return false;
-                }
-                removeByIdLocked(current, id);
-            }
-            final State next = mutate(current, recipe, id, result.getType());
-            state = next;
+            if (!override && current.byId.containsKey(id)) return false;
+            state = mutate(current, recipe, id, result.getType());
             return true;
         }
     }
@@ -517,7 +528,7 @@ public final class RecipeRegistry {
             if (!current.byId.containsKey(id)) {
                 return false;
             }
-            removeByIdLocked(current, id);
+            state = mutate(current, null, id, null);
             return true;
         }
     }
@@ -576,54 +587,36 @@ public final class RecipeRegistry {
         return (recipe instanceof KeyedRecipe) ? ((KeyedRecipe) recipe).getId() : null;
     }
 
-    private static void removeByIdLocked(final State current, final String id) {
-        final Recipe removed = current.byId.get(id);
-        if (removed == null) {
-            return;
-        }
-        final List<Recipe> all = new ArrayList<>(current.all);
-        all.remove(removed);
-        final Map<String, Recipe> byId = new LinkedHashMap<>(current.byId);
-        byId.remove(id);
-        final Map<Material, List<Recipe>> byResult = new HashMap<>();
-        for (final Map.Entry<Material, List<Recipe>> entry : current.byResult.entrySet()) {
-            final List<Recipe> list = new ArrayList<>(entry.getValue());
-            list.remove(removed);
-            byResult.put(entry.getKey(), list);
-        }
-        rebuildState(current.mounted, current.table, all, byResult, byId);
-    }
-
+    /** Build a single replacement. Readers never observe a missing key during an override. */
     private static State mutate(final State current, final Recipe recipe, final String id,
                                 final Material resultMaterial) {
         final List<Recipe> all = new ArrayList<>(current.all);
-        all.add(recipe);
-        final Map<Material, List<Recipe>> byResult = new HashMap<>();
-        for (final Map.Entry<Material, List<Recipe>> entry : current.byResult.entrySet()) {
-            byResult.put(entry.getKey(), new ArrayList<>(entry.getValue()));
-        }
-        byResult.computeIfAbsent(resultMaterial, key -> new ArrayList<>()).add(recipe);
         final Map<String, Recipe> byId = new LinkedHashMap<>(current.byId);
-        byId.put(id, recipe);
-        return buildState(current.mounted, current.table, all, byResult, byId);
-    }
-
-    private static void rebuildState(final boolean mounted, final RecipeTable table,
-                                     final List<Recipe> all,
-                                     final Map<Material, List<Recipe>> byResult,
-                                     final Map<String, Recipe> byId) {
-        state = buildState(mounted, table, all, byResult, byId);
-    }
-
-    private static State buildState(final boolean mounted, final RecipeTable table,
-                                    final List<Recipe> all,
-                                    final Map<Material, List<Recipe>> byResult,
-                                    final Map<String, Recipe> byId) {
-        final Map<Material, List<Recipe>> frozenResult = new HashMap<>();
-        for (final Map.Entry<Material, List<Recipe>> entry : byResult.entrySet()) {
-            frozenResult.put(entry.getKey(), Collections.unmodifiableList(entry.getValue()));
+        final Map<Material, List<Recipe>> byResult = new HashMap<>(current.byResult);
+        final Recipe old = byId.remove(id);
+        if (old != null) {
+            all.removeIf(candidate -> candidate == old);
+            // Registered recipes expose live results. Do not assume their current
+            // output still names the bucket under which they were registered.
+            for (var entry : current.byResult.entrySet()) {
+                for (Recipe candidate : entry.getValue()) {
+                    if (candidate != old) continue;
+                    var retained = new ArrayList<>(entry.getValue());
+                    retained.removeIf(value -> value == old);
+                    if (retained.isEmpty()) byResult.remove(entry.getKey());
+                    else byResult.put(entry.getKey(), List.copyOf(retained));
+                    break;
+                }
+            }
         }
-        return new State(mounted, table, Collections.unmodifiableList(all),
-                Collections.unmodifiableMap(frozenResult), Collections.unmodifiableMap(byId));
+        if (recipe != null) {
+            all.add(recipe);
+            byId.put(id, recipe);
+            var bucket = new ArrayList<>(byResult.getOrDefault(resultMaterial, List.of()));
+            bucket.add(recipe);
+            byResult.put(resultMaterial, List.copyOf(bucket));
+        }
+        return new State(current.mounted, current.table, Collections.unmodifiableList(all),
+                Collections.unmodifiableMap(byResult), Collections.unmodifiableMap(byId));
     }
 }

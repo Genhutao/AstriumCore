@@ -469,6 +469,12 @@ public final class PlayerRegistry {
         }
     }
 
+    /** Optional JNI notification. The same connection stays registered through both calls. */
+    private static void onDisconnectSave(int entityId, boolean completed, int result) {
+        McPlayer player = get(entityId);
+        if (player != null) player.recordDisconnectSave(completed, result);
+    }
+
     /** Last tick. Dispatch outstanding plugin changes before native workers flush their snapshots. */
     public static void beforeNetworkShutdown() {
         synchronized (CREATE_LOCK) {

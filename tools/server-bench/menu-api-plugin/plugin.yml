@@ -1,0 +1,7 @@
+name: MenuProbe
+version: '1.0'
+main: probe.MenuProbe
+api-version: '1.21.11'
+commands:
+  menuprobe:
+    description: Verify Paper inventory views with real clients

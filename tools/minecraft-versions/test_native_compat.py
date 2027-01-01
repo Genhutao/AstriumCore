@@ -1,0 +1,160 @@
+"""Pure offline checks for the writable compatibility runners and their evidence."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from generate_native773 import (DIGESTS, KEYS, NAMED_RECIPES, PATCHES, SOURCE, SOURCE_767, canonical_tags, named_recipes,
+                                pairing, stock_source)
+from release_wire import player_loaded_marker
+from run_native773 import (EXTRA_RELEASES, NEIGHBOURS, RELEASE_PROTOCOL, STARS, TABLES, TARGET,
+                           predicted_stack, roles_for)
+from run_native_matrix import check_stock, pairs, profiles
+from run_native_mixed import GOLD_ITEM, GOLD_STATE, PLAYER, connection
+from run_native_pocket import ITEMS, MUSHROOM_STEW, STEW_IDS, VERSIONS, click, variants, versions_for
+from run_play393_dual import sha256_file
+from run_release_play import net_log
+from viaproxy import encode_string, encode_varint
+
+
+class NativeProfiles(unittest.TestCase):
+    def test_version_grid(self):
+        self.assertEqual(len(KEYS), 19)
+        self.assertEqual(set(PATCHES), set(DIGESTS))
+        self.assertEqual(set(NEIGHBOURS), set(TABLES))
+        self.assertEqual(set(VERSIONS), set(RELEASE_PROTOCOL))
+        for mapping in [GOLD_ITEM, GOLD_STATE, PLAYER, ITEMS, STEW_IDS, MUSHROOM_STEW, STARS]:
+            self.assertEqual(set(mapping), set(TABLES) | {774})
+        for p, target in TARGET.items():
+            self.assertEqual(RELEASE_PROTOCOL[target], p)
+            self.assertNotIn(p, NEIGHBOURS[p])
+            observed = {v for i in range(3) for _, v in roles_for(p, i)}
+            expected = {v for v in VERSIONS if RELEASE_PROTOCOL[v] in (774, p)}
+            self.assertEqual(observed, expected)
+            for v in EXTRA_RELEASES.get(p, ()):
+                self.assertEqual(sum(name == v for i in range(3) for _, name in roles_for(p, i)), 1)
+
+    def test_restarts_switch_protocol_and_cover_each_patch(self):
+        for minimum in PATCHES:
+            tables = profiles(minimum, Path('offline'))
+            versions = versions_for(tables)
+            first, second = (dict(variants(i, versions)) for i in (0, 1))
+            self.assertEqual(set(first.values()), set(versions))
+            self.assertEqual(set(second.values()), set(versions))
+            self.assertEqual(first.keys(), second.keys())
+            self.assertTrue(all(RELEASE_PROTOCOL[first[k]] != RELEASE_PROTOCOL[second[k]] for k in first))
+            mixed = pairs(tables)
+            self.assertEqual(len(mixed), len(set(mixed)))
+            self.assertTrue(all(a < 774 < b for a, b in mixed))
+            self.assertEqual(set(tables), {p for pair in mixed for p in pair})
+
+    def test_pre_hash_and_modern_click_order(self):
+        self.assertEqual(predicted_stack((1161, 6), 769), b'\6' + encode_varint(1161) + b'\0\0')
+        self.assertEqual(predicted_stack((1172, 6), 770), b'\1' + encode_varint(1172) + b'\6\0\0')
+        self.assertEqual(predicted_stack((1103, 6), 765), b'\1' + encode_varint(1103) + b'\6\0')
+        for p in (765, 766, 767, 768, 769, 770, 778):
+            self.assertEqual(predicted_stack(None, p), b'\0')
+            self.assertEqual(click(p, 1, 42, 1, 2, carried=(1, 12), changed=[(36, None)]),
+                             b'\0\1\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))
+
+    def test_player_loaded_is_required_only_on_the_wire_that_has_it(self):
+        direct = {'enums': {'source': 'official server report'}}
+        self.assertEqual(player_loaded_marker(dict(direct, protocol=766)), 'player_loaded=no')
+        self.assertEqual(player_loaded_marker(dict(direct, protocol=767)), 'player_loaded=no')
+        self.assertEqual(player_loaded_marker(dict(direct, protocol=768)), 'player_loaded=no')
+        self.assertEqual(player_loaded_marker(dict(direct, protocol=769)), 'player_loaded=yes')
+        self.assertEqual(player_loaded_marker({'protocol': 768}), 'player_loaded=yes')  # ViaProxy backend
+
+    def test_stock_source_uses_actual_patch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for version, player in [('1.20.5', 'dct'), ('1.20.6', 'dcu')]:
+                source = stock_source(SOURCE, 766, root, version).read_text('utf8')
+                self.assertIn('Registry766Catalog.write(output, layers)', source)
+                self.assertIn(player + '.c.b()', source)
+                verifier = stock_source(SOURCE.with_name('protocol773_mojang.java'), 766, root, version)
+                self.assertIn('roundTrip(ajj.a, id, body', verifier.read_text('utf8'))
+            self.assertRaises(ValueError, stock_source, SOURCE, 766, root, '1.20.4')
+            for version in ('1.21', '1.21.1'):
+                self.assertEqual(stock_source(SOURCE, 767, root, version), SOURCE_767)
+            self.assertRaises(ValueError, stock_source, SOURCE, 767, root, '1.21.2')
+            self.assertIn('die.c, false', stock_source(SOURCE, 768, root, '1.21.2').read_text('utf8'))
+            self.assertIn('dif.c, false', stock_source(SOURCE, 768, root, '1.21.3').read_text('utf8'))
+            self.assertRaises(ValueError, stock_source, SOURCE, 768, root, '1.21.4')
+
+    def test_unrepresentable_ids_are_explicit(self):
+        raw, info = pairing(['one', 'two', 'three'], ['three', 'one'])
+        self.assertEqual(raw, b'\0\3\0\2\0\1\xff\xff\0\0')
+        self.assertEqual(info['unsupported'], ['two'])
+        raw, info = pairing(['one', 'two'], ['two', 'one'], {'one'})
+        self.assertEqual(raw, b'\0\2\0\2\xff\xff\0\0')
+        self.assertEqual(info['unsupported'], ['one'])
+        self.assertRaises(ValueError, pairing, ['one', 'two'], ['one', 'one'])
+
+    def test_named_catalog_rejects_missing_or_duplicate_keys(self):
+        for protocol, (count, _) in NAMED_RECIPES.items():
+            with self.subTest(protocol=protocol):
+                self.rejected_catalog(protocol, count)
+
+    def rejected_catalog(self, protocol, count):
+        with tempfile.TemporaryDirectory() as directory:
+            versions = [Path(directory) / v for v in PATCHES[protocol]]
+            for version in versions:
+                folder = version / 'registry'
+                folder.mkdir(parents=True)
+                kind = b'\x73' if protocol == 765 else b'\x77'
+                (folder / 'recipes.bin').write_bytes(kind + encode_varint(count))
+                (folder / 'recipes.txt').write_text('minecraft:chain\n' * count, encoding='ascii')
+            self.assertRaisesRegex(ValueError, f'invalid {protocol} recipe catalog', named_recipes, versions, protocol)
+            (versions[0] / 'registry/recipes.bin').write_bytes(kind + encode_varint(count - 1))
+            self.assertRaisesRegex(ValueError, 'patch release recipes.bin mismatch', named_recipes, versions, protocol)
+
+    def test_canonical_tags_preserve_ordered_values(self):
+        def encode(pairs):
+            body = b'\r\1' + encode_string('minecraft:item') + encode_varint(len(pairs))
+            for name, members in pairs:
+                body += encode_string(name) + encode_varint(len(members)) + bytes(members)
+            return encode_varint(len(body)) + body
+        sequence = [('b', [1, 3]), ('a', [3])]
+        canonical, counts = canonical_tags(encode(sequence))
+        self.assertEqual(counts, [1, 2, 3])
+        self.assertEqual(canonical, encode(list(reversed(sequence))))
+        self.assertNotEqual(canonical, canonical_tags(encode([('b', [3, 1]), ('a', [3])]))[0])
+        self.assertRaises(ValueError, canonical_tags, encode(sequence * 2))
+
+
+class NativeEvidence(unittest.TestCase):
+    def test_precise_repair_of_interrupted_records(self):
+        row = {'username': 'Old7', 'join': {'entity_id': 4}}
+        original = ('[net] play conn=6 player registry: entity_id=4 name="Old7" onJoin=registered '
+                    '(per-connection McPlayer + isolated inventory)')
+        demo = '[demo] join player=Op123 event=PlayerJoinEvent\n'
+        broken = original.replace('entity_id=', 'entity_' + demo + 'id=')
+        self.assertEqual(net_log(broken), demo + original)
+        self.assertEqual(connection(broken, row), '6')
+        self.assertEqual(net_log('[net] ' + original), original)
+        self.assertEqual(net_log('chat: [net] [net] not a record'), 'chat: [net] [net] not a record')
+        for invalid in (broken.replace('JoinEvent', 'OtherEvent'), broken.replace('Old7', 'Old8'),
+                        broken + '\n' + original):
+            self.assertRaises(ValueError, connection, invalid, row)
+
+    def test_stock_summary_binds_sessions_to_the_live_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, proof = root / 'live.json', root / 'stock.json'
+            source.write_bytes(b'{}')
+            row = dict(sessions=2, frames=16, chunks=9, sections=216, inventories=2)
+            data = {'pass': True, 'stock': {'1.21.4': row}, 'source': sha256_file(source)}
+            proof.write_text(json.dumps(data), encoding='utf8')
+            self.assertEqual(check_stock(proof, source, ['1.21.4']), row)
+            self.assertRaises(ValueError, check_stock, proof, source, ['1.21.5'])
+            source.write_bytes(b'{ }')
+            self.assertRaises(ValueError, check_stock, proof, source, ['1.21.4'])
+            data['source'] = sha256_file(source)
+            row['sections'] -= 1
+            proof.write_text(json.dumps(data), encoding='utf8')
+            self.assertRaises(ValueError, check_stock, proof, source, ['1.21.4'])
+
+
+if __name__ == '__main__':
+    unittest.main()

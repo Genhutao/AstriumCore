@@ -522,7 +522,8 @@ MC_NOINLINE inline int kill_accounting(mc_combat_header* h, mc_combat_slot* ts, 
  * 不再无谓读取（旧实现读后立即 (void) 丢弃，不参与任何输出）、isfinite/sqrt 原语）。 */
 __forceinline int combat_attack_resolved(mc_bridge* b, int attacker_slot, int target_slot,
                                          float damage_f, bool absorbed, double impulse,
-                                         bool grounded, double revive_health = 0.0) noexcept {
+                                         bool grounded, double revive_health = 0.0,
+                                         double incoming_x = 0, double incoming_z = 0) noexcept {
     mc_combat_state* st = combat_state();
     mc_combat_header* h = &st->header;
 
@@ -561,8 +562,10 @@ __forceinline int combat_attack_resolved(mc_bridge* b, int attacker_slot, int ta
     }
 
     /* ---- 击退（先算速度，致死一击也保留死亡击退）---- */
-    const double dx = ts_slot->x - as->x;
-    const double dz = ts_slot->z - as->z;
+    // A ranged hit follows the projectile, even if the shooter has moved since release.
+    const bool directional = incoming_x != 0 || incoming_z != 0;
+    const double dx = directional ? incoming_x : ts_slot->x - as->x;
+    const double dz = directional ? incoming_z : ts_slot->z - as->z;
     const double d = sqrt_exact(dx * dx + dz * dz);
     double dirx = 0.0;
     double dirz = 1.0; /* 攻击者与目标水平重合：固定 +Z，保证确定性 */

@@ -13,7 +13,7 @@ extern "C" int mc_experience_save(const char* world_dir);
 namespace mc::experience {
 
 // Stable on-disk tags and JNI values, independent of Paper enum ordinals.
-enum class SpawnReason : std::uint8_t { player_death = 0, entity_death = 1, grindstone = 2 };
+enum class SpawnReason : std::uint8_t { player_death = 0, entity_death = 1, grindstone = 2, exp_bottle = 3 };
 
 struct Orb {
     std::int32_t id = 0;
@@ -49,6 +49,10 @@ public:
     void commit(int amount);
     // Host tick only. The reservation protects a pending event while listeners run.
     bool commit_mob(int amount, const std::uint8_t source[16]);
+    // Bottle impact, not the hand position. Direction points away from the
+    // block face or opposite to the incoming vector on entity hits.
+    bool commit_bottle(int amount, const std::uint8_t source[16], double x, double y, double z,
+                       const std::array<double, 3>& direction);
 };
 
 bool can_award();

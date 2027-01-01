@@ -63,11 +63,11 @@ abstract class StorageInventory implements Inventory {
         replace(next);
     }
 
-    @Override public final ItemStack[] getStorageContents() { return getContents(); }
-    @Override public final void setStorageContents(ItemStack[] items) { setContents(items); }
+    @Override public ItemStack[] getStorageContents() { return getContents(); }
+    @Override public void setStorageContents(ItemStack[] items) { setContents(items); }
     @Override public final void clear(int index) { setItem(index, null); }
     @Override public final void clear() { setContents(new ItemStack[0]); }
-    @Override public final InventoryHolder getHolder(boolean snapshot) { return getHolder(); }
+    @Override public InventoryHolder getHolder(boolean snapshot) { return getHolder(); }
 
     @Override public synchronized HashMap<Integer, ItemStack> addItem(ItemStack... items) {
         readable();

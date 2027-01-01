@@ -58,7 +58,6 @@ final class Protocol773Mojang {
     }
 
     private static Map<Integer, List<Long>> heights(ByteBuf data) {
-        data.skipBytes(8); // chunk x,z were checked by the caller
         int size = xo.a(data);
         check(size >= 0 && size < 16, "invalid height-map count");
         Map<Integer, List<Long>> result = new LinkedHashMap<>();
@@ -75,8 +74,12 @@ final class Protocol773Mojang {
 
     private static void compareChunks(ByteBuf wire, ByteBuf encoded) {
         check(xo.a(wire) == ids.chunk && xo.a(encoded) == ids.chunk, "wrong chunk id");
-        check(wire.getLong(wire.readerIndex()) == encoded.getLong(encoded.readerIndex()), "changed chunk position");
-        check(heights(wire).equals(heights(encoded)), "changed height-map data");
+        check(wire.readLong() == encoded.readLong(), "changed chunk position");
+        if (ac.c() < 770) {
+            check(Objects.equals(wn.i(wire), wn.i(encoded)), "changed height-map NBT");
+        } else {
+            check(heights(wire).equals(heights(encoded)), "changed height-map data");
+        }
         int sections = xo.a(wire);
         check(sections >= 0 && sections == xo.a(encoded) &&
                 ByteBufUtil.equals(wire.readSlice(sections), encoded.readSlice(sections)), "changed chunk sections");
@@ -145,7 +148,7 @@ final class Protocol773Mojang {
             }
             check(progress.putIfAbsent(name, criteria) == null, "duplicate progress");
         }
-        boolean show = data.readBoolean();
+        boolean show = ac.c() >= 770 && data.readBoolean();
         check(!data.isReadable(), "trailing advancement data");
         return new AdvancementState(definitions, removed, progress, show);
     }
@@ -168,7 +171,13 @@ final class Protocol773Mojang {
             xo.a(wire, id);
             wire.writeBytes(body);
             var codec = protocol.c();
-            var packet = codec.decode(wire);
+            aao<? super T> packet;
+            try {
+                packet = codec.decode(wire);
+            } catch (RuntimeException failure) {
+                throw new AssertionError("official decode stopped at byte " + wire.readerIndex() +
+                                         " of " + wire.writerIndex(), failure);
+            }
             check(!wire.isReadable(), "extra stock payload bytes=" + wire.readableBytes());
             if (packet instanceof aei chunk) terrain(chunk);
             wire.readerIndex(0);
@@ -181,7 +190,7 @@ final class Protocol773Mojang {
                 encoded.readerIndex(0);
                 if (phase == 3 && client && id == ids.chunk) {
                     compareChunks(wire, encoded);
-                } else if (phase == 3 && client && id == ids.recipes) {
+                } else if (phase == 3 && client && id == ids.recipes && ac.c() >= 768) {
                     check(recipeProperties(wire).equals(recipeProperties(encoded)), "changed recipe properties");
                     check(ByteBufUtil.equals(wire, encoded), "changed stonecutter recipes");
                 } else if (phase == 3 && client && id == ids.advancements) {
@@ -210,7 +219,12 @@ final class Protocol773Mojang {
     }
 
     private jy configure(List<aca> registry, abj tags, jy.b builtins, bas resources) {
-        check(registry.size() == 21 && tags != null && tags.b().size() == 13, "missing CONFIG registries or tags");
+        int registries = switch (ac.c()) {
+            case 766 -> 8; case 767 -> 11; case 768, 769 -> 12; case 770 -> 20; default -> 21;
+        };
+        int tagTables = ac.c() == 770 ? 12 : 13;
+        check(registry.size() == registries && tags != null && tags.b().size() == tagTables,
+              "missing CONFIG registries or tags");
         Map<ami<? extends jx<?>>, ame.c> input = new LinkedHashMap<>();
         int withData = 0, entries = 0;
         for (var packet : registry) {
@@ -224,7 +238,7 @@ final class Protocol773Mojang {
         check(entries == ids.entries && (withData == entries || withData == 0), "partial registry data");
         if (withData == 0) known++; else full++;
         var loaded = ame.a(input, withData == 0 ? resources : bas.b, builtins.c().toList(), ame.c);
-        check(loaded.a().count() == 21, "network registry load failed");
+        check(loaded.a().count() == registries, "network registry load failed");
         return new jy.c(Stream.concat(builtins.a(), loaded.a()));
     }
 
@@ -282,10 +296,10 @@ final class Protocol773Mojang {
                                 if (id == ids.login) joins++;
                                 if (id == ids.chunk) chunks++;
                                 if (id == ids.recipeBook) recipeBooks++;
-                                if (id == 0x12) inventories++;
+                                if (id == (ac.c() < 770 ? 0x13 : 0x12)) inventories++;
                             } else {
                                 roundTrip(serverbound, id, body, phase, false);
-                                if (id == 0x1e) movements++;
+                                if (id == (ac.c() <= 767 ? 0x1b : ac.c() <= 770 ? 0x1d : 0x1e)) movements++;
                             }
                         }
                         default -> throw new AssertionError("invalid phase");
@@ -304,6 +318,11 @@ final class Protocol773Mojang {
         ac.a();
         aml.a();
         ids = switch (ac.c()) {
+            case 766 -> new Wire(1330, 196, 0x27, 0x2b, 0x41, 0x6c, 0x74, 0x77);
+            case 767 -> new Wire(1333, 313, 0x27, 0x2b, 0x41, 0x6c, 0x74, 0x77);
+            case 768 -> new Wire(1375, 323, 0x28, 0x2c, 0x44, 0x73, 0x7b, 0x7e);
+            case 769 -> new Wire(1385, 325, 0x28, 0x2c, 0x44, 0x73, 0x7b, 0x7e);
+            case 770 -> new Wire(1396, 357, 0x27, 0x2b, 0x43, 0x72, 0x7b, 0x7e);
             case 771 -> new Wire(1415, 361, 0x27, 0x2b, 0x43, 0x72, 0x7b, 0x7e);
             case 772 -> new Wire(1416, 363, 0x27, 0x2b, 0x43, 0x72, 0x7b, 0x7e);
             case 773 -> new Wire(1488, 363, 0x2c, 0x30, 0x48, 0x77, 0x80, 0x83);

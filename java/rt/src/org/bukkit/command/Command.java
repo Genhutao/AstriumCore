@@ -38,10 +38,10 @@ public abstract class Command {
     private String label;
     private List<String> aliases;
     private List<String> activeAliases;
-    private CommandMap commandMap;
+    private volatile CommandMap commandMap;
     protected String description = "";
     protected String usageMessage = "";
-    private String permission;
+    private volatile String permission;
     private Component permissionMessage;
     /** Paper 的 timings 挂钩：本运行时无 timings 子系统，恒 null（不假装计时）。 */
     public co.aikar.timings.Timing timings;
@@ -132,7 +132,9 @@ public abstract class Command {
     }
 
     public void setPermission(final String permission) {
+        if (java.util.Objects.equals(this.permission, permission)) return;
         this.permission = permission;
+        if (commandMap instanceof SimpleCommandMap map) map.invalidateCommands();
     }
 
     /**
@@ -161,6 +163,7 @@ public abstract class Command {
         if (perm == null || perm.isEmpty()) {
             return true;
         }
+        if (perm.indexOf(';') < 0) return target.hasPermission(perm);
         for (final String part : perm.split(";")) {
             if (target.hasPermission(part)) {
                 return true;

@@ -1,5 +1,6 @@
 package com.mcchajian.rt.command;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -90,6 +91,10 @@ public final class BuiltinCommands {
                     "doMobLoot", "doMobSpawning", "randomTickSpeed", "pvp",
                     "max_block_modifications", "commandModificationBlockLimit");
 
+    // Permission definitions are global to a manager. Never cache a sender's access here.
+    private record PermissionNames(WeakReference<PluginManager> owner, long generation, List<String> names) {}
+    private static volatile PermissionNames cachedNames;
+
     private BuiltinCommands() {
     }
 
@@ -108,11 +113,25 @@ public final class BuiltinCommands {
      * @return 内置命令名（永不为 null；无权限数据源时为空列表，不编造）
      */
     public static List<String> knownNames(final Server server) {
-        final Set<String> names = new TreeSet<>();
+        return new ArrayList<>(nameView(server));
+    }
+
+    static List<String> nameView(final Server server) {
         final PluginManager manager = pluginManager(server);
-        if (manager == null) {
-            return Collections.emptyList();
+        if (manager == null) return List.of();
+        if (!(manager instanceof org.bukkit.plugin.SimplePluginManager)) return scanNames(manager);
+        final long generation = CommandRegistry.commandGeneration();
+        final var cached = cachedNames;
+        if (cached != null && cached.generation == generation && cached.owner.refersTo(manager)) {
+            return cached.names;
         }
+        final var names = scanNames(manager);
+        cachedNames = new PermissionNames(new WeakReference<>(manager), generation, names);
+        return names;
+    }
+
+    private static List<String> scanNames(final PluginManager manager) {
+        final Set<String> names = new TreeSet<>();
         for (final Permission permission : manager.getPermissions()) {
             if (permission == null) {
                 continue;
@@ -133,7 +152,7 @@ public final class BuiltinCommands {
                 names.add(command);
             }
         }
-        return new ArrayList<>(names);
+        return List.copyOf(names);
     }
 
     // ------------------------------------------------------------ 参数
@@ -218,7 +237,7 @@ public final class BuiltinCommands {
 
     /** 内置命令名总数（诊断用：权限表枚举结果；无数据源时 0）。 */
     public static int knownNameCount(final Server server) {
-        return knownNames(server).size();
+        return nameView(server).size();
     }
 
     /** 去重辅助：把候选序列按出现顺序去重（大小写不敏感，保留首次出现的大小写）。 */

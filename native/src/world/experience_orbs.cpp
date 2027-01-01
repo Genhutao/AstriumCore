@@ -85,7 +85,7 @@ bool read_orb(net::Reader& buffer, Orb& orb, std::uint8_t version) {
     if (version >= 3) {
         std::uint8_t tag;
         if (buffer.read_u8(tag) != CodecError::none ||
-            tag > static_cast<std::uint8_t>(SpawnReason::grindstone)) return false;
+            tag > static_cast<std::uint8_t>(SpawnReason::exp_bottle)) return false;
         orb.reason = static_cast<SpawnReason>(tag);
     }
     return orb.dimension >= 0 && orb.dimension <= 2 && orb.value > 0 && orb.count > 0 &&
@@ -229,7 +229,7 @@ void plugin_snapshot(int dimension, int wanted, int hint, std::vector<std::int64
 
 static bool award_locked(int amount, int dimension, const std::uint8_t source[16],
                          double x, double y, double z, const std::uint8_t* trigger,
-                         SpawnReason reason) {
+                         SpawnReason reason, const std::array<double, 3>* direction = nullptr) {
     const auto limit = row_limit();
     if (amount <= 0 || !source || dimension < 0 || dimension > 2 || !valid_position(x, y, z) ||
         rows.size() >= limit) return false;
@@ -249,6 +249,15 @@ static bool award_locked(int amount, int dimension, const std::uint8_t source[16
         orb.vx = (static_cast<int>(seed & 255u) - 128) * (0.18 / 128);
         orb.vy = static_cast<int>((seed >> 8u) & 255u) * (0.36 / 256);
         orb.vz = (static_cast<int>((seed >> 16u) & 255u) - 128) * (0.18 / 128);
+        if (direction) {
+            // Keep new bottle rewards on the free side of the impact plane.
+            const auto& d = *direction;
+            if (d[0] * orb.vx + d[1] * orb.vy + d[2] * orb.vz < 0) {
+                orb.vx = -orb.vx;
+                orb.vy = -orb.vy;
+                orb.vz = -orb.vz;
+            }
+        }
         rows.push_back(orb);
         dirty = true;
     }
@@ -298,6 +307,25 @@ bool RewardTicket::commit_mob(int amount, const std::uint8_t source[16]) {
     --reserved;
     held_ = false;
     return award_locked(amount, dimension_, source, x_, y_, z_, actor_.data(), SpawnReason::entity_death);
+}
+
+bool RewardTicket::commit_bottle(int amount, const std::uint8_t source[16], double x, double y, double z,
+                                 const std::array<double, 3>& direction) {
+    if (!held_ || amount <= 0 || !source) return false;
+    const auto length = std::hypot(direction[0], direction[1], direction[2]);
+    if (!std::isfinite(length)) return false;
+    // The orb's width and height in the pinned registry are 0.5 blocks.
+    if (length > 1e-9) {
+        const double scale = .25 / length;
+        x += direction[0] * scale;
+        y += direction[1] * scale;
+        z += direction[2] * scale;
+    }
+    if (!valid_position(x, y, z)) return false;
+    std::lock_guard guard(admission);
+    --reserved;
+    held_ = false;
+    return award_locked(amount, dimension_, source, x, y, z, actor_.data(), SpawnReason::exp_bottle, &direction);
 }
 
 void drain_rewards() {

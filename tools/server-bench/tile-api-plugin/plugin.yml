@@ -1,0 +1,7 @@
+name: TileProbe
+version: '1.0'
+main: probe.TileProbe
+api-version: '1.21.11'
+commands:
+  tileprobe:
+    description: Inspect block entity inventories through the public Paper API

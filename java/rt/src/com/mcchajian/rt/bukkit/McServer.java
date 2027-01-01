@@ -648,9 +648,11 @@ public final class McServer implements Server {
     public  void savePlayers() {
         if (!isPrimaryThread()) throw new IllegalStateException("Player saves require the primary thread");
         IllegalStateException errors = null;
+        // Bound the entire batch's wait for concurrent disconnects, not each player.
+        final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
         for (var player : com.mcchajian.rt.player.PlayerRegistry.online()) {
             try {
-                player.saveData();
+                player.saveForServer(deadline);
             } catch (RuntimeException failure) {
                 if (errors == null) errors = new IllegalStateException("Failed to save " + player.getName(), failure);
                 else errors.addSuppressed(failure);
@@ -1013,28 +1015,22 @@ public final class McServer implements Server {
                 "not implemented: McServer.getHelpMap（缺地图系统实现）");
     }
     public  org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder p0, org.bukkit.event.inventory.InventoryType p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createInventory（缺物品栏系统实现）");
+        return com.mcchajian.rt.inventory.VirtualInventory.create(p0, p1, null);
     }
     public  org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder p0, org.bukkit.event.inventory.InventoryType p1, net.kyori.adventure.text.Component p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createInventory（缺物品栏系统实现）");
+        return com.mcchajian.rt.inventory.VirtualInventory.create(p0, p1, p2);
     }
     public  org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder p0, org.bukkit.event.inventory.InventoryType p1, java.lang.String p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createInventory（缺物品栏系统实现）");
+        return com.mcchajian.rt.inventory.VirtualInventory.create(p0, p1, com.mcchajian.rt.inventory.VirtualInventory.legacy(p2));
     }
     public  org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder p0, int p1) throws java.lang.IllegalArgumentException {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createInventory（缺物品栏系统实现）");
+        return com.mcchajian.rt.inventory.VirtualInventory.create(p0, p1, null);
     }
     public  org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder p0, int p1, net.kyori.adventure.text.Component p2) throws java.lang.IllegalArgumentException {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createInventory（缺物品栏系统实现）");
+        return com.mcchajian.rt.inventory.VirtualInventory.create(p0, p1, p2);
     }
     public  org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder p0, int p1, java.lang.String p2) throws java.lang.IllegalArgumentException {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createInventory（缺物品栏系统实现）");
+        return com.mcchajian.rt.inventory.VirtualInventory.create(p0, p1, com.mcchajian.rt.inventory.VirtualInventory.legacy(p2));
     }
     public  org.bukkit.inventory.Merchant createMerchant(net.kyori.adventure.text.Component p0) {
         throw new UnsupportedOperationException(

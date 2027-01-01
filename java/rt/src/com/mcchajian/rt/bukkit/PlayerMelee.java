@@ -18,12 +18,38 @@ import org.bukkit.event.entity.EntityDamageEvent.DamageCause;
  * absorption or cooldown changes are published for a rejected attempt.
  */
 public final class PlayerMelee {
+    /**
+     * Player.canHarmPlayer(other) uses the other player's active scoreboard.
+     * Damage calls this with the attacker as board owner. Arrow contact uses
+     * the target's board before ProjectileHitEvent, then checks damage again.
+     */
+    public static boolean permitsFriendlyFire(McPlayer boardOwner, McPlayer other) {
+        var team = boardOwner.getScoreboard().getEntryTeam(boardOwner.getName());
+        return team == null || team.allowFriendlyFire() || !team.hasEntry(other.getName());
+    }
+
     private final McPlayer attacker;
     private final LivingEntity victim;
     private final CombatItem weapon;
     private final PlayerProtection defense;
     private final float strength;
     private MobDeath pendingDeath;
+    private boolean projectile;
+
+    /** Projectile hits share defense, death and rewards, without resetting the melee cooldown. */
+    PlayerMelee(LivingEntity victim, McPlayer attacker, org.bukkit.entity.AbstractArrow arrow, int resistance) {
+        this.attacker = attacker;
+        this.victim = victim;
+        this.weapon = null;
+        this.strength = 0;
+        this.projectile = true;
+        var source = DamageSource.builder(DamageType.ARROW)
+                .withCausingEntity(attacker).withDirectEntity(arrow).build();
+        int base = (int) Math.ceil(arrow.getDamage() * arrow.getVelocity().length());
+        if (arrow.isCritical()) base += java.util.concurrent.ThreadLocalRandom.current().nextInt(base / 2 + 2);
+        defense = new PlayerProtection(victim, source, DamageCause.PROJECTILE, base, resistance,
+                arrow.isCritical(), 0, .4 + arrow.getKnockbackStrength() * .6);
+    }
 
     public PlayerMelee(McPlayer victim, McPlayer attacker, int flags, int attackBonus, int resistance) {
         this((LivingEntity) victim, attacker, flags, attackBonus, resistance);
@@ -96,6 +122,15 @@ public final class PlayerMelee {
     public int applied() {
         int result = defense.applied() ? 1 : 0;
         result |= defense.shieldFeedback();
+        if (projectile) {
+            if ((result & 0x10) == 0 && event().getDamager() instanceof org.bukkit.entity.AbstractArrow arrow) {
+                if (victim instanceof McPlayer player && !player.isDead() && arrow.getFireTicks() > 0)
+                    PlayerArrows.ignite(arrow,player);
+                if (arrow instanceof org.bukkit.entity.SpectralArrow spectral &&
+                        PlayerArrows.illuminate(spectral,victim)) result |= 0x40;
+            }
+            return result;
+        }
         if (event().isCritical()) result |= 4;
         if (strength > 0.9f) result |= 8;
         var reset = new PlayerAttackEntityCooldownResetEvent(attacker, victim, attacker.getAttackCooldown());

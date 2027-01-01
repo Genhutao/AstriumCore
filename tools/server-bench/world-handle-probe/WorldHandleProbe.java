@@ -12,6 +12,7 @@ import org.bukkit.Vibration;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.enchantments.Enchantment;
 import org.bukkit.Particle;
 import org.bukkit.Registry;
 import org.bukkit.Sound;
@@ -359,7 +360,43 @@ public final class WorldHandleProbe extends JavaPlugin implements Listener {
         return "effects=" + args[2];
     }
 
+    private String enchantments() {
+        int curses = 0, treasure = 0, trades = 0, discoverable = 0;
+        int levels = 0, minCost = 0, maxCost = 0;
+        for (Enchantment enchantment : Enchantment.values()) {
+            if (enchantment.isCursed()) ++curses;
+            if (enchantment.isTreasure()) ++treasure;
+            if (enchantment.isTradeable()) ++trades;
+            if (enchantment.isDiscoverable()) ++discoverable;
+            for (int level = enchantment.getStartLevel(); level <= enchantment.getMaxLevel(); ++level) {
+                ++levels;
+                minCost += level * enchantment.getMinModifiedCost(level);
+                maxCost += level * enchantment.getMaxModifiedCost(level);
+            }
+        }
+        require(levels == 128 && minCost == 7400 && maxCost == 15132, "level cost totals");
+        require(Enchantment.QUICK_CHARGE.getMinModifiedCost(3) == 52
+                && Enchantment.QUICK_CHARGE.getMaxModifiedCost(3) == 50, "quick charge III");
+        require(Enchantment.SHARPNESS.getMinModifiedCost(3) == 23
+                && Enchantment.SHARPNESS.getMaxModifiedCost(3) == 43, "sharpness cost");
+        require(Enchantment.MENDING.isTradeable() && Enchantment.MENDING.isDiscoverable()
+                && !Enchantment.SOUL_SPEED.isTradeable() && !Enchantment.SOUL_SPEED.isDiscoverable(), "tag flags");
+        require(!Enchantment.CHANNELING.conflictsWith(Enchantment.LOYALTY)
+                && !Enchantment.LOYALTY.conflictsWith(Enchantment.CHANNELING)
+                && Enchantment.RIPTIDE.conflictsWith(Enchantment.CHANNELING)
+                && Enchantment.CHANNELING.conflictsWith(Enchantment.RIPTIDE)
+                && Enchantment.RIPTIDE.conflictsWith(Enchantment.LOYALTY)
+                && Enchantment.LOYALTY.conflictsWith(Enchantment.RIPTIDE), "trident exclusions");
+        require(Enchantment.FORTUNE.conflictsWith(Enchantment.SILK_TOUCH)
+                && Enchantment.FORTUNE.canEnchantItem(new org.bukkit.inventory.ItemStack(Material.DIAMOND_PICKAXE))
+                && !Enchantment.FORTUNE.canEnchantItem(new org.bukkit.inventory.ItemStack(Material.STONE)), "equipment");
+        return "enchants=" + Enchantment.values().length + " curses=" + curses + " trades=" + trades
+                + " discoverable=" + discoverable + " treasure=" + treasure
+                + " sharpness=" + Enchantment.SHARPNESS.isTreasure() + " mending=" + Enchantment.MENDING.isTreasure();
+    }
+
     private String inspect(String[] args) {
+        if ("enchants".equals(args[0])) return enchantments();
         if ("effects".equals(args[0])) return effects(args);
         if ("tpwatch".equals(args[0])) {
             if (args.length == 1) return "tp=" + transportRecord;

@@ -135,6 +135,22 @@ public final class PlayerTeleports {
         }
     }
 
+    /** Complete an impact only after the destination world is visible to this same player. */
+    static void pearl(McPlayer player, Location destination, Runnable onArrival) {
+        var completion = new CompletableFuture<Boolean>();
+        if (!move(player, target(destination), TeleportCause.ENDER_PEARL, Set.of(), completion)) return;
+        if (!TRANSFERS.containsKey(player)) {
+            onArrival.run();
+            return;
+        }
+        completion.thenAccept(success -> {
+            if (success) onArrival.run();
+        }).exceptionally(error -> {
+            System.err.println("[play] ender pearl arrival failed for " + player.getName() + " " + error);
+            return null;
+        });
+    }
+
     static CompletableFuture<Boolean> async(McPlayer player, Location location,
                                              TeleportCause cause, TeleportFlag[] flags) {
         final var requested = target(location);

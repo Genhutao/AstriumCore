@@ -4,7 +4,7 @@ the read-only reference datasets (1.21.11 registry exports).
 
 Sources:
   reference/mcdata/enchantments_full.json  (43 enchantments in wire/registry order:
-      weight, maxLevel, min/max cost linear params, primaryItemIds, conflicts)
+      weight, maxLevel, min/max cost linear params, primaryItemIds, exclusiveSet)
   reference/mcdata/enchantment_tags.json   (in_enchanting_table tag order)
   reference/mcdata/item_components.json    (items with `enchantable` component value)
 
@@ -18,6 +18,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+
+from enchantment_conflicts import resolve_conflicts
 
 TEMPLATE = '''package com.mcchajian.rt.inventory;
 
@@ -151,13 +153,14 @@ def main():
     in_table = [name_to_id[bare(n)] for n in tags['in_enchanting_table']]
     primary_rows = []
     supported_rows = []
+    graph = resolve_conflicts(ordered, tags)
     conflicts = []
     for e in ordered:
         items = e.get('primaryItemIds') or e.get('supportedItemIds') or []
         items = [bare(x) for x in items]
         primary_rows.append(','.join(items))
         supported_rows.append(','.join(bare(x) for x in (e.get('supportedItemIds') or [])))
-        conflicts.append(','.join(bare(x) for x in (e.get('conflicts') or [])))
+        conflicts.append(','.join(graph[e['name']]))
     comps = json.loads((args.ref / 'item_components.json').read_text(encoding='utf-8'))
     ench_names = []
     ench_vals = []

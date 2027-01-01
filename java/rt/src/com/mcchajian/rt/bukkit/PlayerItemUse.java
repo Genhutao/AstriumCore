@@ -29,6 +29,8 @@ final class PlayerItemUse {
     private volatile Active active;
     private volatile boolean handReset;
     private boolean completing;
+    private PlayerArrows.Aim drawAim;
+    private int crossbowTicks;
     private int inventoryFeedback;
     private volatile int delay = 5;
     private final HashMap<NamespacedKey, Long> cooldowns = new HashMap<>();
@@ -153,6 +155,10 @@ final class PlayerItemUse {
                 (viewsChanged && owner.getWorld() != state.world) ||
                 !PlayerProtection.inventory(owner).matchesEquipment(state.item))) {
             clear(false);
+        } else if (state != null && crossbowTicks != 0) {
+            if (state.held() >= crossbowTicks) finishLoading(state);
+            else PlayerCrossbows.sound(owner, state.item, state.held(), crossbowTicks);
+            if (viewsChanged && active != null) publishHand(state.hand == EquipmentSlot.OFF_HAND ? 3 : 1);
         } else if (state != null && state.remaining() == 0) {
             complete();
         } else if (viewsChanged && (reset || state != null || !handViews.isEmpty())) {
@@ -213,16 +219,23 @@ final class PlayerItemUse {
                 return "UNAVAILABLE";
             }
         }
-        return begin(hand);
+        String result = begin(hand, yaw, pitch);
+        if ("DRAWING".equals(result)) {
+            var eye = owner.getEyeLocation();
+            drawAim = new PlayerArrows.Aim(yaw, pitch, eye.getYaw(), eye.getPitch());
+        }
+        return result;
     }
 
-    String begin(EquipmentSlot hand) {
+    String begin(EquipmentSlot hand) { return begin(hand, Float.NaN, Float.NaN); }
+
+    private String begin(EquipmentSlot hand, float yaw, float pitch) {
         requireHost();
         if (hand != EquipmentSlot.HAND && hand != EquipmentSlot.OFF_HAND) {
             throw new IllegalArgumentException("Expected a hand slot");
         }
         final var mode = owner.getGameMode();
-        if (mode == GameMode.SPECTATOR || owner.getHealth() <= 0) return "UNAVAILABLE";
+        if (completing || mode == GameMode.SPECTATOR || owner.getHealth() <= 0) return "UNAVAILABLE";
         var inv = PlayerProtection.inventory(owner);
         if (active != null) {
             if (inv.matchesEquipment(active.item)) return "BUSY";
@@ -231,13 +244,57 @@ final class PlayerItemUse {
         var item = inv.combatItem(hand == EquipmentSlot.HAND ? -1 : InventoryLayout.SLOT_OFFHAND);
         if (item == null) return "EMPTY";
         if (cooldown(group(item.before())) > 0) return "COOLDOWN";
+        var thrown = PlayerThrowables.forItem(item.before().getType());
+        if (thrown != null) {
+            completing = true;
+            try {
+                return thrown.use(owner, item, yaw, pitch) ? "THROWN" : "UNAVAILABLE";
+            } finally {
+                completing = false;
+            }
+        }
         final boolean shield = item.before().getType() == Material.SHIELD;
-        final int duration = shield ? DURATION : PlayerConsumables.duration(owner, item.before());
+        final boolean crossbow = item.before().getType() == Material.CROSSBOW;
+        if (crossbow) {
+            var charges = PlayerCrossbows.loaded(item);
+            if (!charges.isEmpty()) {
+                completing = true;
+                try {
+                    return PlayerCrossbows.fire(owner, item, hand, mode, charges, yaw, pitch) ? "THROWN" : "UNAVAILABLE";
+                } finally {
+                    completing = false;
+                    if (owner.isOnline()) owner.updateInventory();
+                }
+            }
+        }
+        final boolean bow = crossbow || item.before().getType() == Material.BOW;
+        if (bow && mode != GameMode.CREATIVE && inv.plainArrows(item).isEmpty()) return "UNAVAILABLE";
+        final int duration = shield || bow ? DURATION : PlayerConsumables.duration(owner, item.before());
         if (duration < 0) return "FULL";
         if (duration == 0) return "UNSUPPORTED:" + item.before().getType().name();
+        crossbowTicks = crossbow ? PlayerCrossbows.chargeTicks(item) : 0;
         active = new Active(item, hand, Bootstrap.playerTick() + duration, owner.getWorld(), duration, mode);
         publishHand(hand == EquipmentSlot.OFF_HAND ? 3 : 1);
-        return shield ? "SHIELD" : "CONSUMING";
+        return shield ? "SHIELD" : bow ? "DRAWING" : "CONSUMING";
+    }
+
+    private void finishLoading(Active state) {
+        if (completing || state != active || crossbowTicks == 0) return;
+        completing = true;
+        try {
+            var loaded = state.world instanceof McWorld world ? PlayerCrossbows.load(owner, state.item,
+                    state.hand, state.mode, world, () -> current(state)) : null;
+            if (active == state && loaded != null) {
+                // Keep the hand raised until the real release packet. The replacement
+                // snapshot prevents the usual slot-change cancellation on the next tick.
+                active = new Active(loaded, state.hand, state.until, state.world, state.duration, state.mode);
+                crossbowTicks = 0;
+            }
+        } finally {
+            completing = false;
+            if (active == state) clear(false);
+            if (owner.isOnline()) owner.updateInventory();
+        }
     }
 
     private boolean current(Active state) {
@@ -250,7 +307,12 @@ final class PlayerItemUse {
         final var state = active;
         if (state == null || completing) return;
         requireHost();
-        if (state.shield()) {
+        if (state.item.before().getType() == Material.CROSSBOW) {
+            finishLoading(state);
+            clear(false);
+            return;
+        }
+        if (state.shield() || state.item.before().getType() == Material.BOW) {
             clear(false);
             return;
         }
@@ -281,11 +343,37 @@ final class PlayerItemUse {
         }
     }
 
+    void release() {
+        var state = active;
+        if (state == null || completing) return;
+        if (state.item.before().getType() != Material.BOW) {
+            if (crossbowTicks != 0 && state.held() >= crossbowTicks) finishLoading(state);
+            clear(true);
+            return;
+        }
+        requireHost();
+        completing = true;
+        try {
+            boolean fire = current(state);
+            var aim = drawAim;
+            int ticks = state.held();
+            clear(true);
+            if (fire && state.world instanceof McWorld world && active == null) {
+                PlayerArrows.release(owner, state.item, state.hand, state.mode, world, ticks, aim);
+            }
+        } finally {
+            completing = false;
+            if (owner.isOnline()) owner.updateInventory();
+        }
+    }
+
     void clear(boolean release) {
         final var state = active;
         if (state == null) return;
         requireHost();
         active = null;
+        drawAim = null;
+        crossbowTicks = 0;
         publishHand(0);
         final var plugins = BukkitBridge.pluginManager();
         if (release && plugins != null && PlayerProtection.inventory(owner).matchesEquipment(state.item)) {
@@ -367,6 +455,8 @@ final class PlayerItemUse {
         } || !blocking()) return null;
         var location = source.getDamageLocation();
         final var actor = source.getDirectEntity();
+        if (projectile && actor instanceof org.bukkit.entity.AbstractArrow arrow && arrow.getPierceLevel() > 0)
+            return null;
         if (location == null && actor != null) location = actor.getLocation();
         if (location == null) location = source.getSourceLocation();
         if (location == null || location.getWorld() != owner.getWorld()) return null;

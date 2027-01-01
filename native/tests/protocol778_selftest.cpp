@@ -3,6 +3,7 @@
 // for the separate 26.4 stock codec check.
 #include "protocol_compat.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -48,11 +49,12 @@ Bytes convert(Client& client, int source, const Bytes& input, int target) {
     return Bytes(view.payload, view.payload + view.length);
 }
 
-void inbound(Client& client, int source, const Bytes& input, int target, const Bytes& expected = {}) {
+void inbound(Client& client, int source, const Bytes& input, int target, const Bytes& expected = {},
+             int entity = -1) {
     std::string error;
     for (std::size_t length = 0; length <= input.size(); ++length) {
         PacketView packet{source, input.data(), length};
-        const bool passed = client.incoming(packet, error);
+        const bool passed = client.incoming(packet, error, entity);
         if (target < 0 || length < input.size()) {
             require(!passed && !error.empty() && packet.id == source && packet.payload == input.data() &&
                     packet.length == length, "invalid incoming frame changed identity or was accepted");
@@ -61,6 +63,175 @@ void inbound(Client& client, int source, const Bytes& input, int target, const B
         require(passed && packet.id == target && packet.length == expected.size() &&
                 Bytes(packet.payload, packet.payload + packet.length) == expected, "wrong incoming PLAY translation");
     }
+}
+
+Bytes decode_hex(std::string_view text) {
+    const auto digit = [](char c) {
+        if ('0' <= c && c <= '9') return c - '0';
+        if ('a' <= c && c <= 'f') return c - 'a' + 10;
+        throw std::runtime_error("invalid fixture nibble");
+    };
+    require(!(text.size() & 1), "odd fixture length");
+    Bytes result;
+    for (std::size_t i = 0; i < text.size(); i += 2)
+        result.push_back(static_cast<std::uint8_t>(16 * digit(text[i]) + digit(text[i + 1])));
+    return result;
+}
+
+Bytes entity_spawn(int entity, int kind) {
+    WriteBuffer spawn;
+    spawn.append_varint(entity);
+    spawn.raw().insert(spawn.raw().end(), 16, 2);
+    spawn.append_varint(kind);
+    spawn.raw().insert(spawn.raw().end(), 29, 0);  // xyz, zero velocity, pitch/yaw/head, data
+    return spawn.raw();
+}
+
+void entity_layouts(Client& client, const Tables& tables) {
+    const auto protocol = tables.protocol();
+    const auto mapped = [&](int id) {
+        return protocol == 773 ? id : tables.client(Registry::clientbound, id);
+    };
+    const auto metadata = mapped(0x61);
+    const auto pose = static_cast<std::uint8_t>(protocol >= 766 && protocol < 773 ? 21 : 20);
+    require(convert(client, 0x61, {31,6,20,1,255}, metadata) == Bytes{31,6,pose,1,255},
+            "wrong pose serializer");
+    convert(client, 1, entity_spawn(37, 26), mapped(1));
+    for (std::uint8_t variant : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        Bytes wire{37,16,8,1};
+        if (protocol >= 770) {
+            const auto serializer = static_cast<std::uint8_t>(protocol < 773 ? 28 : protocol == 773 ? 27 : 30);
+            wire.insert(wire.end(), {17,serializer,variant});
+        }
+        wire.push_back(255);
+        require(convert(client, 0x61, {37,16,8,1,17,27,variant,255}, metadata) == wire,
+                "chicken variant changed or lost baby flag");
+    }
+    convert(client, 0x61, {37,17,27,3,255}, -1);
+    convert(client, 1, entity_spawn(37, 39), mapped(1));
+    for (int item : {1032, 1033}) {
+        auto egg = fields({37,8,7,1,item,0,0});
+        egg.push_back(255);
+        Bytes projection{37};
+        if (protocol >= 770) {
+            projection = fields({37,8,7,1,tables.client(Registry::item, item),0,0});
+        }
+        projection.push_back(255);
+        require(convert(client, 0x61, egg, metadata) == projection, "wrong thrown egg appearance");
+        if (protocol < 770) {
+            convert(client, 0x5e, fields({1,item,0,0}), -1);  // Inventory is never projected.
+            egg[egg.size() - 2] = 1;
+            convert(client, 0x61, egg, -1);
+        }
+    }
+    if (protocol >= 770) return;
+    convert(client, 0x61, {37,17,27,0,255}, -1);  // No longer a chicken.
+    convert(client, 0x4b, {1,37}, mapped(0x4b));
+    auto orphan = fields({37,8,7,1,1032,0,0});
+    orphan.push_back(255);
+    convert(client, 0x61, orphan, -1);
+
+    const auto spawn = entity_spawn(41, 49);
+    convert(client, 1, spawn, -1); // Waiting for the paired DATA_VALUE must not publish a partial spawn.
+    for (int amount : {0, 1, 17, 32767, 32768, 1000000}) {
+        WriteBuffer batch;
+        packet_append(batch, 0x01, spawn);
+        auto value = fields({41,8,1,amount});
+        value.push_back(255);
+        packet_append(batch, 0x61, value);
+        packet_append(batch, 0x63, Bytes{41,0});
+        const auto* bytes = batch.data();
+        auto size = batch.size();
+        std::string why;
+        const auto result = client.outgoing(bytes, size, why);
+        if (amount == 0) {
+            require(!result && bytes == batch.data() && size == batch.size(), "invalid orb accepted");
+            continue;
+        }
+        require(result, "dedicated orb conversion failed");
+        Reader frames(bytes, size);
+        PacketView frame;
+        require(packet_next(frames, frame) == FrameStatus::ok && frame.id == 2 && frame.length == 27 &&
+                frame.payload[0] == 41 && frame.payload[25] * 256 + frame.payload[26] == std::min(amount, 32767),
+                "missing XP value or signed-short overflow");
+        require(packet_next(frames, frame) == FrameStatus::ok && frame.id == mapped(0x63) && frames.empty(),
+                "orb conversion swallowed trailing velocity");
+        batch.clear();
+        packet_append(batch, 0x61, value);
+        bytes = batch.data();
+        size = batch.size();
+        require(client.outgoing(bytes, size, why) && !size, "obsolete XP metadata leaked");
+        convert(client, 0x4b, {1,41}, mapped(0x4b));
+        require(convert(client, 0x61, value, metadata) == value, "removed orb still tracked");
+    }
+    WriteBuffer wrong;
+    packet_append(wrong, 0x01, spawn);
+    packet_append(wrong, 0x61, Bytes{42,8,1,7,255});
+    auto size = wrong.size();
+    const auto* bytes = wrong.data();
+    std::string why;
+    require(!client.outgoing(bytes, size, why) && bytes == wrong.data() && size == wrong.size(),
+            "stealing unrelated entity metadata");
+}
+
+void charged_1204(Client& client) {
+    // The expected network compound was produced by stock 1.20.4 using
+    // a real CrossbowItem with three ItemStacks and ItemStack.save.
+    const auto bow = decode_hex("ff00ffff019e09010a0900124368617267656450726f6a656374696c65730a00000003"
+                                "0800026964000f6d696e6563726166743a6172726f77010005436f756e740100"
+                                "080002696400186d696e6563726166743a737065637472616c5f6172726f77010005436f756e740100"
+                                "0800026964000f6d696e6563726166743a6172726f77010005436f756e740100"
+                                "010007436861726765640103000644616d6167650000000000");
+    const auto charged = fields({1,1339,1,0,47,3,1,895,0,0,1,1292,1,0,22,1,895,1,0,22});
+    require(convert(client, 0x5e, charged, 0x15) == bow, "changed 765 crossbow compound");
+    auto creative = Bytes{0,36};
+    creative.insert(creative.end(), bow.begin() + 4, bow.end());
+    inbound(client, 0x2f, creative, -1);  // No way to infer the intangible marker on import.
+    convert(client, 0x5e, fields({1,1339,1,0,47,1,1,895,1,0,3}), -1);
+    convert(client, 0x5e, fields({1,1339,1,0,47,1,1,1293,0,0}), -1);
+    convert(client, 0x5e, fields({1,1339,1,0,47,2,1,895,0,0,1,895,0,0}), -1);
+    convert(client, 0x5e, fields({1,933,1,0,47,1,1,895,0,0}), -1);
+    std::cout << "765 charged crossbow projection and restore guards ok\n";
+}
+
+void charged(int protocol, const char* directory) {
+    struct Shot {
+        int protocol, crossbow, arrow, spectral, charged, intangible;
+    };
+    constexpr std::array items{
+        Shot{766,1189,801,1159,29,19}, Shot{767,1192,802,1159,29,19},
+        Shot{768,1233,824,1201,39,20}, Shot{769,1243,833,1211,39,20},
+        Shot{770,1254,842,1222,40,19}, Shot{771,1273,859,1240,40,19},
+        Shot{772,1274,859,1240,40,19}, Shot{773,1322,895,1287,40,19},
+        Shot{775,1340,896,1293,49,22}, Shot{776,1370,923,1322,49,22},
+        Shot{777,1491,1009,1443,51,22}, Shot{778,1517,1032,1468,52,22}};
+    std::string error;
+    auto tables = Tables::open(protocol, directory, error);
+    if (!tables) throw std::runtime_error(error);
+    Client client(tables);
+    entity_layouts(client, *tables);
+    if (protocol == 765) return charged_1204(client);
+    for (const auto& shot : items) {
+        if (shot.protocol != protocol) continue;
+        const auto server = fields({1,1339,1,0,47,3,1,895,0,0,1,1292,1,0,22,1,895,1,0,22});
+        const auto wire = fields({1,shot.crossbow,1,0,shot.charged,3,1,shot.arrow,0,0,
+                                  1,shot.spectral,1,0,shot.intangible,1,shot.arrow,1,0,shot.intangible});
+        const int cursor = protocol == 773 ? 94 : tables->client(Registry::clientbound, protocol < 768 ? 0x14 : 94);
+        const int creative = protocol == 773 ? 55 : tables->client(Registry::serverbound, 55);
+        auto expected_cursor = wire;
+        if (protocol < 768) expected_cursor.insert(expected_cursor.begin(), {0xff,0,0xff,0xff});
+        require(convert(client, 94, server, cursor) == expected_cursor, "changed crossbow charges");
+        auto input = wire, expected = server;
+        input.insert(input.begin(), {0,36});
+        expected.insert(expected.begin(), {0,36});
+        inbound(client, creative, input, 55, expected);
+        inbound(client, creative, fields({0,36,1,shot.crossbow,1,0,shot.charged,1,
+                                        1,shot.arrow,2,0,shot.intangible,shot.intangible}), -1);
+        convert(client, 94, fields({1,1339,1,0,47,1,1,895,1,0,22,0}), -1);
+        std::cout << protocol << " multishot nested mapping + marker bounds ok\n";
+        return;
+    }
+    throw std::runtime_error("missing crossbow test profile");
 }
 
 void masks(Client& client) {
@@ -164,22 +335,336 @@ void terrain(Client& client, const Tables& tables) {
     convert(client, 44, chunk(source), -1);
 }
 
+void old_biomes(const Tables& tables) {
+    const auto regions = [](unsigned bits, int last) {
+        WriteBuffer data, section;
+        section.append_u8(static_cast<std::uint8_t>(bits));
+        if (bits == 6) section.append_varint(7); // 10 complete six-bit entries per long
+        for (int i = 0; i < 64;) {
+            std::uint64_t word = 0;
+            for (unsigned j = 0; j < 64U / bits && i < 64; ++j, ++i) {
+                const auto value = static_cast<std::uint64_t>(i % 9 == 8 ? last : i % 9);
+                word |= value << (bits * j);
+            }
+            section.append_i64(std::bit_cast<std::int64_t>(word));
+        }
+        for (int n = 1; n < 24; ++n) {
+            section.append_u8(0);
+            section.append_varint(0);
+            if (bits == 6) section.append_varint(0);
+        }
+        data.append_varint(1);
+        data.append_i64(-1);
+        data.append_varint(static_cast<int>(section.size()));
+        data.append(section.data(), section.size());
+        return data;
+    };
+    auto input = regions(7, 64);
+    Reader reader(input.raw());
+    WriteBuffer encoded;
+    require(tables.append_biomes(reader, encoded) && reader.empty() && encoded.raw() == regions(6, 63).raw(),
+            "1.21.3 direct biome palette or counted array");
+    input = regions(7, 39); // pale_garden has no 1.21.3 equivalent
+    Reader missing(input.raw());
+    encoded.clear();
+    require(!tables.append_biomes(missing, encoded), "published an unsupported biome");
+}
+
+void old_input(Client& client, const Tables& tables) {
+    const auto input = tables.client(Registry::serverbound, 0x2a);
+    const auto command = tables.client(Registry::serverbound, 0x29);
+    if (tables.format().pre_1_21_2()) {
+        inbound(client, input, {0x3f,0x80,0,0,0xbf,0x80,0,0,1}, 0x2a, {22});
+        inbound(client, input, {0x7f,0xc0,0,0,0,0,0,0,1}, -1);
+    } else {
+        inbound(client, input, {22}, 0x2a, {22});
+        inbound(client, input, {128}, -1);
+    }
+    inbound(client, command, {7,0,0}, -1, {}, 8);
+    inbound(client, command, {7,0,1}, -1, {}, 7);
+    inbound(client, command, {7,0,0}, 0x2a, {54}, 7);
+    inbound(client, command, {7,1,0}, 0x2a, {22}, 7);
+    for (int action = 2; action <= 8; ++action)
+        inbound(client, command, fields({7,action,0}), 0x29, fields({7,action-2,0}), 7);
+    inbound(client, command, {7,9,0}, -1, {}, 7);
+}
+
+void patch_1206(Client& client, const Tables& tables) {
+    require(tables.backend(Registry::state, 26638) < 0 &&
+            tables.backend(Registry::item, 1093) < 0 && tables.client(Registry::item, 1223) < 0 &&
+            tables.backend(Registry::enchantment, 38) < 0 && tables.client(Registry::enchantment, 4) < 0,
+            "exposed experimental content");
+    // The 1.20.6 enchantments registry is static, with a different order.
+    const auto creative = tables.client(Registry::serverbound, 55);
+    inbound(client, creative, fields({0,36,1,834,1,0,9,2,13,3,22,2,1}),
+            55, fields({0,36,1,933,1,0,13,2,33,3,40,2}));
+    inbound(client, creative, fields({0,36,1,834,1,0,9,1,38,1,1}), -1);
+    inbound(client, creative, fields({0,36,1,1093,0,0}), -1);
+    for (int pattern = 1; pattern <= 16; ++pattern) {
+        const int mapped = pattern < 4 ? pattern + 1 : pattern + 2;
+        inbound(client, creative, fields({0,36,1,1,1,0,35,10,pattern,1}),
+                55, fields({0,36,1,1,1,0,54,10,mapped}));
+        auto expected = fields({1,1,1,0,35,10,pattern,1});
+        expected.insert(expected.begin(), {0xff,0,0xff,0xff});
+        require(convert(client, 0x5e, fields({1,1,1,0,54,10,mapped}), 0x15) == expected,
+                "changed non-experimental trim");
+    }
+    for (int extra : {0,1,5,19})
+        convert(client, 0x5e, fields({1,1,1,0,54,10,extra}), -1);
+    // 1.20.6 has no rotation in Use Item. The pose must come from the server.
+    auto use = fields({1,350});
+    const auto use_id = tables.client(Registry::serverbound, 0x40);
+    inbound(client, use_id, use, -1);
+    for (auto data : {use, Bytes{0}, Bytes{2,0}, Bytes{1,0,1}}) {
+        PacketView packet{use_id, data.data(), data.size()};
+        std::string error;
+        require(client.incoming(packet, error, 7, 90.f, -45.f) == (data == use),
+                "legacy use item shape");
+        if (data == use) {
+            WriteBuffer expected;
+            expected.raw() = use;
+            expected.append_i32(std::bit_cast<std::int32_t>(90.f));
+            expected.append_i32(std::bit_cast<std::int32_t>(-45.f));
+            require(packet.id == 0x40 && Bytes(packet.payload, packet.payload + packet.length) == expected.raw(),
+                    "legacy use item changed rotation");
+        }
+    }
+    const auto modifier = [](int attribute, const std::string& name) {
+        WriteBuffer packet;
+        packet.raw() = fields({7,1,attribute});
+        packet.append_i64(0);
+        packet.append_u8(1);
+        packet.append_string(name);
+        packet.append_i64(0);
+        packet.append_u8(0);
+        return packet.raw();
+    };
+    auto attributes = convert(client, 0x81, modifier(10, "minecraft:creative_mode_entity_range"), 0x75);
+    const Bytes uuid{0x98,0x49,0x1e,0xf6,0x97,0xb1,0x45,0x84,0xae,0x82,0x71,0xa8,0xcc,0x85,0xcf,0x73};
+    require(attributes.size() == 37 && attributes[2] == 7 &&
+            std::equal(uuid.begin(), uuid.end(), attributes.begin() + 12), "legacy modifier UUID");
+    convert(client, 0x81, modifier(6, "minecraft:creative_mode_entity_range"), -1);
+    convert(client, 0x81, modifier(10, "minecraft:unknown"), -1);
+}
+
+void patch_1204(Client& client, const Tables& tables) {
+    require(!tables.format().known_packs() && !tables.format().item_components() &&
+            tables.damageable(831) && !tables.damageable(1183), "bad 765 schema");
+    // Exact stock NBT for a pristine pickaxe and regeneration stew.
+    require(convert(client, 0x5e, fields({1,933,0,0}), 0x15) ==
+            decode_hex("ff00ffff01bf06010a03000644616d6167650000000000"), "765 default Damage");
+    require(convert(client, 0x5e, fields({1,1340,1,0,51,1,9,140}), 0x15) ==
+            decode_hex("ff00ffff019f09010a090007656666656374730a000000010300086475726174696f6e0000008c"
+                       "080002696400166d696e6563726166743a726567656e65726174696f6e0000"), "765 effects list");
+    auto item = decode_hex("002401bf06010a03000644616d6167650000000000");
+    inbound(client, 0x2f, item, 0x37, fields({0,36,1,933,0,0}));
+    item[item.size() - 2] = 27;
+    inbound(client, 0x2f, item, 0x37, fields({0,36,1,933,1,0,3,27}));
+    item.pop_back();
+    auto duplicate = decode_hex("03000644616d6167650000000000");
+    item.insert(item.end(), duplicate.begin(), duplicate.end());
+    inbound(client, 0x2f, item, -1);
+    inbound(client, 0x2f, decode_hex("002401bf06010a03000644616d616765ffffffff00"), -1);
+    inbound(client, 0x2f, decode_hex("002401bf06010a03000644616d61676500000000010001780100"), -1);
+    inbound(client, 0x2f, decode_hex("00240101010a03000644616d6167650000000000"), -1);
+    inbound(client, 0x2f, decode_hex("002401010000"), -1);
+    convert(client, 0x5e, fields({1,933,0,1,3}), -1);
+    convert(client, 0x5e, fields({1,933,2,0,3,1,3,2}), -1);
+    convert(client, 0x5e, fields({1,1340,1,0,51,1,104,140}), -1);
+    require(convert(client, 0x54, {8,0,1,'x',0}, 0x49) == Bytes{8,0,1,'x',0,0} &&
+            convert(client, 0x54, {8,0,1,'x',1,1,77}, 0x49) == Bytes{8,0,1,'x',1,1,77,0},
+            "765 Server Data secure chat flag");
+    convert(client, 0x54, {8,0,1,'x',1,2,77}, -1);
+    convert(client, 0x54, {8,0,1,'x',0,0}, -1);
+    WriteBuffer reach;
+    reach.raw() = {7,1,6};
+    reach.append_i64(std::bit_cast<std::int64_t>(4.5));
+    reach.append_u8(0);
+    require(convert(client, 0x81, reach.raw(), 0x71) == Bytes{7,0}, "old interaction range");
+    reach.raw()[3] = 0;
+    convert(client, 0x81, reach.raw(), -1);
+}
+
+void named_profile(Client& client, const Tables& tables, const char* recipes) {
+    const bool legacy = tables.protocol() == 765;
+    const bool experimental = tables.protocol() == 766;
+    if (legacy) patch_1204(client, tables);
+    const int count_states = legacy ? 26644 : 26684;
+    const int book = legacy ? 0x3f : 0x41;
+    const int meta = legacy ? 0x56 : 0x58;
+    if (experimental) patch_1206(client, tables);
+    const int mapped = legacy ? 1160 : experimental ? 1161 : 1276;
+    int missing = 0;
+    for (int i = 0; i < count_states; ++i) {
+        const auto backend = tables.backend(Registry::state, i);
+        if (backend < 0) ++missing;
+        else require(tables.client(Registry::state, backend) == i, "state not reversible");
+    }
+    require(missing == (legacy ? 2368 : experimental ? 2408 : 0), "unexpected state exclusions");
+    require(tables.backend(Registry::state, count_states) < 0 && tables.client(Registry::state, 8051) < 0,
+            "767 state bound");
+    old_biomes(tables);
+    require(tables.recipe_display("minecraft:oak_planks") == 838 &&
+            tables.recipe_name(838) == "minecraft:oak_planks" &&
+            tables.recipe_display("minecraft:iron_chain") == -1 &&
+            tables.recipe_display("minecraft:chain") >= 0 &&
+            tables.recipe_name(770).empty(), "named recipe intersection");
+    WriteBuffer key;
+    key.append_string("minecraft:oak_planks");
+    inbound(client, legacy ? 0x26 : 0x29, key.raw(), 0x2e, fields({838}));
+    auto placed = key.raw();
+    placed.insert(placed.begin(), 7);
+    placed.push_back(1);
+    inbound(client, legacy ? 0x1f : 0x22, placed, 0x26, fields({7,838,1}));
+    key.clear();
+    key.append_string("minecraft:nonexistent");
+    inbound(client, legacy ? 0x26 : 0x29, key.raw(), -1);
+    require(convert(client, 0x4a, {1,1,0,1,1,0,0,0}, book) == Bytes{1,1,1,0,1,1,0,0,0,0},
+            "old settings must not clear the book");
+    WriteBuffer removed;
+    removed.raw() = {2,1,1,0,1,1,0,0,0,1};
+    removed.append_string("minecraft:oak_planks");
+    require(convert(client, 0x49, fields({2,838,770}), book) == removed.raw(), "named recipe removal");
+    convert(client, 0x49, fields({2,838}), -1);
+    convert(client, 0x4a, {2,0,0,0,0,0,0,0}, -1);
+    require(convert(client, 0x5e, {0}, 0x15) == Bytes{0xff,0,0xff,0xff,0}, "old cursor channel");
+    require(convert(client, 0x6a, {4,0}, 0x15) == Bytes{0xfe,0,0,4,0}, "old inventory channel");
+    convert(client, 0x6a, {41,0}, -1);
+    Bytes time(17, 0);
+    Bytes frozen(16, 0);
+    std::fill(frozen.begin() + 8, frozen.end(), std::uint8_t{255});
+    require(convert(client, 0x6f, time, legacy ? 0x62 : 0x64) == frozen, "frozen zero");
+    WriteBuffer pose;
+    pose.append_varint(509);
+    pose.raw().insert(pose.raw().end(), 56, 0);
+    pose.append_i32(0xe3);
+    auto old_pose = Bytes(32, 0);
+    old_pose.insert(old_pose.end(), {3,253,3});
+    require(convert(client, 0x46, pose.raw(), legacy ? 0x3e : 0x40) == old_pose, "767 player pose");
+    pose.raw()[26] = 1;
+    convert(client, 0x46, pose.raw(), -1);
+    WriteBuffer entity, batch;
+    entity.append_varint(7);
+    entity.raw().insert(entity.raw().end(), 24, 0);
+    for (double speed : {1.0, 0.0, -1.0}) entity.append_i64(std::bit_cast<std::int64_t>(speed));
+    entity.append_i32(std::bit_cast<std::int32_t>(90.0f));
+    entity.append_i32(std::bit_cast<std::int32_t>(-90.0f));
+    entity.append_u8(1);
+    packet_append(batch, 0x23, entity.raw());
+    packet_append(batch, 0x08, Bytes(9, 0));
+    auto size = batch.size();
+    const auto* bytes = batch.data();
+    std::string why;
+    require(client.outgoing(bytes, size, why), "767 split entity synchronization");
+    Reader frames(bytes, size);
+    PacketView frame;
+    require(packet_next(frames, frame) == FrameStatus::ok && frame.id == (legacy ? 0x6d : 0x70) && frame.length == 28 &&
+            frame.payload[0] == 7 && frame.payload[25] == 64 && frame.payload[26] == 192 && frame.payload[27] == 1,
+            "767 entity teleport");
+    require(packet_next(frames, frame) == FrameStatus::ok && frame.id == (legacy ? 0x58 : 0x5a) &&
+            Bytes(frame.payload, frame.payload + frame.length) == Bytes{7,31,64,0,0,224,192}, "767 entity velocity");
+    require(packet_next(frames, frame) == FrameStatus::ok && frames.empty(), "lost trailing block update");
+    const auto projectile = [&](int type) {
+        convert(client, 1, entity_spawn(53, type), 1);
+    };
+    const Bytes ground{53,10,8,1,255};
+    const auto remove = tables.client(Registry::clientbound, 0x4b);
+    projectile(6);
+    require(convert(client, 0x61, {53,8,0,1,9,0,2,10,8,1,11,1,65,255}, meta) ==
+            Bytes{53,8,0,1,9,0,2,10,1,65,255}, "767 arrow in-ground or colour metadata");
+    convert(client, 0x61, {53,10,8,2,255}, -1);
+    convert(client, 0x61, {53,10,1,0,255}, -1);
+    projectile(123);
+    require(convert(client, 0x61, ground, meta) == Bytes{53,255}, "767 spectral arrow in-ground");
+    convert(client, 0x61, {53,11,1,4,255}, -1);
+    projectile(135);
+    require(convert(client, 0x61, {53,11,0,3,12,8,1,255}, meta) == Bytes{53,10,0,3,11,8,1,255},
+            "767 trident metadata");
+    convert(client, 0x4b, {1,53}, remove);
+    require(convert(client, 0x61, ground, meta) == ground, "removed projectile metadata persisted");
+    projectile(6);
+    projectile(155);
+    require(convert(client, 0x61, ground, meta) == ground, "reused id still interpreted as arrow");
+    if (recipes) {
+        std::ifstream file(recipes, std::ios::binary);
+        require(file.good(), "missing recipe fixture");
+        const Bytes data(std::istreambuf_iterator<char>(file), {});
+        auto result = convert(client, 0x48, data, book);
+        Reader input(result);
+        std::uint8_t action{};
+        std::int32_t count{};
+        require(input.read_u8(action) == CodecError::none && action <= 1 && input.advance(8) &&
+                input.read_varint(count) == CodecError::none && count == mapped, "old recipe display catalog");
+    }
+    std::cout << tables.protocol() << " states=" << count_states - missing << " names=" << mapped
+              << " controls, slots and split packets ok\n";
+}
+
 void earlier(int protocol, const char* path, const char* recipes) {
     std::string error;
     const auto tables = Tables::open(protocol, path, error);
     if (!tables) throw std::runtime_error(error);
-    for (int id = 0; id < 27946; ++id) {
-        const int state = tables->backend(Registry::state, id);
-        require(state >= 0 && tables->client(Registry::state, state) == id, "changed 1.21.6-8 state");
-    }
-    require(tables->backend(Registry::state, 27946) < 0 &&
-            tables->client(Registry::item, 399) == 378 && tables->client(Registry::item, 400) < 0 &&
-            tables->client(Registry::item, 1316) == (protocol == 771 ? -1 : 1256) &&
-            tables->client(Registry::state, 8045) == 7016 && tables->client(Registry::state, 8051) < 0,
-            "incorrect chain or patch-version mapping");
     Client client(tables);
-    inbound(client, 55, fields({0,36,1,1190,0,0}), 55, fields({0,36,1,1240,0,0}));
-    inbound(client, 22, {0}, -1);  // pre-773 debug request has no 774 equivalent
+    if (protocol <= 770) old_input(client, *tables);
+    if (tables->format().named_recipes()) return named_profile(client, *tables, recipes);
+    const bool before_garden = protocol == 768;
+    const bool counted = protocol < 770;
+    const int states = before_garden ? 27318 : counted ? 27866 : protocol == 770 ? 27914 : 27946;
+    const int chain = before_garden ? 7003 : counted ? 7006 : 7016;
+    const int star = before_garden ? 1152 : counted ? 1161 : protocol == 770 ? 1172 : 1190;
+    const int creative = before_garden ? 52 : protocol <= 770 ? 54 : 55;
+    for (int id = 0; id < states; ++id) {
+        const int state = tables->backend(Registry::state, id);
+        if (counted && id >= 2917 && id <= (before_garden ? 2925 : 2928)) {
+            require(state < 0, "ambiguous creaking-heart mapping");
+        } else require(state >= 0 && tables->client(Registry::state, state) == id, "changed 1.21.x state");
+    }
+    require(tables->backend(Registry::state, states) < 0 &&
+            tables->client(Registry::item, 399) == (before_garden ? 369 : counted ? 371 : 378) &&
+            tables->client(Registry::item, 400) < 0 &&
+            tables->client(Registry::item, 1316) == (protocol < 772 ? -1 : 1256) &&
+            tables->client(Registry::state, 8045) == chain && tables->client(Registry::state, 8051) < 0,
+            "incorrect chain or patch-version mapping");
+    inbound(client, creative, fields({0,36,1,star,0,0}),
+            55, fields({0,36,1,1240,0,0}));
+    inbound(client, protocol <= 770 ? 21 : 22, {0}, -1);  // debug request has no 774 equivalent
+    if (counted) {
+        inbound(client, 16, fields({1,3,0,0,0,2,1,0,54,6,star,0,0,0}), 17,
+                fields({1,3,0,0,0,2,1,0,54,1,1240,6,0,0,0}));
+        inbound(client, 16, fields({1,3,0,0,0,2,0,1,star,1,0,3,0}), -1);
+        inbound(client, creative, fields({0,36,1,star,1,0,4,0}), -1);
+        inbound(client, creative, fields({0,36,1,star,1,0,4,1}), 55, fields({0,36,1,1240,1,0,4}));
+        require(convert(client, 94, fields({1,1340,1,0,51,1,9,140}), 90) ==
+                fields({1,before_garden ? 1234 : 1244,1,0,42,1,9,140}), "suspicious stew patch");
+        require(convert(client, 128, {0,0,0,0,1}, 123) == Bytes{0,0,0,0}, "advancement flag");
+        convert(client, 128, {0,0,0,0,0,1}, -1);
+        require(tables->backend(Registry::entity, before_garden ? 100 : 99) < 0, "ambiguous potion entity");
+        if (before_garden) {
+            old_biomes(*tables);
+            require(tables->backend(Registry::entity, 30) < 0, "unmapped transient entity");
+            convert(client, 94, fields({1,1240,1,0,54,11,1}), -1);
+            inbound(client, creative, fields({0,36,1,star,1,0,45,11,1,1}), -1);
+            require(convert(client, 131, fields({0,2,2,414,3,2,416,0,0,2,1,2,1}), 126) ==
+                    fields({0,1,2,1,2,1}), "removed a representable stonecutter input");
+            convert(client, 131, fields({0,1,2,414,3,1,416,0,0}), -1);
+            convert(client, 131, fields({0,1,2,1,3,2,416,0,0}), -1);
+        }
+        WriteBuffer tagged;
+        tagged.raw() = {0,1,0};
+        tagged.append_string("minecraft:eggs");
+        tagged.append_u8(4);
+        tagged.append_string("minecraft:eggs");
+        const int egg = before_garden ? 951 : 960;
+        require(convert(client, 131, tagged.raw(), 126) == fields({0,1,2,egg,2,egg}),
+                "named ingredient or egg slot display");
+        tagged.raw().pop_back();
+        convert(client, 131, tagged.raw(), -1);
+        require(convert(client, 131, fields({0,1,2,1,5,0,0,2}), 126) ==
+                fields({0,1,2,1,5,0,0,2,before_garden ? 1315 : 1325}),
+                "coast template slot");
+        convert(client, 131, fields({0,1,2,1,5,0,0,0}), -1);
+        convert(client, 131, fields({0,1,2,1,5,0,0,19}), -1);
+    }
     convert(client, 94, fields({1,400,0,0}), -1);
     convert(client, 94, fields({1,1296,0,0}), -1);
     WriteBuffer position, expected;
@@ -189,7 +674,7 @@ void earlier(int protocol, const char* path, const char* recipes) {
         out->append_i32(0x42b40000);
     }
     position.append_i32(0x41200000);
-    require(convert(client, 95, position.raw(), 90) == expected.raw(), "default spawn position or yaw");
+    require(convert(client, 95, position.raw(), counted ? 91 : 90) == expected.raw(), "default spawn or yaw");
     position.raw().pop_back();
     convert(client, 95, position.raw(), -1);
     // LpVec3 encoded with exact unit axes [+1, 0, -1]. Vanilla casts
@@ -200,51 +685,57 @@ void earlier(int protocol, const char* path, const char* recipes) {
     velocity.append_u8(static_cast<std::uint8_t>(packed));
     velocity.append_u8(static_cast<std::uint8_t>(packed >> 8));
     velocity.append_i32(static_cast<int>(packed >> 16));
-    require(convert(client, 99, velocity.raw(), 94) == Bytes{2,31,64,0,0,224,192}, "motion scaling");
+    require(convert(client, 99, velocity.raw(), counted ? 95 : 94) == Bytes{2,31,64,0,0,224,192}, "motion scaling");
     velocity.raw().pop_back();
     convert(client, 99, velocity.raw(), -1);
     WriteBuffer entity, old;
     for (auto* buf : {&entity, &old}) {
         buf->append_varint(12);
         buf->raw().insert(buf->raw().end(), 16, 7);
-        buf->append_varint(buf == &entity ? 51 : 49);
+        buf->append_varint(buf == &entity ? 51 : before_garden ? 50 : 49);
         buf->raw().insert(buf->raw().end(), 24, 0);
         if (buf == &entity) buf->append_u8(0);
         buf->raw().insert(buf->raw().end(), {19, 29, 39});
-        buf->append_varint(buf == &entity ? 8045 : 7016);
+        buf->append_varint(buf == &entity ? 8045 : chain);
         if (buf == &old) buf->raw().insert(buf->raw().end(), 6, 0);
     }
     require(convert(client, 1, entity.raw(), 1) == old.raw(), "falling block, rotation or velocity");
-    const auto packed_chunk = [](int state) {
+    const auto packed_chunk = [](int state, bool lengths = false) {
         WriteBuffer sections, packet;
         for (int i = 0; i < 16; ++i) {
             sections.append_u16(4096);
             if (!i) {
                 sections.append_u8(15);
+                if (lengths) sections.append_varint(1024);
                 constexpr std::int64_t replicate = 1LL | (1LL << 15) | (1LL << 30) | (1LL << 45);
                 for (int n = 0; n < 1024; ++n) sections.append_i64(state * replicate);
             } else {
                 sections.append_u8(0);
                 sections.append_varint(state);
+                if (lengths) sections.append_varint(0);
             }
             sections.append_u8(0);
             sections.append_varint(0);
+            if (lengths) sections.append_varint(0);
         }
         packet.append_i64(-8);
+        if (lengths) packet.append_u8(10);
         packet.append_varint(0);
         packet.append_varint(static_cast<int>(sections.size()));
         packet.append(sections.data(), sections.size());
         packet.raw().insert(packet.raw().end(), 7, 0);
         return packet.raw();
     };
-    require(convert(client, 44, packed_chunk(8045), 39) == packed_chunk(7016), "old 15-bit packed palette");
+    require(convert(client, 44, packed_chunk(8045), counted ? 40 : 39) == packed_chunk(chain, counted),
+            "old 15-bit packed palette");
     convert(client, 44, packed_chunk(8051), -1);
-    std::cout << protocol << " states=27946 velocity=ok direct=ok bounds=ok";
+    if (counted) convert(client, 44, packed_chunk(3688), -1);
+    std::cout << protocol << " states=" << states << " velocity=ok direct=ok bounds=ok";
     if (recipes) {
         std::ifstream file(recipes, std::ios::binary);
         require(file.good(), "missing recipe fixture");
         const Bytes data(std::istreambuf_iterator<char>(file), {});
-        const auto result = convert(client, 72, data, 67);
+        const auto result = convert(client, 72, data, counted ? 68 : 67);
         Reader payload(result);
         std::int32_t count{};
         require(payload.read_varint(count) == CodecError::none && count > 0 && count < 1443, "recipe filtering");
@@ -324,6 +815,20 @@ void test(const char* path, const char* recipes, const char* output) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "--charged") {
+            charged(std::stoi(argv[2]), argv[3]);
+            return 0;
+        }
+        if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--profile") {
+            const int protocol = std::stoi(argv[2]);
+            require(protocol >= 765 && protocol <= 772, "expected an early direct profile");
+            earlier(protocol, argv[3], argc == 5 ? argv[4] : nullptr);
+            return 0;
+        }
+        if ((argc == 5 || argc == 6) && std::string_view(argv[1]) == "--fixed") {
+            for (int i = 0; i < 3; ++i) earlier(770 + i, argv[i + 2], argc == 6 ? argv[5] : nullptr);
+            return 0;
+        }
         if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--early") {
             earlier(771, argv[2], argc == 5 ? argv[4] : nullptr);
             earlier(772, argv[3], argc == 5 ? argv[4] : nullptr);

@@ -30,6 +30,7 @@
 #include "../world/blockupdates.h"  // P1-13：方块刻引擎（接线 + 内置最小规则）
 #include "../world/redstone.h"      // G2：最小可用红石体系（规则/交互/延迟刻/探针）
 #include "../world/experience_orbs.h"
+#include "../world/projectiles.h"
 #include "../world/itemdrop_storage.h"
 #include "../world/mobs.h"          // 生物子系统：/summon、AI、刷怪、网络同步、探针
 #include "../world/worldplay.h"     // 世界模拟：流体/重力方块/随机刻/火（规则+tick）
@@ -2993,6 +2994,13 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "[xp] failed to load %s/experience-orbs.dat; preserving original\n",
                                  mobs_dir.c_str());
                 }
+                const int arrows = mc::projectiles::load(mobs_dir.c_str());
+                if (arrows > 0) {
+                    std::printf("[projectiles] restored %d projectile(s) <- %s/projectiles.dat\n", arrows, mobs_dir.c_str());
+                } else if (arrows < 0) {
+                    std::fprintf(stderr, "[projectiles] failed to load %s/projectiles.dat; preserving original\n",
+                                 mobs_dir.c_str());
+                }
                 const int restored = mc_mobs_load(mobs_dir.c_str());
                 if (restored > 0) {
                     std::printf("[mobs] 从各维存档读取 %d 只生物（含暂未加载区块）<- %s 下的 mobs.dat\n", restored,
@@ -3478,6 +3486,12 @@ int main(int argc, char** argv) {
                 std::printf("[xp] saved %d orb(s) -> %s/experience-orbs.dat\n", xp, mobs_dir.c_str());
             } else if (xp < 0) {
                 std::fprintf(stderr, "[xp] save failed: %s/experience-orbs.dat\n", mobs_dir.c_str());
+            }
+            const int arrows = mc::projectiles::save(mobs_dir.c_str());
+            if (arrows > 0) {
+                std::printf("[projectiles] saved %d projectile(s) -> %s/projectiles.dat\n", arrows, mobs_dir.c_str());
+            } else if (arrows < 0) {
+                std::fprintf(stderr, "[projectiles] save skipped or failed: %s/projectiles.dat\n", mobs_dir.c_str());
             }
             const int saved = mc_mobs_save(mobs_dir.c_str());
             if (saved >= 0) {

@@ -80,7 +80,47 @@ python -B tools/minecraft-versions/replay_release_play.py `
 
 首次运行提供 `--references`，检查全量 JAR。开发复测可改用 `--reference-report <已核验的 reference-verification.json>`，报告会标记复用记录。重复 `--release 1.13 --release 1.13.1` 只跑选定条目，离线重放子集时省略 `--all`。`--native-views` 额外直连同一 774 宿主，核对 CONFIG 前后发送、最后值生效、距离上下限、重连回退、PLAY 视距变化的逐区块加载与卸载集合。完整记录见[版本覆盖审计](../../docs/audits/2026-12-29-version-coverage.md)。
 
-## 1.21.9 与 1.21.10 原生接入可写的 1.21.11 世界
+## 普通可写世界的直连矩阵
+
+普通宿主默认仍只接受 1.21.11（774）。下面的脚本只在回环地址启动隔离的离线服务，复制输入的 774 超平坦世界，在副本上实际保存玩家、方块和箱子。每一份适配表都有独立摘要，不能跨协议复用。运行前准备表中涉及的各版本原版服务端 JAR 和 26.x 客户端 JAR，放入本机 `references/<版本>/` 下。脚本不下载依赖。
+
+```powershell
+$batch = 'build/tmp/minecraft-versions'
+$tools = 'tools/minecraft-versions'
+$exe = 'build/native/msvc-x64-rel/mcchajian_host.exe'
+$java = 'F:/JDK21/jdk-21.0.3+9/bin/java.exe'
+$java25 = "$batch/runtime-25/bin/java.exe"
+$world = "$batch/translated-340-02/astrium/backend/world"
+$common = @('--java', $java, '--java25', $java25, '--references', "$batch/references")
+$run = "$batch/direct-matrix"
+python -u -B "$tools/run_native_matrix.py" @common --host $exe --classes java/rt/build/classes `
+    --demo java/demo/build/classes --world $world --out $run --minimum 766 --full
+python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 766 --full
+```
+
+- `--minimum 766` 选择 1.20.5 到 26.4，共 20 个发行版。`--minimum 767` 选择 1.21 到 26.4，共 18 个发行版。`--minimum 768` 可复现 16 版报告，`--minimum 769` 可复现 14 版报告，`--minimum 773` 可复现最先接入的九个版本。省略该参数会覆盖当前所有可写适配器。
+- 初次运行生成 `$run/tables/native<协议>-tables`。之后可用 `--tables "$run/tables"` 复用。每次使用新输出目录。脚本串行运行 JVM，先验证拒绝危险存档，再做两轮各版本背包合成、停服、切换协议和重登。第二轮还检查可疑炖菜组件在存档和网络中的效果与持续时间。
+- `--full` 追加各协议的启动拒绝、三轮世界读写与三人同时在线。`--replay` 不启动宿主，只读取已完成的 PLAY 转录和存档，复核原始 JAR 的包编解码。每个适配发行版独立读取对应原版类库，普通 774 对照使用协议脚本复核。现场拒绝启动用例只在实机阶段执行。
+- 如使用不同构建目录，可增加 `--deps-cp <依赖清单>`，并替换示例中的宿主、Java 类目录和未改动测试世界。切勿把先前运行的 `server/world` 副本用作下一次的输入。
+
+## 1.20.5 至 1.21.10 原生接入可写的 1.21.11 世界
+
+| 普通宿主参数 | 可接入版本 | 动态注册表 | 主要差异 |
+|---|---|---:|---|
+| `--compat-766 <表目录>` | 1.20.5、1.20.6 | 8 张 196 项 | 旧属性修饰符 UUID、静态附魔编号、1,175 条具名配方，屏蔽实验内容 |
+| `--compat-767 <表目录>` | 1.21、1.21.1 | 11 张 313 项 | 整包同步 1,290 条具名配方，旧传送、时间和窗口格式 |
+| `--compat-768 <表目录>` | 1.21.2、1.21.3 | 12 张 323 项 | 群系直接调色板 6 位，不发送 Player Loaded，旧式点击预测 |
+| `--compat-769 <表目录>` | 1.21.4 | 12 张 325 项 | NBT 高度图、带长度的调色板、旧式点击预测、锻造模板显示 |
+| `--compat-770 <表目录>` | 1.21.5 | 20 张 357 项 | 仅 64 种 PLAY 入站包，独立的物品、方块、指令参数表 |
+| `--compat-771 <表目录>` | 1.21.6 | 21 张 361 项 | 不包含 1.21.7 的新画作和唱片 |
+| `--compat-772 <表目录>` | 1.21.7、1.21.8 | 21 张 363 项 | 测试两种核心包协商，速度使用定点值 |
+| `--compat-773 <表目录>` | 1.21.9、1.21.10 | 21 张 363 项 | 方块状态与 774 一致，仍需转换物品和部分实体编号 |
+
+单协议脚本均接受 `--protocol <协议号>`。示例使用 773，改成其他版本时为四条命令加相同的参数，使用不同的表目录和新的报告目录。直连早期版本须使用 `online-mode=false`，无法表达的真实物品、区块状态和未支持的组件会中止对应连接。1.20.5 至 1.21.4 的窗口点击目前只接收无组件的预测栈，服务端仍可下发和持久化已支持的组件。
+
+766 的两份原版 JAR 不导出 `packets.json`。本地脚本从各自的网络编解码器读取完整的包编号，并按原版功能开关排除仅开启实验特性时可用的物品、方块、实体和附魔。24,276 个可用方块状态可双向转换，另 2,408 个实验状态不能写入。创造模式交互距离使用对应原版的两个 UUID，使用物品时采用服务器已确认的朝向。配方书可与后端匹配 1,161 个配方键。
+
+767 使用旧式配方键。脚本从本地 1.21、1.21.1 原版服务端加载资料包并用各版官方类编码完整配方，在 [774 显示捕获](../codegen/data/recipe_displays_capture.bin) 中核实 1,276 个对应键。配方书支持对这些键的增删与已读消息。重命名的铁链保留旧键，缺少唯一对应关系的提示不会解锁成其他配方。未映射的物品、旧版模糊船只类型和没有确定配方键的辅助放置提示不能转换。
 
 普通宿主默认只接受 774。在普通启动命令中显式添加 `--compat-773 <表目录> --bind-ip 127.0.0.1 --net-port <端口>` 后，同一监听器可直接接受 773 和 774。必须使用经过校验的原版注册表，不能与 `--legacy-world` 或 `--modern-world` 同用。**此模式实际读写普通世界、箱子和玩家文件**。建议先用独立副本。上面的跨版 ViaProxy 方案和下文的只读预览都可单独运行。
 
@@ -107,7 +147,7 @@ python -B "$tools/verify_native773.py" --run $run --tables $tables --java $java 
 
 普通宿主增加 `--compat-778 <表目录> --bind-ip 127.0.0.1 --net-port <端口>` 后可直接接收 26.4 的离线连接。使用普通 774 存档副本和 `online-mode=false`。**此模式会写入玩家文件、箱子和世界。** 不能与原生预览参数同用。26.4 原版存档的只读预览仍使用下文的 `--modern-world`。
 
-准备已校验的 `1.21.11/server.jar` 和 `26.4/server.jar`，以及来自 26.4 原生地形测试的 `registry-778-full-nbt.bin`、`registry-778-matching-core.bin`、`terrain-778.tsv`。将这三份文件放在 `$registry` 下。表生成器会逐个检查固定哈希，表目录必须是一个新路径。宿主使用 JDK 21，26.4 的导出和重放使用 JDK 25。
+准备已校验的 `1.21.11/server.jar`、`26.4/server.jar` 和 `26.4/client.jar`，表生成器会自动生成注册表与地形标志并逐个校验固定摘要。表目录必须是一个新路径。宿主使用 JDK 21，26.4 的导出和重放使用 JDK 25。若已有 26.4 原生地形测试的 `registry-778-full-nbt.bin`、`registry-778-matching-core.bin` 和 `terrain-778.tsv`，可以传 `--registry <目录>` 复用。
 
 ```powershell
 $batch = 'build/tmp/minecraft-versions'
@@ -115,11 +155,10 @@ $tools = 'tools/minecraft-versions'
 $exe = 'build/native/msvc-x64-rel/mcchajian_host.exe'
 $java = 'F:/JDK21/jdk-21.0.3+9/bin/java.exe'
 $java25 = "$batch/runtime-25/bin/java.exe"
-$registry = "$batch/native-778-natural-wire-01/registry"
 $tables = "$batch/native778-tables"
 $run = "$batch/native778-run"
 python -B "$tools/generate_native778.py" --references "$batch/references" --java $java `
-    --java25 $java25 --registry $registry --out $tables
+    --java25 $java25 --out $tables
 python -B "$tools/guard_native773.py" --protocol 778 --host $exe --tables $tables --out "$batch/native778-guards"
 python -B "$tools/run_native773.py" --protocol 778 --host $exe --classes java/rt/build/classes `
     --demo java/demo/build/classes --tables $tables --world "$batch/translated-340-02/astrium/backend/world" --out $run
@@ -174,6 +213,8 @@ python -B "$tools/guard_native_inventory.py" @options --replay
 
 先按上文生成 773 和 778 两份表，再执行以下命令。`--replay` 仅需报告、宿主日志、玩家文件和双向转录，可移除运行目录中的 `server` 子目录。复核不会启动宿主。要换成 26.1.2、26.2 或 26.3，请同步更换 `--modern-protocol`、`--modern-tables` 和新输出路径。
 
+旧版参数可改用 `--old-protocol 766 --old-tables <766 表目录>`。运行时加 `--controls` 会让两名玩家分别蹲下、起立、疾跑和停止，另外两端各自核对。766 和 767 还会在重新登录后核对旧版配方书的界面设置与已读键。回放会按原报告选择同样的检查。
+
 ```powershell
 $room = "$batch/direct-mixed"
 $opts = @('--tables773', "$batch/native773-tables", '--modern-tables', "$batch/native778-tables",
@@ -188,7 +229,7 @@ python -B "$tools/run_native_mixed.py" @opts --replay --java $java --java25 $jav
 
 ### 九个发行版的 2×2 背包合成和跨协议重登
 
-在上文五份适配表齐备后执行。第一轮用九个不同的账号依次进入同一个后端，实测原木合成、混合木板合成、过期修订回滚及逐槽背包更新。重启后所有账号使用不同的协议重登。复核检查两轮玩家文件和合成结果，对适配版本额外执行 8 个原版 JAR 的双向包回放。详见[验证结果](../../docs/audits/2026-12-29-version-coverage.md#q140-九个发行版背包合成与重登)。
+在上文五份适配表齐备后执行。第一轮用九个不同的账号依次进入同一个后端，实测原木合成、混合木板合成、过期修订回滚及逐槽背包更新。重启后所有账号使用不同的协议重登。复核检查两轮玩家文件和合成结果，对适配版本额外执行 8 个原版 JAR 的双向包回放。可逐个追加 `--tables766` 到 `--tables772` 及各自表目录。给两条命令都添加 `--stew` 并使用新输出路径，则改测可疑炖菜和组件跨版本持久化。详见[九版合成](../../docs/audits/2026-12-29-version-coverage.md#q140-九个发行版背包合成与重登)及[十二版组件验证](../../docs/audits/2026-12-29-version-coverage.md#q146-和-q148-十二版背包与组件存档)。
 
 ```powershell
 $pocket = @('--out', "$batch/pocket")
@@ -200,6 +241,8 @@ python -B "$tools/run_native_pocket.py" @pocket --host $exe --classes java/rt/bu
 python -B "$tools/run_native_pocket.py" @pocket --replay --java $java --java25 $java25 `
     --references "$batch/references" --stock-out "$batch/pocket-verify"
 ```
+
+复核同一宿主构建和原始世界生成的两份存档时，可在木料用例的 `--replay` 命令上添加 `--paired-stew <炖菜运行目录>`，并为 `--stock-out` 另选新目录。这样每个适配发行版只需启动一次原版 JVM。每条会话仍单独执行注册表加载、包解码、重编码与区块段检查。两组所用表的清单、宿主和世界摘要必须一致。
 
 ## ViaProxy 创造模式与跨进程存档
 

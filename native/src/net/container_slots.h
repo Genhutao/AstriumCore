@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace mc::net::container_slots {
 
@@ -12,7 +13,9 @@ inline constexpr int kOutsideSlot = -999;
 
 // task-193: hopper（5 槽菜单）与 dispenser/dropper（3×3=9 槽菜单）复用通用容器槽序。
 enum class MenuKind { inventory, chest, crafting, furnace, hopper, dispenser, brewing, stonecutter, smithing, enchanting, anvil, grindstone };
-enum class ClickType { pickup = 0, quick_move = 1, swap = 2 };
+enum class ClickType {
+    pickup = 0, quick_move = 1, swap = 2, clone = 3, quick_craft = 5, pickup_all = 6
+};
 enum class Owner { none, player, top, cursor, drop };
 enum class Equipment { none, head, chest, legs, feet, offhand };
 enum class Components { prototype, known, unknown };
@@ -27,6 +30,8 @@ struct Click {
     int slot = -1;  // Protocol menu slot, or a recognized outside/no-slot sentinel.
     int button = 0;
     ClickType type = ClickType::pickup;
+    // Assembled from the start/add/end gesture. Never use predicted item or count fields.
+    std::span<const std::int32_t> drag{};
 };
 
 // An authoritative stack descriptor. The caller retains the actual Java/native stack value.
@@ -82,6 +87,7 @@ struct Rules {
     // Install a lossless writer before opting in to writes involving components.
     bool (*can_write)(const void*, SlotAddress, const Stack& before, const Stack& after,
                       SlotAddress after_source) noexcept = nullptr;
+    bool creative = false;
 };
 
 enum class Outcome { no_op, applied, rejected };

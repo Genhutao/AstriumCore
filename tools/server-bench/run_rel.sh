@@ -308,7 +308,7 @@ else
   fi
   PAPER_CHECKS=(grindstone managed_dimension dimension_light chunk_api inhabited_time world_query persistent_api checkpoint recipe_api
                 ray world_handle blockdata dig_progress placement_support vertical_placement offhand_placement
-                bucket cauldron ender_chest craft_batch)
+                bucket cauldron ender_chest craft_batch drop_keys menu_api tile_api)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \

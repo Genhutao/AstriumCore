@@ -364,15 +364,9 @@ public final class McTeam implements Team {
         if (entries == null) {
             throw new IllegalArgumentException("Entries cannot be null");
         }
-        final Set<String> added = new LinkedHashSet<>();
-        for (final String entry : entries) {
-            if (entry == null) {
-                throw new IllegalArgumentException("Entry cannot be null");
-            }
-            if (this.entries.add(entry)) {
-                added.add(entry);
-            }
-        }
+        final Set<String> added = new LinkedHashSet<>(entries);
+        if (added.contains(null)) throw new IllegalArgumentException("Entry cannot be null");
+        added.removeIf(entry -> !this.entries.add(entry));
         scoreboard.onTeamEntriesChanged(this, true, added);
     }
 
@@ -441,15 +435,9 @@ public final class McTeam implements Team {
         if (entries == null) {
             throw new IllegalArgumentException("Entries cannot be null");
         }
-        final Set<String> removed = new LinkedHashSet<>();
-        for (final String entry : entries) {
-            if (entry == null) {
-                throw new IllegalArgumentException("Entry cannot be null");
-            }
-            if (this.entries.remove(entry)) {
-                removed.add(entry);
-            }
-        }
+        final Set<String> removed = new LinkedHashSet<>(entries);
+        if (removed.contains(null)) throw new IllegalArgumentException("Entry cannot be null");
+        removed.removeIf(entry -> !this.entries.remove(entry));
         scoreboard.onTeamEntriesChanged(this, false, removed);
         return !removed.isEmpty();
     }
@@ -574,8 +562,11 @@ public final class McTeam implements Team {
             throw new IllegalStateException("Unregistered team");
         }
         registered = false;
-        entries.clear();
-        scoreboard.onTeamUnregistered(this);
+        try {
+            scoreboard.onTeamUnregistered(this);
+        } finally {
+            entries.clear();
+        }
     }
 
     void requireRegistered() {
@@ -604,7 +595,7 @@ public final class McTeam implements Team {
 
     /** 遍历器（诊断用：成员名迭代）。 */
     Iterator<String> entryIterator() {
-        return entries.iterator();
+        return Collections.unmodifiableSet(entries).iterator();
     }
 
     @Override

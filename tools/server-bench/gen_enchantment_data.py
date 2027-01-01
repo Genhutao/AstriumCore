@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate java/rt/src/com/mcchajian/rt/command/builtin/EnchantmentCompatData.java
-from the read-only reference dataset `reference/mcdata/enchantments_full.json`.
+from the read-only reference enchantments_full.json and enchantment_tags.json.
 
 Provenance: the reference file is the extracted 1.21.11 enchantment registry
 (43 entries with supportedItemIds / maxLevel / exclusive conflicts).  The
@@ -19,6 +19,8 @@ import argparse
 import json
 from pathlib import Path
 
+from enchantment_conflicts import resolve_conflicts
+
 TEMPLATE = '''package com.mcchajian.rt.command.builtin;
 
 import java.util.Collections;
@@ -34,7 +36,7 @@ import java.util.Set;
  * 冲突集），仅服务于 {@code /enchant} 的 vanilla 兼容性判定。
  *
  * <p>数据来源为真实游戏注册表导出（非手写猜测）：{@code supportedItemIds} 逐项列出
- * 可接受该附魔的物品 id；{@code conflicts} 是 exclusive_set 展开后的互斥附魔集合。
+ * 可接受该附魔的物品 id；按附魔各自声明的 exclusiveSet 与标签成员展开互斥关系。
  * 生成脚本：{@code tools/server-bench/gen_enchantment_data.py}（勿手改本文件）。
  */
 final class EnchantmentCompatData {
@@ -107,12 +109,15 @@ __CONFLICTS__
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--source', type=Path, required=True)
+    ap.add_argument('--tags', type=Path, help='Defaults to enchantment_tags.json next to --source')
     ap.add_argument('--out', type=Path, required=True)
     args = ap.parse_args()
     data = json.loads(args.source.read_text(encoding='utf8'))
     if not isinstance(data, list) or len(data) != 43:
         raise SystemExit(f'expected 43 enchantment entries, got {len(data)}')
     entries = sorted(data, key=lambda e: e['name'])
+    tags = args.tags or args.source.with_name('enchantment_tags.json')
+    graph = resolve_conflicts(entries, json.loads(tags.read_text(encoding='utf8')))
     keys, supported, conflicts = [], [], []
     for e in entries:
         name = e['name']
@@ -121,7 +126,7 @@ def main() -> int:
         items = sorted(set(e.get('supportedItemIds') or []))
         if not items:
             raise SystemExit(f'{name}: empty supportedItemIds')
-        conf = sorted(set(e.get('conflicts') or []))
+        conf = graph[name]
         keys.append(name)
         supported.append(','.join(items))
         conflicts.append(','.join(conf))

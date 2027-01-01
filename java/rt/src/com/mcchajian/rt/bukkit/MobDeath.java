@@ -29,7 +29,7 @@ final class MobDeath {
     MobDeath(EntityDamageByEntityEvent hit, int dimension, int lootContext, boolean loot,
              boolean hostile, boolean xpCapacity, int[] fallback) {
         this.dimension = dimension;
-        this.killer = (McPlayer) hit.getDamager();
+        this.killer = (McPlayer) hit.getDamageSource().getCausingEntity();
         LivingEntity entity = (LivingEntity) hit.getEntity();
         this.position = entity.getLocation().clone();
         var drops = loot ? rolls(entity.getName(), lootContext, fallback) : new ArrayList<ItemStack>();

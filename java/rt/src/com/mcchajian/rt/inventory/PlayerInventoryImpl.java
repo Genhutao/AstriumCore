@@ -67,6 +67,13 @@ public final class PlayerInventoryImpl implements PlayerInventory {
     /** 当前 hotbar 索引（0..8）。 */
     private int heldSlot;
     private EquipmentFrame equipmentFrame;
+    private InventoryFrame inventoryFrame;
+
+    synchronized byte[] wireSnapshot(int request, long acknowledged) {
+        if (request != InventoryFrame.ALL) return InventoryFrame.one(this, heldSlot, request);
+        if (inventoryFrame == null) inventoryFrame = new InventoryFrame();
+        return inventoryFrame.poll(this, heldSlot, acknowledged);
+    }
 
     synchronized byte[] equipmentSnapshot(long acknowledged) {
         if (equipmentFrame == null) equipmentFrame = new EquipmentFrame();
@@ -432,6 +439,69 @@ public final class PlayerInventoryImpl implements PlayerInventory {
     public synchronized boolean currentHandSlot(HandSlot slot) {
         if (slot == null || slot.selected != heldSlot || opaqueOrigins[slot.index] != null) return false;
         return slot.before == null ? isEmpty(slots[slot.index]) : slot.before.equals(slots[slot.index]);
+    }
+
+    /** Publish exactly one reserved throw against the hand captured before listener dispatch. */
+    public synchronized boolean commitThrow(CombatItem current, boolean consume,
+                                            java.util.function.BooleanSupplier publish) {
+        if (!matchesEquipment(current) || (current.before.getType() != Material.ENDER_PEARL &&
+                current.before.getType() != Material.EXPERIENCE_BOTTLE) ||
+                (current.index != heldSlot && current.index != InventoryLayout.SLOT_OFFHAND)) return false;
+        ItemStack remaining = null;
+        if (consume && current.before.getAmount() > 1) {
+            remaining = current.before.clone();
+            remaining.setAmount(remaining.getAmount() - 1);
+        }
+        if (!publish.getAsBoolean()) return false;
+        if (consume) setInternalItem(current.index, remaining);
+        return true;
+    }
+
+    private static boolean supportedArrow(Material type) {
+        return type == Material.ARROW || type == Material.SPECTRAL_ARROW;
+    }
+
+    /** Fire only lossless stacks. Never discard an opaque slot or a custom projectile patch. */
+    public synchronized java.util.List<HandSlot> plainArrows(CombatItem bow) {
+        if (!matchesEquipment(bow)) return java.util.List.of();
+        var result = new java.util.ArrayList<HandSlot>();
+        final ItemStack plain = new ItemStack(Material.ARROW, 1);
+        ItemStack spectral = null;
+        for (int order = -2; order < 36; order++) {
+            final int slot = order == -2 ? InventoryLayout.SLOT_OFFHAND : order == -1 ? heldSlot : order;
+            if (slot == bow.index || (order >= 0 && slot == heldSlot) || opaqueOrigins[slot] != null ||
+                    isEmpty(slots[slot])) continue;
+            final ItemStack item = slots[slot];
+            if (!supportedArrow(item.getType())) continue;
+            if (item.getType() == Material.SPECTRAL_ARROW && spectral == null)
+                spectral = new ItemStack(Material.SPECTRAL_ARROW, 1);
+            if (!(item.getType() == Material.ARROW ? plain : spectral).isSimilar(item)) continue;
+            result.add(handSlot(slot));
+        }
+        return result;
+    }
+
+    /**
+     * Listener dispatch, wear calculation and native slot reservation happen before entry.
+     * The publisher only consumes the ticket, without calling plugins or touching slots.
+     */
+    public synchronized boolean commitBow(CombatItem bow, HandSlot ammo, boolean consume,
+                                          ItemStack replacement, java.util.function.BooleanSupplier publish) {
+        if (!matchesEquipment(bow) ||
+                (bow.before.getType() != Material.BOW && bow.before.getType() != Material.CROSSBOW) ||
+                (bow.index != heldSlot && bow.index != InventoryLayout.SLOT_OFFHAND) ||
+                (ammo != null && (ammo.index == bow.index || !currentHandSlot(ammo) ||
+                        ammo.before == null || !supportedArrow(ammo.before.getType()))) ||
+                (consume && ammo == null)) return false;
+        ItemStack remaining = null;
+        if (consume && ammo.before.getAmount() > 1) {
+            remaining = ammo.before.clone();
+            remaining.setAmount(remaining.getAmount() - 1);
+        }
+        if (!publish.getAsBoolean()) return false;
+        if (replacement != bow.before) setInternalItem(bow.index, replacement);
+        if (consume) setInternalItem(ammo.index, remaining);
+        return true;
     }
 
     /** Avoid copying arbitrary item components on every ordinary 0x40 packet. */

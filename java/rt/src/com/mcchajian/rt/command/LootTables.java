@@ -30,6 +30,7 @@ import com.google.gson.JsonPrimitive;
 import com.mcchajian.rt.command.builtin.ItemModifiers;
 import com.mcchajian.rt.inventory.ModItemRegistry;
 import com.mcchajian.rt.mod.ModLoader;
+import com.mcchajian.rt.recipe.RecipeRegistry;
 
 /**
  * 战利品表求值器，供 {@code /loot}、生物死亡和实际方块掉落使用。
@@ -60,11 +61,48 @@ public final class LootTables {
 
     /** One bounded evaluation across all referenced tables and nested group entries. */
     static final class Evaluation {
-        final Set<String> active = new HashSet<>();
-        final Map<String, JsonObject> tables = new HashMap<>();
-        private final Map<JsonElement, Integer> costs = new IdentityHashMap<>();
-        private int remaining = 65536;
-        private int textLeft = 1024 * 1024;
+        private String rootId;
+        private LootDefinition root;
+        private Set<String> active;
+        private Map<String, LootDefinition> nested;
+        private final long generation;
+        private int remaining = LootDefinition.MAX_WORK;
+        private int textLeft = LootDefinition.MAX_TEXT;
+
+        Evaluation() {
+            this(COMMAND_CONTEXT.get() == null ? CommandFunctions.resourceGeneration()
+                    : CommandFunctions.automaticGeneration(), null);
+        }
+
+        Evaluation(long generation, LootDefinition prepared) {
+            this.generation = generation;
+            root = prepared;
+            if (prepared != null) textLeft -= prepared.characters;
+        }
+
+        boolean enter(String id, int depth) {
+            if (depth == 0) {
+                rootId = id;
+                return true;
+            }
+            if (id.equals(rootId)) return false;
+            if (active == null) {
+                active = new HashSet<>(4);
+                nested = new HashMap<>(4);
+            }
+            return active.add(id);
+        }
+
+        private EnchantmentTags tags;
+        private Map<JsonObject, EnchantmentTags.Options> choices;
+
+        EnchantmentTags.Options enchantments(JsonObject fn) {
+            if (tags == null) {
+                tags = new EnchantmentTags();
+                choices = new IdentityHashMap<>();
+            }
+            return choices.computeIfAbsent(fn, tags::compile);
+        }
 
         void charge(long amount, String id) {
             if (amount < 0 || amount > remaining) throw new IllegalArgumentException(
@@ -72,60 +110,34 @@ public final class LootTables {
             remaining -= (int) amount;
         }
 
-        private void validate(JsonElement json, int depth, String id) {
-            if (depth > 64) throw new IllegalArgumentException("Loot table JSON nesting too deep at " + id);
-            int before = remaining;
-            charge(1, id);
-            if (json.isJsonArray()) {
-                for (JsonElement child : json.getAsJsonArray()) validate(child, depth + 1, id);
-            } else if (json.isJsonObject()) {
-                var object = json.getAsJsonObject();
-                for (var entry : object.entrySet()) {
-                    charge(entry.getKey().length() / 128, id);
-                    int start = remaining;
-                    validate(entry.getValue(), depth + 1, id);
-                    if ("functions".equals(entry.getKey()) && entry.getValue().isJsonArray()) {
-                        costs.put(entry.getValue(), start - remaining);
-                    }
-                }
-                if (depth == 0 || object.has("entries")) {
-                    costs.put(object, before - remaining);
-                }
-            } else if (json.isJsonPrimitive() && json.getAsJsonPrimitive().isString()) {
-                charge(json.getAsString().length() / 128, id);
-            }
-        }
-
-        // The first walk pays for the full tree. Repeated references, rolls and large
-        // component-bearing split stacks cannot multiply that work without a limit.
+        // Repeated references, rolls and component-bearing split stacks retain
+        // their original cost even when another invocation already parsed the table.
         void repeat(JsonElement source, int extra, String id) {
-            if (extra > 0) charge((long) extra * costs.getOrDefault(source, 1), id);
+            if (extra > 0) {
+                var definition = id.equals(rootId) ? root : nested.get(id);
+                charge((long) extra * definition.cost(source), id);
+            }
         }
 
         JsonObject table(String id) {
             charge(1, id);
-            var prior = tables.get(id);
-            if (prior != null) {
-                repeat(prior, 1, id);
-                return prior;
+            boolean first = id.equals(rootId);
+            LootDefinition definition = first ? root : nested.get(id);
+            if (definition == null) {
+                if (!first && nested.size() >= 127) {
+                    throw new IllegalArgumentException("Loot table input limit exceeded at " + id);
+                }
+                definition = LootDefinition.read(id, generation);
+                if (definition == null) return null;
+                if (definition.characters > textLeft) {
+                    throw new IllegalArgumentException("Loot table input limit exceeded at " + id);
+                }
+                textLeft -= definition.characters;
+                if (first) root = definition;
+                else nested.put(id, definition);
             }
-            String text = readTableText(id);
-            if (text == null) throw new IllegalArgumentException("Unknown loot table: " + id);
-            if (text.length() > textLeft || tables.size() >= 128) {
-                throw new IllegalArgumentException("Loot table input limit exceeded at " + id);
-            }
-            textLeft -= text.length();
-            JsonElement json;
-            try {
-                json = JsonParser.parseString(text);
-            } catch (RuntimeException ex) {
-                throw new IllegalArgumentException("Invalid JSON in loot table " + id + ": " + ex.getMessage());
-            }
-            if (!json.isJsonObject()) throw new IllegalArgumentException("Loot table " + id + " must be a JSON object");
-            validate(json, 0, id);
-            var root = json.getAsJsonObject();
-            tables.put(id, root);
-            return root;
+            charge(definition.work, id);
+            return definition.root;
         }
     }
 
@@ -246,9 +258,23 @@ public final class LootTables {
         if (id == null) {
             throw new IllegalArgumentException("Invalid loot table id: " + rawTableId);
         }
-        final List<ItemStack> out = new ArrayList<ItemStack>();
-        evaluateTable(id, ThreadLocalRandom.current(), out, new Evaluation(), 0, null);
-        return out;
+        var roll = prepare(id);
+        if (roll == null) throw new IllegalArgumentException("Unknown loot table: " + id);
+        return roll.get();
+    }
+
+    /** Resolve once per destination command. Each recipient gets a fresh roll, budget and item stacks. */
+    public static Supplier<List<ItemStack>> prepare(String rawId) {
+        String id = CommandFunctions.normalizeId(rawId);
+        if (id == null) return null;
+        long generation = CommandFunctions.automaticGeneration();
+        LootDefinition definition = LootDefinition.read(id, generation);
+        if (definition == null) return null;
+        return () -> {
+            List<ItemStack> out = new ArrayList<>();
+            evaluateTable(id, ThreadLocalRandom.current(), out, new Evaluation(generation, definition), 0, null);
+            return out;
+        };
     }
 
     /**
@@ -293,14 +319,13 @@ public final class LootTables {
         }
         final String tableId = block.substring(0, colon + 1) + "blocks/"
                 + block.substring(colon + 1);
-        if (!exists(tableId)) {
-            return null;
-        }
         final List<ItemStack> out = new ArrayList<ItemStack>();
         final BlockContext prev = BLOCK_CONTEXT.get();
         BLOCK_CONTEXT.set(new BlockContext(block, blockProps, tool, propsKnown));
         try {
-            evaluateTable(tableId, ThreadLocalRandom.current(), out, new Evaluation(), 0, null);
+            if (!evaluateTable(tableId, ThreadLocalRandom.current(), out, new Evaluation(), 0, null)) {
+                return null;
+            }
         } finally {
             if (prev == null) {
                 BLOCK_CONTEXT.remove();
@@ -414,20 +439,23 @@ public final class LootTables {
         }
     }
 
-    private static void evaluateTable(final String id, final java.util.Random rng,
+    private static boolean evaluateTable(final String id, final java.util.Random rng,
                                       final List<ItemStack> out, final Evaluation visiting,
                                       final int depth, final Functions inherited) {
         if (depth > MAX_DEPTH) {
             throw new IllegalArgumentException("Loot table nesting too deep (>" + MAX_DEPTH
                     + ") at " + id);
         }
-        if (!visiting.active.add(id)) {
+        if (!visiting.enter(id, depth)) {
             throw new IllegalArgumentException("Loot table cycle detected at " + id);
         }
         try {
-            evaluateRoot(visiting.table(id), id, rng, out, visiting, depth, inherited);
+            JsonObject root = visiting.table(id);
+            if (root == null) return false;
+            evaluateRoot(root, id, rng, out, visiting, depth, inherited);
+            return true;
         } finally {
-            visiting.active.remove(id);
+            if (depth > 0) visiting.active.remove(id);
         }
     }
 
@@ -616,7 +644,9 @@ public final class LootTables {
                     throw new IllegalArgumentException("Loot table " + tableId
                             + ": invalid nested loot table id " + nested);
                 }
-                evaluateTable(normalized, rng, out, visiting, depth + 1, functions);
+                if (!evaluateTable(normalized, rng, out, visiting, depth + 1, functions)) {
+                    throw new IllegalArgumentException("Unknown loot table: " + normalized);
+                }
                 return;
             }
             default:
@@ -657,6 +687,24 @@ public final class LootTables {
                     count = numbers.looting(count, fn, context == null ? 0 : context.looting);
                 } else if ("minecraft:set_custom_data".equals(fnName) && COMMAND_CONTEXT.get() == null) {
                     // 自定义数据组件（如鱼的变种标签）不随掉落物携带：保留物品本体（见审计边界）。
+                } else if ("minecraft:enchant_randomly".equals(fnName)
+                        || "minecraft:enchant_with_levels".equals(fnName)) {
+                    Integer levels = null;
+                    if ("minecraft:enchant_with_levels".equals(fnName)) {
+                        if (!fn.has("levels")) throw new IllegalArgumentException("Missing enchantment levels");
+                        levels = numbers.integer(fn.get("levels"), 0, "enchant_with_levels.levels");
+                    }
+                    Map<String, Integer> rolled = visiting.enchantments(fn).roll(base, levels, rng);
+                    base = ItemModifiers.applyLootEnchantments(base, rolled);
+                } else if ("minecraft:furnace_smelt".equals(fnName)) {
+                    // The result supplies item kind and components. Preserve the number being processed.
+                    if (count > 0) {
+                        ItemStack result = RecipeRegistry.smeltingResult(base);
+                        if (result != null && !result.isEmpty()) {
+                            base = result;
+                            base.setAmount(1);
+                        }
+                    }
                 } else if ("minecraft:apply_bonus".equals(fnName)) {
                     final ToolInfo tool = currentTool();
                     if (tool != null || BLOCK_CONTEXT.get() != null) {
@@ -734,16 +782,19 @@ public final class LootTables {
         if (type == null) {
             return null;
         }
-        final String table = entityTableId(type);
-        if (table == null) {
-            return null;
-        }
+        final int separator = type.indexOf(':') + 1;
+        final String ns = type.substring(0, separator), path = type.substring(separator);
         final List<ItemStack> out = new ArrayList<ItemStack>();
         final EntityContext prev = ENTITY_CONTEXT.get();
         ENTITY_CONTEXT.set(new EntityContext(type, killedByPlayer, Math.max(0, looting),
                 fire, smeltsLoot));
         try {
-            evaluateTable(table, ThreadLocalRandom.current(), out, new Evaluation(), 0, null);
+            Evaluation evaluation = new Evaluation();
+            ThreadLocalRandom random = ThreadLocalRandom.current();
+            if (!evaluateTable(ns + "entities/" + path, random, out, evaluation, 0, null)
+                    && !evaluateTable(ns + "entity/" + path, random, out, evaluation, 0, null)) {
+                return null;
+            }
         } finally {
             if (prev == null) {
                 ENTITY_CONTEXT.remove();
@@ -909,7 +960,7 @@ public final class LootTables {
             return rng.nextDouble() < chance;
         }
         if ("minecraft:location_check".equals(type) && COMMAND_CONTEXT.get() != null) {
-            return COMMAND_CONTEXT.get().location.test(cond);
+            return COMMAND_CONTEXT.get().location.test(cond.deepCopy());
         }
         if ("minecraft:entity_properties".equals(type)) {
             final EntityContext ctx = ENTITY_CONTEXT.get();

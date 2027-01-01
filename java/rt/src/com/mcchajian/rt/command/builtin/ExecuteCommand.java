@@ -1484,20 +1484,15 @@ public final class ExecuteCommand implements BuiltinCommand {
         if (objective == null) {
             throw new ConditionError("Unknown scoreboard objective: " + objectiveName);
         }
-        String entry = token;
-        if (token.startsWith("@")) {
-            final List<Player> targets;
-            try {
-                targets = CommandSupport.playerTargets(resolver, token);
-            } catch (final IllegalArgumentException ex) {
-                throw new ConditionError(ex.getMessage());
-            }
+        try {
+            final var targets = ScoreHolders.resolve(resolver, board, token);
             if (targets.isEmpty()) return null;
             if (targets.size() != 1) throw new ConditionError("Only one score holder is allowed");
-            entry = targets.getFirst().getName();
+            final Score score = ScoreHolders.existing(objective, targets.getFirst());
+            return score == null ? null : score.getScore();
+        } catch (final IllegalArgumentException invalid) {
+            throw new ConditionError(invalid.getMessage());
         }
-        final Score score = objective.getScore(entry);
-        return score.isScoreSet() ? score.getScore() : null;
     }
 
     static int[] parseScoreRange(final String raw) {
@@ -1982,22 +1977,28 @@ public final class ExecuteCommand implements BuiltinCommand {
         final StoreWriter writer = switch (spec.kind) {
             case "score" -> {
                 final CommandSender resolver = ctx.sender(sender);
-                final List<String> holders;
-                if (spec.targets.startsWith("@")) {
-                    holders = CommandSupport.playerTargets(resolver, spec.targets)
-                            .stream().map(Player::getName).toList();
-                    if (holders.isEmpty()) {
-                        throw new ConditionError("No player was found matching " + spec.targets);
-                    }
-                } else {
-                    holders = List.of(spec.targets);
+                final var server = CommandSupport.server(resolver);
+                if (server == null || server.getScoreboardManager() == null) {
+                    throw new ConditionError("Scoreboard is unavailable.");
                 }
+                final Scoreboard board = server.getScoreboardManager().getMainScoreboard();
+                if (board == null) throw new ConditionError("Main scoreboard is unavailable.");
+                final Objective objective = board.getObjective(spec.objective);
+                if (objective == null) throw new ConditionError("Unknown scoreboard objective: " + spec.objective);
+                if (!objective.isModifiable()) throw new ConditionError("Cannot modify a read-only scoreboard objective: "
+                        + spec.objective);
+                final List<String> holders;
+                try {
+                    holders = ScoreHolders.resolve(resolver, board, spec.targets);
+                } catch (IllegalArgumentException invalid) {
+                    throw new ConditionError(invalid.getMessage());
+                }
+                if (holders.isEmpty()) throw new ConditionError("No player was found matching " + spec.targets);
                 yield value -> {
-                    for (final String holder : holders) {
-                        final String error = ScoreboardCommand.storeScore(resolver, holder,
-                                spec.objective, value);
-                        if (error != null) return error;
+                    if (board.getObjective(spec.objective) != objective) {
+                        return "Scoreboard objective changed during execution: " + spec.objective;
                     }
+                    for (String holder : holders) objective.getScore(holder).setScore(value);
                     return null;
                 };
             }

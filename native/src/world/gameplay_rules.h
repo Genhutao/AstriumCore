@@ -19,6 +19,7 @@ enum class Id : unsigned {
     DrowningDamage, FallDamage, FireDamage, FreezeDamage,
     EnterNether, PortalCreativeDelay, PortalDefaultDelay,
     WaterSourceConversion, LavaSourceConversion, SpawnMonsters, PlayersSleepingPercentage,
+    EnderPearlsVanishOnDeath,
     Count
 };
 
@@ -45,6 +46,7 @@ inline constexpr std::array<Spec, static_cast<unsigned>(Id::Count)> specs{{
     {"lava_source_conversion", "lavaSourceConversion", 0},
     {"spawn_monsters", "spawnMonsters", 1},
     {"players_sleeping_percentage", "playersSleepingPercentage", 100, true},
+    {"ender_pearls_vanish_on_death", "enderPearlsVanishOnDeath", 1},
 }};
 static_assert(specs.size() < 32);
 inline constexpr uint32_t valid_mask = (uint32_t{1} << specs.size()) - 1;

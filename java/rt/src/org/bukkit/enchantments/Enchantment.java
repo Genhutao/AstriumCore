@@ -1,5 +1,8 @@
 package org.bukkit.enchantments;
 
+import com.mcchajian.rt.command.EnchantmentTags;
+import com.mcchajian.rt.inventory.EnchantmentRules;
+
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -25,8 +28,8 @@ import net.kyori.adventure.text.Component;
  * </ul>
  *
  * <p><b>诚实未实现（UOE，消息写清缺什么）</b>：supported_items/primary_items 的
- * RegistryKeySet（需要 ItemType 注册表集合）、min/max modified cost 公式、伤害加成、
- * active slot groups（需要 slots 标签解析）、exclusive_with 集合、treasure 类 tag。
+ * RegistryKeySet（需要 ItemType 注册表集合）、伤害加成、
+ * active slot groups（需要 slots 标签解析）、exclusive_with 集合。
  *
  * <p><b>线缆 id</b>由 {@link #networkId()} 暴露给网络层编码器（ItemStack 的
  * {@code minecraft:enchantments} 组件 = VarInt(id) + VarInt(level)）；这是本运行时
@@ -345,9 +348,9 @@ public abstract class Enchantment implements org.bukkit.Keyed, org.bukkit.Transl
         return weight;
     }
 
-    /** 诅咒判定（真实语义：binding_curse / vanishing_curse 两条）。 */
+    /** Resolve the active curse tag. */
     public boolean isCursed() {
-        return keyPath.equals("binding_curse") || keyPath.equals("vanishing_curse");
+        return EnchantmentTags.cursed(networkId);
     }
 
     public Component displayName(final int level) {
@@ -360,38 +363,38 @@ public abstract class Enchantment implements org.bukkit.Keyed, org.bukkit.Transl
         return Component.translatable(translationKey());
     }
 
-    // ------------------------------------------------------------- 诚实未实现
+    // ------------------------------------------------------------- 属性与适用范围
 
     public org.bukkit.enchantments.EnchantmentTarget getItemTarget() {
         throw nie("getItemTarget", "需要 supported_items 的 ItemType 集合判定（ItemType 注册表未实现）");
     }
 
     public boolean isTreasure() {
-        throw nie("isTreasure", "需要 minecraft:treasure 附魔 tag 数据（datapack tag 未接入运行期）");
+        return EnchantmentTags.treasure(networkId);
     }
 
     public boolean conflictsWith(final Enchantment other) {
-        return !com.mcchajian.rt.inventory.EnchantmentRules.compatible(networkId, other.networkId());
+        return !EnchantmentRules.compatible(networkId, other.networkId());
     }
 
     public boolean canEnchantItem(final org.bukkit.inventory.ItemStack stack) {
-        return com.mcchajian.rt.inventory.EnchantmentRules.supported(networkId, stack);
+        return EnchantmentRules.supported(networkId, stack);
     }
 
     public boolean isTradeable() {
-        throw nie("isTradeable", "需要 minecraft:tradeable 附魔 tag 数据（datapack tag 未接入运行期）");
+        return EnchantmentTags.tradeable(networkId);
     }
 
     public boolean isDiscoverable() {
-        throw nie("isDiscoverable", "需要 minecraft:in_enchanting_table 附魔 tag 数据（datapack tag 未接入运行期）");
+        return EnchantmentTags.discoverable(networkId);
     }
 
     public int getMinModifiedCost(final int level) {
-        throw nie("getMinModifiedCost", "需要附魔 min_cost 公式（datapack 字段未接入运行期）");
+        return EnchantmentRules.minCost(networkId, level);
     }
 
     public int getMaxModifiedCost(final int level) {
-        throw nie("getMaxModifiedCost", "需要附魔 max_cost 公式（datapack 字段未接入运行期）");
+        return EnchantmentRules.maxCost(networkId, level);
     }
 
     public io.papermc.paper.enchantments.EnchantmentRarity getRarity() {

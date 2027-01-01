@@ -1,0 +1,12 @@
+name: SpectralProbe
+version: '1.0.0'
+main: probe.SpectralProbe
+api-version: '1.21'
+commands:
+  spectralprobe:
+    description: Exercise arrow event, state and inventory contracts
+    usage: /spectralprobe state
+    permission: spectralprobe.admin
+permissions:
+  spectralprobe.admin:
+    default: op

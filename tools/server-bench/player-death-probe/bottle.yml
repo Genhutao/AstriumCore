@@ -1,0 +1,12 @@
+name: BottleProbe
+version: '1.0.0'
+main: probe.BottleProbe
+api-version: '1.21'
+commands:
+  bottleprobe:
+    description: Exercise bottle impacts, pickup and restart
+    usage: /bottleprobe state
+    permission: bottleprobe.admin
+permissions:
+  bottleprobe.admin:
+    default: op

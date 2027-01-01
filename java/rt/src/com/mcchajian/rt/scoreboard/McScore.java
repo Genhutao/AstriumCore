@@ -31,6 +31,7 @@ public final class McScore implements Score {
     private final String entry;
     private int value;
     private boolean scoreSet;
+    private boolean triggerable;
     private boolean unregistered;
     private Component customName;
 
@@ -87,23 +88,25 @@ public final class McScore implements Score {
             throw new IllegalStateException("Cannot reset a score that is not set");
         }
         scoreSet = false;
+        triggerable = false;
         value = 0;
         ((McScoreboard) objective.getScoreboard()).onScoreReset(entry, objective.getName());
     }
 
     @Override
     public boolean isTriggerable() {
-        return "trigger".equals(objective.getCriteria());
+        objective.requireRegistered();
+        return scoreSet && triggerable;
     }
 
     @Override
-    public void setTriggerable(final boolean triggerable) {
-        // 只有 trigger 准则可触发（Bukkit 语义：其它准则抛 IllegalStateException）
-        if (!isTriggerable() && triggerable) {
-            throw new IllegalStateException(
-                    "Cannot make a non-trigger score triggerable (criteria="
-                    + objective.getCriteria() + ")");
+    public void setTriggerable(final boolean enabled) {
+        if (!"trigger".equals(objective.getCriteria())) {
+            throw new IllegalArgumentException("The criteria isn't 'trigger'");
         }
+        requireWritable();
+        if (!scoreSet) setScore(0);
+        triggerable = enabled;
     }
 
     @Override

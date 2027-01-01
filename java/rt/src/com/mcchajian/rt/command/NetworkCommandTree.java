@@ -1,5 +1,6 @@
 package com.mcchajian.rt.command;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -279,7 +280,7 @@ public final class NetworkCommandTree {
     //  再做 176 次权限检查（实测旧路径 ~90µs/次）。因此裁剪结果按 sender 缓存：
     //    · 命令表代次（CommandRegistry#commandGeneration）+ 表大小变化 → 立即失效；
     //    · OP 状态逐次校验（op/deop 立即生效）；
-    //    · 动态权限附件（PermissionAttachment）最迟 VIEW_TTL_NANOS 后生效。
+    //    · 玩家权限版本逐次校验。只依赖插件自定义状态的条件仍由 TTL 兜底。
     //  构建一次后，按键热路径只做前缀过滤；空前缀（"/"+Tab，最常见）直接返回缓存列表。
     // ==================================================================
 
@@ -287,10 +288,7 @@ public final class NetworkCommandTree {
     private static final Map<CommandSender, UsableView> VIEW_CACHE =
             Collections.synchronizedMap(new WeakHashMap<CommandSender, UsableView>());
 
-    /**
-     * 视图缓存有效窗口（纳秒）。动态改权限（插件 {@code addAttachment}）最迟在该窗口后
-     * 反映到树/补全；命令注册变化与 OP 状态不受窗口限制（逐次校验）。
-     */
+    /** 对无法提供代次的插件自定义权限判定保留有效窗口。 */
     private static final long VIEW_TTL_NANOS = 1_000_000_000L;
 
     /**
@@ -303,6 +301,13 @@ public final class NetworkCommandTree {
     static final class UsableView {
         /** 构建时的命令表代次（用于失效判断）。 */
         final long generation;
+        private final WeakReference<CommandSender> owner;
+        private final WeakReference<SimpleCommandMap> commandMap;
+        private final long commandRevision;
+        private final long permissionRevision;
+        private final List<String> prefixNames;
+        private final String[] folded;
+        final boolean containsAdvancement;
         /** 构建时的命令表大小（兜底识别外部直接 register 的变化）。 */
         final int mapSize;
         /** 构建时的 sender OP 状态（op/deop 后立即重建）。 */
@@ -316,16 +321,59 @@ public final class NetworkCommandTree {
         /** 裸 label → 命令（只含可用项；不可变）。 */
         final Map<String, Command> byLabel;
 
-        private UsableView(final long generation, final int mapSize, final boolean op,
+        private UsableView(final CommandSender sender, final SimpleCommandMap map,
+                           final long commandRevision, final long permissionRevision,
+                           final long generation, final int mapSize, final boolean op,
                            final long builtNanos, final List<String> names,
                            final List<String> labels, final Map<String, Command> byLabel) {
+            this.owner = new WeakReference<>(sender);
+            this.commandMap = new WeakReference<>(map);
+            this.commandRevision = commandRevision;
+            this.permissionRevision = permissionRevision;
             this.generation = generation;
             this.mapSize = mapSize;
             this.op = op;
             this.builtNanos = builtNanos;
             this.names = names;
+            this.containsAdvancement = names.contains("advancement") || names.contains("minecraft:advancement");
             this.labels = labels;
             this.byLabel = byLabel;
+
+            // NAME_ORDER groups case variants. Preserve the first spelling, as in distinct().
+            final var keys = new String[names.size()];
+            int size = 0;
+            ArrayList<String> unique = null;
+            for (String name : names) {
+                String key = name.toLowerCase(Locale.ENGLISH);
+                if (size != 0 && keys[size - 1].equals(key)) {
+                    if (unique == null) unique = new ArrayList<>(names.subList(0, size));
+                    continue;
+                }
+                if (unique != null) unique.add(name);
+                keys[size++] = key;
+            }
+            prefixNames = unique == null ? names : List.copyOf(unique);
+            folded = size == keys.length ? keys : java.util.Arrays.copyOf(keys, size);
+        }
+
+        /** Names sharing a prefix occupy one contiguous range. Both bounds are logarithmic. */
+        List<String> matching(String text) {
+            String prefix = text.toLowerCase(Locale.ENGLISH);
+            int left = 0, right = folded.length;
+            while (left < right) {
+                int mid = (left + right) >>> 1;
+                if (folded[mid].compareTo(prefix) < 0) left = mid + 1;
+                else right = mid;
+            }
+            if (left == folded.length || !folded[left].startsWith(prefix)) return List.of();
+            int first = left++;
+            right = folded.length;
+            while (left < right) {
+                int mid = (left + right) >>> 1;
+                if (folded[mid].startsWith(prefix)) left = mid + 1;
+                else right = mid;
+            }
+            return prefixNames.subList(first, left);
         }
     }
 
@@ -340,31 +388,34 @@ public final class NetworkCommandTree {
         if (sender == null || map == null) {
             return buildView(sender, map);
         }
-        final long generation = CommandRegistry.commandGeneration();
-        final int mapSize = map.getKnownCommands().size();
-        final boolean op = sender.isOp();
-        final long now = System.nanoTime();
-        synchronized (VIEW_CACHE) {
-            final UsableView cached = VIEW_CACHE.get(sender);
-            if (cached != null && cached.generation == generation
-                    && cached.mapSize == mapSize && cached.op == op
-                    && (now - cached.builtNanos) < VIEW_TTL_NANOS) {
-                return cached;
-            }
-            final UsableView built = buildView(sender, map);
-            VIEW_CACHE.put(sender, built);
-            return built;
+        final UsableView cached = VIEW_CACHE.get(sender);
+        if (cached != null && cached.owner.refersTo(sender) && cached.commandMap.refersTo(map)
+                && cached.generation == CommandRegistry.commandGeneration()
+                && cached.commandRevision == map.commandRevision()
+                && cached.mapSize == map.getKnownCommands().size() && cached.op == sender.isOp()
+                && cached.permissionRevision == permissionRevision(sender)
+                && System.nanoTime() - cached.builtNanos < VIEW_TTL_NANOS) {
+            return cached;
         }
+        // Never call plugin permission hooks under the cache monitor.
+        final UsableView built = buildView(sender, map);
+        VIEW_CACHE.put(sender, built);
+        return built;
     }
 
-    /** 构建一次裁剪视图（O(命令数) 权限检查；只在缓存未命中/失效时发生）。 */
+    private static long permissionRevision(CommandSender sender) {
+        return sender instanceof PermissionService.Revisioned permissions
+                ? permissions.commandPermissionRevision() : 0L;
+    }
+
     private static UsableView buildView(final CommandSender sender, final SimpleCommandMap map) {
         final long generation = CommandRegistry.commandGeneration();
+        final long commands = map == null ? 0L : map.commandRevision();
+        final long permissions = permissionRevision(sender);
         final Map<String, Command> known = (map != null) ? map.getKnownCommands() : null;
         final int mapSize = (known != null) ? known.size() : 0;
         final boolean op = (sender != null) && sender.isOp();
         final long builtNanos = System.nanoTime();
-
         final TreeSet<String> names = new TreeSet<>(TabCompletion.NAME_ORDER);
         final Map<String, Command> byLabel = new TreeMap<>();
         if (known != null) {
@@ -390,12 +441,13 @@ public final class NetworkCommandTree {
         }
         // 内置命令名（真实权限表反推）兜底：命令表里暂缺该名时补全仍知道它，
         // 但同样必须过权限 —— 「权限表里有名字」不等于「这个 sender 能用」。
-        for (final String name : BuiltinCommands.knownNames(serverOf(map))) {
-            if (permittedBuiltin(sender, name)) {
+        for (final String name : BuiltinCommands.nameView(serverOf(map))) {
+            // A registered command always wins dispatch, even when its permission denies access.
+            if ((known == null || !known.containsKey(name)) && permittedBuiltin(sender, name)) {
                 names.add(name);
             }
         }
-        return new UsableView(generation, mapSize, op, builtNanos,
+        return new UsableView(sender, map, commands, permissions, generation, mapSize, op, builtNanos,
                 Collections.unmodifiableList(new ArrayList<>(names)),
                 Collections.unmodifiableList(new ArrayList<>(byLabel.keySet())),
                 Collections.unmodifiableMap(byLabel));

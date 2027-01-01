@@ -107,23 +107,20 @@ final class TabCompletion {
             // declare_commands 树<b>同源</b>——同一份「按 sender 权限裁剪」视图
             // （usableBy = Command#testPermissionSilent = SimpleCommandMap#dispatch 的判定），
             // 绝不再直接遍历 getKnownCommands() 全表。
-            final List<String> names;
             if (map != null) {
-                // 视图按 sender 缓存：每次按键不再全表遍历 + 176 次权限检查。
-                names = NetworkCommandTree.usableView(sender, map).names;
-            } else {
-                // 无命令表（单测/独立使用）：权限表反推的内置命令名 + 同一权限判定。
-                names = allowedBuiltinNames(sender, server);
+                final var view = NetworkCommandTree.usableView(sender, map);
+                final List<String> matches = line.isEmpty() ? view.names : view.matching(line);
+                final List<String> visible = view.containsAdvancement
+                        ? currentAdvancementPermission(matches, sender, map, line) : matches;
+                // Preserve the full root view. Only non-empty prefixes use the suggestion limit.
+                return new Result(base, line.length(), true, !line.isEmpty() && visible.size() > DEFAULT_LIMIT
+                        ? visible.subList(0, DEFAULT_LIMIT) : visible);
             }
-            final List<String> visible = currentAdvancementPermission(names, sender, map, line);
-            if (line.isEmpty()) {
-                // 最常见路径（"/" + Tab，176+ 条候选）：直接复用缓存列表（已排序去重）。
-                return new Result(base, 0, true, visible);
-            }
-            return new Result(base, line.length(), true, finish(visible, line, DEFAULT_LIMIT, false));
+            final List<String> names = allowedBuiltinNames(sender, server);
+            return new Result(base, line.length(), true, line.isEmpty()
+                    ? names : finish(names, line, DEFAULT_LIMIT, false));
         }
 
-        // ---------------- 参数阶段 ----------------
         final String label = line.substring(0, spaceIndex);
         final String rest = line.substring(spaceIndex + 1);
         final int lastSpace = line.lastIndexOf(' ');
@@ -145,7 +142,7 @@ final class TabCompletion {
             known = true;
             provided = command.tabComplete(sender, label.toLowerCase(Locale.ENGLISH), args);
         } else {
-            final List<String> builtinNames = BuiltinCommands.knownNames(server);
+            final List<String> builtinNames = BuiltinCommands.nameView(server);
             final boolean builtin = containsIgnoreCase(builtinNames, label)
                     && NetworkCommandTree.permittedBuiltin(
                             sender, label.toLowerCase(Locale.ENGLISH));
@@ -209,7 +206,7 @@ final class TabCompletion {
      */
     private static List<String> allowedBuiltinNames(final CommandSender sender,
                                                     final Server server) {
-        final List<String> known = BuiltinCommands.knownNames(server);
+        final List<String> known = BuiltinCommands.nameView(server);
         final List<String> out = new ArrayList<>(known.size());
         for (final String name : known) {
             if (NetworkCommandTree.permittedBuiltin(sender, name)) {

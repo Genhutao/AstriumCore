@@ -79,7 +79,7 @@ def check_java(path):
     if not path.is_file():
         raise ValueError(f'expected Java executable, got {path}')
     result = subprocess.run([str(path), '-version'], check=True, capture_output=True,
-                            text=True, errors='replace', timeout=10)
+                            text=True, errors='replace', timeout=60)
     version = (result.stderr + result.stdout).strip()
     match = re.search(r'\bversion "(\d+)', version)
     if match is None or int(match[1]) < 17:

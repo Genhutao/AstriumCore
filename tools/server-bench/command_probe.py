@@ -308,6 +308,11 @@ def wait_until(fn, timeout: float = 2.0):
 # ---------------------------------------------------------------------------
 # probe state
 # ---------------------------------------------------------------------------
+# A request already claimed by the tick thread may complete during CommandBridge's
+# 3s admission + 6s completion grace. Keep one second for delivery and polling.
+COMMAND_REPLY_SECONDS = 10.0
+
+
 class Probe:
     def __init__(self, out: Path, port: int):
         self.out = out
@@ -323,29 +328,29 @@ class Probe:
             self.result['details'][name] = str(detail)[:500]
         print(('PASS ' if ok else 'FAIL ') + name + ('' if ok else ' :: ' + str(detail)[:240]))
 
-    def run(self, bot, cmdline: str, expect=None, timeout: float = 3.0):
+    def run(self, bot, cmdline: str, expect=None, timeout: float | None = None):
         start = len(bot.packets)
         bot.command(cmdline)
         if expect is None:
-            time.sleep(timeout)
+            time.sleep(3.0 if timeout is None else timeout)
             return texts_since(bot, start), start
-        end = time.monotonic() + timeout
-        joined = ''
-        while time.monotonic() < end:
+        end = time.monotonic() + (COMMAND_REPLY_SECONDS if timeout is None else timeout)
+        while True:
+            # Read once at the deadline too. Never resend a possibly executed command.
             joined = texts_since(bot, start)
-            if expect in joined:
+            remaining = end - time.monotonic()
+            if expect in joined or remaining <= 0:
                 return joined, start
-            time.sleep(0.03)
-        return joined, start
+            time.sleep(min(0.03, remaining))
 
-    def expect(self, label: str, bot, cmdline: str, text: str, timeout: float = 3.0):
+    def expect(self, label: str, bot, cmdline: str, text: str, timeout: float = COMMAND_REPLY_SECONDS):
         joined, start = self.run(bot, cmdline, text, timeout)
         ok = text in joined
         self.result['commands'][label] = {'cmd': cmdline, 'ok': ok, 'text': joined[:300]}
         self.check(label, ok, 'cmd=' + cmdline + ' got=' + joined[:240])
         return joined, start
 
-    def state(self, label: str, bot, cmdline: str, prefix: str, timeout: float = 3.0):
+    def state(self, label: str, bot, cmdline: str, prefix: str, timeout: float = COMMAND_REPLY_SECONDS):
         """Run a /cmdstate query; return the text after '<prefix> ... = '."""
         joined, _ = self.run(bot, cmdline, '=', timeout)
         out = None
@@ -510,10 +515,18 @@ def install_feature_fixtures(world: Path) -> None:
                             'minecraft:enchantments': [
                                 {'enchantments': '#minecraft:smelts_loot', 'levels': {'min': 1}}]}}}}},
     }
+    def cow_item(name):
+        result = {'type': 'minecraft:item', 'name': 'minecraft:' + name}
+        if name == 'leather':
+            result['functions'] = [{'function': 'minecraft:enchanted_count_increase',
+                                    'enchantment': 'minecraft:looting', 'count': 1.25, 'limit': 3}]
+        elif name == 'cooked_beef':
+            result.update(name='minecraft:beef', functions=[{'function': 'minecraft:furnace_smelt'}])
+        return result
+
     (entity_tables / 'cow.json').write_text(json.dumps({
         'type': 'minecraft:entity',
-        'pools': [{'rolls': 1, 'conditions': [condition],
-                   'entries': [{'type': 'minecraft:item', 'name': 'minecraft:' + item}]}
+        'pools': [{'rolls': 1, 'conditions': [condition], 'entries': [cow_item(item)]}
                   for item, condition in conditions.items()]}), encoding='utf8')
 
     catches = pack / 'data' / 'featprobe' / 'loot_table'
@@ -537,10 +550,37 @@ def install_feature_fixtures(world: Path) -> None:
     equipped = {'condition': 'minecraft:match_tool', 'predicate': {
         'items': 'minecraft:fishing_rod', 'predicates': {'minecraft:enchantments': [
             {'enchantments': 'minecraft:luck_of_the_sea', 'levels': {'min': 2}}]}}}
+    enchantment_tags = pack / 'data' / 'featprobe' / 'tags' / 'enchantment'
+    enchantment_tags.mkdir(parents=True)
+    for key, values in {
+        'book': ['#featprobe:allowed', {'id': 'missing:key', 'required': False}],
+        'allowed': ['minecraft:mending'],
+        'cycle': ['#featprobe:cycle'],
+        'unknown': ['missing:enchantment'],
+    }.items():
+        (enchantment_tags / (key + '.json')).write_text(json.dumps({'values': values}), encoding='utf8')
+    random_book = {'function': 'minecraft:enchant_randomly', 'options': '#featprobe:book'}
+    level_rod = {'function': 'minecraft:enchant_with_levels', 'options': ['minecraft:unbreaking'],
+                 'levels': {'type': 'minecraft:uniform', 'min': 30, 'max': 30}}
+    paired = {'condition': 'minecraft:match_tool', 'predicate': {'predicates': {
+        'minecraft:enchantments': [{'enchantments': ['minecraft:luck_of_the_sea', 'minecraft:fortune'],
+                                    'levels': 2},
+                                   {'enchantments': 'minecraft:lure', 'levels': {'min': 1}}]}}}
+    enough = {'condition': 'minecraft:table_bonus', 'enchantment': 'minecraft:lure', 'chances': [0, 1]}
+    plus = lambda count: {'function': 'minecraft:set_count', 'count': count, 'add': True}
     for name, pools in {
         'catch': [{**pool(item), 'conditions': [eligible, equipped]} for item in catch],
         'apple': [pool(apples)],
         'different': [pool(entry('apple', {'function': 'minecraft:set_custom_data', 'tag': {'catch': 22}}))],
+        'enchants': [pool(entry('book', random_book)),
+                     pool(entry('fishing_rod', {'function': 'minecraft:set_damage', 'damage': 0.5}, level_rod)),
+                     pool(entry('stone', random_book)),
+                     pool(entry('stone', {**random_book, 'only_compatible': False})),
+                     pool(entry('book', {'function': 'minecraft:enchant_with_levels', 'levels': 30,
+                                         'options': 'minecraft:silk_touch'}))],
+        'bad_tag': [pool(apples), pool(entry('book', {**random_book, 'options': '#featprobe:unknown'}))],
+        'cycle_tag': [pool(entry('book', {**random_book, 'options': '#featprobe:cycle'}))],
+        'bad_level': [pool(entry('book', {**level_rod, 'levels': -1}))],
         'weighted': [{'rolls': 3, 'entries': [disabled, entry('flint')]}],
         'empty': [pool({'type': 'minecraft:alternatives',
                         'children': [{'type': 'minecraft:empty'}, entry('bedrock')]})],
@@ -548,9 +588,25 @@ def install_feature_fixtures(world: Path) -> None:
                                                        'components': {'unknown:missing': 3}}))],
         'oversize': [pool(entry('diamond', {'function': 'minecraft:set_count', 'count': 2147483647}))],
         'many_rolls': [{'rolls': 2147483647, 'entries': [{'type': 'minecraft:empty'}]}],
+        'many_checks': [{'rolls': 3000, 'entries': [{'type': 'minecraft:empty', 'conditions': [
+            {'condition': 'minecraft:random_chance', 'chance': 1.0}] * 30}]}],
+        'overflow': [pool(entry('stone', plus(2147483647)))],
+        'trial_limit': [pool(entry('wheat', plus({'type': 'minecraft:binomial', 'n': 2147483647, 'p': 0.25})))],
+        'bad_bounds': [pool(entry('stone', {'function': 'minecraft:limit_count', 'limit': {'min': 9, 'max': 1}}))],
+        'both': [{**pool(entry('bone')), 'conditions': [paired, enough]}],
+        'crop': [pool(entry('carrot', {'function': 'minecraft:apply_bonus', 'enchantment': 'minecraft:fortune',
+                                        'formula': 'minecraft:binomial_with_bonus_count',
+                                        'parameters': {'extra': 2, 'probability': 1.0}}))],
+        'smelt': [pool(entry(raw, plus(3), {'function': 'minecraft:furnace_smelt'}))
+                  for raw in ('cod', 'oak_log', 'bedrock')],
+        'layers': [{'rolls': {'type': 'minecraft:binomial', 'n': 2, 'p': 1},
+                    'entries': [{'type': 'minecraft:loot_table', 'value': 'featprobe:apple',
+                                 'functions': [plus(1)]}], 'functions': [plus(3)]}],
     }.items():
-        (catches / (name + '.json')).write_text(json.dumps({'type': 'minecraft:fishing', 'pools': pools}),
-                                              encoding='utf8')
+        table = {'type': 'minecraft:fishing', 'pools': pools}
+        if name == 'layers':
+            table['functions'] = [{'function': 'minecraft:limit_count', 'limit': {'max': 7}}]
+        (catches / (name + '.json')).write_text(json.dumps(table), encoding='utf8')
 
     functions = root.parent / 'function'
     functions.mkdir()
@@ -640,6 +696,9 @@ def install_feature_fixtures(world: Path) -> None:
             {'function': 'minecraft:set_damage', 'damage': 0.5}]
     definitions = {
         'add': add,
+        'roll_book': random_book,
+        'roll_rod': level_rod,
+        'roll_cycle': {**random_book, 'options': '#featprobe:cycle'},
         'cap': [{'function': 'minecraft:reference', 'name': 'featprobe:add'},
                 {'function': 'minecraft:limit_count', 'limit': {'min': 1, 'max': 9}}],
         'bread': {'function': 'minecraft:set_item', 'item': 'minecraft:bread'},
@@ -662,6 +721,173 @@ def install_feature_fixtures(world: Path) -> None:
     }
     for key, definition in definitions.items():
         (mods / (key + '.json')).write_text(json.dumps(definition), encoding='utf8')
+
+
+def probe_disconnect_save(p, a, b, world):
+    # No pause or /list polling between disconnect and flush. The worker can
+    # already own the final write while its player is still in the Java list.
+    from persistence_probe import nbt_read
+
+    p.expect('save.quit.prepare', a, '/item replace entity ProbeB hotbar.8 with amethyst_shard 37',
+             'Replaced hotbar.8 of ProbeB with 37 amethyst_shard')
+    b.close()
+    joined, _ = p.run(a, '/save-all flush', 'Saved the game', 8.0)
+    p.check('save.quit.flush', 'Saved the game' in joined and 'Player save failed' not in joined, joined[:300])
+    joined = p.wait_list(a, 'There are 1 of')
+    p.check('save.quit.left', 'There are 1 of' in joined, joined[:200])
+    player_id = str(uuid.UUID(bytes=fp.offline_uuid('ProbeB')))
+    profile = world / 'playerdata' / (player_id + '.dat')
+    inventory = nbt_read(profile).get('Inventory', []) if profile.is_file() else []
+    stacks = [(entry.get('id'), entry.get('count')) for entry in inventory if entry.get('Slot') == 8]
+    p.check('save.quit.profile', stacks == [('minecraft:amethyst_shard', 37)], stacks)
+
+
+def probe_team_options(p, a, b):
+    """Modern team changes, transfer ordering and numeric command results."""
+    def expect(label, cmd, reply, sender=None):
+        p.expect('team.modern.' + label, sender or a, cmd, reply, timeout=6)
+
+    def frames(start):
+        return [body for pid, body, _ in b.packets[start:] if pid == 0x6B]
+
+    def members(team, method, *names):
+        return fp.vi(len(team)) + team.encode() + bytes([method]) + fp.vi(len(names)) + b''.join(
+            fp.vi(len(s)) + s.encode() for s in names)
+
+    def result(label, value):
+        expect(label, '/scoreboard players get Out tcount', f"on 'tcount' is {value}")
+
+    expect('setup', '/scoreboard objectives add tcount dummy', "Added objective 'tcount'")
+    for name in ('tsrc', 'tdst'):
+        expect('add.' + name, '/team add ' + name, "Added team '" + name + "'")
+    expect('denied', '/team modify tsrc color red', 'do not have permission', b)
+    expect('self', '/team join tsrc', "Added ProbeA to team 'tsrc'")
+    by_id = str(uuid.UUID(bytes=fp.offline_uuid('ProbeB')))
+    expect('uuid', '/team join tsrc ' + by_id, "Added ProbeB to team 'tsrc'")
+    expect('uuid.score', f'/scoreboard players set {by_id} tcount 5', "Set ProbeB's score")
+    expect('uuid.check', '/scoreboard players get ProbeB tcount', "on 'tcount' is 5")
+    expect('fake', '/team join tsrc OfflineHolder', "Added OfflineHolder to team 'tsrc'")
+    expect('list', '/execute store result score Out tcount run team list tsrc',
+           'members=[ProbeA, ProbeB, OfflineHolder]')
+    result('list.value', 3)
+    expect('stage', '/team join tdst ProbeB @a[name=MissingTarget]', 'No entity was found matching')
+    expect('unchanged', '/execute if entity @a[team=tsrc]', 'Test passed, count: 2')
+    start = len(b.packets)
+    expect('transfer', '/execute store result score Out tcount run team join tdst @a ProbeB',
+           "Added ProbeB to team 'tdst'")
+    result('transfer.value', 2)
+    expected = [members('tsrc', 4, 'ProbeA', 'ProbeB'), members('tdst', 3, 'ProbeA', 'ProbeB')]
+    wait_until(lambda: len(frames(start)) >= 2)
+    actual = frames(start)
+    p.check('team.modern.grouped_transfer', actual == expected,
+            [x.hex() for x in actual])
+    expect('former', '/team list tsrc', 'members=[OfflineHolder]')
+    expect('legacy.guard', '/team leave tsrc ProbeB', "is not in team 'tsrc'")
+    expect('title', '/team modify tdst displayName Team Inbox', "to 'Team Inbox'")
+    expect('see', '/team modify tdst seeFriendlyInvisibles false', "to false")
+    expect('friendly', '/team modify tdst friendlyFire false', "to false")
+    expect('nametag', '/team modify tdst nametagVisibility hideForOtherTeams', "to hideforotherteams")
+    expect('collision', '/team modify tdst collisionRule pushOwnTeam', "to pushownteam")
+    expect('invalid', '/team modify tdst collisionRule hideForOwnTeam', "Unknown team option value")
+    expect('death', '/scoreboard teams modify tdst deathMessageVisibility never', "to never")
+    expect('color', '/team modify tdst color dark_red', "to dark_red")
+    start = len(b.packets)
+    expect('reset', '/team modify tdst color reset', "to reset")
+    # Plain NBT string display, both flags off, visibility 2, collision 3, reset 21.
+    expected = b'\x04tdst\x02\x08\x00\x0aTeam Inbox\x00\x02\x03\x15'
+    wait_until(lambda: frames(start))
+    actual = frames(start)
+    p.check('team.modern.parameters', len(actual) == 1 and actual[0].startswith(expected),
+            [x.hex() for x in actual])
+    start = len(b.packets)
+    expect('styled', '/team modify tdst prefix {"text":"Inbox","color":"gold"}', "to 'Inbox'")
+    wait_until(lambda: frames(start))
+    actual = frames(start)
+    p.check('team.modern.prefix_wire', len(actual) == 1 and b'gold' in actual[0] and b'Inbox' in actual[0],
+            [x.hex() for x in actual])
+    expect('leave', '/execute store result score Out tcount run team leave @a[team=tdst]',
+           "Removed ProbeB from team 'tdst'")
+    result('leave.value', 2)
+    expect('clear', '/team leave OfflineHolder', "Removed OfflineHolder from team 'tsrc'")
+    for name in ('tsrc', 'tdst'):
+        expect('remove.' + name, '/team remove ' + name, "Removed team '" + name + "'")
+    expect('cleanup', '/scoreboard objectives remove tcount', "Removed objective 'tcount'")
+
+
+def probe_score_operations(p, a, b):
+    """Real packet delivery, exact results, multi-holder math and one-use triggers."""
+    def expect(label, cmd, reply, sender=None):
+        p.expect('score.math.' + label, sender or a, cmd, reply, timeout=6)
+
+    def score(label, holder, obj, value):
+        expect(label, f'/scoreboard players get {holder} {obj}', "on '" + obj + "' is " + str(value))
+
+    for objective, criterion in (('sbc', 'dummy'), ('sbr', 'dummy'), ('sbt', 'trigger')):
+        expect('add.' + objective, f'/scoreboard objectives add {objective} {criterion}',
+               f"Added objective '{objective}'")
+    expect('no_wildcard', '/scoreboard players set * sbc 10', 'No score holder matched *')
+    expect('get_missing', '/scoreboard players get Missing sbc', 'is not set')
+    expect('no_phantom', '/scoreboard players list', 'There are no tracked entries')
+    expect('set', '/execute store result score Result sbr run scoreboard players set @a sbc 7',
+           "Set ProbeB's score on 'sbc' to 7")
+    score('set.total', 'Result', 'sbr', 14)
+    expect('add', '/execute store result score Result sbr run scoreboard players add @a sbc 2',
+           "Added 2 to ProbeB")
+    score('add.total', 'Result', 'sbr', 18)
+    expect('factor', '/scoreboard players set Factor sbr -3', 'to -3')
+    start = len(b.packets)
+    expect('multiply', '/execute store result score Result sbr run scoreboard players operation @a sbc *= Factor sbr',
+           'Updated 2 scores')
+    score('multiply.total', 'Result', 'sbr', -54)
+    values = {('ProbeA', 'sbc', -27), ('ProbeB', 'sbc', -27), ('Result', 'sbr', -54)}
+    p.check('score.math.broadcast_all_updates',
+            wait_until(lambda: values <= set(decode_set_scores(b.packets, start)), 5),
+            decode_set_scores(b.packets, start))
+    score('holder.self', '@s', 'sbc', -27)
+    score('holder.filtered', '@a[name=ProbeB]', 'sbc', -27)
+    expect('get_multi_denied', '/scoreboard players get @a sbc', 'Only one score holder')
+    expect('alias', '/scoreboard players operation Factor sbr += Factor sbr', 'to -6')
+    expect('swap', '/scoreboard players operation ProbeA sbc >< Factor sbr', 'to -6')
+    score('swap.source', 'Factor', 'sbr', -27)
+    expect('aggregate', '/scoreboard players operation Total sbr += @a sbc', 'to -33')
+    expect('divide', '/scoreboard players operation Total sbr /= ProbeA sbc', 'to 5')
+    expect('floor', '/scoreboard players operation Total sbr /= ProbeA sbc', 'to -1')
+    expect('modulus', '/scoreboard players operation Total sbr %= ProbeB sbc', 'to -1')
+    expect('zero', '/scoreboard players set ProbeB sbc 0', 'to 0')
+    expect('zero.late', '/scoreboard players operation Total sbr /= @a[sort=nearest] sbc',
+           'Cannot divide by zero')
+    score('zero.unchanged', 'Total', 'sbr', -1)
+    expect('mod_zero', '/scoreboard players operation Total sbr %= ProbeB sbc', 'Cannot divide by zero')
+    expect('bad_sign', '/scoreboard players operation Total sbr ^= ProbeB sbc', 'Invalid operation')
+    expect('denied', '/scoreboard players operation @s sbc += ProbeA sbc', 'do not have permission', b)
+    expect('wildcard', '/scoreboard players operation * sbc = Result sbr', 'Updated 5 scores')
+    score('wildcard.first', 'ProbeB', 'sbc', -54)
+    score('wildcard.fake', 'Factor', 'sbc', -54)
+    expect('wildcard.store', '/execute store result score * sbc run scoreboard players get Factor sbr',
+           "on 'sbr' is -27")
+    score('wildcard.store.value', 'Result', 'sbc', -27)
+    expect('trigger.wrong', '/scoreboard players enable ProbeA sbc', 'not a trigger objective')
+    expect('trigger.command_wrong', '/trigger sbc', 'not a trigger objective', b)
+    expect('trigger.disabled', '/trigger sbt', 'Trigger is not enabled', b)
+    expect('trigger.denied', '/scoreboard players enable ProbeB sbt', 'do not have permission', b)
+    expect('trigger.enabled', '/execute store result score Result sbr run scoreboard players enable @a sbt',
+           "Enabled trigger 'sbt' for 2")
+    score('trigger.count', 'Result', 'sbr', 2)
+    expect('trigger.already', '/scoreboard players enable @a sbt', 'already enabled')
+    expect('trigger.invalid', '/trigger sbt add bad', 'Invalid trigger value', b)
+    expect('trigger.add', '/trigger sbt', 'for ProbeB: 0 -> 1', b)
+    expect('trigger.spent', '/trigger sbt add 2', 'Trigger is not enabled', b)
+    expect('trigger.partial', '/scoreboard players enable @a sbt', "Enabled trigger 'sbt' for 1")
+    expect('trigger.set', '/trigger sbt set -4', 'for ProbeB: 1 -> -4', b)
+    score('trigger.written', 'ProbeB', 'sbt', -4)
+    expect('trigger.result', '/execute store result score Result sbr run trigger sbt add 8',
+           'for ProbeA: 0 -> 8')
+    score('trigger.return', 'Result', 'sbr', 8)
+    expect('trigger.reset.prepare', '/scoreboard players enable ProbeB sbt', 'for 1')
+    expect('trigger.reset', '/scoreboard players reset ProbeB sbt', 'Reset score')
+    expect('trigger.reset.locked', '/trigger sbt', 'Trigger is not enabled', b)
+    for name in ('sbc', 'sbr', 'sbt'):
+        expect('remove.' + name, f'/scoreboard objectives remove {name}', f"Removed objective '{name}'")
 
 
 def probe_placements(p, a, b, extended=False):
@@ -1822,17 +2048,18 @@ def probe_live_entities(p, a, b):
     sword = 'diamond_sword[enchantments={"minecraft:looting":2,"minecraft:fire_aspect":1}]'
     expect('loot.equip', '/item replace entity ProbeA weapon.mainhand with ' + sword, 'Replaced weapon.mainhand')
     expect('loot.enchanted', f'/loot replace block 9 150 27 container.1 kill {cow}', 'Replaced 3 slot(s)')
+    expect('loot.multiplier', '/execute if items block 9 150 27 container.1 leather', 'Test passed, count: 3')
     expect('loot.looting', '/execute if items block 9 150 27 container.2 diamond', 'Test passed, count: 1')
     expect('loot.smelts', '/execute if items block 9 150 27 container.3 cooked_beef', 'Test passed, count: 1')
-    expect('loot.remote', remote + f'loot give ProbeB kill {near}', 'Gave 3 item stack(s) (3 item(s))')
+    expect('loot.remote', remote + f'loot give ProbeB kill {near}', 'Gave 3 item stack(s) (5 item(s))')
     expect('loot.not-dead', f'/data get entity {cow} Health 2', 'after scale factor of 2.00 is 20')
     expect('loot.intact', '/execute if items entity @s weapon.mainhand ' + sword, 'Test passed, count: 1')
     expect('loot.duplicate', '/loot give ProbeA kill @e[type=cow]', 'requires exactly one target')
     expect('loot.unsupported', '/loot give ProbeA kill ProbeB', 'Entity has no kill loot table')
     expect('loot.unknown', '/loot give ProbeA kill Nobody', 'No entity was found')
     expect('loot.cleanup', '/item clear ProbeA mainhand', 'Cleared mainhand')
-    for material in ('leather', 'diamond', 'cooked_beef'):
-        expect('loot.cleanup.' + material, '/clear ProbeB ' + material + ' 1', 'Cleared 1')
+    for material, count in (('leather', 3), ('diamond', 1), ('cooked_beef', 1)):
+        expect('loot.cleanup.' + material, f'/clear ProbeB {material} {count}', f'Cleared {count}')
     expect('release', remote + 'forceload remove 0 1', 'Removed force-load')
     expect('drop.cage', '/fill 12 149 23 14 152 25 glass hollow', 'Successfully filled')
     expect('drop', '/loot spawn 13 150 24 loot minecraft:carve/pumpkin', 'Dropped 1 item stack(s)')
@@ -1893,6 +2120,48 @@ def probe_fishing_loot(p, a, b):
     for i, table in enumerate(('gameplay/fishing', 'gameplay/fishing/fish', 'gameplay/fishing/junk')):
         expect('preset.' + str(i), f'/loot replace block {target} container.{10 + i} fish minecraft:{table} '
                + source + ' offhand', 'Replaced 1 slot(s)')
+    write = f'/loot replace block {target} container.'
+    for table, reason in (('overflow', 'count out of range'), ('many_checks', 'work limit exceeded'),
+                          ('trial_limit', 'work limit exceeded'), ('bad_bounds', 'max < min')):
+        expect('reject.' + table, write + '1 loot featprobe:' + table, reason)
+    expect('atomic', slot + '1 potion[potion_contents={potion:"minecraft:water"}]', 'Test passed, count: 1')
+    full = 'fishing_rod[enchantments={luck_of_the_sea:2,lure:1}]'
+    for name, tool in (('first', rod), ('second', 'fishing_rod[enchantments={lure:1}]'),
+                       ('level', 'fishing_rod[enchantments={luck_of_the_sea:3,lure:1}]')):
+        expect('needs-both.' + name, f'/loot insert {target} fish featprobe:both {source} {tool}', 'produced no items')
+    expect('both', write + f'13 fish featprobe:both {source} {full}', 'Replaced 1 slot(s)')
+    expect('both.bone', slot + '13 bone', 'Test passed, count: 1')
+    expect('crop', write + f'14 fish featprobe:crop {source} diamond_hoe[enchantments={{fortune:3}}]',
+           'Replaced 1 slot(s)')
+    expect('crop.amount', slot + '14 carrot', 'Test passed, count: 6')
+    expect('cooked', write + '15 loot featprobe:smelt', 'Replaced 3 slot(s)')
+    for i, item in enumerate(('cooked_cod', 'charcoal', 'bedrock')):
+        expect('cooked.' + item, slot + f'{15 + i} {item}', 'Test passed, count: 4')
+    expect('layer', write + '18 loot featprobe:layers', 'Replaced 2 slot(s)')
+    for i in (18, 19):
+        expect('layer.' + str(i), slot + f'{i} apple[custom_data~{{catch:19}}]', 'Test passed, count: 7')
+    expect('enchants', write + '20 loot featprobe:enchants', 'Replaced 5 slot(s)')
+    samples = ('enchanted_book[stored_enchantments={mending:1}]',
+               'fishing_rod[damage=32,enchantments={unbreaking:3}]',
+               'stone[enchantments={}]', 'stone[enchantments={mending:1}]',
+               'enchanted_book[stored_enchantments={silk_touch:1}]')
+    for i, sample in enumerate(samples):
+        expect('enchant.' + str(i), slot + f'{20 + i} {sample}', 'Test passed, count: 1')
+    for table, reason in (('cycle_tag', 'Cyclic enchantment tag'), ('bad_tag', 'Unknown enchantment'),
+                          ('bad_level', 'Invalid enchantment level')):
+        expect('reject.' + table, write + '20 loot featprobe:' + table, reason)
+    expect('enchant.intact', slot + '20 ' + samples[0], 'Test passed, count: 1')
+    for i, (base, modifier, expected) in enumerate((
+            ('book', 'roll_book', samples[0]), ('fishing_rod[damage=32]', 'roll_rod', samples[1]))):
+        place = f'block {target} container.{25 + i}'
+        expect('enchant.prepare.' + str(i), f'/item replace {place} with {base}', 'Replaced')
+        expect('enchant.modify.' + str(i), f'/item modify {place} featprobe:{modifier}', 'Modified 1 item(s)')
+        expect('enchant.read.' + str(i), slot + f'{25 + i} {expected}', 'Test passed, count: 1')
+    expect('enchant.loop', f'/item modify block {target} container.25 featprobe:roll_cycle', 'Cyclic enchantment tag')
+    expect('enchant.no-write', slot + '25 ' + samples[0], 'Test passed, count: 1')
+    for i in range(4):
+        expect('treasure.' + str(i), write + f'26 fish minecraft:gameplay/fishing/treasure {source} offhand',
+               'Replaced 1 slot(s)')
     expect('hand-error', f'/loot insert {target} {fish} offhand junk', 'Only one fishing tool is allowed')
     expect('clear', '/item clear ProbeA offhand', 'Cleared offhand')
     expect('spawn.cage', '/fill 2 145 20 6 149 24 glass hollow', 'Successfully filled')
@@ -1928,6 +2197,17 @@ def probe_fishing_loot(p, a, b):
                                        ('^ ~ ~', 'Local coordinates'))):
         expect('spawn.refuse.' + str(i), f'/loot spawn {pos} loot featprobe:apple', reason)
     expect('spawn.no-extra', f'/execute if entity {area}', 'Test passed, count: 4')
+    expect('trident.put', '/item replace entity ProbeB mainhand with trident', 'Replaced mainhand')
+    expect('trident.loyalty', '/enchant ProbeB loyalty 3', 'Applied enchantment')
+    expect('trident.channeling', '/enchant ProbeB channeling', 'Applied enchantment')
+    expect('trident.block', '/enchant ProbeB riptide', 'cannot support that enchantment')
+    expect('trident.verify', '/execute if items entity ProbeB mainhand '
+           'trident[enchantments={loyalty:3,channeling:1}]', 'Test passed, count: 1')
+    expect('trident.fresh', '/item replace entity ProbeB mainhand with trident[enchantments={riptide:2}]',
+           'Replaced mainhand')
+    for other in ('loyalty', 'channeling'):
+        expect('trident.conflict.' + other, '/enchant ProbeB ' + other, 'cannot support that enchantment')
+    expect('trident.clean', '/item clear ProbeB mainhand', 'Cleared mainhand')
 
 
 def probe_item_transfers(p, a, b):
@@ -2945,6 +3225,9 @@ def main() -> int:
                  '/scoreboard objectives setdisplay sidebar', 'Cleared display slot sidebar')
         p.expect('nonop.scoreboard', b, '/scoreboard objectives list', 'do not have permission')
 
+        probe_score_operations(p, a, b)
+        probe_team_options(p, a, b)
+
         # ================= 6d. /team + /teammsg（真实 McTeam + 0x6B 包 + 同队消息） =================
         p.expect('team.add', a, '/team add probes', "Added team 'probes'")
         st_b = len(b.packets)
@@ -2995,6 +3278,17 @@ def main() -> int:
         p.expect('pvp.initial', a, '/gamerule pvp',
                  'Gamerule pvp is currently set to: true')
         p.expect('pvp.bad value', a, '/gamerule pvp maybe', 'Expected true or false')
+        # World PvP is on and the main team explicitly disables friendly fire.
+        st_a = len(a.packets)
+        b.send(0x19, fp.vi(a.entity_id) + fp.vi(1) + b'\x00')
+        p.expect('pvp.team.attacker barrier', b, '/teammsg pvp-team-barrier',
+                 'You whisper to your team', timeout=6.0)
+        time.sleep(0.9)
+        blocked_team = pids_since(a, st_a)
+        p.check('pvp.team blocks damage, animation and knockback',
+                not ({0x19, 0x29, 0x66, 0x63} & set(blocked_team)), blocked_team[:40])
+        p.expect('pvp.team.allows', a, '/team friendlyfire probes true',
+                 "Set friendlyfire of team 'probes' to true")
         p.expect('pvp.off', a, '/gamerule pvp false',
                  'Gamerule pvp is now set to: false')
         p.expect('pvp.off.query', a, '/gamerule pvp',
@@ -3002,19 +3296,33 @@ def main() -> int:
         st_a = len(a.packets)
         st_b = len(b.packets)
         b.send(0x19, fp.vi(a.entity_id) + fp.vi(1) + b'\x00')
+        # A reply on the attacking connection proves its preceding attack has
+        # reached the server before switching the rule back. Check rejection
+        # in the flushed host log as well, so a dropped attack cannot pass.
+        p.expect('pvp.off.attacker barrier', b, '/teammsg pvp-off-barrier',
+                 'You whisper to your team', timeout=6.0)
         time.sleep(0.9)
         blocked_a = pids_since(a, st_a)
         blocked_b = pids_since(b, st_b)
         p.check('pvp=false: player attack rejected on ProbeA (no 0x19/0x29/0x66/0x61/0x42)',
                 not ({0x19, 0x29, 0x66, 0x61, 0x42} & set(blocked_a)),
                 {'a': blocked_a[:40], 'b': blocked_b[:40]})
+        # Keep all three exact health transitions reproducible even if a
+        # saturated regeneration tick occurs between two command replies.
+        p.expect('damage.regen.initial', a, '/gamerule naturalRegeneration',
+                 'naturalRegeneration is currently set to: true')
+        p.expect('damage.regen.off', a, '/gamerule naturalRegeneration false',
+                 'naturalRegeneration is now set to: false')
         p.expect('pvp.on', a, '/gamerule pvp true',
                  'Gamerule pvp is now set to: true')
         p.expect('pvp.on.query', a, '/gamerule pvp',
                  'Gamerule pvp is currently set to: true')
         st_a = len(a.packets)
         b.send(0x19, fp.vi(a.entity_id) + fp.vi(1) + b'\x00')
-        time.sleep(0.9)
+        # Combat settlement and the victim-only health sync can be separate
+        # writes. A slow tick must not turn a later real hit into a false failure.
+        wait_until(lambda: {0x19, 0x29, 0x66}.issubset(pids_since(a, st_a))
+                   and any(h < 20.0 for h in decode_set_health(a.packets, st_a)), 6.0)
         hit_a = pids_since(a, st_a)
         hit_health = decode_set_health(a.packets, st_a)
         p.check('pvp=true: player attack hits ProbeA (0x19 + 0x29 + 0x66 health drop)',
@@ -3023,6 +3331,8 @@ def main() -> int:
                 {'pids': hit_a[:50], 'set_health': hit_health[:6]})
 
         # ================= 6e. /damage（真实 entityDamage 池结算 + 0x66 Set Health） =================
+        damage_start = len(b.packets)
+        observer_start = len(a.packets)
         p.expect('damage ProbeB 4', a, '/damage ProbeB 4',
                  'Damaged ProbeB for 4.0 (health 20.0 -> 16.0)')
         p.expect('damage ProbeB 2 magic (health persists in pool)', a,
@@ -3030,6 +3340,23 @@ def main() -> int:
                  'Damaged ProbeB for 2.0 (health 16.0 -> 14.0) [cause=magic]')
         p.expect('damage ProbeB 1 generic', a, '/damage ProbeB 1 generic',
                  'Damaged ProbeB for 1.0 (health 14.0 -> 13.0) [cause=generic]')
+        wait_until(lambda: 13.0 in decode_set_health(b.packets, damage_start), 6.0)
+        victim_values = decode_set_health(b.packets, damage_start)
+        observer_values = decode_set_health(a.packets, observer_start)
+        transitions = (16.0, 14.0, 13.0)
+        p.check('damage.health updates reach ProbeB in order',
+                tuple(dict.fromkeys(h for h in victim_values if h in transitions)) == transitions, victim_values)
+        p.check('damage.health updates are private to ProbeB',
+                not any(h in transitions for h in observer_values), observer_values)
+        self_start = len(a.packets)
+        p.expect('damage.self via positioned @s', a, '/execute as ProbeA at ProbeB run damage @s 1 generic',
+                 'Damaged ProbeA for 1.0')
+        victim_after = hit_health[-1] - 1.0 if hit_health else None
+        p.check('damage.self syncs the live player behind @s',
+                wait_until(lambda: victim_after in decode_set_health(a.packets, self_start), 6.0),
+                decode_set_health(a.packets, self_start))
+        p.expect('damage.regen.restore', a, '/gamerule naturalRegeneration true',
+                 'naturalRegeneration is now set to: true')
         p.expect('damage.zero rejected', a, '/damage ProbeB 0', 'Invalid damage amount: 0')
         p.expect('damage.unknown cause', a, '/damage ProbeB 1 bogus_cause',
                  'Unknown damage cause: bogus_cause')
@@ -4717,6 +5044,7 @@ def main() -> int:
                 before != after, f'before={before} after={after}')
         joined, _ = p.run(a, '/save-all flush', 'Saved the game', 8.0)
         p.check('save-all flush replies saved', 'Saved the game' in joined, joined[:200])
+        probe_disconnect_save(p, a, b, world)
 
         # ================= 12. stop（真实停机 + 优雅退出） =================
         joined, _ = p.run(a, '/stop', 'Stopping the server', 4.0)
@@ -4764,6 +5092,9 @@ def main() -> int:
             worldsave_lines[-3:])
     p.check('host log shows cmdstate state queries executed',
             '[cmdstate] STATE 10 100 10 = minecraft:stone' in log_text)
+    blocked_at = log_text.find('pvp is disabled (gamerule pvp=false)')
+    p.check('host log confirms PvP rejection before hit',
+            blocked_at >= 0 and 'result=HIT | EntityDamageByEntityEvent accepted' in log_text[blocked_at:])
     p.result['worldsave_log'] = worldsave_lines[-5:]
     p.result['failed'] = p.failed
     p.result['pass'] = not p.failed

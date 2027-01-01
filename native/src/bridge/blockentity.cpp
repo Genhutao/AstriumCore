@@ -584,9 +584,26 @@ bool decode_stack(mc_nbt_tag* item, Stack& out) {
     return mc_nbt_count(item) == 0 || mc_nbt::serialize_to(item, out.payload);
 }
 
+bool read_presentation(mc_nbt_tag* root, Snapshot& result) {
+    result.presentation.reset();
+    Tag fields = tag();
+    for (const char* key : {"CustomName", "lock", "Lock"}) {
+        auto* field = mc_nbt_find(root, key);
+        if (!field) continue;
+        if (!fields) fields = tag(mc_nbt_new_compound(nullptr));
+        if (!fields || !append(fields.get(), tag(mc_nbt::clone(field)))) return false;
+    }
+    if (!fields) return true;
+    auto payload = std::make_shared<std::vector<std::uint8_t>>();
+    if (!mc_nbt::serialize_to(fields.get(), *payload)) return false;
+    result.presentation = std::move(payload);
+    return true;
+}
+
 Status decode_entity(mc_nbt_tag* entity, Entry& entry) {
     if (!mc_nbt::serialize_to(entity, entry.entity)) return Status::unreadable;
     if (mc_nbt_find(entity, "LootTable")) return Status::loot_pending;
+    if (!read_presentation(entity, entry.snapshot)) return Status::unreadable;
     const Kind kind = entry.snapshot.kind;
     entry.snapshot.slot_count = container_slots(kind);
     if (furnace(kind)) {
@@ -717,6 +734,35 @@ bool valid_brewing_slot(int slot, const Stack& stack) {
     return brewing::may_place(slot, stack.id.c_str()) && (slot >= BREWING_BOTTLES || stack.count == 1);
 }
 
+// The patch is a named compound, never the replacement for a whole entity.
+// A selected, absent key removes only that key. Preserve other owners' data.
+bool apply_tile_fields(mc_nbt_tag* entity, const TilePatch& patch) {
+    Tag values = parse(patch.values);
+    std::vector<std::uint8_t> checked;
+    if (!values || !mc_nbt::serialize_to(values.get(), checked) || checked != patch.values ||
+        *mc_nbt_name(values.get()) != '\0') return false;
+    std::size_t supplied = 0;
+    for (const auto& [bit, name] : std::array{
+            std::pair{TilePatch::persistent_data, "PublicBukkitValues"},
+            std::pair{TilePatch::custom_name, "CustomName"},
+            std::pair{TilePatch::lock, "lock"}}) {
+        if (!(patch.fields & bit)) continue;
+        if (auto* next = mc_nbt_find(values.get(), name)) {
+            ++supplied;
+            const int type = mc_nbt_type(next);
+            if (type != MC_NBT_COMPOUND &&
+                !(bit == TilePatch::custom_name && (type == MC_NBT_STRING || type == MC_NBT_LIST)))
+                return false;
+            if (!set(entity, tag(mc_nbt::clone(next)))) return false;
+        } else {
+            (void)mc_nbt_remove(entity, name);
+            if (mc_nbt_find(entity, name)) return false;
+        }
+        if (bit == TilePatch::lock) (void)mc_nbt_remove(entity, "Lock");
+    }
+    return supplied == mc_nbt_count(values.get());
+}
+
 Status update_entity(const Edit& edit, Entry& next) {
     std::array<const Stack*, kMaxSlots> slot_updates{};
     bool changed_slots = false;
@@ -753,11 +799,14 @@ Status update_entity(const Edit& edit, Entry& next) {
     const bool changed_brew_fuel =
         edit.brew_fuel && *edit.brew_fuel != next.snapshot.brew_fuel;
     if (!changed_slots && !changed_timers && !changed_cooldown && !changed_triggered &&
-        !changed_brew_time && !changed_brew_fuel) {
+        !changed_brew_time && !changed_brew_fuel && !edit.tile) {
         return Status::ok;
     }
     Tag entity = parse(next.entity);
     if (!entity) return Status::unreadable;
+    if (edit.tile && !apply_tile_fields(entity.get(), *edit.tile)) return Status::invalid;
+    if (edit.tile && (edit.tile->fields & (TilePatch::custom_name | TilePatch::lock)) &&
+        !read_presentation(entity.get(), next.snapshot)) return Status::invalid;
     if (changed_slots) {
         Tag items = tag(mc_nbt_new_list("Items", MC_NBT_COMPOUND));
         if (!items) return Status::unreadable;
@@ -946,7 +995,8 @@ Status commit_many_locked(const mc_chunk_store* store, std::span<const Edit> edi
         const auto [x, y, z] = edit.position;
         const Kind kind = create ? create_missing : current->snapshot.kind;
         if (kind_of_state(mc_store_get(store, x, y, z)) != kind) return Status::stale;
-        if (edit.slots.empty() && !edit.timers) continue;
+        if (edit.slots.empty() && !edit.timers && !edit.tile && !edit.transfer_cooldown &&
+            !edit.triggered && !edit.brew_time && !edit.brew_fuel) continue;
         Entry next = *current;
         if (create) {
             // 仅命令允许在已有容器方块上补建缺失的 BE。先备好候选，失败绝不发布空实体。
@@ -1233,7 +1283,10 @@ int commit_command_blocks(mc_chunk_store* store, std::span<const mc::command::Ed
         // A state-only edit (e.g. waterlogging a sign) retains its opaque
         // block entity. Clear old data when replacing the underlying block.
         const bool replace = !row.template_payload.empty() || row.old_kind != row.new_kind ||
-                (row.unmanaged_before && row.before != row.after &&
+                // All colors share one shulker storage shape. A material
+                // change still creates a fresh block entity and invalidates
+                // old inventory handles. Property changes retain the entity.
+                ((row.unmanaged_before || row.old_kind != Kind::none) && row.before != row.after &&
                  mc_reg_block_of_state_exact(row.before) != mc_reg_block_of_state_exact(row.after)) ||
                 (row.old_kind != Kind::none && (destroy || (row.copy && row.source != pos)));
         if (!replace && row.before == row.after) continue;
@@ -1300,6 +1353,83 @@ int commit_command_blocks(mc_chunk_store* store, std::span<const mc::command::Ed
         if (!result.inserted) result.position->second = std::move(result.node.mapped());
     }
     return static_cast<int>(edits.size());
+}
+
+// The inventory may be read through either half. Recompute the ordering on
+// every commit and compare both incarnations before publishing either half.
+// No object pointer, directory or JNI reference escapes the repository lock.
+Status tile_inventory(const mc_chunk_store* store, Position hit, const TileRequest& request,
+                      TileView& result) {
+    result = {};
+    if (!loaded(store, hit)) return Status::invalid;
+    std::lock_guard guard(repository_mutex);
+    const Kind kind = kind_of_state(mc_store_get(store, hit.x, hit.y, hit.z));
+    if (kind == Kind::none) return Status::absent;
+    auto layout = ChestLayout{kind, hit, std::nullopt};
+    if (request.joined) {
+        if (!chest_kind(kind)) return Status::invalid;
+        layout = chest_layout_locked(store, hit, kind);
+        if (layout.kind == Kind::none) return Status::stale;
+    }
+    const int count = layout.second ? 2 : 1;
+    const int size = container_slots(kind);
+    const auto* change = request.change;
+    if (change && ((count == 2) != (request.revisions[1] != 0) ||
+        (change->fields && request.joined))) return Status::stale;
+    bool unchanged = !change && (count == 2 || !request.revisions[1]);
+    std::array<Entry*, 2> entries{};
+    for (int i = 0; i < count; ++i) {
+        auto& part = result.parts[i];
+        part.position = i == 0 ? layout.first : *layout.second;
+        const auto [x, y, z] = part.position;
+        part.state = mc_store_get(store, x, y, z);
+        if (kind_of_state(part.state) != kind) return Status::stale;
+        auto& chunk = repository[store][chunk_of(part.position)];
+        auto it = chunk.find(part.position);
+        if (it == chunk.end()) it = chunk.emplace(part.position, load(store, part.position, kind)).first;
+        auto& entry = it->second;
+        if (entry.status != Status::ok && entry.status != Status::absent) return entry.status;
+        const auto& current = entry.snapshot;
+        if (current.kind != kind || !current.revision) return Status::stale;
+        entries[i] = &entry;
+        unchanged &= current.revision == request.revisions[i];
+        if (!change) continue;
+        if (current.incarnation != request.incarnations[i] || !request.revisions[i]) return Status::stale;
+        // Furnace, brewing and hopper timers tick independently of the slots.
+        // Permit a slot-only mutation across those ticks without rewinding them.
+        if (current.revision != request.revisions[i] &&
+            (change->fields || current.slot_revision != request.slot_revisions[i])) return Status::stale;
+    }
+    if (unchanged) return Status::ok;
+    if (change) {
+        auto slots = request.slots;
+        for (const auto& slot : slots) if (slot.slot < 0 || slot.slot >= size * count) return Status::invalid;
+        const auto split = std::partition(slots.begin(), slots.end(),
+            [size](const SlotEdit& slot) { return slot.slot < size; });
+        auto n = static_cast<std::size_t>(split - slots.begin());
+        for (auto& slot : slots.subspan(n)) slot.slot -= size;
+        Edit edits[2]{{layout.first, entries[0]->snapshot.revision, slots.first(n)},
+                      {layout.second.value_or(Position{}), count == 2 ? entries[1]->snapshot.revision : 0,
+                       slots.subspan(n)}};
+        if (change->fields & TilePatch::metadata) edits[0].tile = change;
+        if (change->fields & TilePatch::furnace_timers) edits[0].timers = &change->timers;
+        if (change->fields & TilePatch::cooldown) edits[0].transfer_cooldown = &change->transfer_cooldown;
+        if (change->fields & TilePatch::brewing_time) edits[0].brew_time = &change->brew_time;
+        if (change->fields & TilePatch::fuel) edits[0].brew_fuel = &change->brew_fuel;
+        const auto status = commit_many_locked(store, std::span(edits).first(count), kind);
+        if (status != Status::ok) return status;
+    }
+    for (int i = 0; i < count; ++i) {
+        auto& part = result.parts[i];
+        const auto& entry = *entries[i];
+        part.size = size;
+        part.revision = entry.snapshot.revision;
+        part.incarnation = entry.snapshot.incarnation;
+        part.slot_revision = entry.snapshot.slot_revision;
+        part.entity = entry.entity;
+    }
+    result.count = count;
+    return Status::ok;
 }
 
 Status read(const mc_chunk_store* store, Position pos, Kind kind, Snapshot& out) {
@@ -1467,7 +1597,8 @@ Status apply_block(mc_chunk_store* store, Position pos, std::uint32_t expected_s
         return mc::store_detail::compare_exchange(store, pos.x, pos.y, pos.z,
                                                   expected_state, new_state) != 0;
     };
-    if (before == after) {
+    if (before == after && (before == Kind::none ||
+            mc_reg_block_of_state_exact(expected_state) == mc_reg_block_of_state_exact(new_state))) {
         return replace_state() ? Status::ok : Status::stale;
     }
     if (previous && (previous->changed || previous->status == Status::ok ||

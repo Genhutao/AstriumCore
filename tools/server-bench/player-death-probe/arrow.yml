@@ -1,0 +1,12 @@
+name: ArrowProbe
+version: '1.0.0'
+main: probe.ArrowProbe
+api-version: '1.21'
+commands:
+  arrowprobe:
+    description: Exercise arrow event, state and inventory contracts
+    usage: /arrowprobe state
+    permission: arrowprobe.admin
+permissions:
+  arrowprobe.admin:
+    default: op

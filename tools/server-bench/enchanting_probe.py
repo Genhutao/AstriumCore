@@ -183,14 +183,34 @@ def latest_state(bot, start=0):
 
 def setup_command(bot, command, timeout=20):
     """Wait for the command's own reply before timing a dependent window action."""
+    verb = command.split()[0]
     prefix = {'setblock': 'Changed the block at', 'gamemode': 'Set own game mode',
               'clear': 'Cleared the inventory', 'xp': 'Gave ', 'give': 'Gave ',
-              'enchant': 'Applied enchantment'}[command.split()[0]]
-    start = len(bot.packets)
-    bot.command(command)
-    if not bot.wait_text(prefix, start=start, timeout=timeout):
-        replies = [p[1][:120] for p in bot.packets[start:] if p[0] == 0x77]
-        raise RuntimeError(f'No {prefix!r} response to {command!r}: {replies[:3]}, bot={bot.error}')
+              'enchant': 'Applied enchantment', 'item': 'Replaced '}[verb]
+    expected = prefix.encode('utf-8')
+    # A missing reply can mean that the tick already owns the command. Only a
+    # matching null response from CommandBridge certifies it was never executed.
+    rejected = f'命令未执行（命令通道失败）: /{verb} -- Java executeFromNetwork 返回 null'.encode('utf-8')
+    deadline = time.monotonic() + timeout
+    first = len(bot.packets)
+    for attempt in range(1, 4):
+        start = len(bot.packets)
+        bot.command(command)
+        packet = bot.wait_packet(
+            lambda p: (p[0] in (0x77, 0x3F, 0x21) and expected in p[1])
+            or (p[0] == 0x77 and rejected in p[1]),
+            start=start, timeout=max(0, deadline - time.monotonic()))
+        if packet is None:
+            break
+        if expected in packet[1]:
+            return
+        delay = 0.2 * attempt
+        if attempt == 3 or time.monotonic() + delay >= deadline:
+            break
+        print(f'[setup] {command!r} explicitly rejected before execution, retry {attempt}/2')
+        time.sleep(delay)
+    replies = [p[1][:180] for p in bot.packets[first:] if p[0] == 0x77]
+    raise RuntimeError(f'No {prefix!r} response to {command!r}: {replies[:3]}, bot={bot.error}')
 
 
 def menu_snapshot(bot, start, window, timeout=5):
@@ -255,7 +275,7 @@ def run(host, region, out, args, ck):
     ops.write_text('[{"uuid": "%s", "name": "ProbeA", "level": 4, '
                    '"bypassesPlayerLimit": false}]'
                    % uuid.UUID(bytes=offline_uuid('ProbeA')), encoding='utf8')
-    classes = f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
+    classes = args.classes or os.pathsep.join(str(ROOT / 'java' / part / 'build/classes') for part in ('rt', 'demo'))
     result = {'checks': {}}
     SWORD = item_id('DIAMOND_SWORD')
     LAPIS = item_id('LAPIS_LAZULI')
@@ -468,6 +488,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', type=Path, default=DEFAULT_HOST)
     ap.add_argument('--region', type=Path, default=None)
+    ap.add_argument('--classes', help='Runtime classpath, including any isolated test overlays')
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'enchanting-probe')
     ap.add_argument('--seconds', type=int, default=14)
     args = ap.parse_args()

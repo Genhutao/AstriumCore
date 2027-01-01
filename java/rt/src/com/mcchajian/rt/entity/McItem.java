@@ -627,6 +627,16 @@ public class McItem implements Item {
         return patch;
     }
 
+    /** A runtime item number is never stable across changes to the installed mods. */
+    private static String savedDropKey(int id) {
+        return com.mcchajian.rt.inventory.ModItemRegistry.nameOf(id);
+    }
+
+    private static int savedDropId(String key) {
+        // Loading a world must not register arbitrary item names from that world.
+        return com.mcchajian.rt.inventory.ModItemRegistry.runtimeIdFor(key);
+    }
+
     /** Validate a persisted wire patch before native code publishes any restored entity. */
     public static boolean validateSavedPatch(final byte[] patch) {
         return validateSavedStack(patch, 1);

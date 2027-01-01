@@ -54,6 +54,9 @@ public final class McScoreboard implements Scoreboard {
     private final Map<String, McObjective> objectives = new LinkedHashMap<>();
     /** team 名 → team。 */
     private final Map<String, McTeam> teams = new LinkedHashMap<>();
+    // A scoreboard entry belongs to at most one team per board. Combat and
+    // projectile candidate checks must not scan all teams for every target.
+    private final Map<String, McTeam> entryTeams = new java.util.HashMap<>();
     /** 显示槽 → objective（null 槽值表示已清空）。 */
     private final Map<DisplaySlot, McObjective> displaySlots = new LinkedHashMap<>();
 
@@ -314,6 +317,7 @@ public final class McScoreboard implements Scoreboard {
 
     void onTeamUnregistered(final McTeam team) {
         teams.remove(team.getName());
+        team.entryIterator().forEachRemaining(entry -> entryTeams.remove(entry, team));
         send(ScoreboardWire.PACKET_SET_PLAYER_TEAM,
                 ScoreboardWire.teamRemove(team.getName()));
     }
@@ -322,6 +326,24 @@ public final class McScoreboard implements Scoreboard {
                               final Set<String> entries) {
         if (entries.isEmpty()) {
             return;
+        }
+        if (join) {
+            Map<McTeam, Set<String>> moved = null;
+            for (final String entry : entries) {
+                final McTeam old = entryTeams.put(entry, team);
+                if (old == null || old == team) continue;
+                if (entries.size() == 1) {
+                    old.removeEntry(entry);
+                } else {
+                    if (moved == null) moved = new LinkedHashMap<>();
+                    moved.computeIfAbsent(old, ignored -> new LinkedHashSet<>()).add(entry);
+                }
+            }
+            // Send one leave per previous team, then one join. The previous
+            // team's callback only removes mappings still owned by that team.
+            if (moved != null) moved.forEach((old, names) -> old.removeEntries(names));
+        } else {
+            for (final String entry : entries) entryTeams.remove(entry, team);
         }
         send(ScoreboardWire.PACKET_SET_PLAYER_TEAM,
                 ScoreboardWire.teamEntries(team.getName(), join, entries));
@@ -443,12 +465,7 @@ public final class McScoreboard implements Scoreboard {
         if (entry == null) {
             throw new IllegalArgumentException("Entry cannot be null");
         }
-        for (final McTeam team : teams.values()) {
-            if (team.hasEntry(entry)) {
-                return team;
-            }
-        }
-        return null;
+        return entryTeams.get(entry);
     }
 
     @Override
@@ -456,16 +473,16 @@ public final class McScoreboard implements Scoreboard {
         return getEntryTeam(entityEntry(entity));
     }
 
+    /** Wildcard command holders exclude team-only members and queried but unset scores. */
+    public Set<String> scoredEntries() {
+        final Set<String> out = new LinkedHashSet<>();
+        for (final McObjective objective : objectives.values()) objective.addScoredEntries(out);
+        return out;
+    }
+
     @Override
     public Set<String> getEntries() {
-        final Set<String> out = new LinkedHashSet<>();
-        for (final McObjective objective : objectives.values()) {
-            for (final McScore score : objective.scoresSnapshot()) {
-                if (score.isScoreSet()) {
-                    out.add(score.getEntry());
-                }
-            }
-        }
+        final Set<String> out = scoredEntries();
         for (final McTeam team : teams.values()) {
             out.addAll(team.getEntries());
         }

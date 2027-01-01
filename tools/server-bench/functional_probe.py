@@ -253,22 +253,23 @@ class Bot(threading.Thread):
                 pass
 
     def wait_packet(self, pred, timeout=4.0, start=0):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            for p in self.packets[start:]:
-                if pred(p):
-                    return p
-            time.sleep(0.02)
-        return None
+        deadline = time.monotonic() + timeout
+        # Always inspect the final batch after being scheduled again. A reader
+        # can append the awaited packet while this thread is asleep at expiry.
+        while True:
+            end = len(self.packets)
+            for packet in self.packets[start:end]:
+                if pred(packet):
+                    return packet
+            start = max(start, end)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(0.02, remaining))
 
     def wait_text(self, text, timeout=4.0, start=0):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            for p in self.packets[start:]:
-                if p[0] in (0x77, 0x3F, 0x21) and body_has(p[1], text):
-                    return p
-            time.sleep(0.02)
-        return None
+        return self.wait_packet(lambda p: p[0] in (0x77, 0x3F, 0x21) and body_has(p[1], text),
+                                timeout=timeout, start=start)
 
     # ---- serverbound helpers ----
     def command(self, cmd: str):
@@ -432,10 +433,21 @@ def combat_probe(a, b, result):
         direct, _ = read_vi(body, pos)
         return target == b.entity_id and cause == direct == a.entity_id + 1
 
-    event = b.wait_packet(from_attacker, start=st_b, timeout=6)
-    sync = b.wait_packet(lambda p: p[0] == 0x66 and health_before is not None and
-                          0 < struct.unpack_from('>f', p[1])[0] < health_before,
-                          start=st_b, timeout=6 if event else .25)
+    # Settlement and the victim-only health sync may cross frame boundaries.
+    # Observe both from the same start rather than cutting the second timeout
+    # to 250 ms when the first read falls behind a busy host.
+    event = sync = None
+
+    def collect_damage(packet):
+        nonlocal event, sync
+        if from_attacker(packet):
+            event = packet
+        if (packet[0] == 0x66 and health_before is not None
+                and 0 < struct.unpack_from('>f', packet[1])[0] < health_before):
+            sync = packet
+        return event is not None and sync is not None
+
+    b.wait_packet(collect_damage, start=st_b, timeout=12)
     health_after = struct.unpack_from('>f', sync[1])[0] if sync else None
     result['combat'] = dict(attacker=a.entity_id, target=b.entity_id, attacker_xyz=a_seen, target_xyz=b_seen,
                             target_mode=mode, distance=distance, health_before=health_before,
@@ -652,7 +664,7 @@ def main() -> int:
             for label, cmdline, expect in plugin_cmds:
                 st = len(a.packets)
                 a.command(cmdline)
-                time.sleep(0.4)
+                a.wait_text(expect, timeout=6, start=st)
                 texts = []
                 for p in a.packets[st:]:
                     if p[0] in (0x77, 0x3F, 0x21):
@@ -673,98 +685,96 @@ def main() -> int:
         else:
             place_hit = (0, -60, 0)
             place_expect = (0, -59, 0)
-        st = len(a.packets)
-        a.creative_slot(36, 1, item_id('STONE'))
-        time.sleep(0.4)
-        creative_resp = [p[0] for p in a.packets[st:] if p[0] in (0x12, 0x14, 0x6A, 0x67, 0x64)]
+        def equip(item_name):
+            start = len(a.packets)
+            a.creative_slot(36, 1, item_id(item_name))
+            replies = (0x12, 0x14, 0x6A, 0x67, 0x64)
+            a.wait_packet(lambda p: p[0] in replies, timeout=6, start=start)
+            return [p[0] for p in a.packets[start:] if p[0] in replies]
+
+        def block_update(start, *, air):
+            def matches(packet):
+                pid, body, _ = packet
+                if pid != 0x08 or len(body) <= 8:
+                    return False
+                at = unpack_block_pos(struct.unpack_from('>q', body)[0])
+                return at == place_expect and (read_vi(body, 8)[0] == 0) == air
+            return a.wait_packet(matches, start=start, timeout=8)
+
+        def remove_block(seq):
+            start = len(a.packets)
+            a.player_action(0, *place_expect, 1, seq)  # START_DESTROY_BLOCK (creative)
+            cleared = block_update(start, air=True)
+            ack = a.wait_packet(lambda p: p[0] == 0x04 and read_vi(p[1])[0] == seq,
+                                start=start, timeout=5 if cleared else 0)
+            return start, cleared, ack
+
+        creative_resp = equip('STONE')
         result['checks']['creative_slot_sync'] = bool(creative_resp)
         result['creative_response_pids'] = creative_resp
 
         st = len(a.packets)
         a.use_item_on(*place_hit, 1, 1)  # face UP
-        time.sleep(0.5)
-        blocks = []
-        for p in a.packets[st:]:
-            if p[0] in (0x08, 0x52):
-                blocks.append((p[0], p[1].hex()))
-        result['place_responses'] = blocks
-        place_ok = any(p[0] == 0x08 and len(p[1]) > 8 for p in a.packets[st:])
-        result['checks']['place_block_update'] = place_ok
-        if place_ok:
-            # decode first 0x08: i64 pos + VarInt state
-            body = next(p[1] for p in a.packets[st:] if p[0] == 0x08)
+        placed = block_update(st, air=False)
+        result['place_responses'] = [(p[0], p[1].hex()) for p in a.packets[st:] if p[0] in (0x08, 0x52)]
+        result['checks']['place_block_update'] = placed is not None
+        if placed is not None:
+            body = placed[1]
             x, y, z = unpack_block_pos(struct.unpack('>q', body[:8])[0])
             state, _ = read_vi(body, 8)
             result['placed_at'] = [x, y, z, state]
             result['checks']['placed_at_expected'] = (x, y, z) == place_expect and state != 0
-            st = len(a.packets)
-            a.player_action(0, *place_expect, 1, 2)  # START_DESTROY_BLOCK (creative)
-            time.sleep(0.5)
-            ack = [p for p in a.packets[st:] if p[0] == 0x04]
-            brk = [p for p in a.packets[st:] if p[0] == 0x08]
+            st, cleared, ack = remove_block(2)
             result['break_responses'] = [(p[0], p[1].hex()) for p in a.packets[st:] if p[0] in (0x04, 0x08, 0x52)]
-            result['checks']['break_block_update'] = bool(brk)
-            result['checks']['break_ack'] = bool(ack)
-            if brk:
-                body = brk[0][1]
+            result['checks']['break_block_update'] = cleared is not None
+            result['checks']['break_ack'] = ack is not None
+            if cleared is not None:
+                body = cleared[1]
                 bx, by, bz = unpack_block_pos(struct.unpack('>q', body[:8])[0])
                 bstate, _ = read_vi(body, 8)
                 result['broken_at'] = [bx, by, bz, bstate]
                 result['checks']['broken_at_expected_air'] = (bx, by, bz) == place_expect and bstate == 0
 
-        # Container GUIs: chest / crafting table / furnace open, window type/slot count,
-        # close, and block cleanup.  (Furnace progress itself remains unimplemented.)
+        # Each round waits for the actual target block and matching menu ID.
         def container_round(label, item_name, place_seq, open_seq, expect_type, expect_slots, expect_title):
-            a.creative_slot(36, 1, item_id(item_name))
-            time.sleep(0.3)
+            result['checks']['equip_' + label] = bool(equip(item_name))
             st = len(a.packets)
             a.use_item_on(*place_hit, 1, place_seq)
-            time.sleep(0.4)
-            placed = None
-            for p in a.packets[st:]:
-                if p[0] == 0x08:
-                    body = p[1]
-                    x, y, z = unpack_block_pos(struct.unpack('>q', body[:8])[0])
-                    state, _ = read_vi(body, 8)
-                    if (x, y, z) == place_expect and state != 0:
-                        placed = state
-                        break
+            placed = block_update(st, air=False)
             st = len(a.packets)
             a.use_item_on(*place_expect, 1, open_seq)
-            time.sleep(0.55)
-            openp = None
+            opened = a.wait_packet(lambda p: p[0] == 0x39, start=st, timeout=6)
+            openp = opened[1] if opened else None
             contentp = None
-            for p in a.packets[st:]:
-                if p[0] == 0x39 and openp is None:
-                    openp = p[1]
-                elif p[0] == 0x12 and contentp is None:
-                    contentp = p[1]
             info = {'placed': bool(placed)}
             if openp is not None:
                 wid, off = read_vi(openp)
                 wtype, off = read_vi(openp, off)
-                try:
-                    tlen, off = read_vi(openp, off)
-                    title = openp[off:off + tlen].decode('utf8', errors='replace')
-                except Exception:
-                    title = ''
+                # The window title is an unnamed network NBT component.
+                title = ''
+                for marker in (b'\x08\x00\x09translate', b'\x08\x00\x04text'):
+                    where = openp.find(marker, off)
+                    if where < 0:
+                        continue
+                    size_at = where + len(marker)
+                    size = struct.unpack_from('>H', openp, size_at)[0]
+                    title = openp[size_at + 2:size_at + 2 + size].decode('utf8', errors='replace')
+                    break
+                received = a.wait_packet(lambda p: p[0] == 0x12 and read_vi(p[1])[0] == wid,
+                                         start=st, timeout=6)
+                contentp = received[1] if received else None
                 info.update(window_id=wid, type=wtype, title=title)
                 if label == 'chest' and contentp is not None:
                     # Click hotbar slot 0 (network slot 54): PICKUP, cursor predicted empty.
-                    cstate = read_vi(contentp)[0]
                     cstate = read_vi(contentp, read_vi(contentp)[1])[0]
                     st_click = len(a.packets)
                     a.send(0x11, vi(wid) + vi(cstate) + struct.pack('>h', 54) + b'\x00'
                            + vi(0) + vi(0) + b'\x00')
-                    # 第 145 轮（round 108）：点击回执轮询（正常 <0.1s；最多 2.5s）。
-                    click_deadline = time.time() + 2.5
-                    while time.time() < click_deadline:
-                        if any(p[0] in (0x14, 0x12) for p in a.packets[st_click:]):
-                            break
-                        time.sleep(0.05)
+                    a.wait_packet(lambda p: p[0] in (0x14, 0x12) and read_vi(p[1])[0] == wid,
+                                  start=st_click, timeout=6)
                     info['click_pids'] = [p[0] for p in a.packets[st_click:]]
                     result['checks']['chest_click_responded'] = any(
-                        pid in (0x14, 0x12) for pid in info['click_pids'])
+                        p[0] in (0x14, 0x12) and read_vi(p[1])[0] == wid for p in a.packets[st_click:])
                 a.container_close(wid)
                 time.sleep(0.25)
             if contentp is not None:
@@ -780,8 +790,8 @@ def main() -> int:
             result[label] = info
             # Break the placed container so the next round starts from air.
             if placed:
-                a.player_action(0, *place_expect, 1, place_seq + 50)
-                time.sleep(0.35)
+                _, cleared, ack = remove_block(place_seq + 50)
+                result['checks']['cleanup_' + label] = cleared is not None and ack is not None
 
         container_round('chest', 'CHEST', 10, 11, 2, 63, 'container.chest')
         container_round('crafting_table', 'CRAFTING_TABLE', 20, 21, 12, 46, 'container.crafting')

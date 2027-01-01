@@ -30,6 +30,7 @@
 #include "mob_navigation.h"
 #include "melee_reach.h"
 #include "mob_worlds.h"
+#include "projectiles.h"
 #include "mob_index.h"
 #include <limits>
 #include "store.h"
@@ -75,6 +76,7 @@ struct Mob : mc::mobs::State {
     std::int32_t target_player = 0;
     mc::mobs::navigation::Route route;
     bool hurt_this_tick = false;
+    bool glow_added_this_tick = false;
 };
 
 struct MobWorld {
@@ -1112,20 +1114,26 @@ std::vector<std::int32_t> fallback_drops(const char* name) {
 int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_pool_slot,
                double damage, double ax, double ay, double az, double impulse,
                int loot_looting, int loot_smelts, double* out_health, int* out_killed, int* out_slot,
-               bool handled_loot, double revive_health, double eye_height) {
+               bool handled_loot, double revive_health, double eye_height, const projectiles::Arrow* arrow) {
     const auto found = locate(target_wire_id);
     if (!found.world) return 0;
     auto& world = *found.world;
     const int idx = found.index;
     Mob& m = world.mobs[idx];
     if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
-    if (!m.def || !mc::combat::player_melee_in_reach(world.store, ax, ay, az, eye_height,
+    if (!m.def) return 0;
+    if (arrow) {
+        projectiles::Impact wall;
+        if (arrow->removed || arrow->grounded() || !projectiles::sweep(*arrow,world.store,wall) ||
+            projectiles::contact(*arrow,m.x,m.y,m.z,m.def->width,m.def->height) >= wall.t) return 0;
+    } else if (!mc::combat::player_melee_in_reach(world.store, ax, ay, az, eye_height,
             m.x, m.y, m.z, m.def->width, m.def->height, 36.0)) return 0;
     if (out_slot != nullptr) *out_slot = m.pool_slot;
     const int rc = impulse < 0 ?
         mc_combat_attack(bridge, attacker_pool_slot, m.pool_slot, static_cast<float>(damage)) :
         mcchajian::bridge::hot::combat_attack_resolved(bridge, attacker_pool_slot, m.pool_slot,
-            static_cast<float>(damage), false, impulse, m.on_ground, revive_health);
+            static_cast<float>(damage), false, impulse, m.on_ground, revive_health,
+            arrow ? arrow->vx : 0., arrow ? arrow->vz : 0.);
     if (rc == MC_COMBAT_IMMUNE || rc == MC_COMBAT_DEAD || rc == MC_COMBAT_INVULNERABLE) {
         return 0;
     }
@@ -1197,7 +1205,9 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
     const auto append = [&](const Mob& m) {
         if (!m.active || !m.def || m.pool_slot < 0 || m.health <= 0 || !loaded(world, m.x, m.z)) return;
         rows.push_back(pair(m.wire_id, static_cast<std::uint32_t>(m.pool_slot)));
-        rows.push_back(pair(static_cast<std::uint32_t>(m.def->id), m.on_ground ? 1u : 0u));
+        // Preserve the original low bit. Remaining ticks fit in 31 bits.
+        const auto flags = (static_cast<std::uint32_t>(m.glow_ticks) << 1) | (m.on_ground ? 1u : 0u);
+        rows.push_back(pair(static_cast<std::uint32_t>(m.def->id), flags));
         rows.push_back(pair(static_cast<std::uint32_t>(m.age_ticks), static_cast<std::uint32_t>(m.target_player)));
         rows.push_back(pair(std::bit_cast<std::uint32_t>(m.yaw), std::bit_cast<std::uint32_t>(m.pitch)));
         rows.push_back(std::bit_cast<std::int64_t>(m.vx));
@@ -1214,6 +1224,16 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
     }
     rows.reserve(static_cast<std::size_t>(world.count) * 7);
     for (int i = 0; i < world.count; ++i) append(world.mobs[i]);
+}
+
+bool mark_glowing(const mc_mob_view& expected, int duration) {
+    const auto found = locate(expected.wire_id);
+    if (!found.world || duration <= 0) return false;
+    auto& mob = found.world->mobs[found.index];
+    if (mob.pool_slot != expected.pool_slot || mob.health <= 0) return false;
+    mob.glow_ticks = duration;
+    mob.glow_added_this_tick = true;
+    return true;
 }
 
 bool replace_motion(const mc_mob_view& expected, double x, double y, double z) {
@@ -1257,6 +1277,7 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.def != nullptr && m.def->hostile) v.flags |= MC_MOB_FLAG_HOSTILE;
         if (m.hurt_this_tick) v.flags |= MC_MOB_FLAG_HURT;
         if (m.health <= 0.0) v.flags |= MC_MOB_FLAG_DEAD;
+        if (m.glow_ticks > 0) v.flags |= MC_MOB_FLAG_GLOWING;
     }
     return n;
 }
@@ -1321,6 +1342,8 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         m.hurt_this_tick = false;
         if (m.hurt_ticks > 0) --m.hurt_ticks;
         if (m.attack_cooldown > 0) --m.attack_cooldown;
+        if (m.glow_added_this_tick) m.glow_added_this_tick = false;
+        else if (m.glow_ticks > 0) --m.glow_ticks;
 
         // 目标：最近的在 16 格内的玩家（仅 hostile）。
         std::int32_t target_id = 0;

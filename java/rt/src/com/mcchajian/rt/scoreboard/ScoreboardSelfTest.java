@@ -59,6 +59,7 @@ public final class ScoreboardSelfTest {
 
         testObjectiveSemantics();
         testScoreSemantics();
+        testTriggerSemantics();
         testTeamSemantics();
         testCriteriaAndSlots();
         testManager();
@@ -297,6 +298,41 @@ public final class ScoreboardSelfTest {
         }
     }
 
+    private static void testTriggerSemantics() {
+        final var board = new McScoreboard();
+        final var objective = board.registerNewObjective("gate", "trigger", "Gate");
+        final var score = objective.getScore("A");
+        check("trigger/new_locked", !score.isScoreSet() && !score.isTriggerable(), "locked");
+        board.registerNewTeam("only").addEntry("B");
+        check("score/wildcard_initial", board.scoredEntries().isEmpty(), board.scoredEntries().toString());
+        score.setTriggerable(true);
+        check("trigger/unlock", score.isTriggerable() && score.isScoreSet() && score.getScore() == 0,
+                "unlocked and initialized");
+        score.setScore(-9);
+        check("trigger/write_keeps_permission", score.isTriggerable() && score.getScore() == -9, "write");
+        score.setTriggerable(false);
+        check("trigger/relock", !score.isTriggerable() && score.getScore() == -9, "locked");
+        score.setTriggerable(true);
+        check("score/wildcard_scores_only", board.scoredEntries().equals(java.util.Set.of("A")),
+                board.scoredEntries().toString());
+        board.resetScores("A");
+        check("trigger/reset_locks", !score.isTriggerable() && !score.isScoreSet(), "reset");
+        final var dummy = board.registerNewObjective("plain", "dummy", "Plain").getScore("A");
+        try {
+            dummy.setTriggerable(true);
+            check("trigger/non_trigger", false, "accepted");
+        } catch (IllegalArgumentException expected) {
+            check("trigger/non_trigger", !dummy.isTriggerable(), expected.getMessage());
+        }
+        objective.unregister();
+        try {
+            score.isTriggerable();
+            check("trigger/unregistered", false, "unregistered accepted");
+        } catch (IllegalStateException expected) {
+            check("trigger/unregistered", true, expected.getMessage());
+        }
+    }
+
     private static void testTeamSemantics() {
         final McScoreboard board = new McScoreboard();
         final Team team = board.registerNewTeam("t1");
@@ -321,6 +357,34 @@ public final class ScoreboardSelfTest {
         check("team/addEntries", team.getSize() == 3 && team.hasEntry("A"), "size=" + team.getSize());
         check("team/removeEntries", team.removeEntries(Arrays.asList("A", "B"))
                 && team.getSize() == 1, "size=" + team.getSize());
+
+        final Team second = board.registerNewTeam("move");
+        second.addEntry("Steve");
+        check("team/transfer", !team.hasEntry("Steve") && board.getEntryTeam("Steve") == second,
+                "size=" + team.getSize());
+        team.addEntries(Arrays.asList("A", "B", "C"));
+        second.addEntries(Arrays.asList("A", "B", "Steve", "A"));
+        check("team/bulk_transfer", team.getSize() == 1 && second.getSize() == 3
+                && board.getEntryTeam("A") == second && board.getEntryTeam("B") == second
+                && board.getEntryTeam("C") == team, "size=" + second.getSize());
+        try {
+            team.addEntries(Arrays.asList("A", null));
+            check("team/invalid_batch_add", false, "accepted null entry");
+        } catch (IllegalArgumentException expected) {
+            check("team/invalid_batch_add", !team.hasEntry("A") && board.getEntryTeam("A") == second, "changed");
+        }
+        try {
+            second.removeEntries(Arrays.asList("A", null));
+            check("team/invalid_batch_remove", false, "accepted null entry");
+        } catch (IllegalArgumentException expected) {
+            check("team/invalid_batch_remove", second.hasEntry("A") && board.getEntryTeam("A") == second, "changed");
+        }
+        team.addEntry("Steve");
+        second.unregister();
+        check("team/index_unregister", board.getEntryTeam("A") == null && board.getEntryTeam("B") == null
+                && board.getEntryTeam("Steve") == team, "owner after unregister");
+        team.removeEntry("C");
+        check("team/index_remove", board.getEntryTeam("C") == null && team.getSize() == 1, "index after remove");
 
         // 参数：options / 可见性 / 碰撞 / 颜色（映射到 0x6B Parameters）
         team.setAllowFriendlyFire(false);

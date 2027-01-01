@@ -23,7 +23,7 @@ import com.mcchajian.rt.inventory.PlayerInventoryImpl;
 /**
  * Real Java command dispatch and directory-backed predicates with synthetic online players.
  * Optional arguments are the player count, warm-up commands, commands per sample and scenario.
- * Choose all, name, predicate or modifier. Each modifier sample includes resetting the target stacks.
+ * Choose all, rank, name, predicate or modifier. Each modifier sample includes resetting the target stacks.
  */
 public final class SelectorDispatchBench {
     private static final int SAMPLES = 5;
@@ -42,6 +42,7 @@ public final class SelectorDispatchBench {
             boolean console = i == count;
             String name = console ? "Console" : "Player" + i;
             var inventory = console ? null : new PlayerInventoryImpl(null);
+            var position = new org.bukkit.Location(null, (i * 73) % count, 64, (i * 23) % 29);
             var actor = (CommandSender) Proxy.newProxyInstance(loader,
                     new Class<?>[]{console ? CommandSender.class : Player.class}, (p, m, args) ->
                     switch (m.getName()) {
@@ -49,6 +50,7 @@ public final class SelectorDispatchBench {
                         case "getName" -> name;
                         case "getWorld" -> null;
                         case "getInventory" -> inventory;
+                        case "getLocation" -> position;
                         case "isOp", "hasPermission" -> true;
                         case "sendMessage" -> { last = String.valueOf(args[0]); yield null; }
                         default -> throw new UnsupportedOperationException(m.getName());
@@ -64,7 +66,7 @@ public final class SelectorDispatchBench {
         int warmup = args.length > 1 ? Integer.parseInt(args[1]) : 10;
         int iterations = args.length > 2 ? Integer.parseInt(args[2]) : 24;
         String scenario = args.length > 3 ? args[3] : "all";
-        if (!List.of("all", "name", "predicate", "modifier").contains(scenario)
+        if (!List.of("all", "name", "predicate", "modifier", "rank").contains(scenario)
                 || count < 2 || count > 128 || warmup < 1 || warmup > 100_000
                 || iterations < 1 || iterations > 100_000) {
             throw new IllegalArgumentException("Invalid sample size");
@@ -86,6 +88,14 @@ public final class SelectorDispatchBench {
                      {"condition":"value_check","value":2,"range":{"min":1,"max":4}}]
                     """);
             var caller = sender(count);
+            if (scenario.equals("rank") || scenario.equals("all")) {
+                String select = "execute positioned 32 64 8 if entity ";
+                benchmark(caller, "nearest", select + "@p[name=!Absent]", 1, warmup, iterations);
+                benchmark(caller, "furthest8", select + "@a[sort=furthest,limit=8]",
+                        Math.min(count, 8), warmup, iterations);
+                benchmark(caller, "random", select + "@r[name=!Absent]", 1, warmup, iterations);
+                benchmark(caller, "arbitrary", select + "@a[name=!Absent]", count, warmup, iterations);
+            }
             if (scenario.equals("name") || scenario.equals("all")) {
                 benchmark(caller, "name", "execute as @a if entity @a[name=!Nobody]", count * count, warmup, iterations);
             }

@@ -3,7 +3,6 @@ package com.mcchajian.rt.command.builtin;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -207,7 +206,10 @@ public final class CommandSupport {
             return List.copyOf(online);
         }
         if ("@r".equals(target)) {
-            return List.of(List.copyOf(online).get(ThreadLocalRandom.current().nextInt(online.size())));
+            int index = ThreadLocalRandom.current().nextInt(online.size());
+            if (online instanceof List<? extends Player> list) return List.of(list.get(index));
+            for (Player candidate : online) if (index-- == 0) return List.of(candidate);
+            return List.of();
         }
         final Location source = ExecuteCommand.commandOrigin(sender);
         final World world = source == null ? world(sender) : null;
@@ -216,10 +218,16 @@ public final class CommandSupport {
             throw new IllegalArgumentException("Cannot resolve @p without a command source position.");
         }
         // Vanilla computes the distance using coordinates even when players are in different worlds.
-        return online.stream().map(Player.class::cast)
-                .min(Comparator.comparingDouble(candidate -> candidate.getLocation().toVector()
-                        .distanceSquared(origin.toVector())))
-                .map(List::of).orElseGet(List::of);
+        Player selected = null;
+        double best = 0;
+        for (Player candidate : online) {
+            double distance = PlayerSelector.distanceSquared(candidate, origin.getX(), origin.getY(), origin.getZ());
+            if (selected == null || Double.compare(distance, best) < 0) {
+                selected = candidate;
+                best = distance;
+            }
+        }
+        return selected == null ? List.of() : List.of(selected);
     }
 
     static boolean isPlayerTargetSyntax(final CommandSender sender, final String target) {

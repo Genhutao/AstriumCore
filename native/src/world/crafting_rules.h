@@ -13,6 +13,7 @@ struct Preview {
     int count = 0;
     int source_cell = -1;
     std::string_view components;
+    std::string_view recipe;
 };
 [[nodiscard]] Preview preview(const char* const grid[9]);
 }

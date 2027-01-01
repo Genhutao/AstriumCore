@@ -132,6 +132,8 @@ struct JavaItemDrop {
     jmethodID drop_limit = nullptr;
     jmethodID validate_patch = nullptr;
     jmethodID validate_stack = nullptr;
+    jmethodID drop_key = nullptr;
+    jmethodID drop_id = nullptr;
     jmethodID selftest_drop = nullptr;
     jmethodID selftest_final = nullptr;
     jmethodID ready = nullptr;      /* McItem.ready() -> int（自测就绪探针） */
@@ -238,6 +240,8 @@ bool java_init(JavaItemDrop& j) {
     j.drop_expire = optional("allowDropExpiry", "(III)Z");
     j.drop_limit = optional("dropStackLimit", "(II)I");
     j.validate_stack = optional("validateSavedStack", "([BI)Z");
+    j.drop_key = optional("savedDropKey", "(I)Ljava/lang/String;");
+    j.drop_id = optional("savedDropId", "(Ljava/lang/String;)I");
     j.validate_patch = env->GetStaticMethodID(j.cls, "validateSavedPatch", "([B)Z");
     if (!j.validate_patch && env->ExceptionCheck()) env->ExceptionClear();
     // 自测入口（可选）：仅自测环境变量存在时才要求存在。
@@ -717,8 +721,9 @@ mc_itemdrop_batch::~mc_itemdrop_batch() noexcept {
 }
 
 int mc_itemdrop_batch::reserve(double x, double y, double z,
-                               const mc_itemdrop_batch_entry* entries, uint32_t size) noexcept {
-    if (size_ != 0u || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                               const mc_itemdrop_batch_entry* entries, uint32_t size,
+                               ExtensionLookup registered, int dimension) noexcept {
+    if (size_ != 0u || dimension < 0 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
         return MC_ITEMDROP_BAD_PARAM;
     }
     if (size > MC_ITEMDROP_CAPACITY) {
@@ -733,10 +738,10 @@ int mc_itemdrop_batch::reserve(double x, double y, double z,
     }
 
     // 协议 774 的物品注册表是连续的 0..1504（见 ItemRegistryIds.COUNT），0 是 air。
-    constexpr int max_item_id = 1504;
     for (uint32_t i = 0; i < size; ++i) {
         const mc_itemdrop_batch_entry& entry = entries[i];
-        if (entry.item_id <= 0 || entry.item_id > max_item_id || entry.count <= 0 ||
+        if (entry.item_id <= 0 || entry.count <= 0 ||
+            (entry.item_id > mc::drops::kMaxVanillaItemId && (!registered || !registered(entry.item_id))) ||
             entry.count > static_cast<int>(MC_ITEMDROP_MAX_STACK)) {
             return MC_ITEMDROP_BAD_PARAM;
         }
@@ -749,6 +754,7 @@ int mc_itemdrop_batch::reserve(double x, double y, double z,
     }
 
     // CAS 与普通 spawn/Java 共用哨兵；位图整字为空则跳过，否则逐位尝试。
+    dimension_ = dimension;
     for (uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS && size_ < size; ++w) {
         std::atomic_ref<uint64_t> word(b.active[w]);
         uint64_t occupied = word.load(std::memory_order_relaxed);
@@ -800,7 +806,7 @@ int mc_itemdrop_batch::reserve(double x, double y, double z,
 }
 
 void mc_itemdrop_batch::publish() noexcept {
-    publish(0);
+    publish(dimension_);
 }
 
 void mc_itemdrop_batch::publish(int dimension) noexcept {
@@ -1059,6 +1065,49 @@ int mcchajian::bridge::hot::itemdrop_tick_host(mc_chunk_store* store, double dt)
     const auto count = mc_itemdrop_tick(store, dt);
     itemdrop_events = nullptr;
     return count;
+}
+
+std::string mc::drops::extension_name(int id) {
+    auto& java = java_itemdrop();
+    JNIEnv* env = nullptr;
+    if (id <= kMaxVanillaItemId || !java_init(java) || !java.drop_key ||
+        java.vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK || !env) return {};
+    const auto key = static_cast<jstring>(env->CallStaticObjectMethod(java.cls, java.drop_key, id));
+    if (env->ExceptionCheck()) {
+        log_java_exception(env, "McItem.savedDropKey");
+        return {};
+    }
+    if (!key) return {};
+    char text[kMaxDropKeyBytes + 1];
+    const auto length = env->GetStringLength(key);
+    const bool bounded = length > 0 && length <= static_cast<jsize>(kMaxDropKeyBytes) &&
+                         env->GetStringUTFLength(key) == length;
+    if (bounded) env->GetStringUTFRegion(key, 0, length, text);
+    env->DeleteLocalRef(key);
+    if (env->ExceptionCheck()) {
+        log_java_exception(env, "McItem.savedDropKey bytes");
+        return {};
+    }
+    return bounded ? std::string(text, static_cast<std::size_t>(length)) : std::string{};
+}
+
+int mc::drops::extension_id(const std::string& key) noexcept {
+    auto& java = java_itemdrop();
+    JNIEnv* env = nullptr;
+    if (!java_init(java) || !java.drop_id ||
+        java.vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK || !env) return 0;
+    const auto text = env->NewStringUTF(key.c_str());
+    if (!text) {
+        log_java_exception(env, "saved drop key");
+        return 0;
+    }
+    const auto id = env->CallStaticIntMethod(java.cls, java.drop_id, text);
+    env->DeleteLocalRef(text);
+    if (env->ExceptionCheck()) {
+        log_java_exception(env, "McItem.savedDropId");
+        return 0;
+    }
+    return id;
 }
 
 bool mc::drops::valid_patch(const std::uint8_t* patch, std::size_t size, int count) noexcept {

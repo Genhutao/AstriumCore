@@ -12,7 +12,7 @@ mc::crafting::Preview mc::crafting::preview(const char* const grid[9]) {
     const auto* match = index.find(grid, furnace_item_in_tag, &source);
     if (!match) return {};
     return {match->result, match->result_count ? static_cast<int>(match->result_count) : 1,
-            source, index.result_components(*match)};
+            source, index.result_components(*match), match->id};
 }
 
 extern "C" int crafting_find_recipe(const char* const grid[9], char* result, size_t cap,

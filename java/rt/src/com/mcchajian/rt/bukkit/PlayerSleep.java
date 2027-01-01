@@ -154,7 +154,7 @@ public final class PlayerSleep {
             // Recheck both complete state ids after callbacks. A plugin changing
             // the foot, orientation or color wins over the stale proposal.
             if (owner.isInsideVehicle() || !owner.isEmpty()) return false;
-            if (owner.isHandRaised()) owner.releaseUsingItem();
+            if (owner.isHandRaised()) owner.itemUse.clear(true);
             if (!current(world)) return false;
             long states = NativeBridge.worldSetBedOccupied(x, y, z, bed.headState(), bed.footState(), true);
             if (states == 0) return false;

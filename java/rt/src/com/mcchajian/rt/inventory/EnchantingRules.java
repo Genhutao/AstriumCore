@@ -81,19 +81,18 @@ final class EnchantingRules {
     }
 
     /** 候选 [wireId, level, weight]（按 IN_TABLE_ORDER 顺序，供加权随机保持 vanilla 顺序）。 */
-    private static List<int[]> available(final int level, final ItemStack stack, final boolean book) {
+    private static List<int[]> available(final int level, final ItemStack stack, final boolean book,
+                                         final int[] candidates) {
         final String itemName = stack.getType().name().toLowerCase(Locale.ROOT);
         final List<int[]> out = new ArrayList<>(8);
-        for (final int enchant : EnchantingData.IN_TABLE_ORDER) {
+        for (final int enchant : candidates) {
             if (!book && !primaryContains(enchant, itemName)) {
                 continue;
             }
             final int maxLevel = EnchantingData.MAX_LEVEL[enchant];
             for (int lvl = maxLevel; lvl >= 1; lvl--) {
-                final int min = EnchantingData.MIN_BASE[enchant]
-                        + EnchantingData.MIN_PER[enchant] * (lvl - 1);
-                final int max = EnchantingData.MAX_BASE[enchant]
-                        + EnchantingData.MAX_PER[enchant] * (lvl - 1);
+                final int min = EnchantmentRules.minCost(enchant, lvl);
+                final int max = EnchantmentRules.maxCost(enchant, lvl);
                 if (level >= min && level <= max) {
                     out.add(new int[] {enchant, lvl, EnchantingData.WEIGHT[enchant]});
                     break;
@@ -123,6 +122,10 @@ final class EnchantingRules {
 
     /** {@code EnchantmentHelper.selectEnchantment}（seed 已由调用方设为 seed + slot）。 */
     private static List<int[]> select(final Random rnd, final ItemStack stack, final int cost) {
+        return select(rnd, stack, cost, EnchantingData.IN_TABLE_ORDER);
+    }
+
+    static List<int[]> select(final Random rnd, final ItemStack stack, final int cost, final int[] candidates) {
         final List<int[]> out = new ArrayList<>(4);
         final int enchantability = enchantability(stack);
         if (enchantability <= 0) {
@@ -133,7 +136,7 @@ final class EnchantingRules {
         final float factor = (rnd.nextFloat() + rnd.nextFloat() - 1.0F) * 0.15F;
         level = Math.max(1, Math.round(level + level * factor));
         final boolean book = stack.getType() == Material.BOOK;
-        final List<int[]> avail = available(level, stack, book);
+        final List<int[]> avail = available(level, stack, book, candidates);
         if (avail.isEmpty()) {
             return out;
         }

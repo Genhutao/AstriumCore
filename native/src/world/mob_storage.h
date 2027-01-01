@@ -16,6 +16,7 @@ struct State {
     double health = 0;
     int age_ticks = 0, attack_cooldown = 0, out_of_range_ticks = 0;
     bool on_ground = false;
+    int glow_ticks = 0;
 };
 
 // Persist the type key, never an entity-pool slot, ephemeral network ID or

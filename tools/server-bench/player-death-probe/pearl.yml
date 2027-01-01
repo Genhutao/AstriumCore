@@ -1,0 +1,12 @@
+name: PearlProbe
+version: '1.0.0'
+main: probe.PearlProbe
+api-version: '1.21'
+commands:
+  pearlprobe:
+    description: Exercise projectile impact and teleport behavior
+    usage: /pearlprobe state
+    permission: pearlprobe.admin
+permissions:
+  pearlprobe.admin:
+    default: op

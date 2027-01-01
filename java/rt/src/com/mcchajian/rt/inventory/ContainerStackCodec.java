@@ -216,6 +216,8 @@ public final class ContainerStackCodec {
                 || !Objects.equals(meta.damage, restored.damage)
                 || !Objects.equals(meta.repairCost, restored.repairCost)
                 || !Objects.equals(meta.glintOverride, restored.glintOverride)
+                || meta.intangibleProjectile != restored.intangibleProjectile
+                || !Objects.equals(meta.chargedShots, restored.chargedShots)
                 || !Objects.equals(meta.potionContents, restored.potionContents)
                 || !Objects.equals(meta.stewEffects, restored.stewEffects)
                 || !Objects.equals(meta.trim, restored.trim)
@@ -289,6 +291,8 @@ public final class ContainerStackCodec {
                 components.put("minecraft:custom_model_data", model);
             }
             putInt(components, "minecraft:repair_cost", meta.repairCost);
+            if (meta.intangibleProjectile) components.put("minecraft:intangible_projectile", new CompoundTag());
+            if (meta.chargedShots != null) components.put("minecraft:charged_projectiles", meta.chargedShots.disk());
             if (meta.potionContents != null) {
                 components.put("minecraft:potion_contents", meta.potionContents.disk());
             }
@@ -429,7 +433,7 @@ public final class ContainerStackCodec {
                             wire = intValue(rangedInt(value, 1, Integer.MAX_VALUE, key));
                         }
                         case DAMAGE, REPAIR_COST -> wire = intValue(rangedInt(value, 0, Integer.MAX_VALUE, key));
-                        case UNBREAKABLE, GLIDER -> {
+                        case UNBREAKABLE, GLIDER, INTANGIBLE_PROJECTILE -> {
                             if (type == UNBREAKABLE) unbreakable = true;
                             requireUnit(value, key);
                             wire = NO_PAYLOAD;
@@ -446,6 +450,7 @@ public final class ContainerStackCodec {
                         }
                         case CUSTOM_MODEL_DATA -> wire = customModelDataValue(value);
                         case ENCHANTMENT_GLINT_OVERRIDE -> wire = boolValue(bool(value));
+                        case CHARGED_PROJECTILES -> wire = chargedShots(nbt, value).wire();
                         case POTION_CONTENTS -> wire = potionContents(value).wire();
                         case SUSPICIOUS_STEW_EFFECTS -> wire = stewEffects(value).wire();
                         case TRIM -> wire = trimValue(value).wire();
@@ -496,6 +501,31 @@ public final class ContainerStackCodec {
             if (table[i].equals(name)) return i;
         }
         return -1;
+    }
+
+    private static ChargedShots chargedShots(DiskNbt nbt, Value value) {
+        if (value.type() != TAG_LIST || value.list().size() > ChargedShots.LIMIT)
+            throw invalid("invalid charged projectile list");
+        var shots = new ArrayList<ItemStack>(value.list().size());
+        for (var entry : value.list()) {
+            var fields = entry.compound();
+            var count = fields.get("count");
+            var patch = fields.get("components");
+            if (!fields.containsKey("id") || fields.size() != 1 + (count == null ? 0 : 1) + (patch == null ? 0 : 1))
+                throw invalid("unexpected charged projectile fields");
+            byte[] payload = NO_PAYLOAD;
+            if (patch != null) {
+                for (var name : patch.compound().keySet()) {
+                    if (vanillaPath(name.startsWith("!") ? name.substring(1) : name).equals("charged_projectiles"))
+                        throw invalid("nested charged projectiles");
+                }
+                var root = new CompoundTag().put("components", Nbt.fromBytes(nbt.networkTag(patch)));
+                payload = Nbt.toNamedBytes(root, "");
+            }
+            shots.add(decodeDiskStack(fields.get("id").string(), count == null ? 1 :
+                    rangedInt(count, 1, 99, "charged projectile count"), payload));
+        }
+        return new ChargedShots(shots);
     }
 
     private static StewEffects stewEffects(Value value) {

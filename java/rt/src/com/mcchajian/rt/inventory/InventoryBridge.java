@@ -287,6 +287,81 @@ public final class InventoryBridge {
     /** The native revision CAS and cursor publication. True must return after publication. */
     private static native boolean commitContainerClick(long transaction);
 
+    static native byte[] readMenu(int entity);
+    static native boolean editMenu(int entity, byte[] expected, byte[] edits);
+    static native boolean closeMenu(int entity, long generation);
+    static native boolean openCustom(int entity, long generation, int type, byte[] title);
+    static native boolean titleMenu(int entity, long generation, byte[] title);
+    static native boolean propertyMenu(int entity, long generation, int id, int value);
+
+    private static boolean observesDrag() {
+        return org.bukkit.event.inventory.InventoryDragEvent.getHandlerList().getRegisteredListeners().length != 0;
+    }
+
+    private static long previewDrag(int entity, long transaction) {
+        var inventory = inventoryOf(entity);
+        if (inventory == null) return -1;
+        ensureItemTables();
+        synchronized (inventory) {
+            if (inventoryOf(entity) != inventory) return -1;
+            var frame = inventory.wireSnapshot(InventoryFrame.ALL, 0);
+            long revision = java.nio.ByteBuffer.wrap(frame).getLong();
+            final ItemStack[] borrowed = inventory.snapshotContainerAliases();
+            try {
+                int[] descriptors = describeContainerItems(inventory, new ItemStack[InventoryLayout.SIZE]);
+                int[] edits = new int[InventoryLayout.SIZE * CONTAINER_EDIT_WIDTH];
+                return prepareContainerClick(transaction, inventory.getHeldItemSlot(),
+                        inventory.getMaxStackSize(), descriptors, edits) ? revision : -1;
+            } finally {
+                inventory.restoreContainerAliases(borrowed, 0);
+            }
+        }
+    }
+
+    private static byte[] beforeMenuDrag(int entity, int window, int state, int kind, int remaining,
+                                         int[] changes, long revision) {
+        return MenuActions.drag(entity, window, state, kind, remaining, changes, revision);
+    }
+
+    private static boolean observesOpen() { return PlayerMenus.observesOpen(); }
+    private static byte[] beforeMenuOpen(int entity, byte[] proposal) {
+        return PlayerMenus.beforeOpen(entity, proposal);
+    }
+    private static void finishMenuOpen(int entity, long generation, boolean success) {
+        PlayerMenus.finishOpen(entity, generation, success);
+    }
+
+    private static byte[] readCustom(int entity, long previous) {
+        var top = PlayerMenus.attached(entity);
+        return top == null ? null : top.snapshot(previous);
+    }
+
+    private static boolean editCustom(int entity, long revision, byte[] edits) {
+        var top = PlayerMenus.attached(entity);
+        return top != null && top.commit(revision, edits);
+    }
+
+    private static void closeCustom(int entity) { PlayerMenus.detach(entity); }
+
+    private static boolean clickCustom(int entity, long transaction) {
+        var inventory = inventoryOf(entity);
+        var top = PlayerMenus.attached(entity);
+        if (inventory == null || top == null) return false;
+        synchronized (inventory) {
+            synchronized (top) {
+                return PlayerMenus.attached(entity) == top && containerClick(entity, transaction);
+            }
+        }
+    }
+
+    private static long beforeMenuClick(int entity, int window, int state, int slot, int button, int mode) {
+        return PlayerMenus.beforeClick(entity, window, state, slot, button, mode);
+    }
+
+    private static void beforeMenuClose(int entity, int window) {
+        PlayerMenus.beforeClose(entity, window);
+    }
+
     private static EnderChestInventory ender(final int id) {
         var player = com.mcchajian.rt.player.PlayerRegistry.get(id);
         return player == null ? null : player.personalStorage();
@@ -339,6 +414,7 @@ public final class InventoryBridge {
         final byte[] patch = encoded.wirePatch();
         final byte[] result = new byte[6 + patch.length];
         final int item = encoded.itemId();
+        if (item <= 0 || item > 0xffff) return null; // stored-window header uses an unsigned short
         final int traits = encoded.traits();
         result[0] = (byte) (item >>> 8);
         result[1] = (byte) item;
@@ -386,6 +462,7 @@ public final class InventoryBridge {
             ItemMetaImpl meta = new ItemMetaImpl();
             meta.potionContents = BasePotionContents.byId(potionId);
             if (!stack.setItemMeta(meta) || !stack.hasItemMeta()) return CREATIVE_SET_BAD_ITEM;
+            if (MenuActions.observesCreative()) return MenuActions.creative(entityId, menuSlot, stack);
             synchronized (inventory) {
                 if (inventoryOf(entityId) != inventory || !inventory.isContainerItemReliable(slot)) {
                     return CREATIVE_SET_BAD_SLOT;
@@ -526,7 +603,8 @@ public final class InventoryBridge {
         ItemComponentCodec.UNBREAKABLE, ItemComponentCodec.CUSTOM_NAME, ItemComponentCodec.ITEM_NAME,
         ItemComponentCodec.LORE, ItemComponentCodec.ENCHANTMENTS, ItemComponentCodec.CUSTOM_MODEL_DATA,
         ItemComponentCodec.REPAIR_COST, ItemComponentCodec.ENCHANTMENT_GLINT_OVERRIDE,
-        ItemComponentCodec.STORED_ENCHANTMENTS, ItemComponentCodec.POTION_CONTENTS
+        ItemComponentCodec.INTANGIBLE_PROJECTILE, ItemComponentCodec.STORED_ENCHANTMENTS,
+        ItemComponentCodec.CHARGED_PROJECTILES, ItemComponentCodec.POTION_CONTENTS
     };
 
     private static void normalizeContainerPatch(final ItemMetaImpl patch, final int prototype) {
@@ -1744,6 +1822,7 @@ public final class InventoryBridge {
             return CREATIVE_SET_BAD_SLOT;
         }
         if (count <= 0) {
+            if (MenuActions.observesCreative()) return MenuActions.creative(entityId, menuSlot, null);
             // 客户端"清手/清槽"：真实写空，不是伪造一个 air 物品。
             synchronized (inventory) {
                 inventory.setInternalItem(localSlot, null);
@@ -1765,8 +1844,10 @@ public final class InventoryBridge {
         if (count > maxStack) {
             return CREATIVE_SET_BAD_COUNT;
         }
+        final var stack = new ItemStack(material, count);
+        if (MenuActions.observesCreative()) return MenuActions.creative(entityId, menuSlot, stack);
         synchronized (inventory) {
-            inventory.setInternalItem(localSlot, new ItemStack(material, count));
+            inventory.setInternalItem(localSlot, stack);
         }
         return CREATIVE_SET_APPLIED;
     }
@@ -1857,6 +1938,16 @@ public final class InventoryBridge {
         if (entityId <= 0) return null;
         final var inventory = inventoryOf(entityId);
         return inventory == null ? null : inventory.equipmentSnapshot(acknowledged);
+    }
+
+    /** JNI only. The byte array is immutable and may be reused across calls. */
+    static byte[] inventorySnapshot(int entityId, int request, long acknowledged) {
+        var inventory = inventoryOf(entityId);
+        if (inventory == null) return null;
+        synchronized (inventory) {
+            if (inventoryOf(entityId) != inventory) return null;
+            return inventory.wireSnapshot(request, acknowledged);
+        }
     }
 
     /**

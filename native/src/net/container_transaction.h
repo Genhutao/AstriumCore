@@ -40,6 +40,7 @@ struct Options {
     bool allow_cursor = false;  // Native cursor writer is available for confirmed prototypes.
     bool allow_drop = false;    // Caller can deliver a confirmed prototype drop atomically.
     bool bypass_binding = false;
+    bool creative = false;
 
     // Optional server-owned item classification for player QUICK_MOVE into furnace slots.
     const void* classification_context = nullptr;

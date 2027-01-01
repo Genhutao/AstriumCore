@@ -32,7 +32,7 @@ public final class CombatMob implements InvocationHandler {
     private final double[] state = new double[4];
     private final LivingEntity api;
     private long motionTick = Long.MIN_VALUE;
-    private int age, targetId;
+    private int age, targetId, glowTicks;
     private float yaw, pitch;
     private boolean onGround;
     private double width, height, eyeHeight, vx, vy, vz;
@@ -112,6 +112,7 @@ public final class CombatMob implements InvocationHandler {
         height = spec.height();
         if (type == EntityType.UNKNOWN) eyeHeight = height * .85;
         onGround = (row[i + 1] & 1) != 0;
+        glowTicks = (int)row[i + 1] >>> 1;
         age = (int) (row[i + 2] >>> 32);
         targetId = (int) row[i + 2];
         yaw = Float.intBitsToFloat((int) (row[i + 3] >>> 32));
@@ -184,6 +185,15 @@ public final class CombatMob implements InvocationHandler {
             }
             case "getTicksLived" -> { refresh(); yield age; }
             case "isOnGround" -> refresh() && onGround;
+            case "isGlowing" -> refresh() && glowTicks > 0;
+            case "hasPotionEffect" -> args[0] == org.bukkit.potion.PotionEffectType.GLOWING &&
+                    refresh() && glowTicks > 0;
+            case "getPotionEffect" -> args[0] == org.bukkit.potion.PotionEffectType.GLOWING &&
+                    refresh() && glowTicks > 0 ? new org.bukkit.potion.PotionEffect(
+                    org.bukkit.potion.PotionEffectType.GLOWING,glowTicks,0) : null;
+            case "getActivePotionEffects" -> refresh() && glowTicks > 0 ? java.util.List.of(
+                    new org.bukkit.potion.PotionEffect(org.bukkit.potion.PotionEffectType.GLOWING,glowTicks,0))
+                    : java.util.List.of();
             case "getTrackedBy", "getTrackedPlayers" ->
                 refresh() && world instanceof McWorld level ? MobViews.trackers(level, id) : Set.of();
             case "getChunk" -> {
@@ -196,7 +206,8 @@ public final class CombatMob implements InvocationHandler {
                 yield new ArrayList<>(world.getNearbyEntities(area, other -> !api.equals(other)));
             }
             case "getLastDamageCause" -> lastHit;
-            case "getKiller" -> lastHit == null ? null : lastHit.getDamager();
+            case "getKiller" -> lastHit != null && lastHit.getDamageSource().getCausingEntity()
+                    instanceof org.bukkit.entity.Player player ? player : null;
             case "isDead" -> dying || !sample();
             case "getHealth" -> !dying && sample() ? state[3] : 0d;
             case "getMaxHealth" -> maxHealth;

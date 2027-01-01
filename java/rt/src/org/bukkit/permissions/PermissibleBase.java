@@ -48,7 +48,47 @@ public class PermissibleBase implements Permissible {
     private final Map<String, PermissionAttachmentInfo> permissions = new HashMap<>();
     // Recalculate in private. A reader always sees one complete set including
     // negative attachments, even if a network thread races plugin changes.
-    private volatile Map<String, Boolean> permissionValues = Map.of();
+    private volatile PermissionValues permissionValues = PermissionValues.EMPTY;
+
+    /**
+     * A published snapshot is never edited. Keep the last explicit grant and
+     * denial with their snapshot: repeated checks by packet handlers, plugin
+     * listeners and the corresponding command need no hash or case conversion.
+     * Only exact String identities are eligible. Never cache op/default checks.
+     */
+    private static final class PermissionValues {
+        static final PermissionValues EMPTY = new PermissionValues(Map.of());
+        private final Map<String, Boolean> values;
+        private volatile String granted, denied;
+
+        PermissionValues(Map<String, Boolean> values) {
+            this.values = values;
+        }
+
+        Boolean explicit(String name) {
+            if (name == granted) return Boolean.TRUE;
+            if (name == denied) return Boolean.FALSE;
+            Boolean value = values.get(name);
+            if (value == null) {
+                final String lower = name.toLowerCase(Locale.ROOT);
+                if (lower == name) return null;
+                value = values.get(lower);
+            }
+            if (value != null) {
+                if (value) granted = name;
+                else denied = name;
+            }
+            return value;
+        }
+    }
+    private volatile long permissionRevision;
+
+    /** Recheck scheduled expiry even when the caller would otherwise reuse a cached decision. */
+    public final long permissionRevision() {
+        purgeExpiredAttachments();
+        return permissionRevision;
+    }
+
     private boolean purging;
     private volatile boolean hasExpiring;
     /**
@@ -98,7 +138,7 @@ public class PermissibleBase implements Permissible {
             throw new IllegalArgumentException("Permission name cannot be null");
         }
         purgeExpiredAttachments();
-        return explicit(permissionValues, name) != null;
+        return permissionValues.explicit(name) != null;
     }
 
     @Override
@@ -115,7 +155,7 @@ public class PermissibleBase implements Permissible {
             throw new IllegalArgumentException("Permission name cannot be null");
         }
         purgeExpiredAttachments();
-        final Boolean value = explicit(permissionValues, name);
+        final Boolean value = permissionValues.explicit(name);
         if (value != null) return value;
         final PluginManager pm = pluginManagerCached();
         final Permission perm = pm == null ? null : pm.getPermission(name);
@@ -123,13 +163,6 @@ public class PermissibleBase implements Permissible {
         if (fallback == PermissionDefault.TRUE) return true;
         if (fallback == PermissionDefault.FALSE) return false;
         return fallback.getValue(isOp());
-    }
-
-    private static Boolean explicit(final Map<String, Boolean> values, final String name) {
-        final Boolean value = values.get(name);
-        if (value != null) return value;
-        final String canonical = name.toLowerCase(Locale.ROOT);
-        return canonical == name ? null : values.get(canonical);
     }
 
     @Override
@@ -237,12 +270,14 @@ public class PermissibleBase implements Permissible {
             rebuild();
         } catch (RuntimeException | Error ex) {
             // An invalid attachment tree must never leave old grants active.
-            permissionValues = Map.of();
+            permissionValues = PermissionValues.EMPTY;
+            ++permissionRevision;
             throw ex;
         }
         Map<String, Boolean> ready = HashMap.newHashMap(permissions.size());
         permissions.forEach((name, info) -> ready.put(name, info.getValue()));
-        permissionValues = ready;
+        permissionValues = new PermissionValues(ready);
+        ++permissionRevision;
     }
 
     private void rebuild() {
@@ -280,7 +315,8 @@ public class PermissibleBase implements Permissible {
     /** 清空有效权限并退订（默认权限 + 附件展开项）。 */
     public synchronized void clearPermissions() {
         unsubscribe();
-        permissionValues = Map.of();
+        permissionValues = PermissionValues.EMPTY;
+        ++permissionRevision;
     }
 
     private void unsubscribe() {

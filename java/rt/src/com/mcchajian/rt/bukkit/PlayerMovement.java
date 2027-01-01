@@ -9,7 +9,7 @@ import org.bukkit.event.player.PlayerToggleSprintEvent;
 
 /** Raw key snapshots and effective movement can differ after a plugin veto. */
 final class PlayerMovement {
-    static final int SNEAK = 1, SPRINT = 2, GLIDE = 4, SWIM = 16; // bit 8 belongs to the bed session
+    static final int SNEAK = 1, SPRINT = 2, GLIDE = 4, SWIM = 16, GLOW = 64; // bit 8 belongs to the bed session
     private static final int START_GLIDE = 130, WAKE = 131;
     private static final int STOP_SPRINT = 128;
     private static final int START_SPRINT = 129;

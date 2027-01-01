@@ -660,6 +660,20 @@ public final class PermissionSelfTest {
         enabled.setDefault(PermissionDefault.TRUE);
         check("ignore-removed-instance", !player.hasPermission("TEST.LIVE"), "new registration kept");
         pm.removePermission(replaced);
+        var toggled = new PermissibleBase(new OpsOperator("toggle", UUID.randomUUID()));
+        var flip = toggled.addAttachment(fakePlugin("toggle"));
+        String mixed = "Plugin.Mixed.Case";
+        boolean stable = true;
+        for (int i = 0; i < 32; ++i) {
+            boolean value = (i & 1) == 0;
+            flip.setPermission("plugin.mixed.case", value);
+            stable &= toggled.hasPermission(mixed) == value && toggled.isPermissionSet(mixed)
+                    && toggled.hasPermission(mixed) == value && toggled.hasPermission(new String(mixed)) == value
+                    && toggled.hasPermission("PLUGIN.MIXED.CASE") == value;
+        }
+        toggled.removeAttachment(flip);
+        stable &= !toggled.isPermissionSet(mixed) && !toggled.hasPermission(mixed);
+        check("explicit-grants-and-denials-use-current-snapshot", stable, "revoke and re-grant");
         final var named = new OpsOperator("aLiCe", null);
         check("case-folded-operator", named.isOp() && named.getName().equals("aLiCe"),
                 "lookup name independent of display");

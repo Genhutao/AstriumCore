@@ -64,6 +64,9 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
         return false;
     }
     mc::net::append_play_add_entity(frame, tpl, v.x, v.y, v.z, v.yaw, v.pitch);
+    if (v.flags & MC_MOB_FLAG_GLOWING) {
+        append_play_entity_flags(frame,static_cast<std::int32_t>(v.wire_id),kPlayEntityFlagGlowing);
+    }
     return true;
 }
 

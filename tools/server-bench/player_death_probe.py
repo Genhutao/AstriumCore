@@ -27,7 +27,7 @@ PLUGIN = Path(__file__).resolve().with_name('player-death-probe')
 ADMIN, VICTIM = 'DeathAdmin', 'DeathVictim'
 
 
-def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, all_checks=False):
+def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, crossbow=False, all_checks=False):
     target = out / 'probe-classes'
     target.mkdir()
     deps = ROOT / 'tools/codegen/deps-cp.txt'
@@ -35,7 +35,7 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, all_che
     subprocess.run(['javac', '-encoding', 'UTF-8', '--release', '21', '-proc:none',
                     '-cp', cp, '-d', str(target), str(PLUGIN / 'PlayerDeathProbe.java'),
                     str(PLUGIN / 'VisibilityOwnerProbe.java'), str(PLUGIN / 'SwimProbe.java'),
-                    str(PLUGIN / 'KnockbackProbe.java'), str(PLUGIN / 'MobApiProbe.java')], check=True)
+                    str(PLUGIN / 'BottleProbe.java'), str(PLUGIN / 'SpectralProbe.java'), str(PLUGIN / 'ArrowProbe.java'), str(PLUGIN / 'CrossbowProbe.java'), str(PLUGIN / 'PearlProbe.java'), str(PLUGIN / 'KnockbackProbe.java'), str(PLUGIN / 'MobApiProbe.java')], check=True)
     tests = out / 'self-test'
     tests.mkdir()
     runtime = os.pathsep.join(map(str, [tests, classes.resolve(), demo.resolve(), cp]))
@@ -46,6 +46,11 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, all_che
                     'com.mcchajian.rt.bukkit.ExperiencePointsSelfTest'], check=True)
     subprocess.run(['java', '-ea', '-Xmx128m', '-cp', runtime,
                     'com.mcchajian.rt.bukkit.SavedAbilitiesSelfTest'], check=True)
+    if crossbow:
+        subprocess.run(['javac', '-encoding', 'UTF-8', '--release', '21', '-proc:none',
+                        '-cp', runtime, '-d', str(tests), str(PLUGIN / 'CrossbowComponentSelfTest.java')], check=True)
+        subprocess.run(['java', '-ea', '-Xmx128m', '-cp', runtime,
+                        'com.mcchajian.rt.inventory.CrossbowComponentSelfTest'], check=True)
     if all_checks:
         subprocess.run(['javac', '-encoding', 'UTF-8', '--release', '21', '-proc:none',
                         '-cp', runtime, '-d', str(tests), str(PLUGIN / 'WireEntityUuidSelfTest.java')], check=True)
@@ -58,7 +63,7 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, all_che
     with zipfile.ZipFile(out / 'plugins/PlayerDeathProbe.jar', 'w') as jar:
         jar.write(PLUGIN / 'plugin.yml', 'plugin.yml')
         for path in target.rglob('*.class'):
-            if path.name not in ('VisibilityOwnerProbe.class', 'SwimProbe.class', 'KnockbackProbe.class', 'MobApiProbe.class'):
+            if path.name not in ('BottleProbe.class', 'SpectralProbe.class', 'CrossbowProbe.class', 'PearlProbe.class', 'ArrowProbe.class', 'VisibilityOwnerProbe.class', 'SwimProbe.class', 'KnockbackProbe.class', 'MobApiProbe.class'):
                 jar.write(path, path.relative_to(target))
     (out / 'tools/codegen').mkdir(parents=True)
     # Load the second plugin only in the multi-owner visibility scenario.
@@ -71,6 +76,21 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, all_che
     with zipfile.ZipFile(out / 'tools/KnockbackProbe.jar', 'w') as jar:
         jar.write(PLUGIN / 'knockback.yml', 'plugin.yml')
         jar.write(target / 'probe/KnockbackProbe.class', 'probe/KnockbackProbe.class')
+    with zipfile.ZipFile(out / 'tools/CrossbowProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'crossbow.yml', 'plugin.yml')
+        jar.write(target / 'probe/CrossbowProbe.class', 'probe/CrossbowProbe.class')
+    with zipfile.ZipFile(out / 'tools/BottleProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'bottle.yml', 'plugin.yml')
+        jar.write(target / 'probe/BottleProbe.class', 'probe/BottleProbe.class')
+    with zipfile.ZipFile(out / 'tools/SpectralProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'spectral.yml', 'plugin.yml')
+        jar.write(target / 'probe/SpectralProbe.class', 'probe/SpectralProbe.class')
+    with zipfile.ZipFile(out / 'tools/ArrowProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'arrow.yml', 'plugin.yml')
+        jar.write(target / 'probe/ArrowProbe.class', 'probe/ArrowProbe.class')
+    with zipfile.ZipFile(out / 'tools/PearlProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'pearl.yml', 'plugin.yml')
+        jar.write(target / 'probe/PearlProbe.class', 'probe/PearlProbe.class')
     with zipfile.ZipFile(out / 'tools/MobApiProbe.jar', 'w') as jar:
         jar.write(PLUGIN / 'mob-api.yml', 'plugin.yml')
         jar.write(target / 'probe/MobApiProbe.class', 'probe/MobApiProbe.class')
@@ -167,18 +187,20 @@ def levels(admin, count):
 
 
 @contextmanager
-def server(out: Path, args, name):
+def server(out: Path, args, name, *, compatibility=None, max_players=8):
     port = fp.free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
     env.update(ASTRIUM_LITE='0', MCCHAJIAN_OPS_JSON=str(out / 'ops.json'))
-    if args.mob_storage or args.mob_worlds or args.mob_api or args.orb_api or args.query_cost or args.mob_views or args.mob_combat or args.knockback or args.hunt or args.mob_death or args.shield or args.consume or args.teleport or args.hands or args.item_views or args.pickup_events or args.item_lifecycle or args.player_views or args.movement or args.flight or args.ability_storage or args.glide or args.landing or args.sleep or args.swim:
+    if compatibility is not None or args.crossbow or args.pearls or args.arrows or args.spectral or args.bottles or args.mob_storage or args.mob_worlds or args.mob_api or args.orb_api or args.query_cost or args.mob_views or args.mob_combat or args.knockback or args.hunt or args.mob_death or args.shield or args.consume or args.teleport or args.hands or args.item_views or args.pickup_events or args.item_lifecycle or args.player_views or args.movement or args.flight or args.ability_storage or args.glide or args.landing or args.sleep or args.swim:
         # Avoid a natural spawn between the first join and the gamerule command.
         env['MCCHAJIAN_MOBS_DISABLE'] = '1'
     classes = os.pathsep.join(map(str, [args.classes.resolve(), args.demo.resolve()]))
     cmd = [str(args.host.resolve()), '40', '--fast', '--no-probe', '--net-port', str(port),
            '--bind-ip', '127.0.0.1', '--store-attach', str(out / 'world/region'), '--store-area', '4',
-           '--hold-seconds', '300', '--classes', classes, '--max-players', '8', '--world-time', '6000',
+           '--hold-seconds', '300', '--classes', classes, '--max-players', str(max_players), '--world-time', '6000',
            '--plugins', str(out / 'plugins')]
+    for protocol, directory in (compatibility or {}).items():
+        cmd.extend([f'--compat-{protocol}', str(directory.resolve(strict=True))])
     with (out / f'{name}.log').open('wb') as stream:
         proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=stream, stderr=subprocess.STDOUT)
         probe = Probe(out, port)
@@ -5524,6 +5546,31 @@ def run(out, args):
     for directory in ('region', 'data'):
         shutil.copytree(fixture / directory, out / 'world' / directory)
     shutil.copyfile(fixture / 'level.dat', out / 'world/level.dat')
+    if args.crossbow:
+        from crossbow_checks import check_crossbows
+        shutil.copyfile(out / 'tools/CrossbowProbe.jar', out / 'plugins/CrossbowProbe.jar')
+        check_crossbows(out, args)
+        return
+    if args.pearls:
+        from pearl_checks import check_pearls
+        shutil.copyfile(out / 'tools/PearlProbe.jar', out / 'plugins/PearlProbe.jar')
+        check_pearls(out, args)
+        return
+    if args.bottles:
+        from bottle_checks import check_bottles
+        shutil.copyfile(out / 'tools/BottleProbe.jar', out / 'plugins/BottleProbe.jar')
+        check_bottles(out, args)
+        return
+    if args.spectral:
+        from spectral_checks import check_spectral
+        shutil.copyfile(out / 'tools/SpectralProbe.jar', out / 'plugins/SpectralProbe.jar')
+        check_spectral(out, args)
+        return
+    if args.arrows:
+        from arrow_checks import check_arrows
+        shutil.copyfile(out / 'tools/ArrowProbe.jar', out / 'plugins/ArrowProbe.jar')
+        check_arrows(out, args)
+        return
     if args.bed_placement:
         check_bed_placement(out, args)
         return
@@ -5743,19 +5790,28 @@ if __name__ == '__main__':
     group.add_argument('--hands', action='store_true', help='Exercise hotbar, air use, swaps and staged player drops')
     group.add_argument('--teleport', action='store_true', help='Exercise Bukkit teleport events, redirects and async transfers')
     group.add_argument('--consume', action='store_true', help='Exercise timed use, cancellation and remainders')
+    group.add_argument('--crossbow', action='store_true', help='Exercise charge, Multishot, Piercing and restart')
+    group.add_argument('--pearls', action='store_true', help='Exercise pearl impacts, cost, transfer and lifecycle')
+    group.add_argument('--arrow-grid', action='store_true', help='Test overlapping collectors on a 24-player signed chunk seam')
+    group.add_argument('--bottles', action='store_true', help='Experience bottle impacts, events, capacity and restart')
+    group.add_argument('--spectral', action='store_true', help='Exercise spectral arrows, glowing metadata, events and restart')
+    group.add_argument('--arrows', action='store_true', help='Verify bow draw, arrows, combat and restart')
     group.add_argument('--shield', action='store_true', help='Exercise shields, hand state, cooldowns and Paper events')
     group.add_argument('--melee', action='store_true', help='Exercise melee equipment, damage and cooldown')
     group.add_argument('--combat', action='store_true', help='Exercise cancellable melee, worlds and attribution')
     group.add_argument('--damage-rules', action='store_true', help='Exercise typed damage rules, commands and API')
     args = parser.parse_args()
+    if args.arrow_grid:
+        args.arrows = True
     if not 0 <= args.query_orbs <= 4096:
         parser.error('--query-orbs must be between 0 and 4096')
     args.out.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='player-death-', dir=args.out.resolve()))
     print('Disposable world and host logs:', out, flush=True)
-    compile_plugin(out, args.classes, args.demo, glide=args.glide or args.all, all_checks=args.all)
+    compile_plugin(out, args.classes, args.demo, glide=args.glide or args.all,
+                   crossbow=args.crossbow or args.all, all_checks=args.all)
     if args.all:
-        for scenario in ('storage', 'respawn_points', 'beds', 'bed_placement', 'default', 'combat', 'melee', 'shield', 'consume', 'teleport', 'hands', 'defense', 'hunt',
+        for scenario in ('storage', 'respawn_points', 'beds', 'bed_placement', 'default', 'combat', 'melee', 'shield', 'arrows', 'pearls', 'crossbow', 'spectral', 'bottles', 'consume', 'teleport', 'hands', 'defense', 'hunt',
                          'mob_worlds', 'mob_combat', 'knockback', 'mob_api', 'mob_views', 'item_views', 'pickup_events', 'item_lifecycle', 'player_views', 'movement', 'flight', 'ability_storage', 'glide', 'landing', 'sleep', 'swim', 'mob_storage', 'mob_death',
                          'damage_rules', 'food', 'dimensions', 'orb_storage', 'orb_api', 'orb_grid', 'owners'):
             child = out / scenario.replace('_', '-')

@@ -3,10 +3,12 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,15 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
+    constexpr bool known_packs() const noexcept { return protocol >= 766; }
+    constexpr bool item_components() const noexcept { return protocol >= 766; }
+    constexpr bool separate_orb_spawn() const noexcept { return protocol < 770; }
+    constexpr bool strict_login_flag() const noexcept { return protocol == 766 || protocol == 767; }
+    constexpr bool named_recipes() const noexcept { return protocol < 768; }
+    constexpr bool pre_1_21_2() const noexcept { return protocol < 768; }
+    constexpr bool counted_palettes() const noexcept { return protocol < 770; }
+    constexpr unsigned direct_biome_bits() const noexcept { return protocol <= 768 ? 6U : 7U; }
+    constexpr bool hashed_clicks() const noexcept { return protocol >= 770; }
     constexpr bool fixed_velocity() const noexcept { return protocol <= 772; }
     constexpr bool modern() const noexcept { return protocol >= 775; }
     constexpr bool session_id() const noexcept { return protocol >= 776; }
@@ -31,6 +42,11 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{765, "--compat-765", "1.20.4", "1.20.3/1.20.4", 6, 145, 0x25},
+    Format{766, "--compat-766", "1.20.6", "1.20.5/1.20.6", 8, 196, 0x27},
+    Format{767, "--compat-767", "1.21.1", "1.21/1.21.1", 11, 313, 0x27},
+    Format{768, "--compat-768", "1.21.3", "1.21.2/1.21.3", 12, 323, 0x28},
+    Format{769, "--compat-769", "1.21.4", "1.21.4", 12, 325, 0x28},
     Format{770, "--compat-770", "1.21.5", "1.21.5", 20, 357, 0x27},
     Format{771, "--compat-771", "1.21.6", "1.21.6", 21, 361, 0x27},
     Format{772, "--compat-772", "1.21.8", "1.21.7/1.21.8", 21, 363, 0x27},
@@ -77,14 +93,26 @@ public:
     }
     bool append_chunk_sections(Reader& input, WriteBuffer& output) const;
     bool append_biomes(Reader& input, WriteBuffer& output) const;
+    std::string_view legacy_key(Registry key, std::int32_t backend_id) const noexcept;
+    bool damageable(std::int32_t old_id) const noexcept {
+        const auto index = static_cast<std::size_t>(old_id);
+        return index < damageable_.size() && damageable_[index] != 0;
+    }
+    std::span<const std::uint8_t> recipe_catalog() const noexcept { return recipe_catalog_; }
+    const std::string& recipe_name(int display) const noexcept;
+    int recipe_display(const std::string& name) const;
 
 private:
     struct Table {
         std::vector<int> backend;
         std::vector<int> client;
+        std::vector<std::string> names;
     };
     std::array<Table, static_cast<unsigned>(Registry::count)> tables_;
-    std::vector<std::uint8_t> full_, matching_, tags_, flags_;
+    std::vector<std::uint8_t> full_, matching_, tags_, flags_, damageable_;
+    std::vector<std::uint8_t> recipe_catalog_;
+    std::vector<std::string> recipe_names_;
+    std::unordered_map<std::string, int> recipe_displays_;
     Format format_{};
 };
 
@@ -96,12 +124,24 @@ public:
 
     // Assigned before PLAY is published. The owner thread uses incoming()
     // and the ordered socket writer uses outgoing(), with separate storage.
-    bool incoming(PacketView& packet, std::string& why);
+    bool incoming(PacketView& packet, std::string& why, int own_entity = -1,
+                  float yaw = std::numeric_limits<float>::quiet_NaN(),
+                  float pitch = std::numeric_limits<float>::quiet_NaN());
     bool outgoing(const std::uint8_t*& data, std::size_t& length, std::string& why);
 
 private:
     std::shared_ptr<const Tables> tables_;
     WriteBuffer incoming_, outgoing_, payload_;
+    // Named recipe mutations include all eight settings.
+    // Only the ordered writer accesses this copy.
+    std::array<std::uint8_t, 8> book_settings_{};
+    // Old clients have a dedicated experience-orb spawn, no chicken
+    // variants and, before 1.21.2, different arrow metadata.
+    std::unordered_map<int, int> classic_entities_;
+    bool classic_entity(const PacketView& frame, int& type);
+    // Before 1.21.6 separate press/release commands also affect the
+    // shift bit. Preserve the latest directional input for this peer only.
+    std::uint8_t input_flags_ = 0;
 };
 
 }  // namespace mc::net::protocol_compat

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Use 1.21.5–1.21.10 or 26.x directly on the same writable 1.21.11 server.
+"""Use older versions or 26.x directly on the same writable 1.21.11 server.
 
 All packets come from verified local reports and all sockets use loopback.
 Three host lifetimes separate the writes from both cross-version reads.
@@ -16,7 +16,7 @@ import socket
 import struct
 import time
 
-from generate_native773 import DIGESTS, PACKET_DIGESTS, PATCHES, PER_VERSION, VERSIONS
+from generate_native773 import DIGESTS, NAMED_RECIPES, PACKET_DIGESTS, PATCHES, PER_VERSION, VERSIONS
 from generate_native778 import PROFILES
 from release_chest_storage import REGION, read_origin, saved_chests
 from release_chunks import require
@@ -28,14 +28,18 @@ from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapsh
 from run_release_play import ROOT, check_status, free_ports, host_evidence, stage, start_backend, stop_host, wait_log
 from viaproxy import LOOPBACK, MAX_FRAME, Payload, Wire, encode_string, encode_varint
 
-STARS = {770: 1172, 771: 1190, 772: 1190, 773: 1236, 774: 1240,
+STARS = {765: 1103, 766: 1110, 767: 1110, 768: 1152, 769: 1161, 770: 1172, 771: 1190, 772: 1190, 773: 1236, 774: 1240,
          775: 1241, 776: 1270, 777: 1391, 778: 1416}  # minecraft:nether_star
 STAR_NAME = b'minecraft:nether_star'
 TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items()} |
           {p: (v.filename, v.digest) for p, v in PROFILES.items()})
 TARGET = {p: versions[-1] for p, versions in PATCHES.items()} | {p: v.version for p, v in PROFILES.items()}
 RELEASE_PROTOCOL = PER_VERSION | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
-NEIGHBOURS = {770: (769, 771, 773), 771: (770, 772, 773), 772: (770, 771, 773), 773: (772, 775),
+EXTRA_RELEASES = {p: names[:-1] for p, names in PATCHES.items() if p != 773} | {775: ('26.1', '26.1.1')}
+NEIGHBOURS = {765: (764, 766, 773), 766: (765, 767, 773), 767: (766, 768, 773),
+              768: (767, 769, 773), 769: (768, 770, 773),
+              770: (769, 771, 773), 771: (770, 772, 773),
+              772: (770, 771, 773), 773: (772, 775),
               775: (773, 776, 777), 776: (773, 775, 777),
               777: (773, 776, 778), 778: (773, 777, 779)}
 
@@ -46,15 +50,16 @@ def roles_for(protocol, index):
         build = chest = (TARGET[protocol], native, TARGET[protocol])[index]
     else:
         build, chest = VERSIONS[index], VERSIONS[(index + 1) % len(VERSIONS)]
-    # The non-matching 26.1 and 26.1.1 core packs must receive full NBT.
-    extra = [('MoveA', '26.1'), ('MoveB', '26.1.1')] if protocol == 775 and index == 0 else []
-    if protocol == 772 and index == 0:
-        extra = [('MoveA', '1.21.7')]
+    # Every patch release with a different core pack must receive full NBT.
+    extra = [('Move' + chr(ord('A') + i), version)
+             for i, version in enumerate(EXTRA_RELEASES.get(protocol, ())) if index == 0]
     return ([('Fixture', native)] if index == 0 else []) + extra + [
         ('Build', build), ('Storage', chest), ('Move' + str(index), build)]
 
 
 def pack_for(profile, role, index):
+    if profile.protocol < 766:
+        return None
     if profile.protocol in TABLES and profile.protocol != 773:
         return profile.release if index == 2 else None
     return profile.release if profile.release == '1.21.10' and role != 'Build' else None
@@ -100,10 +105,25 @@ def config_sections(binary, protocol=773):
         data.read(old * 2)
     if protocol in PROFILES:
         data.read(PROFILES[protocol].states)  # Air/fluid flags, one per client block state.
-    full, known = (bytes(data.read(data.unpack('>I')[0])) for _ in range(2))
+    if protocol == 765:
+        data.read(1312)  # default Damage slots by client item ID
+        for size in (1312, 33, 39, 14):
+            require(data.unpack('>H')[0] == size, 'wrong 765 resource table')
+            values = [data.string() for _ in range(size)]
+            require(len(set(values)) == size and all(k.startswith('minecraft:') for k in values),
+                    'bad 765 resource keys')
+    full = bytes(data.read(data.unpack('>I')[0]))
+    known = bytes(data.read(data.unpack('>I')[0])) if protocol >= 766 else None
     tags = bytes(data.read(data.unpack('>I')[0])) if protocol <= 773 else b''
+    if protocol in NAMED_RECIPES:
+        original, mapped = NAMED_RECIPES[protocol]
+        recipes = Payload(data.read(data.unpack('>I')[0]))
+        require(recipes.varint() == original, 'missing old recipe catalog')
+        names = {data.unpack('>H')[0]: data.string() for _ in range(data.unpack('>H')[0])}
+        require(len(names) == len(set(names.values())) == mapped and names[838] == 'minecraft:oak_planks',
+                f'incorrect {protocol} recipe bindings')
     data.finish()
-    return {False: full + tags, True: known + tags}
+    return {False: full + tags, True: known + tags} if known else {False: full + tags}
 
 
 def captured_config(path, protocol=773):
@@ -116,19 +136,32 @@ def captured_config(path, protocol=773):
             require(size <= MAX_FRAME, 'oversized trace packet')
             body = trace.read(size)
             require(len(body) == size, 'short trace packet')
-            if direction == b'S' and packet == 3:
-                if config:
-                    return bytes(frames)
+            if direction == b'S' and config and packet == (2 if protocol < 766 else 3):
+                return bytes(frames)
+            if direction == b'S' and not config and packet == 3:
                 config = True
-            if direction == b'C' and config and packet in (7, 14 if protocol >= 777 else 13):
+            selected = (5, 9) if protocol < 766 else (7, 14 if protocol >= 777 else 13)
+            if direction == b'C' and config and packet in selected:
                 frames += encode_varint(1 + size) + bytes((packet,)) + body
     raise ValueError('missing configuration acknowledgement')
 
 
-def hashed(stack):
+def core_offer(protocol):
+    return [['minecraft', 'core', TARGET[protocol]]] if protocol >= 766 else None
+
+
+def plain_stack(item, count, protocol):
+    if protocol < 766:
+        return b'\1' + encode_varint(item) + bytes((count, 0))
+    return encode_varint(count) + encode_varint(item) + b'\0\0'
+
+
+def predicted_stack(stack, protocol):
     if not stack:
         return b'\0'
     item, count = stack
+    if protocol < 770:
+        return plain_stack(item, count, protocol)
     return b'\1' + encode_varint(item) + encode_varint(count) + b'\0\0'
 
 
@@ -180,8 +213,8 @@ class MappedChest:
             require(row['join']['game_mode'] == 1 and chunk['sample_state'] > 0, 'missing creative test chest')
             row.update(action=self.action, target=list(self.target), item_id=self.stack[0])
             if self.action == 'deposit':
-                wire.send(sb['SET_CREATIVE_MODE_SLOT'], struct.pack('>hB', 36, 1) +
-                          encode_varint(self.stack[0]) + b'\0\0')
+                wire.send(sb['SET_CREATIVE_MODE_SLOT'], struct.pack('>h', 36) +
+                          plain_stack(self.stack[0], 1, self.profile.protocol))
             x, y, z = self.target
             wire.send(sb['USE_ITEM_ON'], place_stone(self.profile.protocol, (x, y + 1, z)))
             self.sent = True
@@ -190,7 +223,8 @@ class MappedChest:
             require(base.endswith(b'\x02\0\0'), 'unexpected swap format')
             # Include predictions with the *client* item registry and an empty cursor.
             top, hand = (self.stack, None) if self.action == 'deposit' else (None, self.stack)
-            predicted = b'\2\0\0' + hashed(top) + b'\0\x36' + hashed(hand) + b'\0'
+            predicted = (b'\2\0\0' + predicted_stack(top, self.profile.protocol) + b'\0\x36' +
+                         predicted_stack(hand, self.profile.protocol) + b'\0')
             wire.send(sb['CONTAINER_CLICK'], base[:-2] + predicted)
             self.clicked = True
         elif self.updated or (self.before and self.action == 'check'):
@@ -260,7 +294,7 @@ def run(args):
                 require(row['wire_pass'], f'{mode}/{role}: {row.get("phase")} {row.get("error")}')
                 if profile.protocol == protocol:
                     require(captured_config(path, protocol) == sections[bool(pack)], 'different registry/tag payloads')
-                    require(row['config']['known_pack_offer'] == [['minecraft', 'core', TARGET[protocol]]],
+                    require(row['config']['known_pack_offer'] == core_offer(protocol),
                             'wrong core offer')
                 log = wait_log(log_path, f'unregister player "{player}"', host, 12)
                 # `unregister` precedes the final play stats. A partial read

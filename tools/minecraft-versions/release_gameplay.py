@@ -10,7 +10,7 @@ import struct
 
 from play393 import MAX_NBT_BYTES, MAX_NBT_TAGS, _skip_nbt_payload
 from release_chunks import boolean, bounded, compound, require
-from release_wire import list_command, offline_id
+from release_wire import list_command, offline_id, player_loaded_marker
 from viaproxy import Payload, encode_varint
 
 ROUNDS = ('place', 'break', 'check')
@@ -300,7 +300,7 @@ def registered_session(log, row):
     name = row['username']
     summary = next((line for line in log.splitlines()
                     if line.startswith(f'[net] conn={conn} play stats:')), '')
-    require('player_loaded=yes' in summary and 'commands=1 executed=1' in summary,
+    require(player_loaded_marker(row) in summary and 'commands=1 executed=1' in summary,
             f'backend did not finish play for {name}')
     kept = re.search(r'keepalive sent=(\d+) answered=(\d+) pending=0', summary)
     require(kept and int(kept[1]) == int(kept[2]) == len(row['keepalive_ids']) >= 1,

@@ -15,6 +15,16 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{765, 345937, "7f9eec0857e5ca4cc54a55959f302e454642316f0bc117ac44e6f1e7d7fdc3d0", "ASTR765\x01",
+        {1312, 126, 1539, 0, 75, 33, 44, 39, 1058, 26644, 43, 25, 14, 101, 0, 50, 64, 117, 55}},
+    Profile{766, 283324, "1967b22800031a42c0c322eca990c5e52f0c4b081d1db6821695db5a4e9a2efa", "ASTR766\x01",
+        {1330, 130, 1607, 56, 75, 39, 45, 42, 1060, 26684, 44, 25, 22, 109, 0, 54, 64, 122, 58}},
+    Profile{767, 340262, "053e3bb0344d3e093fca98a4d19a9b465777f929a83c836422db312a0ef68d5b", "ASTR767\x01",
+        {1333, 130, 1611, 57, 75, 39, 47, 42, 1060, 26684, 44, 25, 31, 109, 0, 54, 64, 124, 58}},
+    Profile{768, 192159, "74beb4c1883ad0dd5c26145d0478abb83378180a6b172c78dc4c681a34e6b368", "ASTR768\x01",
+        {1375, 150, 1636, 67, 75, 39, 49, 42, 1084, 27318, 45, 25, 32, 111, 8, 54, 64, 131, 60}},
+    Profile{769, 195030, "99601a0ebdcb7998ef711909e689a46a2de00bd00e58cbb634b431f0383c90e8", "ASTR769\x01",
+        {1385, 149, 1651, 67, 75, 39, 49, 42, 1095, 27866, 45, 25, 32, 112, 8, 54, 65, 131, 62}},
     Profile{770, 198618, "768a2f7888481a792a2214566d3f449593817791d3705124be0681de87219211", "ASTR770\x01",
         {1396, 150, 1702, 96, 75, 39, 49, 42, 1104, 27914, 47, 25, 32, 114, 8, 55, 65, 131, 64}},
     Profile{771, 200270, "c64670b472960ca13ad7ca57434570c00aef3797801a7772d5589789456cabb6", "ASTR771\x01",
@@ -35,7 +45,10 @@ constexpr std::array profiles{
 static_assert([] {
     if (profiles.size() != formats.size()) return false;
     for (std::size_t i = 0; i < profiles.size(); ++i)
-        if (profiles[i].protocol != formats[i].protocol || profiles[i].digest.size() != 64) return false;
+        if (profiles[i].protocol != formats[i].protocol || profiles[i].digest.size() != 64 ||
+            (formats[i].full_tables() &&
+             profiles[i].counts[static_cast<unsigned>(Registry::biome)] > (1 << formats[i].direct_biome_bits())))
+            return false;
     return true;
 }());
 constexpr auto ok = CodecError::none;
@@ -122,7 +135,24 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         }
     }
     if (format->full_tables() && result->client(Registry::clientbound, 0x2c) != format->chunk_packet) return {};
-    if (format->modern()) {
+    if (!format->item_components()) {
+        const std::uint8_t* flags = nullptr;
+        const auto count = static_cast<std::size_t>(target[static_cast<unsigned>(Registry::item)]);
+        if (input.read_bytes(count, flags) != ok ||
+            std::any_of(flags, flags + count, [](auto flag) { return flag > 1; })) return {};
+        result->damageable_.assign(flags, flags + count);
+        for (auto key : {Registry::item, Registry::effect, Registry::enchantment, Registry::attribute}) {
+            auto& table = result->tables_[static_cast<unsigned>(key)];
+            std::uint16_t entries{};
+            if (input.read_u16(entries) != ok || entries != table.backend.size()) return {};
+            table.names.resize(entries);
+            for (auto& resource : table.names)
+                if (input.read_string(resource, 192) != ok || !resource.starts_with("minecraft:")) return {};
+        }
+    }
+    if (!format->known_packs()) {
+        if (!frames(input, result->full_, 5, 1) || !frames(input, result->tags_, 9, 1)) return {};
+    } else if (format->modern()) {
         const std::uint8_t* flags = nullptr;
         const auto count = static_cast<std::size_t>(target[static_cast<unsigned>(Registry::state)]);
         const int tags = format->since_26_3() ? 14 : 13;
@@ -132,9 +162,42 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
     } else if (!frames(input, result->full_, 7, format->registries) ||
                !frames(input, result->matching_, 7, format->registries) ||
                !frames(input, result->tags_, 13, 1)) return {};
+    if (format->named_recipes()) {
+        const std::uint8_t* start = nullptr;
+        std::int32_t length{}, count{};
+        if (input.read_i32(length) != ok || length < 1 || static_cast<std::size_t>(length) >= kMaxPacketLength ||
+            input.read_bytes(static_cast<std::size_t>(length), start) != ok) return {};
+        Reader recipe(start, static_cast<std::size_t>(length));
+        const int expected = version == 765 ? 1174 : version == 766 ? 1175 : 1290;
+        if (recipe.read_varint(count) != ok || count != expected) return {};
+        result->recipe_catalog_.assign(start, start + length);
+        std::uint16_t pairs{};
+        if (input.read_u16(pairs) != ok || pairs != expected - 14) return {};
+        result->recipe_names_.resize(1459);
+        result->recipe_displays_.reserve(pairs);
+        for (unsigned i = 0; i < pairs; ++i) {
+            std::uint16_t display{};
+            if (input.read_u16(display) != ok || display >= result->recipe_names_.size() || display == 770)
+                return {};
+            auto& key = result->recipe_names_[display];
+            if (!key.empty() || input.read_string(key, 192) != ok || !key.starts_with("minecraft:") ||
+                !result->recipe_displays_.emplace(key, display).second) return {};
+        }
+    }
     if (!input.empty()) return {};
     why.clear();
     return result;
+}
+
+const std::string& Tables::recipe_name(int display) const noexcept {
+    static const std::string missing;
+    const auto index = static_cast<std::size_t>(display);
+    return index < recipe_names_.size() ? recipe_names_[index] : missing;
+}
+
+int Tables::recipe_display(const std::string& name) const {
+    const auto found = recipe_displays_.find(name);
+    return found == recipe_displays_.end() ? -1 : found->second;
 }
 
 int Tables::client(Registry key, std::int32_t id) const {
@@ -153,7 +216,15 @@ int Tables::backend(Registry key, std::int32_t id) const {
     return pos < entries.size() ? entries[pos] : -1;
 }
 
+std::string_view Tables::legacy_key(Registry key, std::int32_t backend_id) const noexcept {
+    const auto id = static_cast<std::size_t>(client(key, backend_id));
+    if (id == static_cast<std::size_t>(-1)) return {};
+    const auto& names = tables_[static_cast<unsigned>(key)].names;
+    return id < names.size() ? std::string_view(names[id]) : std::string_view{};
+}
+
 void Tables::append_known_packs(WriteBuffer& frames) const {
+    if (!format_.known_packs()) return;
     WriteBuffer body;
     body.append_varint(1);
     body.append_string("minecraft");
@@ -163,6 +234,16 @@ void Tables::append_known_packs(WriteBuffer& frames) const {
 }
 
 void Tables::append_configuration(WriteBuffer& frames, bool matching_pack) const {
+    if (!format_.known_packs()) {
+        WriteBuffer features;
+        features.append_varint(1);
+        features.append_string("minecraft:vanilla");
+        packet_append(frames, 8, features.raw());
+        frames.append(full_.data(), full_.size());
+        frames.append(tags_.data(), tags_.size());
+        packet_append(frames, 2, nullptr, 0);
+        return;
+    }
     // 1.21.9 and 1.21.10 carry identical full NBT. The former declines
     // the 1.21.10 pack and receives data for every synchronized entry.
     const auto& payload = matching_pack ? matching_ : full_;

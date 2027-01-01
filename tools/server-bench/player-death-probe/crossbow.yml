@@ -1,0 +1,12 @@
+name: CrossbowProbe
+version: '1.0.0'
+main: probe.CrossbowProbe
+api-version: '1.21'
+commands:
+  crossbowprobe:
+    description: Exercise crossbow charge, projectile and inventory contracts
+    usage: /crossbowprobe state
+    permission: crossbowprobe.admin
+permissions:
+  crossbowprobe.admin:
+    default: op

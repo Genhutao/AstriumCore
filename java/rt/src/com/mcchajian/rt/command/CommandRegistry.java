@@ -44,9 +44,7 @@ public final class CommandRegistry {
      *
      * <p>为什么需要它：补全每次按键都会调用，绝不能每次遍历
      * {@code getKnownCommands()} 全表再做权限检查；但缓存又必须能感知命令表变化。
-     * 注册路径本该只有本类 + {@code setDefaultCommands()}（命令表创建/清空），
-     * 因此一个单调代次就够；外部直接 {@code CommandMap#register} 的少量场景由缓存同时
-     * 校验 {@code knownCommands.size()} 兜底。
+     * 直接修改 SimpleCommandMap 时由该表自身的代次追踪同大小替换与权限变化。
      */
     private static final AtomicLong COMMAND_GENERATION = new AtomicLong(1L);
 
@@ -87,6 +85,11 @@ public final class CommandRegistry {
     }
 
     /** 命令表内容发生变化（注册/注销/清空重建）→ 代次自增，裁剪缓存失效。 */
+    /** Permission-defined fallback names share the command tree's generation. */
+    public static void permissionDefaultsChanged() {
+        bumpCommandGeneration();
+    }
+
     private static void bumpCommandGeneration() {
         COMMAND_GENERATION.incrementAndGet();
     }

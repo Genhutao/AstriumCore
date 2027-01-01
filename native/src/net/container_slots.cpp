@@ -123,6 +123,9 @@ private:
     bool same_stack(const Stack& a, const Stack& b) noexcept;
     void move_range(Value& from, int first, int last, bool reverse) noexcept;
     void pickup(SlotAddress address, int button) noexcept;
+    void gather(SlotAddress clicked, bool reverse) noexcept;
+    void distribute(Click gesture) noexcept;
+    bool is_result(SlotAddress address) const noexcept;
     void quick_move(int slot, SlotAddress address) noexcept;
     void take_crafting_result(Click click) noexcept;
     void take_stonecutter_result(Click click) noexcept;
@@ -661,15 +664,105 @@ void Planner::take_smithing_result(Click click) noexcept {
     }
 }
 
-void Planner::click(Click click) noexcept {
-    const bool pickup_or_shift = click.type == ClickType::pickup || click.type == ClickType::quick_move;
-    if ((pickup_or_shift && click.button != 0 && click.button != 1) ||
-        (click.type == ClickType::swap && (click.button < 0 || (click.button >= 9 && click.button != 40))) ||
-        (!pickup_or_shift && click.type != ClickType::swap)) {
+bool Planner::is_result(SlotAddress address) const noexcept {
+    if (address.owner != Owner::top) return false;
+    switch (snapshot_.menu) {
+        case MenuKind::inventory:
+        case MenuKind::crafting: return address.index == 0;
+        case MenuKind::smithing: return address.index == mc::smithing::kResult;
+        case MenuKind::anvil:
+        case MenuKind::grindstone:
+        case MenuKind::furnace: return address.index == 2;
+        case MenuKind::stonecutter: return address.index == 1;
+        default: return false;
+    }
+}
+
+void Planner::gather(SlotAddress clicked, bool reverse) noexcept {
+    const auto& held = cursor_.stack;
+    if (held.empty() || held.count >= held.max_count || !held.stackable ||
+        held.custom_pickup || !known(held)) return;
+    const auto& start = at(clicked).stack;
+    if (!start.empty() && may_take(clicked, start)) return;
+    const int size = menu_size(snapshot_);
+    // PICKUP_ALL consumes partial stacks before it breaks a full stack.
+    for (int pass = 0; pass < 2 && held.count < held.max_count; ++pass) {
+        for (int i = 0; i < size && held.count < held.max_count; ++i) {
+            const auto address = menu_address(snapshot_, reverse ? size - i - 1 : i);
+            if (is_result(address)) continue;
+            auto& from = at(address);
+            const auto& item = from.stack;
+            if (item.empty() || item.custom_pickup || !item.stackable ||
+                (pass == 0 && item.count == item.max_count) ||
+                !may_take(address, item) || !same_stack(item, held)) continue;
+            transfer(from, cursor_, std::min(item.count, held.max_count - held.count));
+        }
+    }
+}
+
+void Planner::distribute(Click gesture) noexcept {
+    const int kind = gesture.button;
+    if (kind < 0 || kind > 2 || (kind == 2 && !rules_.creative) ||
+        gesture.drag.empty() || gesture.drag.size() > static_cast<std::size_t>(menu_size(snapshot_))) {
         rejection_ = Rejection::invalid_click;
         return;
     }
-    if (click.slot == kOutsideSlot && pickup_or_shift) {
+    auto& hand = cursor_.stack;
+    if (hand.empty() || !known(hand) || hand.custom_pickup) return;
+    std::array<bool, kMaxTopSlots + 36> included{};
+    int total = 0;
+    for (int raw : gesture.drag) {
+        if (raw < 0 || raw >= menu_size(snapshot_) || included[raw]) {
+            rejection_ = Rejection::invalid_click;
+            return;
+        }
+        const auto address = menu_address(snapshot_, raw);
+        const auto& item = at(address).stack;
+        if (is_result(address) || !may_place(address, hand) ||
+            (!item.empty() && !same_stack(item, hand)) || item.count >= limit(address, hand)) continue;
+        if (kind != 2 && total == hand.count) break;
+        included[raw] = true;
+        ++total;
+    }
+    if (!total) return;
+    const int share = kind == 0 ? hand.count / total : kind == 1 ? 1 : hand.max_count;
+    for (int raw : gesture.drag) {
+        if (raw < 0 || raw >= menu_size(snapshot_) || !included[raw]) continue;
+        included[raw] = false;
+        const auto address = menu_address(snapshot_, raw);
+        auto& target = at(address);
+        const int add = std::min(share, limit(address, hand) - target.stack.count);
+        if (kind == 2) {
+            // Creative fill duplicates the original without consuming the carried stack.
+            Value copy = cursor_;
+            copy.stack.count = hand.max_count;
+            transfer(copy, target, add);
+        } else transfer(cursor_, target, add);
+    }
+}
+
+void Planner::click(Click click) noexcept {
+    if (click.type == ClickType::quick_craft) {
+        distribute(click);
+        return;
+    }
+    switch (click.type) {
+        case ClickType::pickup:
+        case ClickType::quick_move:
+        case ClickType::pickup_all:
+            if (click.button != 0 && click.button != 1) rejection_ = Rejection::invalid_click;
+            break;
+        case ClickType::swap:
+            if (click.button < 0 || (click.button >= 9 && click.button != 40))
+                rejection_ = Rejection::invalid_click;
+            break;
+        case ClickType::clone:
+            if (click.button != 2 || !rules_.creative) rejection_ = Rejection::invalid_click;
+            break;
+        default: rejection_ = Rejection::invalid_click;
+    }
+    if (rejection_ != Rejection::none) return;
+    if (click.slot == kOutsideSlot && click.type == ClickType::pickup) {
         if (known(cursor_.stack)) {
             transfer(cursor_, drop_, click.button == 0 ? cursor_.stack.count
                                                        : std::min(1, cursor_.stack.count));
@@ -682,6 +775,18 @@ void Planner::click(Click click) noexcept {
         return;
     }
     const SlotAddress address = menu_address(snapshot_, click.slot);
+    if (click.type == ClickType::pickup_all) {
+        gather(address, click.button == 1);
+        return;
+    }
+    if (click.type == ClickType::clone) {
+        const auto& source = at(address);
+        if (cursor_.stack.empty() && !source.stack.empty() && known(source.stack)) {
+            cursor_ = source;
+            cursor_.stack.count = source.stack.max_count;
+        }
+        return;
+    }
     if (snapshot_.menu == MenuKind::smithing && address == top(mc::smithing::kResult)) {
         take_smithing_result(click);
         return;
@@ -703,6 +808,7 @@ void Planner::click(Click click) noexcept {
         case ClickType::pickup: pickup(address, click.button); return;
         case ClickType::quick_move: quick_move(click.slot, address); return;
         case ClickType::swap: swap(address, click.button); return;
+        default: rejection_ = Rejection::invalid_click; return;
     }
 }
 

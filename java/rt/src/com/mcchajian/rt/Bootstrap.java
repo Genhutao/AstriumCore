@@ -1237,6 +1237,7 @@ public final class Bootstrap {
         // Fabric：ServerTickEvents.END_SERVER_TICK —— 同样复用本方法的 tick 源，在 tick 逻辑
         // 之后派发（与 Forge END 同一时机）。无模组时零开销。
         com.mcchajian.rt.mod.FabricEventHooks.onTickEnd(tick);
+        com.mcchajian.rt.inventory.ContainerState.flushInventoryEdits();
 
         // 最后一 tick：打印汇总
         if (tickCount == expectedTicks) {
@@ -1989,7 +1990,7 @@ public final class Bootstrap {
         } catch (Throwable ignored) {
             // 池不可用（纯 JVM 自检场景）：日志用事件前血量，不伪造读数
         }
-        logDamage(victimEntityId, victim.getName(), attackerEntityId, attackerName,
+        logDamage(EntityDamageEvent.DamageCause.ENTITY_ATTACK, victimEntityId, victim.getName(), attackerEntityId, attackerName,
                 damage, healthBefore, healthNow, cancelled, killed, rollbackOk);
         if (!cancelled) {
             // Fabric：ServerLivingEntityEvents.AFTER_DAMAGE（只观察，不可取消）——
@@ -2014,7 +2015,8 @@ public final class Bootstrap {
         final var victim = com.mcchajian.rt.player.PlayerRegistry.get(victimId);
         final var attacker = com.mcchajian.rt.player.PlayerRegistry.get(attackerId);
         if (victim == null || attacker == null || victim == attacker || !meleeTargetable(victim)
-                || attacker.getGameMode() == org.bukkit.GameMode.SPECTATOR) return null;
+                || attacker.getGameMode() == org.bukkit.GameMode.SPECTATOR
+                || !com.mcchajian.rt.bukkit.PlayerMelee.permitsFriendlyFire(attacker, victim)) return null;
         final var source = org.bukkit.damage.DamageSource.builder(org.bukkit.damage.DamageType.PLAYER_ATTACK)
                 .withCausingEntity(attacker).withDirectEntity(attacker).build();
         final var event = new EntityDamageByEntityEvent(attacker, victim,
@@ -2022,12 +2024,39 @@ public final class Bootstrap {
         return dispatchPlayerAttack(event, null) ? event : null;
     }
 
+    /** Check before picking the nearest player, so an ally cannot shield a target behind them. */
+    public static boolean networkArrowTarget(int shooterId, int targetId) {
+        final var shooter = com.mcchajian.rt.player.PlayerRegistry.get(shooterId);
+        final var target = com.mcchajian.rt.player.PlayerRegistry.get(targetId);
+        return shooter != null && target != null && shooter != target
+                && com.mcchajian.rt.bukkit.PlayerMelee.permitsFriendlyFire(target, shooter);
+    }
+
+    public static boolean networkArrowContact(int arrow, int entity, int x, int y, int z, int face) {
+        return com.mcchajian.rt.bukkit.PlayerArrows.contact(arrow, entity, x, y, z, face);
+    }
+
+    public static long networkBottleImpact(int bottle, int entity, int x, int y, int z, int face) {
+        return com.mcchajian.rt.bukkit.PlayerArrows.bottleImpact(bottle, entity, x, y, z, face);
+    }
+
+    public static boolean networkArrowPickup(int arrow, int picker) {
+        return com.mcchajian.rt.bukkit.PlayerArrows.pickup(arrow, picker);
+    }
+
+    public static com.mcchajian.rt.bukkit.PlayerMelee networkArrowDamage(
+            int arrow, int attacker, int victim, int resistance) {
+        var hit = com.mcchajian.rt.bukkit.PlayerArrows.damage(arrow, attacker, victim, resistance);
+        return hit != null && dispatchPlayerAttack(hit.event(), hit) ? hit : null;
+    }
+
     public static com.mcchajian.rt.bukkit.PlayerMelee networkPlayerMelee(
             int victimId, int attackerId, int flags, int attackBonus, int resistance) {
         final var victim = com.mcchajian.rt.player.PlayerRegistry.get(victimId);
         final var attacker = com.mcchajian.rt.player.PlayerRegistry.get(attackerId);
         if (victim == null || attacker == null || victim == attacker || !meleeTargetable(victim)
-                || attacker.getGameMode() == org.bukkit.GameMode.SPECTATOR) return null;
+                || attacker.getGameMode() == org.bukkit.GameMode.SPECTATOR
+                || !com.mcchajian.rt.bukkit.PlayerMelee.permitsFriendlyFire(attacker, victim)) return null;
         var hit = new com.mcchajian.rt.bukkit.PlayerMelee(victim, attacker, flags, attackBonus, resistance);
         return dispatchPlayerAttack(hit.event(), hit) ? hit : null;
     }
@@ -2064,7 +2093,7 @@ public final class Bootstrap {
     private static boolean dispatchPlayerAttack(EntityDamageByEntityEvent event,
                                                 com.mcchajian.rt.bukkit.PlayerMelee hit) {
         final var victim = (org.bukkit.entity.LivingEntity) event.getEntity();
-        final var attacker = (com.mcchajian.rt.bukkit.McPlayer) event.getDamager();
+        final var attacker = (com.mcchajian.rt.bukkit.McPlayer) event.getDamageSource().getCausingEntity();
         final boolean allowed = com.mcchajian.rt.mod.FabricEventHooks.allowDamage();
         if (!allowed) event.setCancelled(true);
         entityDamageDispatched++;
@@ -2075,7 +2104,7 @@ public final class Bootstrap {
                 : !(adjusted > 0) || !Float.isFinite((float) adjusted))) {
             entityDamageCancelled++;
             final double health = victim.getHealth();
-            logDamage(victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
+            logDamage(event.getCause(), victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
                     event.getOriginalDamage(EntityDamageEvent.DamageModifier.BASE),
                     health, health, true, false, true);
             return false;
@@ -2090,10 +2119,10 @@ public final class Bootstrap {
     public static void networkPlayerAttackApplied(EntityDamageByEntityEvent event, double healthBefore,
                                                    double healthAfter) {
         final var victim = (org.bukkit.entity.LivingEntity) event.getEntity();
-        final var attacker = (com.mcchajian.rt.bukkit.McPlayer) event.getDamager();
+        final var attacker = (com.mcchajian.rt.bukkit.McPlayer) event.getDamageSource().getCausingEntity();
         if (victim instanceof com.mcchajian.rt.bukkit.McPlayer player) player.setLastDamageCause(event);
         final double damage = event.getFinalDamage();
-        logDamage(victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
+        logDamage(event.getCause(), victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
                 damage, healthBefore, healthAfter, false, healthAfter <= 0, false);
         com.mcchajian.rt.mod.forge.ForgeGameEvents.postLivingDamage(
                 victim, victim.getName(), (float) damage, attacker, attacker.getName());
@@ -2101,7 +2130,9 @@ public final class Bootstrap {
         if (healthAfter < healthBefore && victim instanceof com.mcchajian.rt.bukkit.McPlayer player) {
             player.exhaust(0.1f, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason.DAMAGED);
         }
-        attacker.exhaust(0.1f, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason.ATTACK);
+        if (event.getCause() != EntityDamageEvent.DamageCause.PROJECTILE) {
+            attacker.exhaust(0.1f, org.bukkit.event.entity.EntityExhaustionEvent.ExhaustionReason.ATTACK);
+        }
     }
 
     /** Called once per lethal transition on the host tick, after damage rollback. */
@@ -2211,7 +2242,7 @@ public final class Bootstrap {
         if (hit.event() instanceof EntityDamageByEntityEvent event) {
             final var victim = (com.mcchajian.rt.bukkit.McPlayer) event.getEntity();
             final var attacker = event.getDamager();
-            logDamage(victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
+            logDamage(event.getCause(), victim.getEntityId(), victim.getName(), attacker.getEntityId(), attacker.getName(),
                     event.getFinalDamage(), healthBefore, healthAfter, false, healthAfter <= 0, false);
             com.mcchajian.rt.mod.forge.ForgeGameEvents.postLivingDamage(victim, victim.getName(),
                     (float) event.getFinalDamage(), attacker, attacker.getName());
@@ -2253,7 +2284,8 @@ public final class Bootstrap {
      * 逐条 `[damage]` 明细日志（前 {@value #PLACE_EVENT_LOG_FIRST} 条 + 每
      * {@value #PLACE_EVENT_LOG_STRIDE} 条；默认无网络运行零输出 → 43 行基线不变）。
      */
-    private static void logDamage(final int victimEntityId, final String victimName,
+    private static void logDamage(final EntityDamageEvent.DamageCause cause,
+                                  final int victimEntityId, final String victimName,
                                   final int attackerEntityId, final String attackerName,
                                   final double damage, final double healthBefore,
                                   final double healthNow, final boolean cancelled,
@@ -2265,9 +2297,9 @@ public final class Bootstrap {
             return;
         }
         System.out.printf("[damage] event=EntityDamageEvent victim=%s(entity=%d) "
-                        + "attacker=%s(entity=%d) cause=ENTITY_ATTACK amount=%.3f "
+                        + "attacker=%s(entity=%d) cause=%s amount=%.3f "
                         + "result=%s cancelled=%d health %.3f->%.3f rollback=%s%n",
-                victimName, victimEntityId, attackerName, attackerEntityId, damage,
+                victimName, victimEntityId, attackerName, attackerEntityId, cause, damage,
                 killed ? "KILL" : "HIT", cancelled ? 1 : 0, healthBefore, healthNow,
                 cancelled ? (rollbackOk ? "ok" : "FAILED") : "n/a");
     }
@@ -2842,6 +2874,11 @@ public final class Bootstrap {
                     target.getYaw() + "|" + target.getPitch() + (dimension == 0 ? "" : "|" + dimension);
         });
         return runPlayerAction(task, entityId, "RESPAWN");
+    }
+
+    /** Enqueue only a callback, never a borrowed connection-thread transaction. */
+    public static String runMenuAction(int entityId, java.util.concurrent.Callable<String> callback) {
+        return runPlayerAction(new java.util.concurrent.FutureTask<>(callback), entityId, "MENU");
     }
 
     private static String runPlayerAction(java.util.concurrent.FutureTask<String> task,

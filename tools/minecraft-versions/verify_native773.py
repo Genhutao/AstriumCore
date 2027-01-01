@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay a writable direct archive with the original 1.21.5–1.21.10 or 26.x server codecs."""
+"""Replay a writable direct archive with the original server codecs for each release."""
 import argparse
 import hashlib
 import json
@@ -14,14 +14,15 @@ from release_chunks import require
 from release_containers import ChestSetup
 from release_gameplay import Game, registered_session
 from release_wire import offline_id, replay
-from run_native773 import (NEIGHBOURS, RELEASE_PROTOCOL, ROOT, STAR_NAME, TABLES, TARGET, MappedChest, captured_config,
-                           config_sections, pack_for, profile_for, roles_for)
+from run_native773 import (EXTRA_RELEASES, NEIGHBOURS, RELEASE_PROTOCOL, ROOT, STAR_NAME, TABLES, TARGET,
+                           MappedChest, captured_config, config_sections, core_offer, pack_for, profile_for, roles_for)
 from run_play393_dual import sha256_file, write_json
-from run_release_play import saved_position
+from run_release_play import net_log, saved_position
 from verify_legacy_preview import BUILD_STOCK, stock_classpath
 from viaproxy import check_java, loopback_java_hosts
 
 SOURCES = {p: ROOT / f'native/tests/protocol{773 if p <= 773 else 778}_mojang.java' for p in TABLES}
+SOURCES[765] = ROOT / 'native/tests/protocol765_mojang.java'
 
 
 def official(java, directory, release, traces, out, *, expected=None):
@@ -44,7 +45,8 @@ def official(java, directory, release, traces, out, *, expected=None):
         command = [str(java), '-Xmx224m', '-XX:ActiveProcessorCount=1', '-XX:+UseSerialGC',
                    '-Dlog4j2.configurationFile=' + logging.as_uri(),
                    '-Djava.awt.headless=true', loopback_java_hosts(work), '--class-path', classpath,
-                    str(stock_source(SOURCES[protocol], protocol, work)), release, *(str(trace) for trace in traces)]
+                   str(stock_source(SOURCES[protocol], protocol, work, release)), release,
+                   *(str(trace) for trace in traces)]
         with log.open('xb') as stream:
             result = subprocess.run(command, cwd=work, timeout=240, stdout=stream, stderr=subprocess.STDOUT)
         require(result.returncode == 0, f'{release} stock roundtrip failed, see {log}')
@@ -52,8 +54,9 @@ def official(java, directory, release, traces, out, *, expected=None):
                          log.read_text('utf-8', errors='replace'), re.M)
     require(len(matches) == 1, f'missing {release} codec result')
     values = {name: int(number) for name, number in (field.split('=') for field in matches[0].split())}
-    full, known, moves = expected or {'1.21.7': (1, 0, 1), '1.21.9': (3, 0, 1), '1.21.10': (1, 2, 1),
-                                     '26.1': (1, 0, 1), '26.1.1': (1, 0, 1)}.get(release, (3, 3, 2))
+    fallback = (1, 0, 1) if release in EXTRA_RELEASES.get(protocol, ()) else (3, 3, 2)
+    full, known, moves = expected or {'1.20.4': (6, 0, 2), '1.21.9': (3, 0, 1),
+                                      '1.21.10': (1, 2, 1)}.get(release, fallback)
     require(values['sessions'] == len(traces) == values['joins'] == full + known and
             values['chunks'] >= 9 * len(traces) and values['movements'] == moves and
             values['full'] == full and values['known'] == known and
@@ -70,10 +73,7 @@ def check_archive(root, tables, protocol=773):
             and report['tables'] == digest, 'missing successful direct run')
     sections = config_sections(tables / filename, protocol)
     releases = VERSIONS if protocol == 773 else (TARGET[protocol], '1.21.11')
-    if protocol == 772:
-        releases += ('1.21.7',)
-    if protocol == 775:
-        releases += ('26.1', '26.1.1')
+    releases += EXTRA_RELEASES.get(protocol, ())
     traces = {key: [] for key in releases}
     names = {}
     require([part['action'] for part in report['rounds']] == ['deposit', 'withdraw', 'check'],
@@ -85,7 +85,7 @@ def check_archive(root, tables, protocol=773):
         require(part['shutdown']['exit_code'] == 0 and part['shutdown']['stopped'], 'unclean host exit')
         if not i:
             require(set(part['rejected']) == set(map(str, NEIGHBOURS[protocol])), 'missing protocol rejection')
-        log = (folder / 'host.log').read_text('utf-8', errors='replace')
+        log = net_log((folder / 'host.log').read_text('utf-8', errors='replace'))
         region = folder / REGION
         require(sha256_file(region) == part['region_sha256'] and
                 saved_chests(read_origin(region), 1, action, expected_item=STAR_NAME) == part['chests'],
@@ -108,7 +108,7 @@ def check_archive(root, tables, protocol=773):
             require(pack == row['core'], 'unexpected resource pack')
             if profile.protocol == protocol:
                 require(captured_config(trace, protocol) == sections[bool(pack)], 'bad CONFIG registry or tag frames')
-                require(row['config']['known_pack_offer'] == [['minecraft', 'core', TARGET[protocol]]],
+                require(row['config']['known_pack_offer'] == core_offer(protocol),
                         'unexpected core pack offer')
             if role == 'Fixture':
                 game = ChestSetup(profile, 1)
@@ -131,10 +131,7 @@ def check_archive(root, tables, protocol=773):
                         'movement or heartbeat not persisted')
             traces[release].append(trace)
     counts = [3, 3, 4] if protocol == 773 else [6, 4]
-    if protocol == 772:
-        counts += [1]
-    if protocol == 775:
-        counts += [1, 1]
+    counts.extend([1] * len(EXTRA_RELEASES.get(protocol, ())))
     require([len(traces[name]) for name in releases] == counts, 'missing direct sessions')
     return traces
 

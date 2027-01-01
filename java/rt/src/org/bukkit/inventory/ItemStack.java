@@ -726,6 +726,9 @@ public class ItemStack implements Cloneable,
             m.runtimeSetDataComponent(4, Boolean.TRUE);
         }
         if (data.get("glider") instanceof Boolean value) m.runtimeSetDataComponent(34, value);
+        if (Boolean.TRUE.equals(data.get("intangible-projectile"))) m.runtimeSetDataComponent(22, Boolean.TRUE);
+        if (data.get("charged-projectiles") instanceof java.util.List<?> shots)
+            m.runtimeSetDataComponent(47, com.mcchajian.rt.inventory.ChargedShots.deserialize(shots));
         final Object customModelData = data.get("custom-model-data");
         if (customModelData instanceof Number) {
             m.runtimeSetDataComponent(17, ((Number) customModelData).intValue());
@@ -882,10 +885,10 @@ public class ItemStack implements Cloneable,
             setGliderComponent(true);
             return;
         }
-        if (id != 4) {
+        if (id != 4 && id != 22) {
             throw nie("setData(NonValued)", "该 NonValued DataComponentType 的语义");
         }
-        meta().runtimeSetDataComponent(4, Boolean.TRUE);
+        meta().runtimeSetDataComponent(id, Boolean.TRUE);
         normalizeMeta();
     }
 
@@ -1049,7 +1052,9 @@ public class ItemStack implements Cloneable,
             case 41:
             case 19:
             case 21:
+            case 22:
             case 34:
+            case 47:
             case 49:
             case 51:
                 return;
@@ -1062,7 +1067,7 @@ public class ItemStack implements Cloneable,
     }
 
     /** {@link ItemMetaImpl} 补丁实际存储的组件 id（真实 774 patch 编码支持集）。 */
-    private static final int[] PATCH_TYPE_IDS = {0, 1, 3, 4, 6, 9, 11, 13, 17, 19, 21, 34, 41, 49, 51};
+    private static final int[] PATCH_TYPE_IDS = {0, 1, 3, 4, 6, 9, 11, 13, 17, 19, 21, 22, 34, 41, 47, 49, 51};
 
     /** 真实线缆 id；非本运行时类型对象返回 -1。 */
     private static int componentId(final DataComponentType type) {

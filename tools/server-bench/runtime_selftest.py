@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PROBES = HERE / "geometry"
 TESTS = (
-    "inventory.EnderChestSelfTest",
+    "inventory.EnderChestSelfTest", "inventory.InventoryFrameSelfTest",
     "inventory.PersistentDataSelfTest", "inventory.ItemStackBytesSelfTest",
     "inventory.ItemMetaSelfTest", "inventory.AnvilRulesSelfTest",
     "inventory.GrindstoneRulesSelfTest", "command.CommandQueueSelfTest",

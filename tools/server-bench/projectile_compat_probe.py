@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Shoot with real direct PLAY protocol variants alongside a 774 observer.
+
+The operator only sets up the range. Every shot, reload and throw is sent by
+a non-op client in its own packet format. Saves the decompressed wire traces
+and a compact JSON report in a fresh directory, never modifying the input map.
+"""
+
+import argparse
+from contextlib import ExitStack
+import gzip
+import json
+import math
+from pathlib import Path
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import time
+import uuid
+
+from player_death_probe import ADMIN, ROOT, expect, fp, orb_values, server, wait_until
+from arrow_checks import arrow_spawns, position
+
+sys.path.insert(0, str(ROOT / 'tools/minecraft-versions'))
+from release_wire import RecordedWire, ReplayWire, configure, login, read_join, read_position, teleport_ack
+from run_native773 import TABLES, TARGET, profile_for
+from viaproxy import LOOPBACK
+
+# Independent registry IDs from the release reports: arrow, crossbow, pearl,
+# pearl entity, charged_projectiles and intangible_projectile. Arrow entity = 4 before 768, otherwise 6.
+IDS = {
+    766: (801, 1189, 993, 32, 29, 19), 767: (802, 1192, 993, 32, 29, 19),
+    768: (824, 1233, 1033, 43, 39, 20), 769: (833, 1243, 1042, 42, 39, 20),
+    770: (842, 1254, 1053, 42, 40, 19), 771: (859, 1273, 1070, 42, 40, 19),
+    772: (859, 1274, 1070, 42, 40, 19), 773: (895, 1322, 1115, 43, 40, 19),
+    774: (895, 1339, 1115, 44, 47, 22), 775: (896, 1340, 1116, 44, 49, 22),
+    776: (923, 1370, 1144, 44, 49, 22), 777: (1009, 1491, 1265, 45, 51, 22),
+    778: (1032, 1517, 1289, 45, 52, 22),
+}
+
+
+# The item registry and entity type registry use independent numbers.
+SPECTRAL = {
+    766: (1159, 99), 767: (1159, 99), 768: (1201, 117), 769: (1211, 116),
+    770: (1222, 117), 771: (1240, 118), 772: (1240, 118), 773: (1287, 120),
+    774: (1292, 123), 775: (1293, 123), 776: (1322, 123), 777: (1443, 126), 778: (1468, 128),
+}
+
+
+# Experience bottle item, thrown entity, orb entity. Protocols before
+# 1.21.5 carry the orb value in a dedicated spawn instead of entity data.
+BOTTLE = {
+    766: (1088, 37, 38), 767: (1088, 37, 38), 768: (1129, 47, 48), 769: (1138, 46, 47),
+    770: (1149, 46, 47), 771: (1167, 46, 47), 772: (1167, 46, 47), 773: (1213, 47, 48),
+    774: (1217, 48, 49), 775: (1218, 48, 49), 776: (1247, 48, 49), 777: (1368, 49, 50),
+    778: (1393, 49, 50),
+}
+
+
+class Client:
+    def __init__(self, stack, out, port, profile, reference=None):
+        self.p = profile.protocol
+        self.arrow = 4 if self.p < 768 else 6
+        self.spectral_item, self.spectral = SPECTRAL[self.p]
+        self.bottle_item, self.bottle, self.orb = BOTTLE[self.p]
+        self.orb_ids, self.amounts = set(), {}
+        self.splashes, self.xp = [], 0
+        self.name = f'Bolt{self.p}'
+        self.sb, self.cb = profile.sb, profile.cb
+        self.reference = reference
+        self.port = port
+        self.seen = []
+        trace = stack.enter_context(gzip.open(out / f'{self.name}.bin.gz', 'xb' if reference is None else 'rb'))
+        if reference is None:
+            sock = stack.enter_context(socket.create_connection((LOOPBACK, port), timeout=8))
+            self.wire = RecordedWire(sock, time.monotonic() + 25, trace)
+        else:
+            self.wire = ReplayWire(trace)
+        self.uid = login(self.wire, port, profile, self.name)
+        configure(self.wire, profile)
+        self.entity, self.seq, self.loaded = 0, 0, False
+        self.pose = None
+        self.acks, self.stuck, self.removed = set(), set(), set()
+        self.ground_pose, self.stopped, self.initial = set(), set(), set()
+        self.shots, self.inventory, self.health = [], [], []
+        self.wait(lambda: self.loaded and self.entity and self.pose, 'initial PLAY')
+
+    def send(self, name, data=b''):
+        self.wire.send(self.sb[name], data)
+
+    def wait(self, predicate, purpose, timeout=12):
+        self.wire.deadline = time.monotonic() + timeout
+        try:
+            for _ in range(12000):
+                if predicate():
+                    return
+                self.pump()
+        except Exception as error:
+            raise RuntimeError((self.name, purpose, self.entity, self.pose, self.acks, self.shots,
+                                self.stuck, self.removed, self.health, self.splashes, self.amounts,
+                                self.xp, str(error))) from error
+        raise AssertionError((self.name, purpose, 'excess frames'))
+
+    def pump(self):
+        pid, row = self.wire.receive()
+        cb, p = self.cb, self.p
+        if pid == cb['DISCONNECT']:
+            raise ValueError(f'disconnected: {bytes(row.data[row.offset:])[:140]!r}')
+        if pid == cb['LOGIN']:
+            self.entity = read_join(row, p)['entity_id']
+        elif pid == cb['PLAYER_POSITION']:
+            self.pose, token = read_position(row, p, self.pose)
+            self.send('ACCEPT_TELEPORTATION', teleport_ack(p, token, self.pose))
+        elif pid == cb['CHUNK_BATCH_FINISHED']:
+            assert row.varint() >= 0
+            row.finish()
+            self.send('CHUNK_BATCH_RECEIVED', struct.pack('>f', 20.0))
+            if not self.loaded and 'PLAYER_LOADED' in self.sb:
+                self.send('PLAYER_LOADED')
+            self.loaded = True
+        elif pid in (cb['KEEP_ALIVE'], cb['PING']):
+            keepalive = pid == cb['KEEP_ALIVE']
+            self.send('KEEP_ALIVE' if keepalive else 'PONG', bytes(row.read(8 if keepalive else 4)))
+            row.finish()
+        elif pid == cb['BLOCK_CHANGED_ACK']:
+            self.acks.add(row.varint())
+            row.finish()
+        elif pid in (cb['CONTAINER_SET_CONTENT'], cb['CONTAINER_SET_SLOT']):
+            self.inventory.append(bytes(row.data[row.offset:]))
+        elif pid == cb['SET_HEALTH']:
+            self.health.append(row.unpack('>f')[0])
+        elif pid == cb.get('ADD_EXPERIENCE_ORB'):
+            entity = row.varint()
+            xyz = row.unpack('>ddd')
+            amount = row.unpack('>h')[0]
+            row.finish()
+            assert p < 770 and amount > 0 and entity not in self.orb_ids and all(map(math.isfinite, xyz))
+            self.orb_ids.add(entity)
+            self.amounts[entity] = amount
+        elif pid == cb['SET_EXPERIENCE']:
+            progress = row.unpack('>f')[0]
+            level, self.xp = row.varint(), row.varint()
+            row.finish()
+            assert 0 <= progress <= 1 and level >= 0 and self.xp >= 0
+        elif pid == cb['LEVEL_EVENT']:
+            kind, loc, colour, broadcast = row.unpack('>iQiB')
+            row.finish()
+            if kind == 2002:
+                assert colour == -13083194 and broadcast == 0
+                self.splashes.append(loc)
+        elif pid == cb['REMOVE_ENTITIES']:
+            for _ in range(row.varint()):
+                self.removed.add(row.varint())
+            row.finish()
+        elif pid == (cb['TELEPORT_ENTITY'] if p < 768 else cb['ENTITY_POSITION_SYNC']):
+            entity = row.varint()
+            if not any(s[0] == entity and s[2] in (self.arrow, self.spectral) for s in self.shots):
+                return
+            x, y, z = row.unpack('>ddd')
+            if p < 768:
+                _, _, ground = row.unpack('>bbB')
+            else:
+                vx, vy, vz, _, _, ground = row.unpack('>dddffB')
+                if ground:
+                    assert (vx, vy, vz) == (0., 0., 0.)
+                    self.stopped.add(entity)
+            row.finish()
+            if ground:
+                assert ground == 1 and math.isfinite(x) and -59 < y < -56 and 5.94 < z < 5.97, (x, y, z)
+                self.ground_pose.add(entity)
+        elif p < 768 and pid == cb['SET_ENTITY_MOTION']:
+            entity = row.varint()
+            if entity in self.ground_pose:
+                assert row.unpack('>hhh') == (0, 0, 0)
+                row.finish()
+                self.stopped.add(entity)
+        elif pid == cb['SET_ENTITY_DATA']:
+            entity = row.varint()
+            if entity in self.orb_ids:
+                assert p >= 770 and entity not in self.amounts
+                assert row.unpack('>BB') == (8, 1)
+                self.amounts[entity] = row.varint()
+                assert self.amounts[entity] > 0 and row.unpack('>B')[0] == 255
+                row.finish()
+                return
+            if any(s[0] == entity and s[2] in (self.arrow, self.spectral) for s in self.shots):
+                # 1.20.5 to 1.21.1 have no in_ground tracker. Slot 10 is a
+                # colour field. Require the short layout *and* the independent
+                # position and motion corrections before marking an impact.
+                impact = entity in self.ground_pose
+                critical = int(not impact)
+                expected = bytes((0, 0, 0, 8, 0, critical))
+                if p >= 768:
+                    expected += bytes((10, 8, int(impact)))
+                actual = bytes(row.data[row.offset:])
+                assert actual == expected + b'\xff', (entity, actual.hex())
+                if impact:
+                    assert entity in self.stopped and entity in self.initial
+                    self.stuck.add(entity)
+                else:
+                    self.initial.add(entity)
+        elif pid == cb['ADD_ENTITY']:
+            wire = row.varint()
+            key = str(uuid.UUID(bytes=bytes(row.read(16))))
+            kind = row.varint()
+            if kind == self.orb:
+                assert p >= 770 and wire not in self.orb_ids, ('orb requires a dedicated packet', p, wire)
+                self.orb_ids.add(wire)
+                return
+            if kind not in (self.arrow, self.spectral, self.bottle, IDS[p][3]):
+                return
+            pos = row.unpack('>ddd')
+            if p >= 773:
+                first = row.unpack('>B')[0]
+                if first:
+                    bits = first | row.unpack('>B')[0] << 8 | row.unpack('>I')[0] << 16
+                    scale = bits & 3
+                    if bits & 4:
+                        scale |= row.varint() << 2
+                    velocity = tuple(scale * (((bits >> n) & 32767) / 16383. - 1.) for n in (3, 18, 33))
+                else:
+                    velocity = (0., 0., 0.)
+            row.read(3)
+            owner = row.varint()
+            if p < 773:
+                velocity = tuple(value / 8000. for value in row.unpack('>hhh'))
+            row.finish()
+            if owner == self.entity:
+                assert wire > 0 and all(previous[0] != wire for previous in self.shots)
+                self.shots.append((wire, key, kind, pos, velocity))
+
+    def use(self):
+        self.seq += 1
+        aim = b'' if self.p == 766 else struct.pack('>ff', 0., 0.)
+        self.send('USE_ITEM', fp.vi(0) + fp.vi(self.seq) + aim)
+        self.wait(lambda: self.seq in self.acks, 'use sequence acknowledgement')
+
+    def release(self):
+        self.seq += 1
+        self.send('PLAYER_ACTION', fp.vi(5) + struct.pack('>qB', 0, 0) + fp.vi(self.seq))
+
+    def check(self, admin, x):
+        p = self.p
+        arrow, bow, pearl, pearl_kind, charges, free = IDS[p]
+        if admin:
+            expect(admin, '/gamemode survival ' + self.name, 'Survival')
+            expect(admin, '/clear ' + self.name, 'Cleared')
+            expect(admin, f'/tp {self.name} {x} -59 0.5 0 0', 'Teleported')
+        self.wait(lambda: self.pose[:3] == [x, -59., .5], 'range teleport')
+
+        def equip(item):
+            if admin:
+                expect(admin, f'/item replace entity {self.name} mainhand with {item}', 'Replaced')
+
+        def compare(start, index, count, speed, kind):
+            self.wait(lambda: len(self.shots) >= index + count, 'projectile spawns')
+            local = self.shots[index:]
+            assert len(local) == count, local
+            native_kind = {self.arrow: 6, self.spectral: 123, self.bottle: 48, pearl_kind: 44}[kind]
+            if admin:
+                assert wait_until(lambda: len(arrow_spawns(admin, start, native_kind)) >= count)
+                control = arrow_spawns(admin, start, native_kind)
+            else:
+                control = self.reference['observer'][index:index+count]
+            self.seen.extend(control)
+            assert len(control) == count, control
+            for observed, reference in zip(local, control):
+                wire, uid, actual_kind, xyz, velocity = observed
+                assert (wire, uid, xyz, self.entity) == (reference[0], reference[1], tuple(reference[2]), reference[5])
+                assert actual_kind == kind and math.isclose(xyz[0], x, abs_tol=.002)
+                tolerance = .024 if kind == self.bottle else .002
+                assert math.isclose(math.hypot(*velocity), speed, abs_tol=tolerance), observed
+                assert math.dist(velocity, reference[3]) < .002, (observed, reference)
+            return [shot[0] for shot in local]
+
+        equip('bow')
+        if admin:
+            expect(admin, f'/give {self.name} arrow 4', 'Gave')
+        start = len(admin.packets) if admin else 0
+        self.use()
+        if admin:
+            time.sleep(1.25)
+        self.release()
+        straight = compare(start, 0, 1, 3, self.arrow)
+        self.wait(lambda: straight[0] in self.stuck, 'arrow embedded')
+
+        def multishot(item, kind, index):
+            prior = len(self.inventory)
+            equip('crossbow[enchantments={multishot:1}]')
+            if admin and kind == self.spectral:
+                expect(admin, f'/give {self.name} spectral_arrow 2', 'Gave')
+            self.use()
+            # Match the three nested item IDs and the two unit markers together.
+            paid = fp.vi(1) + fp.vi(item) + b'\0\0'
+            virtual = fp.vi(1) + fp.vi(item) + b'\1\0' + fp.vi(free)
+            signature = fp.vi(charges) + fp.vi(3) + paid + virtual + virtual
+            self.wait(lambda: any(fp.vi(bow) in packet and signature in packet for packet in self.inventory[prior:]),
+                      f'three loaded projectiles of type {item} in an inventory packet')
+            self.release()
+            start = len(admin.packets) if admin else 0
+            self.use()
+            ids = compare(start, index, 3, 3.15, kind)
+            self.wait(lambda: set(ids) <= self.stuck, f'three impacts for type {kind}')
+            return ids
+
+        volley = multishot(arrow, self.arrow, 1)
+        # Earlier recordings consist of four arrows and a pearl. Keep these replayable.
+        if admin or len(self.reference['observer']) > 5:
+            if admin:
+                expect(admin, '/clear ' + self.name, 'Cleared')
+            volley += multishot(self.spectral_item, self.spectral, 4)
+        reward = {}
+        if admin or 'bottle' in self.reference:
+            prior = len(self.inventory)
+            equip('experience_bottle 2')
+            self.wait(lambda: any(b'\2' + fp.vi(self.bottle_item) + b'\0\0' in frame
+                                  for frame in self.inventory[prior:]), 'bottle stack')
+            start = len(admin.packets) if admin else 0
+            self.use()
+            bottle = compare(start, 1 + len(volley), 1, .7, self.bottle)[0]
+            self.wait(lambda: bottle in self.removed and len(self.splashes) == 1 and self.orb_ids and
+                      self.orb_ids <= self.removed and self.orb_ids == set(self.amounts)
+                      and self.xp == sum(self.amounts.values()), 'bottle splash, orbs and XP total')
+            values = [list(row) for row in sorted(self.amounts.items())]
+            assert 3 <= self.xp <= 11 and 5 <= (self.splashes[0] >> 12 & 0x3ffffff) <= 6
+            if admin:
+                assert wait_until(lambda: sorted(orb_values(admin, start)) == sorted(self.amounts.items()))
+            reward = {'bottle': bottle, 'xp': self.xp, 'orbs': values, 'splash': self.splashes[0]}
+        prior = len(self.inventory)
+        equip('ender_pearl 2')
+        self.wait(lambda: any(b'\2' + fp.vi(pearl) + b'\0\0' in packet for packet in self.inventory[prior:]),
+                  'pearl stack in inventory')
+        start = len(admin.packets) if admin else 0
+        self.use()
+        thrown = compare(start, 1 + len(volley) + bool(reward), 1, 1.5, pearl_kind)
+        self.wait(lambda: thrown[0] in self.removed and self.pose[2] > 4.9 and 15. in self.health,
+                  'pearl arrival, removal and damage')
+        assert self.pose[2] < 5.1 and len(self.shots) == 2 + len(volley) + bool(reward)
+        if not admin:
+            assert self.wire.trace.read(1) == b'', 'trailing replay data'
+        return {'protocol': p, 'port': self.port, 'player': self.name, 'wire': self.name + '.bin.gz',
+                'observer': self.seen, **reward,
+                'arrows': straight + volley, 'pearl': thrown[0], 'arrived': self.pose, 'health': 15}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tables', required=True, type=Path, help='Parent of the nativeNNN-tables directories')
+    parser.add_argument('--protocols', type=int, nargs='+', choices=sorted(IDS), default=sorted(IDS))
+    parser.add_argument('--world-dir', type=Path, default=ROOT / 'fixtures/world-20261209')
+    parser.add_argument('--host', type=Path, default=ROOT / 'build/native/msvc-x64-rel/mcchajian_host.exe')
+    parser.add_argument('--classes', type=Path, default=ROOT / 'java/rt/build/classes')
+    parser.add_argument('--demo', type=Path, default=ROOT / 'java/demo/build/classes')
+    parser.add_argument('--out', type=Path, default=ROOT / 'build')
+    parser.add_argument('--replay', type=Path, help='Validate saved results and both directions without starting a host')
+    args = parser.parse_args()
+    if args.replay:
+        recorded = json.loads((args.replay / 'results.json').read_text(encoding='utf-8'))
+        args.protocols = [row['protocol'] for row in recorded]
+        if not args.protocols or not set(args.protocols) <= set(IDS):
+            parser.error('Unsupported or empty protocol report')
+    if len(args.protocols) != len(set(args.protocols)):
+        parser.error('Each protocol should appear only once')
+    tables = {p: args.tables / f'native{p}-tables' for p in args.protocols if p != 774}
+    native = next(iter(tables.values()), args.tables / 'native770-tables')
+    profiles = [profile_for(tables.get(p, native), TARGET.get(p, '1.21.11')) for p in args.protocols]
+    for p, folder in tables.items():
+        assert (folder / TABLES[p][0]).is_file()
+    if args.replay:
+        for index, (profile, reference) in enumerate(zip(profiles, recorded, strict=True)):
+            with ExitStack() as stack:
+                client = Client(stack, args.replay, reference['port'], profile, reference)
+                assert client.check(None, -9.5 + index * 2) == reference
+            print('PASS replay', profile.release, profile.protocol)
+        return
+    args.out.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix='projectile-compat-', dir=args.out.resolve()))
+    print('Disposable projectile compatibility files:', out, flush=True)
+    for part in ('region', 'data'):
+        shutil.copytree(args.world_dir / part, out / 'world' / part)
+    shutil.copyfile(args.world_dir / 'level.dat', out / 'world/level.dat')
+    (out / 'ops.json').write_text(json.dumps([{'uuid': str(uuid.UUID(bytes=fp.offline_uuid(ADMIN))),
+            'name': ADMIN, 'level': 4, 'bypassesPlayerLimit': False}]), encoding='utf8')
+    (out / 'plugins').mkdir()
+    (out / 'tools/codegen').mkdir(parents=True)
+    shutil.copyfile(ROOT / 'tools/codegen/deps-cp.txt', out / 'tools/codegen/deps-cp.txt')
+    observed = []
+    with server(out, args, 'compat', compatibility=tables) as (admin, _):
+        # The observer must not compete with the thrower for XP through
+        # the impact wall when its lane coincides with a test client.
+        position(admin, admin, 4.5, 17.5)
+        expect(admin, '/gamerule naturalRegeneration false', 'is now set to: false')
+        expect(admin, '/gamerule doMobSpawning false', 'is now set to: false')
+        expect(admin, '/fill -20 -59 6 20 -56 6 stone', 'Successfully filled')
+        for index, profile in enumerate(profiles):
+            with ExitStack() as stack:
+                client = Client(stack, out, admin.port, profile)
+                observed.append(client.check(admin, -9.5 + index * 2))
+                print('PASS', profile.release, profile.protocol, 'bow, normal and spectral multishot, XP bottle, pearl and 774 observer', flush=True)
+            (out / 'results.json').write_text(json.dumps(observed, indent=2), encoding='utf-8')
+    print('PASS clean shutdown, protocols checked:', len(observed))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Concurrent direct PLAY over 1.21.5–1.21.10, 774 and one 26.x protocol, with deterministic replay.
+"""Concurrent direct PLAY over an older protocol, 774 and one 26.x protocol, with deterministic replay.
 
 The host always runs on a disposable local copy. Only the 774 control account
 can issue administrative commands. The two test players use ordinary packets.
@@ -17,20 +17,26 @@ import struct
 import time
 from uuid import UUID
 
+from generate_native773 import NAMED_RECIPES
 from release_chunks import boolean, bounded, read_chunk, require
 from release_gameplay import TARGETS, break_stone, packed_position, place_stone, read_menu, saved_hotbar
 from release_wire import (RecordedWire, ReplayWire, configure, literal_component, login, offline_id, read_join, read_position,
                           system_text, teleport_ack, unsigned_command)
-from run_native773 import PROFILES, RELEASE_PROTOCOL, TABLES, TARGET, captured_config, config_sections, profile_for
+from run_native773 import (PROFILES, RELEASE_PROTOCOL, TABLES, TARGET, captured_config, config_sections,
+                           plain_stack, profile_for)
 from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapshot, write_json
-from run_release_play import ROOT, check_status, free_ports, query, saved_position, stage, start_backend, stop_host, wait_log
+from run_release_play import (ROOT, check_status, free_ports, net_log, query, saved_position, stage, start_backend,
+                              stop_host, wait_log)
 from verify_native773 import SOURCES, official
 from viaproxy import LOOPBACK, check_java, encode_string, encode_varint
 
 # Protocol IDs from the pinned reports. Gold block changes both item and state.
-PLAYER = {770: 148, 771: 149, 772: 149, 773: 151, 774: 155, 775: 155, 776: 156, 777: 159, 778: 161}
-GOLD_ITEM = {770: 92, 771: 92, 772: 92, 773: 92, 774: 92, 775: 92, 776: 126, 777: 128, 778: 140}
-GOLD_STATE = {770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137, 775: 2338, 776: 2338, 777: 3830, 778: 3830}
+PLAYER = {765: 124, 766: 128, 767: 128, 768: 148, 769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
+          774: 155, 775: 155, 776: 156, 777: 159, 778: 161}
+GOLD_ITEM = {765: 89, 766: 90, 767: 90, 768: 92, 769: 92, 770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
+             775: 92, 776: 126, 777: 128, 778: 140}
+GOLD_STATE = {765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134, 770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137,
+              775: 2338, 776: 2338, 777: 3830, 778: 3830}
 # golden_dandelion, cinnabar, abandoned_camp_map (26.3 and 26.4).
 UNMAPPED_ITEM = {775: 230, 776: 40, 777: 1253, 778: 1277}
 GOLD = b'minecraft:gold_block'
@@ -38,8 +44,8 @@ START = [8.5, 5., 8.5]
 POINT = TARGETS[0]
 
 
-def creative(item, count):
-    return struct.pack('>h', 36) + encode_varint(count) + encode_varint(item) + b'\0\0'
+def creative(item, count, protocol=774):
+    return struct.pack('>h', 36) + plain_stack(item, count, protocol)
 
 
 class Player:
@@ -123,7 +129,8 @@ class Player:
             self.send('CHUNK_BATCH_RECEIVED', struct.pack('>f', 20.0))
             self.batch = None
             if not self.loaded and (0, 0) in self.seen:
-                self.send('PLAYER_LOADED')
+                if 'PLAYER_LOADED' in self.sb:
+                    self.send('PLAYER_LOADED')
                 self.loaded = True
         elif kind == cb['PING']:
             self.send('PONG', bytes(data.read(4)))
@@ -139,7 +146,7 @@ class Player:
         elif kind == cb['SYSTEM_CHAT']:
             row['messages'].append(system_text(data, p))
         elif kind == cb['PLAYER_CHAT']:
-            index = data.varint()
+            index = data.varint() if p >= 770 else None
             uid = str(UUID(bytes=bytes(data.read(16))))
             require(data.varint() == 0 and not boolean(data), 'unexpected chat signature')
             text = data.string()
@@ -147,7 +154,7 @@ class Player:
             require(data.varint() == 0, 'unexpected signed history')
             if boolean(data):
                 literal_component(data)
-            require(data.varint() == 0 and data.varint() == 1, 'wrong chat channel')
+            require(data.varint() == 0 and data.varint() == int(p >= 766), 'wrong chat channel')
             sender = literal_component(data)
             require(not boolean(data) and self.names.get(uid) == sender, 'chat identity mismatch')
             data.finish()
@@ -180,6 +187,14 @@ class Player:
                 coords = list(data.unpack('>ddd'))
                 self.entities[entity] = (uid, coords)
                 row['added'].append([entity, uid, coords])
+        elif kind == cb['SET_ENTITY_DATA'] and self.room.report.get('controls'):
+            entity = data.varint()
+            fields = bytes(data.read(len(data.data) - data.offset))
+            # Shared flags and Pose. Unrelated mob or item metadata is
+            # checked with the stock packet reader in the replay phase.
+            if entity in self.entities and fields[:2] == b'\0\0' and fields[3:5] == b'\x06\x14':
+                require(len(fields) >= 7 and fields[-1] == 255, 'truncated player posture')
+                row.setdefault('postures', []).append([self.entities[entity][0], fields[2], fields[5]])
         elif kind in (cb['MOVE_ENTITY_POS'], cb['MOVE_ENTITY_POS_ROT']):
             entity = data.varint()
             if p >= 777:
@@ -208,8 +223,30 @@ class Player:
             data.finish()
             if location == packed_position(p, POINT):
                 row['blocks'].append(state)
-        elif kind == cb['RECIPE_BOOK_ADD']:
+        elif kind == cb.get('RECIPE_BOOK_ADD'):
             row['recipes'].append(bounded(data, 8192, 'recipe count'))
+        elif kind == cb.get('RECIPE'):
+            operation = bounded(data, 2, 'recipe action')
+            settings = [boolean(data) for _ in range(8)]
+            original, mapped = NAMED_RECIPES[p]
+            recipes = [data.string() for _ in range(bounded(data, original, 'recipe keys'))]
+            require(len(set(recipes)) == len(recipes) and all(k.startswith('minecraft:') for k in recipes),
+                    'bad named recipe list')
+            if not operation:
+                highlights = [data.string() for _ in range(bounded(data, len(recipes), 'recipe highlights'))]
+                require(set(highlights) <= set(recipes), 'highlighted a recipe not in the book')
+                if self.role == 'Returning':
+                    require(len(recipes) == mapped and len(highlights) == mapped - 1 and
+                            set(recipes) - set(highlights) == {'minecraft:oak_planks'},
+                            'old seen-recipe update lost or applied to the wrong key')
+                    row['highlights'] = len(highlights)
+            data.finish()
+            if operation != 2:
+                row['recipes'].append(len(recipes))
+                if len(recipes) == mapped:
+                    require({'minecraft:oak_planks', 'minecraft:chain', 'minecraft:crafting_table'} <= set(recipes)
+                            and 'minecraft:iron_chain' not in recipes, 'wrong old recipe names')
+                    row['named_settings'] = settings
 
     def close(self):
         if self.room.replay:
@@ -257,10 +294,24 @@ class Room:
                     f'wrong occupancy {players} expected {count}/3')
         self.observed.append(count)
 
+    @staticmethod
+    def posture(subject, observers):
+        entity = encode_varint(subject.join['entity_id'])
+        for command, flags, pose in [(0, 2, 5), (1, 0, 0), (3, 8, 0), (4, 0, 0)]:
+            before = {p: len(p.row.get('postures', ())) for p in observers}
+            if command < 2 and subject.protocol >= 771:
+                subject.send('PLAYER_INPUT', bytes([32 if command == 0 else 0]))
+            else:
+                ordinal = command if subject.protocol < 771 else command - 2
+                subject.send('PLAYER_COMMAND', entity + bytes([ordinal, 0]))
+            for p in observers:
+                expected = [subject.uuid, flags, pose]
+                p.wait(lambda: expected in p.row.get('postures', ())[before[p]:], 'observer posture update')
+
     def run(self):
         self.observed = []
         admin = Player(self, 'Control', 'Op' + self.nonce, '1.21.11').ready()
-        old = Player(self, 'Old', 'Old' + self.nonce, TARGET[self.old], core=True).ready()
+        old = Player(self, 'Old', 'Old' + self.nonce, TARGET[self.old], core=self.old >= 766).ready()
         new = Player(self, 'New', 'New' + self.nonce, TARGET[self.modern]).ready()
         people = (admin, old, new)
         self.check_online(3)
@@ -272,17 +323,21 @@ class Room:
                     entity = other.join['entity_id']
                     p.wait(lambda: entity in p.entities, 'other player spawn')
                     require(p.entities[entity] == (other.uuid, START), 'wrong initial entity or position')
+        if self.report.get('controls'):
+            self.posture(old, (admin, new))
+            self.posture(admin, (old, new))
         for who, pos in [(old, [8.75, 5., 8.5]), (new, [8.5, 5., 8.875])]:
             who.send('MOVE_PLAYER_POS_ROT', struct.pack('>dddffB', *pos, 0., 0., 1))
             for p in people:
                 if p != who:
                     p.wait(lambda: [who.uuid, pos] in p.row['updates'], 'peer movement')
             text = 'hello-' + who.name
-            who.send('CHAT', encode_string(text) + struct.pack('>qq', self.stamp, 0) + bytes(6))
+            who.send('CHAT', encode_string(text) + struct.pack('>qq', self.stamp, 0) +
+                     bytes(6 if who.protocol >= 770 else 5))
             for p in people:
                 p.wait(lambda: any(m[1:] == [who.uuid, text] for m in p.row['chat']), 'chat delivery')
         for sequence, (who, other, count) in enumerate(((old, new, 3), (new, old, 6)), 1):
-            who.send('SET_CREATIVE_MODE_SLOT', creative(GOLD_ITEM[who.protocol], count))
+            who.send('SET_CREATIVE_MODE_SLOT', creative(GOLD_ITEM[who.protocol], count, who.protocol))
             who.send('USE_ITEM_ON', place_stone(who.protocol, POINT)[:-1] + encode_varint(sequence))
             for p in people:
                 p.wait(lambda: len(p.row['blocks']) >= sequence * 2 - 1, 'block placement')
@@ -298,8 +353,13 @@ class Room:
             admin.command('recipe give ' + who.name + ' *')
             admin.wait(lambda: any('Unlocked ' in line and who.name in line for line in admin.row['messages']),
                        'unlock full catalog')
-            expected = {770: 1358, 771: 1391, 772: 1391, 773: 1443}.get(who.protocol, 1458)
+            expected = {**{p: n for p, (_, n) in NAMED_RECIPES.items()},
+                        768: 1337, 769: 1355, 770: 1358, 771: 1391,
+                        772: 1391, 773: 1443}.get(who.protocol, 1458)
             who.wait(lambda: expected in who.row['recipes'], 'receive complete recipe display catalog')
+        if self.report.get('controls') and old.protocol in NAMED_RECIPES:
+            old.send('RECIPE_BOOK_SEEN_RECIPE', encode_string('minecraft:oak_planks'))
+            old.send('RECIPE_BOOK_CHANGE_SETTINGS', b'\0\1\1')
         for p in people:
             p.command('list')
             p.wait(lambda: any(all(who.name in line for who in people) for line in p.row['messages']),
@@ -332,6 +392,18 @@ class Room:
         self.check_online(1)
         admin.wait(lambda: old.uuid in admin.row['removed'] and old.name in admin.row['unlisted'] and
                    admin.row['removed'].count(new.uuid) == 2, 'latest peer cleanup')
+        if self.report.get('controls') and old.protocol in NAMED_RECIPES:
+            returning = Player(self, 'Returning', old.name, TARGET[self.old]).ready()
+            returning.wait(lambda: 'highlights' in returning.row, 'named recipe restoration')
+            require(returning.uuid == old.uuid and returning.position[:3] == [8.75, 5., 8.5] and
+                    returning.row['hotbar'] == [GOLD_ITEM[self.old], 3] and
+                    returning.row.get('named_settings') == [True, True] + [False] * 6,
+                    'changed older player position, stack or recipe settings')
+            self.check_online(2)
+            admin.wait(lambda: returning.join['entity_id'] in admin.entities, 'old client re-entry')
+            returning.close()
+            self.check_online(1)
+            admin.wait(lambda: admin.row['removed'].count(old.uuid) == 2, 'old client cleanup after re-entry')
         admin.close()
         self.check_online(0)
         return {'sessions': {role: p.row for role, p in self.players.items()}, 'online': self.observed}
@@ -339,25 +411,27 @@ class Room:
 
 def connection(log, row):
     ref = f'player registry: entity_id={row["join"]["entity_id"]} name="{row["username"]}" onJoin=registered'
-    ids = re.findall(r'\[net\] play conn=(\d+) ' + re.escape(ref), log)
+    ids = re.findall(r'\[net\] play conn=(\d+) ' + re.escape(ref), net_log(log))
     require(len(ids) == 1, f'no unique connection for {ref}')
     return ids[0]
 
 
 def evidence(out, report):
-    log = (out / 'host.log').read_text('utf-8', errors='replace')
+    log = net_log((out / 'host.log').read_text('utf-8', errors='replace'))
     result = {}
     for role, row in report['sessions'].items():
         conn = connection(log, row)
         summary, = [line for line in log.splitlines() if line.startswith(f'[net] conn={conn} play stats:')]
-        require(row['chunks'] >= 9 and row['keepalives'] and row['teleports'] and 'player_loaded=yes' in summary,
+        loaded = 'player_loaded=yes' if row['protocol'] >= 769 else 'player_loaded=no'
+        require(row['chunks'] >= 9 and row['keepalives'] and row['teleports'] and loaded in summary,
                 'incomplete PLAY')
         require(f'[net] playerdata conn={conn} save uuid={row["uuid"]} name="{row["username"]}"' in log,
                 'missing player data write')
         dat = out / (role + '.dat')
         item = b'minecraft:stone' if role == 'Control' else GOLD
         stack = saved_hotbar(dat, expected_item=item)
-        require(stack == {'New': 6, 'Old': 3, 'Switched': 6, 'Control': 64}[role], 'saved stack differs')
+        require(stack == {'New': 6, 'Old': 3, 'Switched': 6, 'Control': 64, 'Returning': 3}[role],
+                'saved stack differs')
         if role in ('Old', 'New'):
             require(all(action + ' packets=1 applied=1 rejected=0' in summary for action in ('place', 'break')),
                     'missing authoritative gameplay')
@@ -395,11 +469,17 @@ def stock(args, out):
     try:
         modern = args.modern_protocol
         old = args.old_protocol
+        rows = json.loads((out / 'report.json').read_text('utf-8'))['sessions']
         for p, role, release, runtime, expected in [(old, 'Old', TARGET[old], args.java, (0, 1, 1)),
                                                     (modern, 'New', TARGET[modern], args.java25, (1, 0, 1))]:
             java, version = check_java(runtime)
-            values = official(java, args.references, release, [out / (role + '.bin.gz')], destination,
-                              expected=expected)
+            traces = [out / (role + '.bin.gz')]
+            if role == 'Old':
+                if 'Returning' in rows:
+                    traces.append(out / 'Returning.bin.gz')
+                packs = int(rows['Old']['core'])
+                expected = (len(traces) - packs, packs, 1)
+            values = official(java, args.references, release, traces, destination, expected=expected)
             result['stock'][release] = dict(values, java=version, adapter_sha256=sha256_file(SOURCES[p]))
             print('PASS mixed', release, 'stock frames', values['frames'], 'chunks', values['chunks'], flush=True)
         result['pass'] = True
@@ -429,6 +509,7 @@ def run(args):
     require(tree_snapshot(server / 'world')['sha256_manifest'] == before['sha256_manifest'], 'copy mismatch')
     log = out / 'host.log'
     report = {'schema': 'astrium.direct-mixed.v1', 'source': before, 'nonce': nonce, 'motd': motd, 'port': port,
+              'controls': bool(getattr(args, 'controls', False)),
               'timestamp': int(time.time() * 1000), 'host': sha256_file(args.host),
               'bridge': sha256_file(args.host.with_name('mcchajian_bridge.dll')),
               'tables': {str(p): TABLES[p][1] for p in (args.old_protocol, args.modern_protocol)},
@@ -470,8 +551,10 @@ if __name__ == '__main__':
         parser.add_argument('--' + option, type=Path)
     parser.add_argument('--deps-cp', type=Path, default=ROOT / 'tools/codegen/deps-cp.txt')
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--old-protocol', type=int, choices=(770, 771, 772, 773), default=773)
+    parser.add_argument('--old-protocol', type=int, choices=tuple(p for p in TABLES if p < 774), default=773)
     parser.add_argument('--old-tables', '--tables773', type=Path, required=True)
+    parser.add_argument('--controls', action='store_true',
+                        help='also observe crouch/sprint from both sides, and restore a named recipe book after re-entry')
     parser.add_argument('--modern-protocol', type=int, choices=tuple(PROFILES), default=778)
     parser.add_argument('--modern-tables', '--tables778', type=Path, required=True)
     parser.add_argument('--replay', action='store_true', help='use an existing --out without starting a host')

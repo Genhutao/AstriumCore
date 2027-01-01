@@ -131,6 +131,9 @@ struct mc_shadow_method_entry {
 const mc_shadow_method_entry mc_shadow_dispatch_table[1] = {
     {0U, 0U, "", "", "", nullptr}};
 
+// Keep the descriptor array aligned with the unreachable sentinel. A clean
+// checkout has no generated return table and lookup still rejects every id.
+constexpr char mc_shadow_table_ret[1]{};
 
 // No generated layout either: a reference argument cannot be read and a reference return
 // cannot be allocated.  Keep the module linkable and make both fail explicitly.

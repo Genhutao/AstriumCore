@@ -26,6 +26,10 @@ void WriteBuffer::append(const void* bytes, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) append_u8(in[i]);
 }
 
+void append_play_entity_flags(WriteBuffer& output, std::int32_t id, std::uint8_t flags) {
+    assert(flags == kPlayEntityFlagGlowing);
+    note(output,flags,id);
+}
 void append_play_remove_entities(WriteBuffer& output, const std::int32_t* ids, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) note(output, remove, ids[i]);
 }
@@ -128,7 +132,15 @@ void check_membership() {
             old[i] = std::move(next);
         }
     }
-    std::puts("PASS 3145728 mob-observer decisions, including inactive views, movement, entry and removal");
+    mc_mob_view illuminated{};
+    illuminated.wire_id = 72;
+    illuminated.net_type = 150;
+    illuminated.flags = MC_MOB_FLAG_GLOWING;
+    WriteBuffer frame;
+    assert(append_mob_spawn_frame(frame,illuminated) && frame.size() == 6);
+    assert(frame.data()[0] == spawn && frame.data()[3] == kPlayEntityFlagGlowing &&
+           frame.data()[2] == 72 && frame.data()[5] == 72);
+    std::puts("PASS 3145728 mob-observer decisions and late-viewer glow replay");
 }
 }
 }

@@ -205,10 +205,25 @@ public final class PlayerProtection {
 
     /** 0 unchanged, 1 durability committed, 2 broken, 3 replaced by listener. */
     static int wearOutcome(McPlayer player, CombatItem item, int requested, boolean armor) {
-        if (requested <= 0 || player.getGameMode() == GameMode.CREATIVE) return 0;
+        var replacement = preparedWear(player, item, requested, armor);
+        if (replacement == item.before()) return 0;
+        if (!inventory(player).publishCombatWear(item, replacement)) return 3;
+        if (replacement == null) broken(player, item);
+        return replacement == null ? 2 : 1;
+    }
+
+    static void broken(McPlayer player, CombatItem item) {
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins != null) plugins.call(new PlayerItemBreakEvent(player, item.before().clone()));
+    }
+
+    /** Identity means unchanged. Null means break only after the surrounding transaction succeeds. */
+    static org.bukkit.inventory.ItemStack preparedWear(McPlayer player, CombatItem item,
+                                                        int requested, boolean armor) {
         var before = item.before();
+        if (requested <= 0 || player.getGameMode() == GameMode.CREATIVE) return before;
         int limit = ItemComponentDefaults.maxDamage(before.getType());
-        if (limit <= 0 || (before.hasItemMeta() && before.getItemMeta().isUnbreakable())) return 0;
+        if (limit <= 0 || (before.hasItemMeta() && before.getItemMeta().isUnbreakable())) return before;
         int unbreaking = level(item, Enchantment.UNBREAKING);
         int wear = requested;
         if (unbreaking != 0) {
@@ -219,18 +234,16 @@ public final class PlayerProtection {
             for (int i = 0; i < rolls; i++) {
                 if ((armor && random.nextFloat() < 0.6f) || random.nextInt(unbreaking + 1) == 0) wear++;
             }
-            if (wear == 0) return 0;
+            if (wear == 0) return before;
         }
         var damage = new PlayerItemDamageEvent(player, before.clone(), wear, requested);
         var plugins = BukkitBridge.pluginManager();
         if (plugins != null) plugins.call(damage);
-        if (damage.isCancelled() || damage.getDamage() <= 0) return 0;
+        if (damage.isCancelled() || damage.getDamage() <= 0) return before;
         long next = (long) before.getDurability() + damage.getDamage();
         boolean broken = next >= limit;
         var replacement = broken ? null : before.clone();
         if (replacement != null) replacement.setDurability((short) next);
-        if (!inventory(player).publishCombatWear(item, replacement)) return 3;
-        if (broken && plugins != null) plugins.call(new PlayerItemBreakEvent(player, before.clone()));
-        return broken ? 2 : 1;
+        return replacement;
     }
 }

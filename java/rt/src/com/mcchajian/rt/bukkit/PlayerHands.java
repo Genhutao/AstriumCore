@@ -133,6 +133,26 @@ final class PlayerHands {
 
     private Item drop(McWorld world, GameMode mode, PlayerInventoryImpl inventory,
                       HandSlot source, ItemStack input, int requested, boolean around, Consumer<Item> before) {
+        return drop(world, mode, inventory, source, input, requested, around, before, null);
+    }
+
+    boolean menuDrop(int local, ItemStack expected, int amount, java.util.function.BooleanSupplier debit) {
+        primary();
+        if (busy || !(player.getWorld() instanceof McWorld world)) return false;
+        var mode = player.getGameMode();
+        if (!live(world, mode) || mode == GameMode.SPECTATOR) return false;
+        var inventory = PlayerProtection.inventory(player);
+        var source = local >= 0 ? inventory.handSlot(local) : null;
+        if (local >= 0 && (source == null || !expected.equals(source.before()))) return false;
+        busy = true;
+        try {
+            return drop(world, mode, inventory, source, expected, amount, false, null, debit) != null;
+        } finally { busy = false; }
+    }
+
+    private Item drop(McWorld world, GameMode mode, PlayerInventoryImpl inventory,
+                      HandSlot source, ItemStack input, int requested, boolean around, Consumer<Item> before,
+                      java.util.function.BooleanSupplier debit) {
         if (requested <= 0) return null;
         final int amount = Math.min(input.getAmount(), requested);
         var stack = input.clone();
@@ -148,7 +168,8 @@ final class PlayerHands {
             var plugins = BukkitBridge.pluginManager();
             if (plugins != null) plugins.call(event);
             return !event.isCancelled() && pending.isValid() && live(world, mode);
-        }, () -> live(world, mode) && (source == null || inventory.dropIfCurrent(source, amount)));
+        }, () -> live(world, mode) && (debit == null || debit.getAsBoolean()) &&
+                (source == null || inventory.dropIfCurrent(source, amount)));
         if (item != null && source != null && player.itemUse.raised()
                 && source.index() == (player.itemUse.hand() == EquipmentSlot.HAND
                         ? source.selected() : InventoryLayout.SLOT_OFFHAND)) player.itemUse.clear(false);

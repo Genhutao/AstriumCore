@@ -539,6 +539,12 @@ public final class NativeBridge {
 
     /** The dimension is fixed for a snapshot and every subsequent operation on its revision.
      * Pass a null version array for read-only SNBT, or a long[2] for a conditional edit. */
+    public static native boolean canCook(int item, int kind);
+
+    /** Null on invalid or stale access, empty on unchanged poll, otherwise a complete tile image. */
+    public static native byte[] worldTileInventory(int dimension, int x, int y, int z, boolean joined,
+                                                     long first, long second, byte[] changes);
+
     public static native String worldContainerReadInDimension(int dimension, int x, int y, int z, long[] version);
     public static native int worldContainerCommitInDimension(int dimension, int x, int y, int z,
             long revision, String[] ids, int[] counts, int[] sources);
@@ -759,6 +765,18 @@ public final class NativeBridge {
 
     /** Native item identities in loaded chunks, optionally restricted to one wire ID. */
     public static native long[] itemDropSnapshot(int dimension, int entityId);
+
+    /** Tick-thread admission. Every returned positive ID must be committed or cancelled. */
+    public static native int reserveArrow();
+    /** Null cancels a reservation (launch=true) or removes a published arrow. */
+    public static native boolean writeArrow(int id, boolean launch, long[] fields);
+    /** 22 words per loaded arrow. ID 0 selects the dimension, dimension -1 selects all. */
+    public static native long[] arrowSnapshot(int dimension, int entityId);
+    public static native long[] projectileByUuid(int dimension, long high, long low);
+    /** Chunk queries use half-open XZ anchors. Other queries intersect the complete projectile box. */
+    public static native long[] projectilesInBox(int dimension, double x0, double y0, double z0,
+                                                 double x1, double y1, double z1, boolean anchors);
+    public static native int[] arrowTrackers(int dimension, int entityId);
 
     /** Thirteen words per loaded experience orb. entityId=0 lists a world. rowHint=-1 omits the lookup hint. */
     public static native long[] orbSnapshot(int dimension, int entityId, int rowHint);

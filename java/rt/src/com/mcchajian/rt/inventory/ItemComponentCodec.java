@@ -59,8 +59,10 @@ public final class ItemComponentCodec {
     static final int CUSTOM_MODEL_DATA = 17;
     static final int REPAIR_COST = 19;
     static final int ENCHANTMENT_GLINT_OVERRIDE = 21;
+    static final int INTANGIBLE_PROJECTILE = 22;
     static final int GLIDER = 34;
     static final int STORED_ENCHANTMENTS = 41;
+    static final int CHARGED_PROJECTILES = 47;
     static final int POTION_CONTENTS = 49;
     static final int SUSPICIOUS_STEW_EFFECTS = 51;
     static final int TRIM = 54;
@@ -220,8 +222,10 @@ public final class ItemComponentCodec {
         if (meta.glintOverride != null) {
             ++count;
         }
+        if (meta.intangibleProjectile) ++count;
         if (Boolean.TRUE.equals(meta.glider)) ++count;
         if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) ++count;
+        if (meta.chargedShots != null) ++count;
         if (meta.potionContents != null) ++count;
         if (meta.stewEffects != null) ++count;
         if (meta.trim != null) ++count;
@@ -274,10 +278,15 @@ public final class ItemComponentCodec {
             writeVarInt(out, ENCHANTMENT_GLINT_OVERRIDE);
             append(out, boolValue(meta.glintOverride));
         }
+        if (meta.intangibleProjectile) writeVarInt(out, INTANGIBLE_PROJECTILE);
         if (Boolean.TRUE.equals(meta.glider)) writeVarInt(out, GLIDER);
         if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) {
             writeVarInt(out, STORED_ENCHANTMENTS);
             append(out, enchantmentsValue(meta.storedEnchantments));
+        }
+        if (meta.chargedShots != null) {
+            writeVarInt(out, CHARGED_PROJECTILES);
+            append(out, meta.chargedShots.wire());
         }
         if (meta.potionContents != null) {
             writeVarInt(out, POTION_CONTENTS);
@@ -316,9 +325,11 @@ public final class ItemComponentCodec {
         if (patch == null || patch.length == 0) {
             return new ItemMetaImpl();
         }
+        return readPatch(new java.io.DataInputStream(new java.io.ByteArrayInputStream(patch)), false);
+    }
+
+    static ItemMetaImpl readPatch(final java.io.DataInputStream in, final boolean nested) {
         try {
-            final java.io.DataInputStream in = new java.io.DataInputStream(
-                    new java.io.ByteArrayInputStream(patch));
             final ItemMetaImpl meta = new ItemMetaImpl();
             final int added = readVarInt(in);
             // 真实 codec 顺序：added 计数、removed 计数，然后逐条 added/removed。
@@ -342,6 +353,10 @@ public final class ItemComponentCodec {
                     case TRIM:
                         meta.runtimeSetDataComponent(TRIM, ArmorTrimValue.read(in));
                         break;
+                    case CHARGED_PROJECTILES:
+                        if (nested) throw new java.io.IOException("Nested charged projectiles");
+                        meta.chargedShots = ChargedShots.read(in);
+                        break;
                     case POTION_CONTENTS:
                         meta.potionContents = BasePotionContents.read(in);
                         break;
@@ -359,6 +374,7 @@ public final class ItemComponentCodec {
                     case REPAIR_COST:
                         meta.runtimeSetDataComponent(id, Integer.valueOf(readVarInt(in)));
                         break;
+                    case INTANGIBLE_PROJECTILE:
                     case GLIDER:
                     case UNBREAKABLE:
                         meta.runtimeSetDataComponent(id, Boolean.TRUE);
@@ -409,7 +425,7 @@ public final class ItemComponentCodec {
                                         + "custom_data/max_stack_size/damage/unbreakable/"
                                         + "custom_name/item_name/lore/enchantments/"
                                         + "custom_model_data/repair_cost/"
-                                        + "enchantment_glint_override/glider/stored_enchantments/potion_contents/suspicious_stew_effects/trim）");
+                                        + "enchantment_glint_override/intangible_projectile/glider/stored_enchantments/charged_projectiles/potion_contents/suspicious_stew_effects/trim）");
                 }
             }
             if (removed != 0) {
@@ -418,7 +434,7 @@ public final class ItemComponentCodec {
                 if (meta.glider != null) throw new IllegalStateException("Added and removed glider in one patch");
                 meta.glider = Boolean.FALSE;
             }
-            if (in.available() != 0) {
+            if (!nested && in.available() != 0) {
                 throw new IllegalStateException(
                         "组件补丁解码后有 " + in.available() + " 字节尾随数据");
             }
@@ -457,7 +473,7 @@ public final class ItemComponentCodec {
         return legacy;
     }
 
-    private static Component componentFromTag(final Nbt.Tag tag) {
+    static Component componentFromTag(final Nbt.Tag tag) {
         if (tag instanceof Nbt.StringTag) {
             // 兼容旧补丁（历史版本把纯文本写成裸 StringTag）：按字面文本还原。
             return Component.text(((Nbt.StringTag) tag).value());
@@ -553,6 +569,8 @@ public final class ItemComponentCodec {
             root.put("minecraft:enchantment_glint_override",
                     new Nbt.ByteTag((byte) (meta.glintOverride.booleanValue() ? 1 : 0)));
         }
+        if (meta.intangibleProjectile) root.put("minecraft:intangible_projectile", new Nbt.CompoundTag());
+        if (meta.chargedShots != null) root.put("minecraft:charged_projectiles", meta.chargedShots.disk());
         if (meta.potionContents != null) root.put("minecraft:potion_contents", meta.potionContents.disk());
         if (meta.stewEffects != null) root.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
         if (meta.trim != null) root.put("minecraft:trim", meta.trim.disk());

@@ -125,6 +125,8 @@ public final class CommandFunctions {
             new java.util.LinkedHashSet<String>();
     /** 启用顺序（/datapack enable first/last/before/after）；未列出的启用包按目录名排序。 */
     private static final List<String> PACK_ORDER = new ArrayList<String>();
+    private record PackSelection(List<String> order, java.util.Set<String> disabled) {}
+    private static volatile PackSelection packSelection = new PackSelection(List.of(), java.util.Set.of());
 
     private CommandFunctions() {
     }
@@ -218,38 +220,38 @@ public final class CommandFunctions {
      * 其余按目录名排序（同 id 资源先命中者生效）。
      */
     private static List<Path> datapackDirs() {
-        final List<Path> out = new ArrayList<Path>();
-        final List<Path> packs = allPackDirs();
-        final List<Path> ordered = new ArrayList<Path>();
-        for (final String name : PACK_ORDER) {
-            if (DISABLED_PACKS.contains(name)) {
-                continue;
-            }
-            for (final Path pack : packs) {
+        // Block and entity drops may read on another thread while the main thread activates a pack.
+        PackSelection selection = packSelection;
+        List<Path> packs = allPackDirs();
+        if (selection.order.isEmpty() && selection.disabled.isEmpty()) return packs;
+        List<Path> out = new ArrayList<>(packs.size());
+        for (String name : selection.order) {
+            if (selection.disabled.contains(name)) continue;
+            for (Path pack : packs) {
                 if (packName(pack).equals(name)) {
-                    ordered.add(pack);
+                    out.add(pack);
                     break;
                 }
             }
         }
-        for (final Path pack : packs) {
-            final String name = packName(pack);
-            if (!DISABLED_PACKS.contains(name) && !PACK_ORDER.contains(name)) {
-                ordered.add(pack);
-            }
-        }
-        for (final Path pack : ordered) {
-            if (!DISABLED_PACKS.contains(packName(pack))) {
-                out.add(pack);
-            }
+        for (Path pack : packs) {
+            String name = packName(pack);
+            if (!selection.disabled.contains(name) && !selection.order.contains(name)) out.add(pack);
         }
         return out;
     }
 
+    private static boolean lootResource(String path) {
+        return path.startsWith("loot_table/") || path.startsWith("loot_tables/");
+    }
+
     private static String readText(final InputStream in, final String relativePath) throws IOException {
-        if (!relativePath.endsWith(".mcfunction")) return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-        final byte[] bytes = in.readNBytes(MAX_FUNCTION_BYTES + 1);
-        if (bytes.length > MAX_FUNCTION_BYTES) throw new IllegalArgumentException("Function size limit exceeded");
+        boolean loot = lootResource(relativePath);
+        if (!loot && !relativePath.endsWith(".mcfunction")) return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        int max = loot ? LootDefinition.MAX_TEXT : MAX_FUNCTION_BYTES;
+        final byte[] bytes = in.readNBytes(max + 1);
+        if (bytes.length > max) throw new IllegalArgumentException(loot
+                ? "Loot table input limit exceeded at " + relativePath : "Function size limit exceeded");
         return new String(bytes, StandardCharsets.UTF_8);
     }
 
@@ -258,12 +260,18 @@ public final class CommandFunctions {
         for (final Path pack : datapackDirs()) {
             final Path file = pack.resolve("data").resolve(ns).resolve(relativePath);
             if (Files.isRegularFile(file)) {
-                try (InputStream in = Files.newInputStream(file)) {
+                try {
+                    if (lootResource(relativePath)) return LootDefinition.readPack(pack, file, relativePath);
                     if (relativePath.endsWith(".mcfunction") && !file.toRealPath().startsWith(pack.toRealPath())) {
                         throw new IllegalArgumentException("Function escapes its data pack: " + relativePath);
                     }
-                    return readText(in, relativePath);
-                } catch (IOException ignored) {
+                    try (InputStream in = Files.newInputStream(file)) {
+                        return readText(in, relativePath);
+                    }
+                } catch (IOException failure) {
+                    // Never cache a lower-priority table after an I/O error on the selected source.
+                    if (lootResource(relativePath)) throw new IllegalArgumentException(
+                            "Cannot read loot table " + relativePath, failure);
                     // 读失败继续找下一个来源；最终找不到会如实报 Unknown function。
                 }
             }
@@ -274,14 +282,18 @@ public final class CommandFunctions {
             if (jar == null || !Files.isRegularFile(jar)) {
                 continue;
             }
+            boolean found = false;
             try (ZipFile zip = new ZipFile(jar.toFile())) {
                 final ZipEntry entry = zip.getEntry(entryName);
                 if (entry != null) {
+                    found = true;
                     try (InputStream in = zip.getInputStream(entry)) {
                         return readText(in, relativePath);
                     }
                 }
-            } catch (IOException ignored) {
+            } catch (IOException failure) {
+                if (found && lootResource(relativePath)) throw new IllegalArgumentException(
+                        "Cannot read loot table " + relativePath, failure);
                 // 坏 jar 跳过；不影响其它来源。
             }
         }
@@ -296,7 +308,6 @@ public final class CommandFunctions {
     private static volatile boolean VANILLA_BUNDLE_TRIED;
 
     private static String readBundledVanilla(final String ns, final String relativePath) {
-        ZipFile z = VANILLA_BUNDLE;
         if (!VANILLA_BUNDLE_TRIED) {
             synchronized (CommandFunctions.class) {
                 if (!VANILLA_BUNDLE_TRIED) {
@@ -309,10 +320,12 @@ public final class CommandFunctions {
                         // 无内置包（如隔离单测）：保持旧行为。
                     }
                     VANILLA_BUNDLE_TRIED = true;
-                    z = VANILLA_BUNDLE;
                 }
             }
         }
+        // Read the published reference after the initialization barrier. A losing
+        // first reader must not remember a transient null as a missing loot table.
+        ZipFile z = VANILLA_BUNDLE;
         if (z == null) {
             return null;
         }
@@ -322,7 +335,9 @@ public final class CommandFunctions {
         }
         try (InputStream in = z.getInputStream(entry)) {
             return readText(in, relativePath);
-        } catch (final IOException ignored) {
+        } catch (final IOException failure) {
+            if (lootResource(relativePath)) throw new IllegalArgumentException(
+                    "Cannot read bundled loot table " + relativePath, failure);
             return null;
         }
     }
@@ -706,6 +721,7 @@ public final class CommandFunctions {
 
     /** Refresh automatic tag membership and contents on the next game tick. */
     public static synchronized void invalidateTagCache() {
+        packSelection = new PackSelection(List.copyOf(PACK_ORDER), java.util.Set.copyOf(DISABLED_PACKS));
         tagsInitialized = false;
         loadTagsRun = false;
         loadTagFunctions = FunctionProgram.EMPTY;
@@ -850,18 +866,13 @@ public final class CommandFunctions {
     /** 释放调度索引、标签缓存和计数，不修改磁盘调度或正在执行的调用栈。 */
     public static synchronized void resetForTest() {
         scheduled = null;
-        tagsInitialized = false;
-        loadTagsRun = false;
-        loadTagFunctions = FunctionProgram.EMPTY;
-        tickTagFunctions = FunctionProgram.EMPTY;
-        AUTO_NESTED.clear();
-        ++automaticGeneration;
         loadTagRunCount = 0;
         tickTagRunCount = 0;
         lastScheduledRuns = 0;
         lastTick = 0L;
         DISABLED_PACKS.clear();
         PACK_ORDER.clear();
+        invalidateTagCache();
     }
 
     /** 关闭释放内存索引。已写入世界目录的调度在下一次启动恢复。 */

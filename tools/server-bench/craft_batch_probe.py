@@ -211,6 +211,47 @@ class PlayerMenu(Table):
         check(before == (self.slots, self.cursor), 'plugin refresh', before, self.slots, self.cursor)
 
 
+def patch_updates(bot):
+    """Same ID and quantity, changed patch; 0x14 takes the menu slot, not the local index."""
+    import struct
+
+    def locate(packet, slot):
+        if packet[0] != 0x14:
+            return False
+        window, off = fp.read_vi(packet[1])
+        _, off = fp.read_vi(packet[1], off)
+        return window == 0 and struct.unpack_from('>h', packet[1], off)[0] == slot
+
+    def require_slot(start, slot, expected):
+        result = bot.wait_packet(lambda p: locate(p, slot), 7, start)
+        check(result, 'missing component delta', slot, expected)
+        _, offset = fp.read_vi(result[1])
+        _, offset = fp.read_vi(result[1], offset)
+        # Reuse the component decoder with a one-slot envelope and an empty cursor.
+        _, _, slots, cursor = content(b'\x00\x00\x01' + result[1][offset + 2:] + b'\0')
+        check(slots == [expected] and cursor == EMPTY, 'wrong slot patch', slot, slots)
+
+    start = len(bot.packets)
+    seed(bot, '0=DIAMOND_SWORD:1:31', '9=IRON_SWORD:1:72', '40=STONE_SWORD:1:13')
+    require_slot(start, 36, stack('DIAMOND_SWORD', 1, {3: 31}))
+    require_slot(start, 9, stack('IRON_SWORD', 1, {3: 72}))
+    require_slot(start, 45, stack('STONE_SWORD', 1, {3: 13}))
+    start = len(bot.packets)
+    seed(bot, '43', action='retag')
+    require_slot(start, 36, stack('DIAMOND_SWORD', 1, {3: 43}))
+    command(bot, '/list', OWNER)
+    command(bot, '/list', OWNER)
+    check(sum(locate(packet, 36) for packet in bot.packets[start:]) == 1, 'repeated unchanged delta')
+    start = len(bot.packets)
+    seed(bot, '0=DIAMOND_SWORD:1', action='edit')
+    require_slot(start, 36, stack('DIAMOND_SWORD'))
+    start = len(bot.packets)
+    seed(bot, '0=DIAMOND_SWORD:1:31', action='edit')
+    require_slot(start, 36, stack('DIAMOND_SWORD', 1, {3: 31}))
+    print('PASS addressed hotbar, inventory and offhand patches, alias updates and component removal',
+          flush=True)
+
+
 def inventory(out, bot):
     seed(bot, '0=OAK_PLANKS:4', '1=BIRCH_PLANKS:3', '2=DIAMOND_SWORD:1:47')
     grid = PlayerMenu(bot)
@@ -481,6 +522,7 @@ def main():
         fp.wait_initial_sync(bot)
         command(bot, f'/tp {OWNER} 4.5 221 4.5', 'Teleported')
         command(bot, '/setblock 2 221 2 crafting_table', 'Changed the block')
+        patch_updates(bot)
         inventory(out, bot)
         transmute(out, bot)
         stew(out, bot)

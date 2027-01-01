@@ -13,7 +13,7 @@ import java.util.Set;
  * 冲突集），仅服务于 {@code /enchant} 的 vanilla 兼容性判定。
  *
  * <p>数据来源为真实游戏注册表导出（非手写猜测）：{@code supportedItemIds} 逐项列出
- * 可接受该附魔的物品 id；{@code conflicts} 是 exclusive_set 展开后的互斥附魔集合。
+ * 可接受该附魔的物品 id；按附魔各自声明的 exclusiveSet 与标签成员展开互斥关系。
  * 生成脚本：{@code tools/server-bench/gen_enchantment_data.py}（勿手改本文件）。
  */
 final class EnchantmentCompatData {
@@ -116,7 +116,7 @@ final class EnchantmentCompatData {
             "",
             "fire_protection,projectile_protection,protection",
             "bane_of_arthropods,density,impaling,sharpness,smite",
-            "loyalty",
+            "riptide",
             "bane_of_arthropods,breach,impaling,sharpness,smite",
             "frost_walker",
             "",
@@ -130,7 +130,7 @@ final class EnchantmentCompatData {
             "mending",
             "",
             "",
-            "channeling",
+            "riptide",
             "",
             "",
             "",
@@ -143,7 +143,7 @@ final class EnchantmentCompatData {
             "",
             "",
             "",
-            "",
+            "channeling,loyalty",
             "bane_of_arthropods,breach,density,impaling,smite",
             "fortune",
             "bane_of_arthropods,breach,density,impaling,sharpness",

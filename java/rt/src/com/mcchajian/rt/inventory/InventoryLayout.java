@@ -28,7 +28,7 @@ package com.mcchajian.rt.inventory;
  * </pre>
  * 本地 → 菜单映射（{@link #menuSlotOf(int)}）：
  * {@code 0..8 → 36..44}、{@code 9..35 → 9..35}、{@code 36→8(靴)}、{@code 37→7(腿)}、
- * {@code 38→6(胸)}、{@code 39→5(头)}、{@code 40→45(副手)}；menu 0..4 恒空（无合成界面）。
+ * {@code 38→6(胸)}、{@code 39→5(头)}、{@code 40→45(副手)}；menu 0..4 由当前合成视图单独管理。
  *
  * <p><b>而 {@code Set Player Inventory(0x6A)} 的 slot 是本地背包槽序</b>（0..40，
  * 客户端 handler 直接 {@code player.getInventory().setItem(slot, stack)}），不要把它也映射成菜单槽。
@@ -72,7 +72,7 @@ public final class InventoryLayout {
 
     /** 菜单槽数（46 = 1 合成输出 + 4 合成输入 + 4 护甲 + 27 主背包 + 9 hotbar + 1 副手）。 */
     public static final int MENU_SIZE = 46;
-    /** 合成输出槽（本运行时无合成 → 恒空）。 */
+    /** 合成输出槽（不属于玩家存储槽）。 */
     public static final int MENU_RESULT_SLOT = 0;
     /** 合成输入槽起点（1..4）。 */
     public static final int MENU_CRAFT_SLOT_START = 1;
@@ -126,7 +126,7 @@ public final class InventoryLayout {
     /**
      * 774 菜单槽（0..45）→ 本地背包槽（0..40）。
      *
-     * @throws IllegalArgumentException menu 0..4（合成输出/输入，本运行时恒空，无本地槽）或越界
+     * @throws IllegalArgumentException menu 0..4（合成输出/输入，无本地槽）或越界
      */
     public static int localSlotOf(final int menuSlot) {
         if (menuSlot < 0 || menuSlot >= MENU_SIZE) {
@@ -135,7 +135,7 @@ public final class InventoryLayout {
         }
         if (menuSlot < MENU_CRAFT_SLOT_END) {
             throw new IllegalArgumentException("menu slot " + menuSlot
-                    + " 是合成输出/输入槽（本运行时无合成，恒空），没有对应本地槽");
+                    + " 是合成输出/输入槽，没有对应本地槽");
         }
         if (menuSlot < MENU_ARMOR_SLOT_END) {
             switch (menuSlot) {
@@ -160,7 +160,7 @@ public final class InventoryLayout {
         return SLOT_OFFHAND;                                      // 45 -> 40
     }
 
-    /** 该菜单槽是否恒空（menu 0..4：合成输出 + 合成输入；本运行时无合成）。 */
+    /** 历史方法名。menu 0..4 没有对应玩家存储槽，完整视图从合成网格读取。 */
     public static boolean isMenuSlotAlwaysEmpty(final int menuSlot) {
         return menuSlot >= MENU_RESULT_SLOT && menuSlot < MENU_CRAFT_SLOT_END;
     }

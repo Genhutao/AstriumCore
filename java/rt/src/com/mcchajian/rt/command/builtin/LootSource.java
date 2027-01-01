@@ -15,14 +15,15 @@ import java.util.List;
 import java.util.function.Supplier;
 
 /** Capture a single read-only loot source before modifying any destination slots. */
-record LootSource(String id, Supplier<List<ItemStack>> generator, boolean tableRequired) {
+record LootSource(String id, Supplier<List<ItemStack>> generator) {
     private static LootSource source(CommandSender sender, String id, Location origin, LootTables.ToolInfo tool,
                                      Supplier<List<ItemStack>> contextual) {
         int dimension = ExecuteCommand.commandDimension(sender);
-        Supplier<List<ItemStack>> roll = contextual == null ? () -> LootTables.evaluate(id) : contextual;
+        Supplier<List<ItemStack>> roll = contextual == null ? LootTables.prepare(id) : contextual;
+        if (roll == null) return new LootSource(id, null);
         return new LootSource(id, () -> LootTables.commandRoll(tool,
                 condition -> PredicateLocation.matchesLoot(condition, dimension,
-                        origin == null ? ExecuteCommand.commandOrigin(sender) : origin), roll), contextual == null);
+                        origin == null ? ExecuteCommand.commandOrigin(sender) : origin), roll));
     }
 
     private static int loadedState(CommandSender sender, Location pos) {
@@ -127,7 +128,7 @@ record LootSource(String id, Supplier<List<ItemStack>> generator, boolean tableR
     }
 
     boolean exists() {
-        return !tableRequired || LootTables.exists(id);
+        return generator != null;
     }
 
     List<ItemStack> evaluate() {

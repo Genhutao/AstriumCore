@@ -209,7 +209,20 @@ def generate(args):
         '',
     ]
     print(lines[-2])
-    return '\n'.join(lines)
+    # Material and FurnaceInventory must agree with native furnace ticks, even
+    # for plugins running without the JNI host.
+    java = [lines[0], 'package com.mcchajian.rt.inventory;', '', 'import org.bukkit.Material;', '',
+            'public final class FuelValues {', '    private FuelValues() {}',
+            '    private static final int[] TICKS = {']
+    ticks = [fuel.get(name, 0) for name in names]
+    for start in range(0, len(ticks), 24):
+        java.append('        ' + ', '.join(map(str, ticks[start:start + 24])) + ',')
+    java.extend(['    };', '',
+                 '    public static int burnTime(Material type) {',
+                 '        int index = ItemRegistryIds.idOf(type);',
+                 '        return index < 0 || index >= TICKS.length ? 0 : TICKS[index];',
+                 '    }', '}', ''])
+    return '\n'.join(lines), '\n'.join(java)
 
 
 def main():
@@ -218,19 +231,24 @@ def main():
                     default=Path('J:/MC-chajian/build/tmp/decompiled/net/minecraft/world/level/block/entity/FuelValues.java'))
     ap.add_argument('--items', type=Path, default=Path('J:/MC-chajian/reference/mcdata/items.json'))
     ap.add_argument('--item-tags', type=Path, default=Path('J:/MC-chajian/reference/mcdata/item_tags.json'))
-    ap.add_argument('--out', type=Path, default=ROOT / 'native/gen/furnace_data.gen.cpp')
+    ap.add_argument('--out', type=Path, help='Optional native output override')
+    ap.add_argument('--java-out', type=Path, help='Optional Java output override')
     ap.add_argument('--check-paper', type=Path, metavar='SERVER', help='Verify against a local mapped Paper 1.21.11 server')
     ap.add_argument('--check', action='store_true')
     args = ap.parse_args()
-    result = generate(args)
-    if args.check:
-        if args.out.read_text('utf8') != result:
-            raise SystemExit('Generated furnace table is stale')
-        print('PASS', args.out)
-    else:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(result, encoding='utf8', newline='\n')
-        print('Saved', args.out)
+    native, java = generate(args)
+    outputs = [(args.out or ROOT / 'native/gen/furnace_data.gen.cpp', native)]
+    if args.java_out or not args.out:
+        outputs.append((args.java_out or ROOT / 'java/rt/src/com/mcchajian/rt/inventory/FuelValues.java', java))
+    for target, result in outputs:
+        if args.check:
+            if target.read_text('utf8') != result:
+                raise SystemExit(f'Generated furnace table is stale: {target}')
+            print('PASS', target)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(result, encoding='utf8', newline='\n')
+            print('Saved', target)
 
 
 if __name__ == '__main__':
