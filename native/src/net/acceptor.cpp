@@ -8477,7 +8477,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         ghost.pool_slot = -1;
         ghost.flags = MC_MOB_FLAG_DEAD | (9u << MC_MOB_DRAGON_PHASE_SHIFT);
         ghost.x = dying->x; ghost.z = dying->z;
-        ghost.y = dying->y + .1 * (mc::mobs::end::kDeathTime - dying->remaining);
+        ghost.y = dying->visual_y();
         ghost.vy = .1; ghost.yaw = dying->yaw;
     }
     const std::span<const mc_mob_view> views(buffer, static_cast<std::size_t>(vn));
@@ -21574,6 +21574,8 @@ bool survival_is_fire(std::string_view n) {
     return n == "fire" || n == "soul_fire";
 }
 
+#include "end_return.inl"
+
 // 回血后同步 Set Health(0x66)：读取 Java 真实状态（血量已从 C++ 池直读），不伪造数值。
 void survival_sync_health(const PlaySlotPtr& slot, const char* why) {
     if (!slot) return;
@@ -21854,7 +21856,7 @@ void survival_tick() {
             const bool pending=slot->portal_travel_pending.load(std::memory_order_acquire);
             // Keep the receiving frame latched until the player steps out,
             // including the first tick after a restart inside the portal.
-            const bool ready = !slot->portal_waiting(in_nether_portal) &&
+            const bool ready = !slot->portal_waiting(in_nether_portal || (pdim==0 && in_end_portal)) &&
                 cooldown <= static_cast<std::int32_t>(now) && !pending &&
                 slot->player_ready;
             bool handled = false;
@@ -21895,22 +21897,22 @@ void survival_tick() {
                             slot->end_return_valid.store(true, std::memory_order_release);
                             ok = end_world::arrival(dstore, slot->gamemode == 0, &ox, &oy, &oz);
                             if (!ok) slot->end_return_valid.store(false, std::memory_order_release);
-                        } else if (slot->end_return_valid.load(std::memory_order_acquire)) {
-                            ox = slot->end_return_x;
-                            oy = slot->end_return_y;
-                            oz = slot->end_return_z;
-                            ok = true;
                         } else {
-                            // An End login after a disconnect has no session-local entrance.
-                            const auto spawn = play_world_spawn();
-                            ox = spawn.x + .5;
-                            oy = spawn.y;
-                            oz = spawn.z + .5;
-                            ok = dim_load_chunk(dstore, spawn.x >> 4, spawn.z >> 4);
+                            // A restart loses the session-local entrance, and another
+                            // player may have obstructed it while this player was away.
+                            if (slot->end_return_valid.load(std::memory_order_acquire)) {
+                                ox=slot->end_return_x;
+                                oy=slot->end_return_y;
+                                oz=slot->end_return_z;
+                                ok=end_return::entrance(dstore,ox,oy,oz);
+                            }
+                            if (!ok) ok=end_return::fallback(dstore,ox,oy,oz);
                         }
                         mc_store_set_thread_current(nullptr);
                         if (ok) {
-                            // The End gateway has a 40 tick cooldown to let players walk off the exit.
+                            // Keep a returning player latched in the entrance even
+                            // if they go idle, disconnect, or take time to load terrain.
+                            if (dest_dim==0) slot->portal_cooldown.store(slot->portal_delay,std::memory_order_release);
                             slot->queue_portal_target({dest_dim, ox, oy, oz},
                                     static_cast<std::int32_t>(now + 40));
                             if (dest_dim == 0) {

@@ -230,7 +230,8 @@ void plugin_snapshot(int dimension, int wanted, int hint, std::vector<std::int64
 
 static bool award_locked(int amount, int dimension, const std::uint8_t source[16],
                          double x, double y, double z, const std::uint8_t* trigger,
-                         SpawnReason reason, const std::array<double, 3>* direction = nullptr) {
+                         SpawnReason reason, const std::array<double, 3>* direction = nullptr,
+                         bool dragon = false) {
     const auto limit = row_limit();
     if (amount <= 0 || !source || dimension < 0 || dimension > 2 || !valid_position(x, y, z) ||
         rows.size() >= limit) return false;
@@ -250,6 +251,20 @@ static bool award_locked(int amount, int dimension, const std::uint8_t source[16
         orb.vx = (static_cast<int>(seed & 255u) - 128) * (0.18 / 128);
         orb.vy = static_cast<int>((seed >> 8u) & 255u) * (0.36 / 256);
         orb.vz = (static_cast<int>((seed >> 16u) & 255u) - 128) * (0.18 / 128);
+        if (dragon && std::abs(x-.5) <= 1. && std::abs(z-.5) <= 1.) {
+            // A nearly vertical toss can strand the entire large denomination
+            // on top of the egg. Preserve random spread, with an outward floor.
+            if ((x-.5)*orb.vx+(z-.5)*orb.vz < 0) {
+                orb.vx = -orb.vx;
+                orb.vz = -orb.vz;
+            }
+            const double speed = std::hypot(orb.vx,orb.vz);
+            if (speed < 1.e-9) orb.vx = .1;
+            else if (speed < .1) {
+                orb.vx *= .1/speed;
+                orb.vz *= .1/speed;
+            }
+        }
         if (direction) {
             // Keep new bottle rewards on the free side of the impact plane.
             const auto& d = *direction;
@@ -310,6 +325,15 @@ bool RewardTicket::commit_mob(int amount, const std::uint8_t source[16], SpawnRe
     return award_locked(amount, dimension_, source, x_, y_, z_, actor_.data(), reason);
 }
 
+bool RewardTicket::commit_dragon(int amount, const std::uint8_t source[16]) {
+    if (!held_ || dimension_ != 2 || amount <= 0 || !source) return false;
+    std::lock_guard guard(admission);
+    --reserved;
+    held_ = false;
+    return award_locked(amount, dimension_, source, x_, y_, z_, actor_.data(),
+                        SpawnReason::entity_death, nullptr, true);
+}
+
 bool RewardTicket::commit_bottle(int amount, const std::uint8_t source[16], double x, double y, double z,
                                  const std::array<double, 3>& direction) {
     if (!held_ || amount <= 0 || !source) return false;
@@ -355,6 +379,30 @@ bool advance(Orb& orb, double dx, double dy, double dz) {
     if (++orb.age >= kLifetime || orb.y < -128) {
         orb.count = 0;
         return false;
+    }
+    // A later block edit (or an old save made during a fountain rebuild)
+    // can enclose the reward. Step out through an adjacent free face without
+    // teleporting through walls, loading chunks, or changing the XP ledger.
+    if ((!orb.grounded || orb.age % 10 == 0) &&
+        itemdrop_solid_at(store,block(orb.x),block(orb.y),block(orb.z))) {
+        constexpr int faces[][3] = {{1,0,0},{-1,0,0},{0,0,1},{0,0,-1},{0,1,0}};
+        const int bx=block(orb.x), by=block(orb.y), bz=block(orb.z);
+        double best = 4.;
+        int chosen = -1;
+        for (int i=0; i<5; ++i) {
+            const int x=bx+faces[i][0], y=by+faces[i][1], z=bz+faces[i][2];
+            if (!mc_store_chunk_is_loaded(store,x>>4,z>>4) || itemdrop_solid_at(store,x,y,z)) continue;
+            const double ax=x+.5-orb.x, ay=y+.25-orb.y, az=z+.5-orb.z;
+            const auto distance = ax*ax+ay*ay+az*az;
+            if (distance < best) { chosen=i; best=distance; }
+        }
+        if (chosen>=0) {
+            const auto& face = faces[chosen];
+            orb.x=bx+face[0]+.5; orb.y=by+face[1]+.25; orb.z=bz+face[2]+.5;
+            orb.vx=.1*face[0]; orb.vy=.06; orb.vz=.1*face[2];
+            orb.grounded=false;
+            dx=dy=dz=0; // The old attraction vector originated in a different cell.
+        }
     }
     const double squared = dx * dx + dy * dy + dz * dz;
     const bool attracted = squared > 1.e-10 && squared < 64;

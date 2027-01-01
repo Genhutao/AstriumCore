@@ -63,6 +63,7 @@ struct Death {
     int xp = 0;
     std::array<std::uint8_t,16> attacker{}, source{};
     int wire{}; // visual only. A restored sequence never reuses the old ID.
+    double visual_y() const noexcept { return y + .1 * (kDeathTime - remaining); }
 };
 
 // Active effects belong to the same generation as their dragon. Spawn

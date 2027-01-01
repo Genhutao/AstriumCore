@@ -49,6 +49,8 @@ public:
     void commit(int amount, SpawnReason reason = SpawnReason::grindstone);
     // Host tick only. The reservation protects a pending event while listeners run.
     bool commit_mob(int amount, const std::uint8_t source[16], SpawnReason reason = SpawnReason::entity_death);
+    // Use the death animation's final position and clear the centre of the fountain.
+    bool commit_dragon(int amount, const std::uint8_t source[16]);
     // Bottle impact, not the hand position. Direction points away from the
     // block face or opposite to the incoming vector on entity hits.
     bool commit_bottle(int amount, const std::uint8_t source[16], double x, double y, double z,

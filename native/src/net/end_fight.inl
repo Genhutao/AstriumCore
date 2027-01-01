@@ -236,15 +236,17 @@ void finish_death() {
         packet_append(frame,0x2D,payload.data(),payload.size());
         (void)broadcast_play_world_frame(frame,2);
     }
-    if (d.remaining<=20 && d.remaining>1) particles(2,d.x,d.y+.1*(kDeathTime-d.remaining),d.z,22,1,2.f);
+    if (d.remaining<=20 && d.remaining>1) particles(2,d.x,d.visual_y(),d.z,22,1,2.f);
     if (d.remaining > 1) { --d.remaining; return; }
     // Do not duplicate the egg or consume another gateway slot while an orb
     // reservation or a required chunk is unavailable.
     if (!a.open && !podium(true,!a.previous)) return;
     if (d.xp > 0) {
         mc::experience::RewardTicket ticket;
-        if (!ticket.reserve(2,d.attacker.data(),d.x,d.y+.3,d.z) ||
-            !ticket.commit_mob(d.xp,d.source.data())) return;
+        // The original hit position may now be *inside* the rebuilt fountain.
+        // Follow the rising visual entity, including after a saved death resumes.
+        if (!ticket.reserve(2,d.attacker.data(),d.x,d.visual_y()+.3,d.z) ||
+            !ticket.commit_dragon(d.xp,d.source.data())) return;
         d.xp = 0;
     }
     if (a.gateways < kMaxGateways && !next_gateway()) return;

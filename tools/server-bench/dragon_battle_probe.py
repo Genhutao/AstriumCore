@@ -530,6 +530,12 @@ def inspect_fight(bot, eid, bar, initial, events, breath):
     check(len({wire for wire, _ in rewards}) == len(expected) and
           sorted(value for _, value in rewards) == expected,
           'experience orb value or duplicate reward', bot.name, rewards)
+    # The death sequence rises 19.9 blocks. Emitting XP at the initial
+    # position wedges orbs in the new bedrock pillar or first dragon egg.
+    launches = [parse_add_entity(body) for pid, body, _ in bot.packets
+                if pid == 1 and fp.read_vi(body)[0] in dict(rewards)]
+    check(len(launches) == len(expected) and all(abs(orb['y'] - route[-1][1]) < 1.
+          for orb in launches), 'XP did not follow final death position', route[-1], launches)
     return dict(health=health, progress=progress, phases=phases, positions=len(route), heals=len(healing),
                 breath=inspect_breath(bot) if breath else None,
                 reward=sum(expected), orbs=sorted(rewards))
@@ -635,14 +641,28 @@ def fight(admin, players, initial, events, breath=False):
 
 
 def return_home(admin, players, *, fallback):
+    if fallback:
+        # A normal first base often puts a furnace right at the saved spawn.
+        command(admin, '/setblock 2 -59 2 furnace', 'Changed the block')
     starts = {bot.name: len(bot.packets) for bot in players}
     for bot in players:
         goto(admin, bot, PORTAL_STEP)
     for bot in players:
-        transfer(bot, starts[bot.name], ROOT, SPAWN if fallback else ENTRIES[bot.name])
-        # Leave the active portal while the transfer cooldown is still in effect.
+        dest = (SPAWN[0], SPAWN[1]+1, SPAWN[2]) if fallback else ENTRIES[bot.name]
+        transfer(bot, starts[bot.name], ROOT, dest)
+        bot.move(*dest)
+    if fallback:
+        command(admin, '/execute if block 2 -59 2 furnace if block 2 -58 2 air if block 2 -57 2 air',
+                'Test passed')
+    else:
+        # Stand in the receiving panel beyond both the transfer and dwell timers.
+        time.sleep(4.75)
+        for bot in players:
+            check(sum(p[0] == 0x50 for p in bot.packets[starts[bot.name]:]) == 1,
+                  'idle player bounced back into the End', bot.name)
+    for bot in players:
         command(admin, f'/tp {bot.name} 1.5 -59 1.5', 'Teleported')
-    print('PASS both players returned to', 'configured spawn after restart' if fallback else
+    print('PASS both players returned to', 'clear floor over the spawn furnace' if fallback else
           'individual portal entry positions', flush=True)
 
 
@@ -734,7 +754,8 @@ def main():
     with server(out, args, 'battle', ADMIN, MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
         players = prepare(admin, join, restart=False)
         towers = check_pillars(players[0], leveldat_seed(out / 'world'))
-        check(towers == live_crystals(players[1]) and not live_crystals(admin), 'initial crystal viewers')
+        check(wait_until(lambda: towers == live_crystals(players[1]), 6) and not live_crystals(admin),
+              'initial crystal viewers', towers, live_crystals(players[1]), live_crystals(admin))
         wounded = fight(admin, players, 200., args.events)
     check_active(out, wounded)
     with server(out, args, 'resume', ADMIN, MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
