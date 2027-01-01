@@ -133,6 +133,22 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 | 762、774、778 同场 | [混合会话](../../build/tmp/continuation/versions/acceptance-762/mix762-arena16ba.json)核对实体移动、姿态、聊天、建造、物品和同 UUID 重登。[两端原版](../../build/tmp/continuation/versions/acceptance-762/mix762-arena16ba-stock1.json)复读 357 帧和 245 帧。 |
 | 26 个发行版切换协议 | [背包](../../build/tmp/continuation/versions/acceptance-762/wood762-arena16ba.json)、[炖菜](../../build/tmp/continuation/versions/acceptance-762/stew762-arena16ba.json)与[工作站](../../build/tmp/continuation/versions/acceptance-762/stations762-arena16ba.json)各 26 个账户，重启后切换版本，共 156 次登录。25 个适配版的原版 JAR 合计复读 [19,364 帧](../../build/tmp/continuation/versions/acceptance-762/wood762-arena16ba-stock1.json)与 [10,273 帧](../../build/tmp/continuation/versions/acceptance-762/stations762-arena16ba-stock1.json)，共 800 次背包内容。 |
 | 17 个协议跨维度 | [18 个观察会话](../../build/tmp/continuation/versions/acceptance-762/end-compat-pw4_10ms.json)含 774 选择 core 和不选择两种配置，覆盖恶魂爆炸、下界返程、末地十晶、龙战及折跃门。[原版复读](../../build/tmp/continuation/versions/acceptance-762/end-compat-pw4_10ms-stock1.json)合计 44,233 帧。 |
+| 17 个协议的告示牌 | [写入与重启](../../build/tmp/continuation/versions/acceptance-762/signs-arena19c.json)覆盖 33 个面、中文、补充字符、引号、反斜线和空行。四种非法输入分别在 762、774、778 拒绝。[原版复读](../../build/tmp/continuation/versions/acceptance-762/signs-arena19c-stock.json)共 6,425 帧、3,978 个区块。 |
+| 三人编辑授权 | [762、774 与 778 同服](../../build/tmp/continuation/versions/acceptance-762/authority-arena19a.json)验证生存放置立式与壁挂告示牌、对端同步、未获授权、抢占、重复提交、错面、拆后重放和离线再授权。[原版复读](../../build/tmp/continuation/versions/acceptance-762/authority-arena19a-stock.json)共 709 帧、351 个区块。 |
+| 17 个协议的管理员 | [独立登录](../../build/tmp/continuation/versions/acceptance-762/operators-arena19c.json)逐版解析 221 个命令节点、参数注册表和补全提供者，验证三种 Tab 补全，以及 `/setblock` 放置石头和恢复空气。[原版复读](../../build/tmp/continuation/versions/acceptance-762/operators-arena19c-stock.json)共 3,357 帧、1,989 个区块。 |
+
+要单独复跑以上三项，请先用矩阵命令生成适配表。每次运行用新输出目录。将 `--replay` 加入同一条探针命令并换一个空的 `--stock-out` 目录，可从录制帧重新验证。
+
+```powershell
+$direct = @('--host', $exe, '--classes', 'java/rt/build/classes', '--demo', 'java/demo/build/classes',
+            '--tables', "$run/tables", '--world', $world)
+foreach ($name in 'sign_compat_probe', 'sign_authority_probe', 'operator_compat_probe') {
+    python -u -B "$tools/$name.py" @common @direct --out "$batch/$name" --stock-out "$batch/$name-stock"
+    if ($LASTEXITCODE) { throw "$name failed" }
+}
+```
+
+普通文本告示牌仅接受已获授权的位置和面，762 只能编辑正面。客户端的普通编辑不会覆盖上蜡、带样式或暂不支持的数据。26.4 的命令节点为单词、引号字符串和贪婪字符串分配不同的类型编号，并使用新的时间上下界、三维坐标居中标志及补全注册表。管理员探针直接核对这些字段。
 
 764 使用 1.20.2 和 1.21.11 两份原版服务端 JAR 生成独立适配表。它将后端文本转换成旧版 JSON，支持文本、翻译、按键、追加内容与基础样式。未覆盖的交互事件和无法转写的文本会拒绝发送。仅允许正常的 20 Hz 计时及零步进。普通服的在线认证和非回环监听仍不能启用适配。详见[1.20.2 实服与 23 版重登](../../docs/audits/2026-12-29-version-coverage.md#q189-原生-764-和-23-版重登)。
 
