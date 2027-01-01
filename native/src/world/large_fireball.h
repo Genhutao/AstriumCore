@@ -100,9 +100,11 @@ inline Ball launch(int wire,int dim,int owner,Vec origin,Vec aim) {
 // Aim from the middle of the blaze's body. The muzzle is half a block
 // above that centre. Horizontal dispersion uses two independent triangles.
 template<class Random>
-inline Ball launch_small(int wire,int dim,int owner,Vec feet,Vec target,Random&& random) {
-    const double deviation=2.297*.5*std::sqrt(std::sqrt((target-feet).length2()));
-    const double x=random()-random(), z=random()-random();
+inline Ball launch_small(int wire,int dim,int owner,Vec feet,Vec target,Random&& random,double half_height=.9) {
+    const auto delta=target-Vec{0.,half_height,0.}-feet;
+    const double deviation=2.297*.5*std::sqrt(std::sqrt(delta.length2()));
+    const auto triangle=[&]() { const double first=random(); return first-random(); };
+    const double x=triangle(), z=triangle();
     const Vec center=feet+Vec{0.,.9,0.};
     const auto direction=target-center+Vec{x*deviation,0.,z*deviation};
     Ball shot{wire,dim,owner,false,center+Vec{0.,.5,0.},direction.unit()*.1};

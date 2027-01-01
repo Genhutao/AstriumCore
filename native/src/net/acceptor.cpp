@@ -11291,7 +11291,8 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
             }
         }
     }
-    if (blast && push && rc==MC_COMBAT_HIT && read_player_motion(slot)==saved) {
+    if (blast && push && rc==MC_COMBAT_HIT && !(shield_feedback && (*shield_feedback & 0x10u)) &&
+        read_player_motion(slot)==saved) {
         const double force=std::sqrt(blast->x*blast->x+blast->y*blast->y+blast->z*blast->z);
         const CombatMotion desired{saved.x+blast->x,saved.y+blast->y,saved.z+blast->z};
         auto proposed=event_motion(call,event.hit,false,force,saved,desired);
@@ -21460,14 +21461,33 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
     double before = mc_entity_health(pool_slot);
     if (!(before > 0.0)) return false;
     const double mult = std::max(0.0, std::min(1.0, resistance_mult));
-    double dmg = amount;
+    // Multiple projectiles can hit within a single damage window. Honor
+    // cancelled hits and fully blocked shots without arming a new timer.
+    // A ghast blast is a separate area effect with its own plugin veto
+    // and knockback, independent of the preceding projectile contact.
+    const bool ranged = ranged_source > 0 && (dtype==14 || dtype==46);
+    auto& status=mcchajian::bridge::hot::combat_state()->slots[pool_slot];
+    const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
+    const bool stronger=ranged && status.hurt_until_tick>now;
+    if (ranged && (status.invulnerable || (stronger && !(amount>status.last_damage)))) return false;
+    double dmg = stronger ? amount-status.last_damage : amount;
     double impulse = 0;
     bool synchronous = false;
     std::optional<CombatMotion> push;
+    unsigned shield=0;
     const int rc = settle_incoming_damage(mc_bridge_current(), slot, pool_slot, slot->dimension,
         nullptr, dtype, static_cast<int>(std::lround((1.0 - mult) * 5)), dmg, before, impulse, synchronous,
-        nullptr, landing, &push, ranged_source, blast);
+        &shield, landing, &push, ranged_source, blast);
     if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) return false;
+    if (shield & 0x10u) {
+        const auto pos=play_slot_position(slot);
+        play_shield_feedback(shield,pos.x,pos.y,pos.z,slot->dimension);
+        return false;
+    }
+    if (ranged) {
+        if (!stronger) status.hurt_until_tick=now+MC_COMBAT_HURT_TICKS;
+        status.last_damage=amount;
+    }
     const double after = mc_entity_health(pool_slot);
     PlayPlayerState stats;
     std::string text;

@@ -69,7 +69,7 @@ public final class BlazeFireballProbe extends JavaPlugin implements Listener {
         if (attempts == 2) gap1 = now - previousTick;
         if (attempts == 3) gap2 = now - previousTick;
         previousTick = now;
-        if (mode.equals("cancel") || !mode.equals("burst") && shots != 0) {
+        if (mode.equals("cancel") || !mode.equals("burst") && !mode.equals("rapid") && shots != 0) {
             event.setCancelled(true);
             blocked++;
             return;
@@ -96,7 +96,10 @@ public final class BlazeFireballProbe extends JavaPlugin implements Listener {
         // Keep the real muzzle and speed. Remove only the randomized spread for contact assertions.
         var target = Bukkit.getPlayerExact(RUNNER).getLocation().add(0, .9, 0);
         var direction = target.toVector().subtract(shot.getLocation().toVector()).normalize();
-        shot.setVelocity(direction.multiply(.1));
+        // Fast shots in this mode land before the next launch. They still
+        // travel the same distance and use the native swept hit transaction.
+        shot.setVelocity(direction.multiply(mode.equals("rapid") ? 1. : .1));
+        if (mode.equals("rapid")) shot.setIsIncendiary(false);
         if (mode.equals("dry") || mode.equals("wall-dry")) shot.setIsIncendiary(false);
         if (mode.startsWith("wall")) {
             // Place a backing block only after the real line-of-sight check.
@@ -281,6 +284,7 @@ public final class BlazeFireballProbe extends JavaPlugin implements Listener {
                     " mobticks=" + mobTicks + " mobdeath=" + mobDeath + " cooked=" + cooked +
                     " cowhp=" + (cow == null ? -1 : cow.getHealth()) +
                     " cowfire=" + (cow == null ? -1 : cow.getFireTicks()) +
+                    " guarding=" + player.isBlocking() +
                     " hp=" + player.getHealth() + " remaining=" + player.getFireTicks() +
                     " errors=" + errors + " end");
         } catch (RuntimeException | LinkageError failure) {

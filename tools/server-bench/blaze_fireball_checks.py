@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 from pathlib import Path
 import time
 
@@ -18,7 +19,7 @@ from player_death_probe import decode_set_health
 ADMIN, TARGET = 'BlazeObserver', 'BlazeTarget'
 ORIGIN = (.5, -59., .5)
 BLAZE, SMALL = 14, 118
-MODES = ('peaceful', 'cancel', 'burst', 'freeze', 'hitcancel', 'hitremove', 'damagecancel',
+MODES = ('peaceful', 'cancel', 'burst', 'rapid', 'shield', 'freeze', 'hitcancel', 'hitremove', 'damagecancel',
          'dry', 'combustcancel', 'rule', 'resistance', 'easy', 'normal', 'hard', 'rewrite', 'water', 'cow',
          'wall-nogrief', 'wall-cancel', 'wall-dry', 'wall-stale', 'wall')
 
@@ -70,6 +71,11 @@ def trial(admin, bot, mode):
     if mode == 'water':
         command(admin, '/fill 10 -60 4 12 -59 6 stone', 'Successfully filled')
         command(admin, '/setblock 11 -59 5 water', 'Changed the block')
+    if mode == 'shield':
+        command(admin, f'/item replace entity {TARGET} weapon.offhand with shield', 'Replaced')
+        bot.send(0x1e, struct.pack('>dddffB', *ORIGIN, 0., 0., 1))
+        bot.send(0x40, fp.vi(1) + fp.vi(101) + struct.pack('>ff', 0., 0.))
+        poll(admin, lambda data: data['guarding'] == 'true', 5)
     ready = paper(admin, mode, attempts=0, hits=0, alive=False)
     observed = len(admin.packets)
     start = len(bot.packets)
@@ -96,6 +102,12 @@ def trial(admin, bot, mode):
         poll(admin, lambda data: int(data['attempts']) >= 3)
         row = paper(admin, attempts=3, gap1=6, gap2=6, shots=0, blocked=3, hits=0, hp=20.)
         check(not arrow_spawns(bot, start, SMALL), 'cancelled burst reached client')
+    elif mode == 'rapid':
+        poll(admin, lambda data: int(data['hits']) == 3)
+        row = paper(admin, attempts=3, gap1=6, gap2=6, hits=3, hp=10., damage=2, burns=0, lights=0)
+        check(wait_until(lambda: 10. in decode_set_health(bot.packets, start), 4), 'rapid final hp')
+        health = [n for n in decode_set_health(bot.packets, start) if n < 20]
+        check(set(health) == {15., 10.} and health[0] == 15., 'rapid hurt time', health)
     elif mode == 'burst':
         check(wait_until(lambda: len(arrow_spawns(bot, start, SMALL)) >= 3, 8), 'missing burst', paper(admin))
         volley = arrow_spawns(bot, start, SMALL)
@@ -140,6 +152,14 @@ def trial(admin, bot, mode):
             row = poll(admin, lambda data: int(data['mobdeath']) >= 2)
             check(int(row['mobticks']) == 3 and int(row['cooked']) > 0 and
                   wait_until(lambda: removed(bot, start, cow), 5), 'cow death', row)
+        elif mode == 'shield':
+            row = paper(admin, hp=20., impact=TARGET, order='LHD', damage=1, guarding=True,
+                        raw=5., applied=0., remaining=0, burns=0)
+            check(not any(pid == 0x19 and fp.read_vi(data)[0] == bot.entity_id
+                          for pid, data, _ in bot.packets[start:]), 'blocked hit sent damage')
+            bot.player_action(5, 0, 0, 0, 0, 102)
+            poll(admin, lambda data: data['guarding'] == 'false', 4)
+            command(admin, f'/clear {TARGET} shield', 'Cleared 1 item')
         elif mode.startswith('wall'):
             fires = mode in ('wall', 'wall-cancel', 'wall-stale')
             row = paper(admin, order='LHF' if fires else 'LH', impact='0,-58,2', face='SOUTH',

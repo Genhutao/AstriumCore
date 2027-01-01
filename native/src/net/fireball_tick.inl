@@ -46,7 +46,7 @@ void launch(const mc_mob_attack_event& ev, int dim, const PlaySlotPtr& target) {
     })) return;
     const int wire=static_cast<int>(mc_entity_alloc_id()), owner=static_cast<int>(ev.wire_id);
     const Vec aim{p.x,p.y+p.eye_height*(.9/1.62),p.z};
-    auto row=small ? mc::fireballs::launch_small(wire,dim,owner,origin,aim,blast_blocks::random_unit)
+    auto row=small ? mc::fireballs::launch_small(wire,dim,owner,origin,aim,blast_blocks::random_unit,aim.y-p.y)
                    : mc::fireballs::launch(wire,dim,owner,origin,aim);
     if (!row.valid()) return;
     if (!balls.capacity()) balls.reserve(mc::fireballs::kLimit);
