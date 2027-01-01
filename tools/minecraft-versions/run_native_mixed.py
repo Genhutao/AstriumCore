@@ -45,6 +45,18 @@ START = [8.5, 5., 8.5]
 POINT = TARGETS[0]
 
 
+def read_posture(protocol, fields):
+    # EntityDataSerializers registers one additional type before Pose
+    # in 1.20.5 through 1.21.8. Check the observer's wire format.
+    require(protocol in PLAYER, f'unsupported posture protocol {protocol}')
+    serializer = 21 if 766 <= protocol <= 772 else 20
+    require(len(fields) == 7 and fields[:2] == b'\0\0' and fields[3] == 6 and
+            fields[5] < 128 and fields[-1] == 255, 'invalid player posture metadata')
+    require(fields[4] == serializer,
+            f'wrong {protocol} Pose serializer: expected {serializer}, got {fields[4]}')
+    return fields[2], fields[5]
+
+
 def creative(item, count, protocol=774):
     return struct.pack('>h', 36) + plain_stack(item, count, protocol)
 
@@ -196,9 +208,9 @@ class Player:
             fields = bytes(data.read(len(data.data) - data.offset))
             # Shared flags and Pose. Unrelated mob or item metadata is
             # checked with the stock packet reader in the replay phase.
-            if entity in self.entities and fields[:2] == b'\0\0' and fields[3:5] == b'\x06\x14':
-                require(len(fields) >= 7 and fields[-1] == 255, 'truncated player posture')
-                row.setdefault('postures', []).append([self.entities[entity][0], fields[2], fields[5]])
+            if entity in self.entities and fields[:2] == b'\0\0' and fields[3:4] == b'\x06':
+                flags, pose = read_posture(p, fields)
+                row.setdefault('postures', []).append([self.entities[entity][0], flags, pose])
         elif kind in (cb['MOVE_ENTITY_POS'], cb['MOVE_ENTITY_POS_ROT']):
             entity = data.varint()
             if p >= 777:

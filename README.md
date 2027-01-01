@@ -1,9 +1,18 @@
 # AstriumCore
 
-> **C++ 宿主的 Minecraft 服务端内核 + 嵌入式 JVM 插件宿主**
-> 逻辑 100% C++，Java 只做类型壳与转发；读/写/事件数据路径 **0 JNI**。
+> **C++ 世界与网络内核，嵌入式 JVM 插件宿主**
 
-本目录已配置好一套可直接批量生产 Minecraft 服务端插件的工具链。
+AstriumCore 以 Minecraft 1.21.11（协议 774）为默认版本。C++ 处理区块、物理、网络与实时模拟，Java 运行命令、插件及兼容逻辑。两者通过共享内存与原生接口交换数据。
+
+### 服务器开发入口
+
+- [当前构建与交接](docs/HANDOVER.md)和[实测结果与已知边界](docs/audits/2027-01-01-release.md)
+- [版本验证工具](tools/minecraft-versions/README.md)覆盖显式启用的离线回环适配、代理路径与原生预览。分开统计可写世界、只读预览和代理转接。
+- [区块与登录压测](docs/audits/2026-12-30-play-performance.md)、[存档与世界生成](docs/audits/2026-12-29-world-storage.md)、[容器自动化与计时](docs/audits/2027-01-01-cooking.md)
+
+### 插件开发工具链
+
+以下保留原有工具链说明，目录示例使用原开发机器上的路径。
 
 ## 目录结构
 

@@ -1491,7 +1491,7 @@ def wait_block_drop(bot, start, pos, item, count, timeout=12.0):
         start += len(packets)
         for packet in packets:
             pid, body = packet[:2]
-            if pid == 0x08:
+            if pid in (0x08, 0x52):
                 for update in decode_block_updates([packet]):
                     if update['pos'] == [x, y, z]:
                         air = update['state'] == 0
@@ -1939,6 +1939,12 @@ def run_slug(slug: str, args) -> dict:
         return ok
 
     bot = None
+    # Even a failed login needs a serializable verdict preserving the
+    # original startup error, with no inferred registry or wire coverage.
+    bot_for_wire = None
+    reg = {'mod_namespace_entry_count': 0, 'raw_mod_namespace_tokens': []}
+    tags_mod_tokens = []
+    expected_cmd_tokens = tgt.get('command_tokens', [])
     startup = {'t0': t_start, 'listener_up_s': None, 'mod_summary_s': None,
                'login_attempts': 0, 'joined_s': None, 'first_sync_s': None,
                'first_chunk_s': None}
@@ -1987,7 +1993,6 @@ def run_slug(slug: str, args) -> dict:
 
         # ---- 2. offline login -> config -> PLAY (retry while "server starting") ----
         known_packs = args.known_packs
-        bot_for_wire = None
         deadline = time.monotonic() + args.startup_timeout
         last_err = None
         attempts = 0
@@ -2194,7 +2199,6 @@ def run_slug(slug: str, args) -> dict:
 
         # command tree packet (0x10): vanilla roots present, mod command tokens?
         tree = bot.command_tree_body
-        expected_cmd_tokens = tgt.get('command_tokens', [])
         tree_info = {'present': tree is not None,
                      'bytes': len(tree) if tree is not None else 0,
                      'vanilla_controls': {},

@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 import psutil
 from bench_palette import Stats, synthetic
 
@@ -49,28 +50,71 @@ def main():
             with path.open('wb') as f:
                 f.write(location+image[4:]);f.truncate(5*1024*1024)
             os.utime(path,ns=(stamp,stamp))
-        install(target,image[:4]);a=read(root,3)
-        if read(root,0)!=a:raise ValueError('cache hit changed data')
-        tmpfile=root/'replacement'
-        install(tmpfile,image[4:8]);os.replace(tmpfile,target)
-        b=read(root,3)
-        if b==a or read(root,0)!=b:raise ValueError('stale replacement')
-        install(target,image[:4])
-        if read(root,3)!=a:raise ValueError('stale rewrite')
-        install(target,struct.pack('>I',257));error=read(root,bad=True)
-        install(target,image[:4])
-        if read(root,3)!=a:raise ValueError('recovery failed')
+        # cacheable_version guards recently written data for 100 ms, or
+        # 2 seconds for a whole-second timestamp. A hit is meaningful only
+        # after both change and modification timestamps are old enough.
+        def settle():
+            time.sleep(2.1)
+
+        install(target, image[:4])
+        future = time.time_ns() + 60_000_000_000
+        os.utime(target, ns=(future, future))
+        a = read(root, 3)
+        if read(root, 3) != a:
+            raise ValueError('untrusted timestamp changed data')
+
+        os.utime(target, ns=(stamp, stamp))
+        settle()
+        if read(root, 3) != a or read(root, 0) != a:
+            raise ValueError('cache hit changed data')
+
+        tmpfile = root / 'replacement'
+        install(tmpfile, image[4:8])
+        os.replace(tmpfile, target)
+        b = read(root, 3)
+        if b == a:
+            raise ValueError('stale replacement')
+        settle()
+        if read(root) != b or read(root, 0) != b:
+            raise ValueError('replacement did not become cacheable')
+
+        install(target, image[:4])
+        if read(root, 3) != a:
+            raise ValueError('stale rewrite')
+        install(target, struct.pack('>I', 257))
+        error = read(root, bad=True)
+        install(target, image[:4])
+        if read(root, 3) != a:
+            raise ValueError('recovery failed')
+
+        # Age the entire fixture batch together before checking exact I/O.
+        directories = []
         for i in range(64):
-            d=root/str(i);d.mkdir();install(d/target.name,image[:4])
-            if read(d,3)!=a:raise ValueError('bad collision')
-        if read(root,3)!=a or read(root,0)!=a:raise ValueError('eviction failed')
-        full=root/'full';full.mkdir();whole=full/target.name
-        with whole.open('wb') as f:
-            f.write(image);f.truncate(4*1024*1024)
-        if read(full,1)!=a or read(full,0)!=a:raise ValueError('full-image load failed')
-        if read(root,3)!=a or read(root,3)!=a:raise ValueError('record exceeded shared budget')
-        other=root/'other';other.mkdir();(other/target.name).write_bytes(image)
-        if read(other,1)!=a or read(root,3)!=a or read(root,0)!=a:
+            directory = root / str(i)
+            directory.mkdir()
+            install(directory / target.name, image[:4])
+            directories.append(directory)
+        full = root / 'full'
+        full.mkdir()
+        with (full / target.name).open('wb') as f:
+            f.write(image)
+            f.truncate(4 * 1024 * 1024)
+        other = root / 'other'
+        other.mkdir()
+        (other / target.name).write_bytes(image)
+        settle()
+        if read(root) != a or read(root, 0) != a:
+            raise ValueError('recovered record did not become cacheable')
+        for directory in directories:
+            if read(directory, 3) != a:
+                raise ValueError('bad collision')
+        if read(root, 3) != a or read(root, 0) != a:
+            raise ValueError('eviction failed')
+        if read(full, 1) != a or read(full, 0) != a:
+            raise ValueError('full-image load failed')
+        if read(root, 3) != a or read(root, 3) != a:
+            raise ValueError('record exceeded shared budget')
+        if read(other, 1) != a or read(root, 3) != a or read(root, 0) != a:
             raise ValueError('record cache did not recover after image eviction')
         print('hit, replacement, in-place rewrite, error, recovery, 64-entry eviction, shared budget passed',error)
 

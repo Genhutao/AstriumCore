@@ -11,7 +11,7 @@ from release_wire import player_loaded_marker
 from run_native773 import (EXTRA_RELEASES, NEIGHBOURS, RELEASE_PROTOCOL, STARS, TABLES, TARGET,
                            predicted_stack, roles_for)
 from run_native_matrix import check_stock, pairs, profiles
-from run_native_mixed import GOLD_ITEM, GOLD_STATE, PLAYER, connection
+from run_native_mixed import GOLD_ITEM, GOLD_STATE, PLAYER, connection, read_posture
 from run_native_pocket import ITEMS, MUSHROOM_STEW, STEW_IDS, VERSIONS, click, variants, versions_for
 from run_play393_dual import sha256_file
 from run_release_play import net_log
@@ -19,6 +19,25 @@ from viaproxy import encode_string, encode_varint
 
 
 class NativeProfiles(unittest.TestCase):
+    def test_mixed_posture_serializer_per_observer(self):
+        # Shared flags + Pose, excluding the entity id. These are the
+        # distinct metadata layouts captured on the 765 and 766 clients.
+        ordinary = bytes.fromhex('00 00 02 06 14 05 ff')
+        shifted = bytes.fromhex('00 00 02 06 15 05 ff')
+        expected = {764: ordinary, 765: ordinary, 766: shifted, 767: shifted,
+                    768: shifted, 769: shifted, 770: shifted, 771: shifted,
+                    772: shifted, 773: ordinary, 774: ordinary, 775: ordinary,
+                    776: ordinary, 777: ordinary, 778: ordinary}
+        self.assertEqual(set(expected), set(RELEASE_PROTOCOL.values()))
+        for protocol, data in expected.items():
+            with self.subTest(protocol=protocol):
+                other = ordinary if data == shifted else shifted
+                self.assertEqual(read_posture(protocol, data), (2, 5))
+                self.assertEqual(read_posture(protocol, data[:2] + b'\x08' + data[3:5] + b'\0\xff'), (8, 0))
+                self.assertRaisesRegex(ValueError, 'Pose serializer', read_posture, protocol, other)
+                for bad in (data[:-1], data + b'\0', data[:5] + b'\x80\xff', data[:3] + b'\x07' + data[4:]):
+                    self.assertRaises(ValueError, read_posture, protocol, bad)
+
     def test_version_grid(self):
         self.assertEqual(len(KEYS), 19)
         self.assertEqual(set(PATCHES), set(DIGESTS))

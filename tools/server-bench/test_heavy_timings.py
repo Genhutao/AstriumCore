@@ -52,6 +52,14 @@ class HeavyTimings(unittest.TestCase):
         self.assertEqual(nearby[0]['id'], metadata[0]['id'])
         self.assertTrue(3400 <= ms < 3500)
 
+    def test_batched_air_before_metadata(self):
+        # (0,-59,0) lies in section -4 at local Y 5. State zero denotes air.
+        section = struct.pack('>Q', (-4) & 0xfffff)
+        update = (0x52, section + bytes([1, 5]), 0)
+        with patch(__name__ + '.air', return_value=update):
+            _, _, ok, _ = self.block_drop()
+        self.assertTrue(ok)
+
     def test_unrelated_or_incomplete_block_drop(self):
         for args in ({'entity': 33}, {'count': 1}, {'x': 5.5}, {'confirm': False}):
             with self.subTest(args=args):

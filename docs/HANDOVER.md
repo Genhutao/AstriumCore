@@ -1,4 +1,30 @@
-# AstriumCore 项目接手文档（下一个 Agent 必读）
+# AstriumCore 开发交接
+
+## 2027-01-01 可复核基线
+
+本轮从 `6f4ab24` 接续，代码到 `b20e0cf`，分支为 `protocol-393-play-verifier`。运行时目标为 1.21.11（协议 774）。C++ 负责世界、区块、网络和实时模拟，嵌入式 JVM 负责插件、命令和部分规则。共享内存布局保持兼容。当前验证环境为 Windows x64、MSVC RelWithDebInfo 和 JDK 21。26.x 的原版解码核对另用 JDK 25。
+
+| 代码提交 | 主要内容 | 详细记录 |
+| --- | --- | --- |
+| `81e4120` | 世界生成、结构定位、维度隔离、区块缓存、实时规则、玩家数据、命令、协议适配 | [世界与存储](audits/2026-12-29-world-storage.md) · [PLAY 性能](audits/2026-12-30-play-performance.md) · [游戏规则](audits/2026-12-30-live-rules.md) · [检查点](audits/2026-12-30-checkpoints-and-geometry.md) |
+| `ce41e41` | 批量合成、余物、死亡与掉落、存档与恢复 | [合成](audits/2026-12-30-crafting.md) · [玩家生存](audits/2026-12-29-player-death.md) |
+| `d02040b` | Paper 背包与窗口、查看者、物品组件、兼容接入 | [区块和物品](audits/2026-12-30-chunk-and-item-api.md) · [菜单与存储](audits/2027-01-01-menu-storage.md) |
+| `94adfa3` | 烹饪配方索引、计时器和物品分开同步、投射物、跨协议工作台与箱子 | [投射物](audits/2026-12-30-projectiles.md) · [版本覆盖](audits/2026-12-29-version-coverage.md) |
+| `b20e0cf` | 1.20.2 接入、熔炉经验与速度、酿造、漏斗、发射器、战利品、生成事件 | [容器和性能](audits/2027-01-01-cooking.md) · [独立插件验证](audits/2027-01-01-oven-api.md) · [生成事件](audits/2027-01-01-mob-spawn.md) · [命令](audits/2026-12-29-command-execution.md) |
+
+### 运行与复核
+
+- 先看[本轮验收与已知边界](audits/2027-01-01-release.md)。工作区的 `build/`、外部 JAR、测试世界、依赖类与模组目录由本机构建环境提供，审计中的本地证据路径不会随 Git 克隆自动出现。
+- 原版直连默认只启用 774。兼容参数需要显式指定对应版本的映射表，测试范围限本机离线回环。23 个可写世界测试版本与 ViaProxy 的 53 个版本有重叠，不能相加。详见[逐版构建、实服与重放](../tools/minecraft-versions/README.md)。
+- 生成的原生影子分发表与 Java 影子类需成对。无表模式能够编译并运行基础检查，分发表长度为 0 时无法据此验证重型模组。完整模组测试使用 38,190 项映射，映射条目数包含尚无实现的签名。
+- 编译入口为 `scripts/build-java-rt.ps1` 和 `scripts/build-native.ps1 -Preset msvc-x64-rel`。原生容器测试可在 `native` 中运行 `cmake --build --preset msvc-x64-rel --target check_container_cooking`。集成测试使用 `bash tools/server-bench/run_rel.sh --with-worldgen --with-screen`，逐项检查 FAIL 和 SKIP。重型模组进服另跑 `tools/server-bench/heavy_join_probe.py --strict --all`，还需配置本地宿主、类目录和影子目录。
+- 重点复核 ARM64 设备上的启动、内存、稳定帧时间与磁盘延时，人工核验实际客户端的界面和交互，继续验证各模组专属玩法。已覆盖的版本仍有缺失的物品、组件、互动与地形映射，未知值需要安全拒绝并保留原数据。
+
+---
+
+## 历史交接原文
+
+以下记录写于 2026-12-29。旧的 HEAD、目标状态、轮次、测试计数和后续计划均为当时的快照。原第 7 节列出的 8 类结构定位已实现，当前范围见上方世界与存储记录。
 
 > 更新时间：2026-12-29 21:35 +08:00（round 147 已完成、round 148 仅调研未写码）
 > 接手对象：接下来的 Agent（新会话 / 换模型 / 换人）

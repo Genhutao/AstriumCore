@@ -1,5 +1,7 @@
 # 最终差距 / 阻塞清单与结项报告（round 128，2026-12-28）
 
+> 本文保留 2026-12-28 当时的基线。后续代码、测试范围与剩余差距见[2027-01-01 验收记录](2027-01-01-release.md)及[当前交接](../HANDOVER.md)。
+
 > 口径：以当前 HEAD（`a158518` B4-104 + B4-105 化石 + B4-106 `/fillbiome` 群系 tag + B4-107 `/gamerule doWeatherCycle` + B4-108 `/locate biome` 混合搜索 + B4-109 `/gamerule doMobSpawning` + B4-110 `/gamerule doMobLoot` + B4-111 `/gamerule doFireTick` + B4-112 `/gamerule randomTickSpeed` + B4-113 `/gamerule pvp` + B4-114 `/data get block` 容器只读 NBT + B4-115 `/execute if data` + B4-116 `/execute if loaded`+`if function` + B4-117 `/execute if items` + B4-118 `/loot insert` + B4-119 `/data merge|modify|remove block` + B4-120 `/gamerule doTileDrops` + B4-121 `/execute align` + `/execute store` + B4-122 玩家死亡掉落 + `/gamerule keepInventory` + B4-123 `/tp`/`/spreadplayers` 服务端位置持久化 + B4-124 `/gamerule doImmediateRespawn` 自动重生 + B4-125 运行期 gamerule 持久化到 level.dat + B4-126 `max_block_modifications` 持久化 + **B4-127 `/locate structure`（13 类主世界结构）**，round 104–147）的代码、探针与最新 audits 为准。
 > 前序对照：[`2026-12-18-complete-gap-inventory.md`](2026-12-18-complete-gap-inventory.md)（round 42 时代基线）、[`2026-12-28-round123-gap-inventory-v2.md`](2026-12-28-round123-gap-inventory-v2.md)（round 123 版；本文件为其收官更新，新增 round 124 雪屋地下室、round 125 化石，并给出最终逐项结论）。
 > 分类：**已实现（有当前实测证据）** / **部分实现（简化模型）** / **真缺（完全未实现）** / **阻塞/环境限制（缺硬件/客户端/数据源，非代码可短时闭合）** / **验证边界（仅协议/ctypes/影子树，未真机/真客户端）**。
