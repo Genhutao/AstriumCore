@@ -16,7 +16,7 @@ struct Crossing {
         if (!player || !player->player_ready || player->closed || player->respawning ||
             player->death_event_reported || player->gamemode==3 || player->dimension!=from ||
             player->portal_travel_pending || combat_has_pending_teleport(player->entity_id) ||
-            (from==0 && !mc::rules::enabled(mc::rules::Id::EnterNether))) return false;
+            (from==0 && to==1 && !mc::rules::enabled(mc::rules::Id::EnterNether))) return false;
         ServerMoveOrigin now;
         const auto at=play_slot_position(player,&now);
         if (now.revision!=origin || std::floor(at.x)!=hit.x || std::floor(at.z)!=hit.z ||

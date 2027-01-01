@@ -52,4 +52,71 @@ bool fallback(mc_chunk_store* store,double& x,double& y,double& z) {
             if ((std::abs(dx)==r || std::abs(dz)==r) && column(spawn.x+dx,spawn.z+dz,full)) return true;
     return false;
 }
+
+// An unavailable fallback must not strand a player who has a usable bed
+// or anchor. Legacy bridges can still use the validated local destination.
+bool decide(const portal_events::Crossing& entry,bool available,PortalTravelTarget& target) {
+    HostActionCall call;
+    if (!call.jni.end_portal) return available;
+    if (!call.env) return false;
+    const auto result=call.env->CallStaticObjectMethod(call.jni.bootstrap_cls,call.jni.end_portal,
+        entry.player->entity_id,entry.from,available ? JNI_TRUE : JNI_FALSE,target.x,target.y,target.z);
+    double data[6]{};
+    if (!portal_events::coordinates(call,result,"networkEndPortal",target,data) ||
+        (entry.from==0 ? data[5]!=2 : (data[5]!=0 && data[5]!=1))) return false;
+    target.dimension=static_cast<int>(data[5]);
+    return true;
+}
+
+bool cross(const PlaySlotPtr& player,int from,portal_events::portals::Pos hit,std::int32_t now) {
+    auto* source=mc_store_dimension_store(from);
+    const int to=from==0?2:0;
+    auto* store=mc_store_dimension_store(to);
+    if (!source || !store || dim_block_name(source,hit.x,hit.y,hit.z)!="end_portal") return false;
+    ServerMoveOrigin origin;
+    const auto pos=play_slot_position(player,&origin);
+    const portal_events::Crossing entry{player,from,to,hit,mc_store_get(source,hit.x,hit.y,hit.z),origin.revision};
+    if (!entry.valid()) return false;
+
+    constexpr auto spawn=mc::end_layout::kSpawn;
+    PortalTravelTarget target{to,spawn.x+.5,spawn.y+1.,spawn.z+.5,true,pos.yaw,pos.pitch};
+    bool available=from==0;
+    if (from==2) {
+        if (player->end_return_valid.load(std::memory_order_acquire)) {
+            target.x=player->end_return_x;
+            target.y=player->end_return_y;
+            target.z=player->end_return_z;
+            available=entrance(store,target.x,target.y,target.z);
+        }
+        if (!available) available=fallback(store,target.x,target.y,target.z);
+    }
+    if (!decide(entry,available,target) || !entry.valid()) return false;
+    store=mc_store_dimension_store(target.dimension);
+    if (!store) return false;
+    // A cancelled proposal never resets the obsidian pad or starts a fight.
+    if (from==0) {
+        mc_store_set_thread_current(store);
+        const bool prepared=end_world::arrival(store,player->gamemode==0);
+        mc_store_set_thread_current(nullptr);
+        if (!prepared) return false;
+    }
+    if (!portal_events::safe(store,target) || !entry.valid()) return false;
+
+    if (from==0) {
+        player->end_return_x=pos.x;
+        player->end_return_y=pos.y;
+        player->end_return_z=pos.z;
+        player->end_return_valid.store(true,std::memory_order_release);
+    } else {
+        player->end_return_valid.store(false,std::memory_order_release);
+        player->portal_cooldown.store(PlaySlot::portal_delay,std::memory_order_release);
+    }
+    player->queue_portal_target(target,static_cast<std::int32_t>(static_cast<unsigned>(now)+40u));
+    log_net("play end portal travel requested: player=%d %s -> %s "
+            "pos=(%.2f,%.2f,%.2f) -> (%.2f,%.2f,%.2f) [40 ticks]",
+            player->entity_id,from==0?"overworld":"the_end",
+            target.dimension==2?"the_end":target.dimension==1?"the_nether":"overworld",
+            pos.x,pos.y,pos.z,target.x,target.y,target.z);
+    return true;
+}
 } // namespace end_return

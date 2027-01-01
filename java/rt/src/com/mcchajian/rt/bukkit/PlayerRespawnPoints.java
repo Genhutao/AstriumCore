@@ -237,6 +237,25 @@ public final class PlayerRespawnPoints {
     }
 
     public static Selection select(McPlayer player, Location worldSpawn) {
+        return select(player, worldSpawn, true);
+    }
+
+    /** Only look up existing terrain around a saved bed or anchor. A cold store
+     * after a restart must not turn a valid personal spawn into a missing one. */
+    private static void restoreArea(int dim, int x, int z) {
+        for (int cx = (x - 2) >> 4; cx <= (x + 2) >> 4; ++cx) {
+            for (int cz = (z - 2) >> 4; cz <= (z + 2) >> 4; ++cz) {
+                if (cx < -1875000 || cx >= 1875000 || cz < -1875000 || cz >= 1875000) continue;
+                if (!NativeBridge.worldChunkLoadedInDimension(dim, cx, cz)) {
+                    NativeBridge.worldLoadChunk(dim, cx, cz, false);
+                }
+            }
+        }
+    }
+
+    /** An End transfer is only a proposal. Cancellation or a rejected route
+     * must not erase the stored spawn or spend an anchor charge. */
+    static Selection select(McPlayer player, Location worldSpawn, boolean resetMissing) {
         final var saved = player.personalSpawn();
         if (saved == null) return new Selection(worldSpawn, 0, false, false, null, -1);
         final Location source = saved.location();
@@ -245,6 +264,9 @@ public final class PlayerRespawnPoints {
             return new Selection(source, dim, false, false, null, -1);
         }
         final int x = source.getBlockX(), y = source.getBlockY(), z = source.getBlockZ();
+        // Normal death intentionally probes only resident terrain. On an
+        // End return the player can have spent a full restart in another world.
+        if (!resetMissing) restoreArea(dim, x, z);
         final int state = NativeBridge.worldStateInDimension(dim, x, y, z);
         if (state < 0) {
             // No evidence of breakage. Keep the point if the world is not currently loaded.
@@ -265,7 +287,7 @@ public final class PlayerRespawnPoints {
                 return new Selection(worldSpawn, 0, false, true, null, -1);
             }
         }
-        change(player, null, false, 0, Cause.RESET);
+        if (resetMissing) change(player, null, false, 0, Cause.RESET);
         return new Selection(worldSpawn, 0, false, true, null, -1);
     }
 }

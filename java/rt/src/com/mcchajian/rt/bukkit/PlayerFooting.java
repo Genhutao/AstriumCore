@@ -49,6 +49,29 @@ final class PlayerFooting {
         };
     }
 
+    /** Keep the exact coordinates of a forced spawn, including fractional
+     * positions. Reject an obstructed target before offering it to plugins. */
+    static boolean clearArrival(int dimension, Location at) {
+        final double x = at.getX(), y = at.getY(), z = at.getZ();
+        for (int bx = (int) Math.floor(x - HALF); bx <= (int) Math.floor(Math.nextDown(x + HALF)); bx++) {
+            for (int bz = (int) Math.floor(z - HALF); bz <= (int) Math.floor(Math.nextDown(z + HALF)); bz++) {
+                if (!NativeBridge.worldChunkLoadedInDimension(dimension, bx >> 4, bz >> 4) &&
+                        !NativeBridge.worldLoadChunk(dimension, bx >> 4, bz >> 4, true)) return false;
+                for (int by = at.getBlockY() - 1; by < y + HEIGHT; by++) {
+                    if (by < at.getWorld().getMinHeight()) continue;
+                    int state = NativeBridge.worldStateInDimension(dimension, bx, by, bz);
+                    if (!known(state) || hazardous(state)) return false;
+                    if (BlockShapes.air(state)) continue;
+                    if (by >= at.getBlockY() && BlockShapes.fluid(state) != 0) return false;
+                    if (BlockShapes.collision(state, bx, bz).overlaps(new BoundingBox(
+                            x - bx - HALF, y - by, z - bz - HALF,
+                            x - bx + HALF, y - by + HEIGHT, z - bz + HALF))) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // Climbable blocks and open trapdoors are obstacles but cannot serve as the floor.
     private static double floor(int state, int x, int z) {
         if (BlockShapes.air(state)) return 0;

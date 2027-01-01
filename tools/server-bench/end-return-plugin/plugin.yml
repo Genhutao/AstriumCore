@@ -1,0 +1,11 @@
+name: EndReturnProbe
+version: "1.0"
+main: probe.EndReturnProbe
+api-version: "1.21"
+commands:
+  exitprobe:
+    description: Verify live End portals and personal returns
+    permission: exitprobe.admin
+permissions:
+  exitprobe.admin:
+    default: op

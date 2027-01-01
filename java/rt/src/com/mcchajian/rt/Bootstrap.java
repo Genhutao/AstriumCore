@@ -2174,6 +2174,10 @@ public final class Bootstrap {
         return com.mcchajian.rt.bukkit.DragonEvents.crystalDamage(wire, crystal, player, amount);
     }
 
+    public static double[] networkEndPortal(int actor, int from, boolean available, double x, double y, double z) {
+        return com.mcchajian.rt.bukkit.PlayerEndPortals.travel(actor, from, available, x, y, z);
+    }
+
     public static double[] networkPlayerPortal(int actor, int from, int to, double x, double y, double z) {
         return com.mcchajian.rt.bukkit.PlayerNetherPortals.search(actor, from, to, x, y, z);
     }

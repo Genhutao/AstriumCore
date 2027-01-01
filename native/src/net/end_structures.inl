@@ -124,8 +124,8 @@ bool seed_towers(mc_chunk_store* store) {
     return true;
 }
 
-bool arrival(mc_chunk_store* store, bool survival, double* x, double* y, double* z) {
-    if (!store || !x || !y || !z || !prepare(store)) return false;
+bool arrival(mc_chunk_store* store, bool survival) {
+    if (!store || !prepare(store)) return false;
     auto& a = arena();
     Builder build{store};
     if (!area(store,map::kSpawn,2) || !map::for_platform(build)) return false;
@@ -136,7 +136,6 @@ bool arrival(mc_chunk_store* store, bool survival, double* x, double* y, double*
     } else if (!a.podium && !state().wire && !a.death.remaining) {
         if (!podium(true)) return false;
     }
-    *x = map::kSpawn.x + .5; *y = map::kSpawn.y + 1.; *z = map::kSpawn.z + .5;
     return true;
 }
 

@@ -9949,6 +9949,7 @@ struct ClientStateJni {
     jmethodID crystal_hit = nullptr;
     jmethodID end_gateway = nullptr;
     jmethodID player_portal = nullptr, portal_create = nullptr, portal_exit = nullptr;
+    jmethodID end_portal = nullptr;
     jmethodID fireball_launch = nullptr, fireball_hit = nullptr, fireball_prime = nullptr;
     jmethodID fireball_combust = nullptr, mob_sunlight = nullptr;
     jmethodID creeper_prime = nullptr, creeper_use = nullptr;
@@ -10397,6 +10398,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.block_explosion = optional("networkBlockExplosion","(IIIDDDF[I)[I");
     jni.end_gateway = optional("networkEndGateway","(IIIIIDDD)[D");
     jni.player_portal = optional("networkPlayerPortal","(IIIDDD)[D");
+    jni.end_portal = optional("networkEndPortal","(IIZDDD)[D");
     jni.portal_create = optional("networkPortalCreate","(III[I)Z");
     jni.portal_exit = optional("networkPortalExit","(IIIDDDFF)[D");
     jni.dragon_egg = optional("networkDragonEgg","(IIIIIIIIIIZ)Z");
@@ -21595,9 +21597,8 @@ void survival_tick() {
         if (gm == 3) continue;
         // Portal cooldown and dwell time apply to creative players too.
         // The entry switch cannot strand players who are returning from the Nether.
-        // ---- 第 137 轮（round 104）：末地传送门旅行（站在 end_portal 中 2 s = 40 tick）----
-        //   主世界端门 → 末地东侧独立平台；主岛祭坛返回门 →
-        //   离开主世界时记录的端门位置（end_return_*，通常是要塞端门中心），40 tick 冷却。
+        // Both End directions require 40 ticks. The host validates the
+        // landing and the original portal again after plugin dispatch.
         {
             const bool in_nether_portal = (feet == "nether_portal" || head == "nether_portal");
             const bool in_end_portal = (feet == "end_portal" || head == "end_portal");
@@ -21632,54 +21633,11 @@ void survival_tick() {
                 handled = true;
                 t.portal_ticks += 1;
                 if (t.portal_ticks >= 40) {
-                    const int dest_dim = pdim == 0 ? 2 : 0;
-                    mc_chunk_store* dstore = mc_store_dimension_store(dest_dim);
-                    if (dstore != nullptr) {
-                        double ox = 0.0, oy = 0.0, oz = 0.0;
-                        bool ok = false;
-                        mc_store_set_thread_current(dstore);
-                        if (dest_dim == 2) {
-                            // 记录主世界端门位置，供末地返回门回到原地。
-                            slot->end_return_x = pos.x;
-                            slot->end_return_y = pos.y;
-                            slot->end_return_z = pos.z;
-                            slot->end_return_valid.store(true, std::memory_order_release);
-                            ok = end_world::arrival(dstore, slot->gamemode == 0, &ox, &oy, &oz);
-                            if (!ok) slot->end_return_valid.store(false, std::memory_order_release);
-                        } else {
-                            // A restart loses the session-local entrance, and another
-                            // player may have obstructed it while this player was away.
-                            if (slot->end_return_valid.load(std::memory_order_acquire)) {
-                                ox=slot->end_return_x;
-                                oy=slot->end_return_y;
-                                oz=slot->end_return_z;
-                                ok=end_return::entrance(dstore,ox,oy,oz);
-                            }
-                            if (!ok) ok=end_return::fallback(dstore,ox,oy,oz);
-                        }
-                        mc_store_set_thread_current(nullptr);
-                        if (ok) {
-                            // Keep a returning player latched in the entrance even
-                            // if they go idle, disconnect, or take time to load terrain.
-                            if (dest_dim==0) slot->portal_cooldown.store(slot->portal_delay,std::memory_order_release);
-                            slot->queue_portal_target({dest_dim, ox, oy, oz},
-                                    static_cast<std::int32_t>(now + 40));
-                            if (dest_dim == 0) {
-                                slot->end_return_valid.store(false, std::memory_order_release);
-                            }
-                            log_net("play end portal travel requested: player=%d %s -> %s "
-                                    "pos=(%.2f,%.2f,%.2f) -> (%.2f,%.2f,%.2f) [40 ticks]",
-                                    entity_id, pdim == 0 ? "overworld" : "the_end",
-                                    dest_dim == 2 ? "the_end" : "overworld", pos.x, pos.y,
-                                    pos.z, ox, oy, oz);
-                        } else {
-                            log_net("play end portal travel failed: player=%d %s -> %s "
-                                    "(no arrival platform / no recorded return portal)",
-                                    entity_id, pdim == 0 ? "overworld" : "the_end",
-                                    dest_dim == 2 ? "the_end" : "overworld");
-                        }
-                        t.portal_ticks = 0;
-                    }
+                    const bool ok=end_return::cross(slot,pdim,
+                        {bx,feet=="end_portal"?by:eye_y,bz},static_cast<std::int32_t>(now));
+                    t.portal_ticks=0;
+                    if (!ok && !slot->portal_travel_pending && slot->dimension==pdim)
+                        slot->portal_cooldown_until.store(static_cast<std::int32_t>(now+20),std::memory_order_release);
                 }
             }
             if (!handled) {
@@ -22310,7 +22268,9 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
     info.is_flat = runtime.session.is_flat;
     info.sea_level = mc::net::play_join_game_sea_level(runtime.session);
     info.dimension = target_dim;
-    info.data_to_keep = respawn && runtime.slot->keep_on_respawn.load(std::memory_order_acquire) ? 1 : 0;
+    // A live dimension transfer must retain attributes and entity data.
+    // Death has a separate inventory policy and resets transient state.
+    info.data_to_keep = respawn ? (runtime.slot->keep_on_respawn.load(std::memory_order_acquire) ? 1 : 0) : 3;
     info.portal_cooldown = runtime.slot->portal_cooldown.load(std::memory_order_acquire);
     mc::net::PlaySession sync_session = runtime.session;
     sync_session.teleport_id = runtime.next_teleport_id;
