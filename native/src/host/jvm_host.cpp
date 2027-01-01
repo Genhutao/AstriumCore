@@ -2442,6 +2442,13 @@ void JNICALL mc_jni_requestImmediateRespawn(JNIEnv* env, jclass, jint entity_id)
 
 // /tp 服务端位置持久化（round 143）：Java noteServerTeleport 主动推送坐标到 native
 // 待采纳队列（tick_world 开头采纳进 PlaySlot::position + 连接线程同步 PlayRuntime）。
+jint JNICALL mc_jni_sendServerTeleport(JNIEnv* env, jclass, jint entity, jint id,
+        jdouble x, jdouble y, jdouble z, jfloat yaw, jfloat pitch, jint relatives) {
+    MC_JNI_GUARD_BEGIN
+    return id > 0 ? mc::net::send_server_teleport(entity, id, x, y, z, yaw, pitch, relatives) : -1;
+    MC_JNI_GUARD_END(env, "mc_jni_sendServerTeleport", -1)
+}
+
 void JNICALL mc_jni_serverTeleport(JNIEnv* env, jclass, jint entity_id, jdouble x,
                                    jdouble y, jdouble z, jdouble yaw, jdouble pitch) {
     MC_JNI_GUARD_BEGIN
@@ -5342,7 +5349,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldAdjustRespawnAnchor"), const_cast<char*>("(IIIIII)I"), to_jni_fn(&mc_jni_worldAdjustRespawnAnchor)},
         {const_cast<char*>("itemDropDimension"), const_cast<char*>("(III)Z"), to_jni_fn(&mc_jni_itemDropDimension)},
         {const_cast<char*>("itemDropOwner"), const_cast<char*>("(IIZZJJ)Z"), to_jni_fn(&mc_jni_itemDropOwner)},
-        // round 143：/tp 服务端位置持久化（Java → native 待采纳队列）
+        // Compatibility with runtimes that encode their own teleport packets.
         {const_cast<char*>("serverTeleport"), const_cast<char*>("(IDDDDD)V"), to_jni_fn(&mc_jni_serverTeleport)},
         // round 144：doImmediateRespawn（Java 死亡处理后请求自动重生）
         {const_cast<char*>("requestImmediateRespawn"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_requestImmediateRespawn)},
@@ -5356,6 +5363,8 @@ bool JvmHost::bind_bridge(std::string& error) {
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
     // These optional APIs landed independently. An older rt can expose any subset.
     JNINativeMethod optional_methods[] = {
+        {const_cast<char*>("sendServerTeleport"), const_cast<char*>("(IIDDDFFI)I"),
+         to_jni_fn(&mc_jni_sendServerTeleport)},
         {const_cast<char*>("worldContainerCommitWithPayloads"),
          const_cast<char*>("(IIIIJ[Ljava/lang/String;[I[I[[B)I"),
          to_jni_fn(&mc_jni_worldContainerCommitWithPayloads)},

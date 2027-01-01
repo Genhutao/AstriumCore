@@ -76,8 +76,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     //  包 ID 出处：{@code native/src/net/play_state.h} 的 {@code kPlayClientbound*}
     //  （由真实 Paper 1.21.11 codec 反汇编 + 抓包核对），774 位置包格式出处：
     //  {@code native/src/net/join_game.cpp mc_net_encode_sync_position}（fix-update-tags 已对拍）。
-    //  方块/实体传送的 chunk 中心增量由 native 侧（{@code Acceptor}/{@code handle_play_move}）
-    //  在下一次移动包里补齐（见 {@link com.mcchajian.rt.Bootstrap#takeServerTeleport}）。
+    //  连接线程在下一次收包或空闲轮询时刷新区块中心。
     // ==================================================================
 
     /** {@code clientbound/minecraft:player_info_update}（774）。 */
@@ -120,9 +119,11 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     /** {@code Action.UPDATE_GAME_MODE} 序数（{@code ClientboundPlayerInfoUpdatePacket$Action}）。 */
     private static final int ACTION_UPDATE_GAME_MODE = 2;
     private static final int PACKET_GAME_EVENT = 0x26;
-    /** 0x46 teleportId 发号器（客户端只要求 Teleport Confirm 原样带回；全局递增即可）。 */
+    // Native login, respawn and level changes use 1..0x3fffff. Keeping
+    // plugin teleports disjoint prevents a delayed level ACK from matching.
+    private static final int FIRST_PLUGIN_TELEPORT = 0x400000;
     private static final java.util.concurrent.atomic.AtomicInteger NEXT_TELEPORT_ID =
-            new java.util.concurrent.atomic.AtomicInteger(1);
+            new java.util.concurrent.atomic.AtomicInteger(FIRST_PLUGIN_TELEPORT - 1);
 
     /** 世界坐标 X（契约 §1：{@code loc=(3.5,5.0,5.5)}）。 */
     public static final double PLAYER_X = 3.5d;
@@ -981,37 +982,25 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
                 + " send_3packets_ns=" + send_ns);
     }
 
-    /**
-     * {@code /tp} 的客户端同步：发 {@code Synchronize Player Position(0x46)}，并把
-     * 服务端权威位置交给 native 采纳（{@link com.mcchajian.rt.Bootstrap#noteServerTeleport}）。
-     *
-     * <p><b>为什么 native 也要采纳</b>：连接局部权威位置（{@code PlayRuntime::position}）
-     * 与 {@code PlaySlot::position} 是 C++ 侧的唯一真值 —— 只发 0x46 会让客户端先走、
-     * 服务端仍停在旧位置（后续区块中心/其它玩家看到的坐标都会错）。native 在下一次
-     * 移动包里采纳本位置后按既有增量逻辑发 {@code Set Center Chunk(0x5C)} + 区块差集，
-     * 并继续广播 {@code Teleport Entity(0x7B)}（{@code /tp} 的区块加载由此闭环）。
-     */
+    /** Publish the new host position before a client can confirm and move. */
     private void sendServerTeleport(final double x, final double y, final double z, int relatives) {
         final float yaw = getYaw();
         final float pitch = getPitch();
         final int teleportId = NEXT_TELEPORT_ID.updateAndGet(
-                value -> (value >= 0x7FFFFF00) ? 1 : value + 1);
-        final long t_encode = System.nanoTime();
-        final byte[] payload = syncPlayerPosition(teleportId, x, y, z, yaw, pitch, relatives);
-        final long encode_ns = System.nanoTime() - t_encode;
-        final long t_send = System.nanoTime();
-        final int written = sendToSelf(PACKET_SYNC_POSITION, payload);
-        final long send_ns = System.nanoTime() - t_send;
-        // native 侧采纳（PlaySlot.position + 区块中心增量）；只对真实连接登记。
-        com.mcchajian.rt.Bootstrap.noteServerTeleport(this.networkEntityId,
-                x, y, z, yaw, pitch);
+                value -> (value >= 0x7FFFFF00) ? FIRST_PLUGIN_TELEPORT : value + 1);
+        int written;
+        try {
+            written = com.mcchajian.rt.NativeBridge.sendServerTeleport(this.networkEntityId,
+                    teleportId, x, y, z, yaw, pitch, relatives);
+        } catch (UnsatisfiedLinkError oldHost) {
+            // Earlier hosts still retrieve the Java-side position on movement.
+            com.mcchajian.rt.Bootstrap.noteServerTeleport(this.networkEntityId, x, y, z, yaw, pitch);
+            written = sendToSelf(PACKET_SYNC_POSITION,
+                    syncPlayerPosition(teleportId, x, y, z, yaw, pitch, relatives));
+        }
         System.out.println("[player] server teleport entity_id=" + this.networkEntityId
                 + " pos=(" + x + "," + y + "," + z + ") yaw=" + yaw + " pitch=" + pitch
-                + " teleport_id=" + teleportId
-                + " packet46=[" + hex(payload) + "]"
-                + " written=" + written
-                + " encode_ns=" + encode_ns
-                + " send_ns=" + send_ns);
+                + " teleport_id=" + teleportId + " written=" + written);
     }
 
     /**

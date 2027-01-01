@@ -184,21 +184,6 @@ void prune_break_drop_guards_locked(std::chrono::steady_clock::time_point now) {
     }
 }
 
-// round 143：Java /tp 主动推送（NativeBridge.serverTeleport）→ 原生待采纳队列。
-// 之前 native 只在 handle_play_move 里"大跳"时才向 Java 拉取 pending teleport，
-// 静态客户端/机器人不发移动包 → 永不采纳；itemdrop_net_sync_players 每 tick 用旧
-// PlaySlot::position 回写玩家池 → /tp 被回滚。现在 Java 在 noteServerTeleport 里主动
-// 推送到 g_java_tp_pending；tick_world 开头采纳进 PlaySlot::position，并经
-// g_adopted_tp 转交连接线程同步 PlayRuntime::position。
-struct AcceptorJavaServerTeleport {
-    double x = 0.0;
-    double y = 0.0;
-    double z = 0.0;
-    double yaw = 0.0;
-    double pitch = 0.0;
-};
-std::mutex g_java_tp_mutex;
-std::unordered_map<std::int32_t, AcceptorJavaServerTeleport> g_java_tp_pending;
 }  // namespace
 
 namespace mc::net {
@@ -1063,6 +1048,8 @@ struct PlaySlot : PlayOutbox {
     ServerMoveOrigin server_move{};
     PlayPosition java_teleport{}; // position_mutex, consumed only by this connection
     std::atomic<bool> java_teleport_ready{false};
+    // Only a matching client acknowledgement releases pre-teleport movement.
+    std::atomic<std::int32_t> java_teleport_ack{0};
     // ---- 实体追踪基线（ServerEntity#sendChanges 等价实现）----
     // 线程模型（硬）：**除 track_force_resync 外，全部字段只由宿主 tick 线程**
     // （entity_tracking_net_tick）读/写；连接线程只写 position（position_mutex）。
@@ -1202,21 +1189,27 @@ mc::net::PlayPosition play_slot_position(const PlaySlotPtr& slot, ServerMoveOrig
     if (origin) *origin = slot->server_move;
     return slot->position;
 }
-void play_slot_set_position(const PlaySlotPtr& slot, const mc::net::PlayPosition& position,
-                            bool server_move = false, bool notify_connection = false) {
-    if (!slot) {
+// position_mutex protects both the host snapshot and the handoff to the
+// connection. A move already inside a Java callback cannot undo a newer /tp.
+void play_slot_position_locked(PlaySlot& slot, const PlayPosition& position,
+                               bool server_move, bool notify, int confirm = 0) {
+    if (server_move) {
+        slot.server_move = {slot.server_move.revision + 1, position.x, position.y, position.z};
+        if (notify) slot.java_teleport = position;
+        slot.java_teleport_ack.store(confirm, std::memory_order_release);
+        slot.java_teleport_ready.store(notify, std::memory_order_release);
+    } else if (slot.java_teleport_ready || slot.java_teleport_ack) {
         return;
     }
-    std::lock_guard<std::mutex> guard(slot->position_mutex);
-    if (server_move) {
-        slot->server_move = {slot->server_move.revision + 1, position.x, position.y, position.z};
-        if (notify_connection) slot->java_teleport = position;
-        // An explicit respawn or dimension switch supersedes an older Java move.
-        slot->java_teleport_ready.store(notify_connection, std::memory_order_release);
-    }
-    slot->position = position;
-    // Do not let an older movement packet undo a concurrent plugin change.
-    slot->position.eye_height = player_eye_height(slot->pose_flags.load(std::memory_order_acquire));
+    slot.position = position;
+    slot.position.eye_height = player_eye_height(slot.pose_flags.load(std::memory_order_acquire));
+}
+
+void play_slot_set_position(const PlaySlotPtr& slot, const PlayPosition& position,
+                            bool server_move = false) {
+    if (!slot) return;
+    std::lock_guard guard(slot->position_mutex);
+    play_slot_position_locked(*slot, position, server_move, false);
 }
 
 // 实体追踪基线（ServerEntity#sendChanges 等价实现）：进服注册时调用一次。
@@ -5394,30 +5387,8 @@ void world_border_send_initial_to_player(int entity_id) {
 
 //
 // ---------------------------------------------------------------------------
-//  fix-command-visual：Java 侧状态回同步（"/gamemode 后 0x37 闸门" + "/tp 的区块闭环"）
-//
-//  根因（用户可见）：
-//    · /gamemode 改了 Java 侧 McPlayer.getGameMode()，但 native 的
-//      PlayRuntime::gamemode 仍是进服时的值 → 「/gamemode creative 后放创造物品栏
-//      仍被拒」（0x37 闸门 runtime.gamemode != 1）。
-//    · /tp 只改了 Java/实体池坐标，C++ 连接局部权威位置（PlayRuntime::position）与
-//      PlaySlot::position 还在旧点 → 客户端 0x46 坐标同步后，服务端区块中心/广播
-//      位置仍是旧的（客户端进虚空 / 其它玩家看到的坐标错）。
-//
-//  方向 = C++ 连接线程 → Java 静态方法（与上面的 PlayerRegistryJni 同一类 upcall，
-//  不需要 RegisterNatives：那是 Java → C++）。被调用方是
-//  com.mcchajian.rt.Bootstrap 的两个 public static：
-//    · long pullGameModeSync(int entityId)         → (version<<8)|gamemode；-1 非法
-//    · bool takeServerTeleport(int, double[5] out) → 一次性取走 /tp 待采纳位置
-//
-//  **version 语义（关键，保证默认行为不回退）**：version==0 表示 Java 侧从未显式
-//  setGameMode 过 → native 继续用 Join Game 的会话模式（现有 creative-place-fix
-//  行为逐字不变）；只有显式改过（version>=1）才覆盖 native 缓存。
-//
-//  性能：0x37 是玩家手动点击创造物品栏（不在 20 Hz 热路径）；/tp 采纳只在移动包
-//  出现"大跳"（> kServerTeleportPullDistance）时才付出一次 JNI upcall。
-//  double[5] 用**一个** global ref 复用（不每次 NewDoubleArray）；连接线程之间用
-//  teleport_mutex 串行（两个连接同时 /tp 时不会互相覆盖复用缓冲）。
+//  Pull Java game mode revisions only for interactions that need them.
+//  In-world teleports are published by the host with the outbound frame.
 // ---------------------------------------------------------------------------
 struct ServerSyncJni {
     std::mutex init_mutex;
@@ -5428,23 +5399,15 @@ struct ServerSyncJni {
     JavaVM* vm = nullptr;
     jclass cls = nullptr;            // global ref: com/mcchajian/rt/Bootstrap
     jmethodID pull_game_mode = nullptr;   // (I)J
-    jmethodID take_teleport = nullptr;    // (I[D)Z
     // fix-gm-reconn-give：进服时把 Java McPlayer 的 gameMode 初始化为 Join Game/存档模式
     // （nullptr = 旧版 Java 类无该方法 → 明确记日志，不阻塞其它回同步路径）。
     jmethodID apply_game_mode = nullptr; // (II)I
-    jdoubleArray teleport_out = nullptr;  // global ref，长度 5（复用缓冲）
-    std::mutex teleport_mutex;            // 复用缓冲的串行保护
     std::uint64_t gamemode_pulls = 0;
     std::uint64_t gamemode_overrides = 0;
-    std::uint64_t teleport_pulls = 0;
-    std::uint64_t teleports = 0;
     std::uint64_t skipped = 0;       // JVM 未就绪/类缺失
     std::uint64_t failures = 0;
     bool failure_logged = false;
 };
-
-/** /tp 采纳触发距离：单包正常移动 < 2 格；只有"大跳"才去问 Java（省 JNI）。 */
-constexpr double kServerTeleportPullDistance = 8.0;
 
 ServerSyncJni& server_sync_jni() {
     static ServerSyncJni state;
@@ -5524,8 +5487,7 @@ bool server_sync_jni_ensure() {
     bool attached = false;
     JNIEnv* env = server_sync_attach(jni, attached);
     if (env == nullptr) {
-        log_net("server sync bridge: AttachCurrentThread failed; /gamemode gate + /tp "
-                "adoption NOT wired (native keeps session gamemode / old position)");
+        log_net("server sync bridge: AttachCurrentThread failed; keeping session gamemode");
         return false;
     }
     jclass local = env->FindClass("com/mcchajian/rt/Bootstrap");
@@ -5534,7 +5496,7 @@ bool server_sync_jni_ensure() {
         if (!jni.class_missing_logged) {
             jni.class_missing_logged = true;
             log_net("server sync bridge: class com.mcchajian.rt.Bootstrap NOT found on "
-                    "classpath; /gamemode gate + /tp adoption NOT wired");
+                    "classpath; /gamemode gate NOT wired");
         }
         server_sync_detach(jni, attached);
         return false;
@@ -5547,9 +5509,6 @@ bool server_sync_jni_ensure() {
         return false;
     }
     jni.pull_game_mode = env->GetStaticMethodID(jni.cls, "pullGameModeSync", "(I)J");
-    jni.take_teleport = env->GetStaticMethodID(jni.cls, "takeServerTeleport", "(I[D)Z");
-    // fix-gm-reconn-give：可选方法（旧类缺失时只关闭"进服初始化 Java 模式"，不影响
-    // 0x37 闸门 / /tp 采纳这两条必需路径 —— 不因可选能力把必需能力一起关掉）。
     jni.apply_game_mode = env->GetStaticMethodID(jni.cls, "applyGameModeFromServer", "(II)I");
     if (jni.apply_game_mode == nullptr) {
         server_sync_note_exception(env, "GetStaticMethodID(applyGameModeFromServer)");
@@ -5557,31 +5516,15 @@ bool server_sync_jni_ensure() {
                 "Java McPlayer gamemode initialization at join DISABLED "
                 "(/gamemode persistence may regress to the stale Java default)");
     }
-    if (jni.pull_game_mode == nullptr || jni.take_teleport == nullptr) {
-        log_net("server sync bridge: Bootstrap.pullGameModeSync(I)J / "
-                "takeServerTeleport(I[D)Z NOT found; /gamemode gate + /tp adoption "
-                "NOT wired");
+    if (jni.pull_game_mode == nullptr) {
+        log_net("server sync bridge: Bootstrap.pullGameModeSync(I)J NOT found");
         server_sync_note_exception(env, "Bootstrap methods");
-        server_sync_detach(jni, attached);
-        return false;
-    }
-    jdoubleArray local_out = env->NewDoubleArray(5);
-    if (local_out == nullptr) {
-        server_sync_note_exception(env, "NewDoubleArray(5)");
-        server_sync_detach(jni, attached);
-        return false;
-    }
-    jni.teleport_out = static_cast<jdoubleArray>(env->NewGlobalRef(local_out));
-    env->DeleteLocalRef(local_out);
-    if (jni.teleport_out == nullptr) {
-        server_sync_note_exception(env, "NewGlobalRef(double[5])");
         server_sync_detach(jni, attached);
         return false;
     }
     jni.available = true;
     log_net("server sync bridge ready: class=com.mcchajian.rt.Bootstrap "
-            "(3 static methods cached: pullGameModeSync/takeServerTeleport/"
-            "applyGameModeFromServer)");
+            "(pullGameModeSync/applyGameModeFromServer)");
     server_sync_detach(jni, attached);
     return true;
 }
@@ -5661,54 +5604,6 @@ int server_sync_apply_game_mode(int entity_id, std::int32_t gamemode) {
     }
     server_sync_detach(jni, attached);
     return static_cast<int>(rc);
-}
-
-/**
- * 一次性取走 Java 侧 {@code /tp} 的服务端权威位置。
- *
- * @param out 长度 5 的接收数组：{@code [x,y,z,yaw,pitch]}
- * @return true = 有并以 out 填好；false = 没有待采纳位置/通道不可用（调用方不改变位置）
- */
-bool server_sync_take_teleport(int entity_id, double out[5]) {
-    if (entity_id <= 0 || out == nullptr) {
-        return false;
-    }
-    ServerSyncJni& jni = server_sync_jni();
-    ++jni.teleport_pulls;
-    if (!server_sync_jni_ensure()) {
-        ++jni.skipped;
-        return false;
-    }
-    std::lock_guard<std::mutex> guard(jni.teleport_mutex);
-    bool attached = false;
-    JNIEnv* env = server_sync_attach(jni, attached);
-    if (env == nullptr) {
-        ++jni.skipped;
-        return false;
-    }
-    const jboolean got = env->CallStaticBooleanMethod(jni.cls, jni.take_teleport,
-                                                      static_cast<jint>(entity_id),
-                                                      jni.teleport_out);
-    bool ok = (got == JNI_TRUE);
-    if (env->ExceptionCheck() == JNI_TRUE) {
-        server_sync_note_exception(env, "Bootstrap.takeServerTeleport");
-        ok = false;
-    }
-    if (ok) {
-        double values[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-        env->GetDoubleArrayRegion(jni.teleport_out, 0, 5, values);
-        if (env->ExceptionCheck() == JNI_TRUE) {
-            server_sync_note_exception(env, "GetDoubleArrayRegion(teleport)");
-            ok = false;
-        } else {
-            for (int i = 0; i < 5; ++i) {
-                out[i] = values[i];
-            }
-            ++jni.teleports;
-        }
-    }
-    server_sync_detach(jni, attached);
-    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -7899,8 +7794,11 @@ float player_attack_damage_for(std::int32_t attacker_entity_id) {
 // adoption next tick the network position still belongs to the old encounter.
 // Never hold this lock across a view lock, a plugin callback or a packet send.
 bool combat_has_pending_teleport(int entity, int other = 0) {
-    std::lock_guard guard(g_java_tp_mutex);
-    return g_java_tp_pending.contains(entity) || (other > 0 && g_java_tp_pending.contains(other));
+    const auto changing = [](int id) {
+        const auto slot = play_slot_by_entity(id);
+        return slot && slot->java_teleport_ready.load(std::memory_order_acquire);
+    };
+    return changing(entity) || (other > 0 && changing(other));
 }
 
 bool pvp_in_reach(const mc_chunk_store* store, const PlaySlotPtr& attacker, const PlaySlotPtr& target,
@@ -12520,14 +12418,12 @@ struct PlayRuntime {
     bool player_java_registered = false;   // PlayerRegistry.onJoin 已成功（onLeave 需配对）
     std::int32_t player_java_entity_id = 0;  // 冗余记账（诊断；= PlaySlot::entity_id）
     bool recipe_book_restore_ok = false;   // A default book must not overwrite a failed restore.
-    // ---- fix-command-visual：Java 侧状态回同步（/gamemode 闸门 + /tp 采纳）----
+    // ---- Java game mode revision ----
     // version：Java 侧 McPlayer.setGameMode() 的显式修改次数（0 = 从未显式改过 →
     // native 继续用 Join Game 的会话模式，现有创造闸门行为不变）。
     std::int64_t java_gamemode_version = 0;
     std::int32_t java_gamemode = -1;       // 最近一次采纳的 Java 模式（-1 = 未拉取）
-    std::uint64_t server_teleports = 0;    // 已采纳的 Java /tp 次数
     bool auto_respawn_in_progress = false; // round 144：doImmediateRespawn 合成重生中（仅日志 trigger）
-    std::uint64_t server_teleport_misses = 0;  // 大跳但 Java 没有待采纳位置（诊断）
     mc::net::PlayPosition position;        // 连接局部权威位置（服务端视角）
     mc::net::PlayChunkView chunk_view;     // 动态区块增量集合（已发区块）
     std::vector<std::uint8_t> chunk_scratch;   // Chunk Data 编码复用缓冲
@@ -12716,54 +12612,6 @@ struct PlayRuntime {
         return true;
     }
 };
-
-// ---------------------------------------------------------------------------
-//  round 143：/tp 服务端位置持久化
-// ---------------------------------------------------------------------------
-/** 丢弃 native 待采纳项（移动包兜底路径已采纳同一位置时避免重复采纳）。 */
-void discard_pending_java_server_teleport(std::int32_t entity_id) {
-    std::lock_guard<std::mutex> guard(g_java_tp_mutex);
-    g_java_tp_pending.erase(entity_id);
-}
-
-// Drain the Java-to-host requests without holding the request mutex while
-// looking up slots. The reply lives with its connection, so disconnects cannot
-// leave a stale ID or make unrelated connections poll a shared adopted map.
-bool adopt_java_server_teleports_tick() {
-    std::vector<std::pair<std::int32_t, AcceptorJavaServerTeleport>> pending;
-    {
-        std::lock_guard<std::mutex> guard(g_java_tp_mutex);
-        if (g_java_tp_pending.empty()) return false;
-        pending.reserve(g_java_tp_pending.size());
-        for (const auto& entry : g_java_tp_pending) pending.emplace_back(entry.first, entry.second);
-        g_java_tp_pending.clear();
-    }
-    bool adopted_any = false;
-    for (const auto& entry : pending) {
-        const PlaySlotPtr slot = play_slot_by_entity(entry.first);
-        if (!slot) {
-            continue;
-        }
-        mc::net::PlayPosition position = play_slot_position(slot);
-        position.x = entry.second.x;
-        position.y = entry.second.y;
-        position.z = entry.second.z;
-        position.yaw = static_cast<float>(entry.second.yaw);
-        position.pitch = static_cast<float>(entry.second.pitch);
-        play_slot_set_position(slot, position, true, true);
-        adopted_any = true;
-        log_net("play conn=%llu Java /tp adopted: server position -> "
-                "(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f [on tick: entity_id=%d; "
-                "PlaySlot::position updated; entity pool/itemdrop/tracking now read "
-                "the new position]",
-                static_cast<unsigned long long>(slot->conn_index),
-                entry.second.x, entry.second.y, entry.second.z, entry.second.yaw,
-                entry.second.pitch, entry.first);
-    }
-    return adopted_any;
-}
-
-
 
 // ---------------------------------------------------------------------------
 //  fix-recv-more（判据 3）：玩家姿态广播（Set Entity Data 0x61 → 其他观察者）
@@ -13001,55 +12849,10 @@ bool handle_play_move(std::uint64_t conn_index, const mc::net::PacketView& packe
     // movement sample until the bed release has been committed.
     if (runtime.slot && (runtime.slot->pose_flags.load(std::memory_order_acquire) & 8u)) return true;
 
-    // fix-command-visual：Java 侧 /tp 的服务端权威位置采纳。
-    //   Java 已经发 Synchronize Player Position(0x46) 让客户端就位，但 C++ 连接局部
-    //   权威位置（PlayRuntime::position）与 PlaySlot::position 还是旧点 → 不采纳的话
-    //   客户端从新位置发来的这一包会被"单包位移 ≤100 格"校验判作弊丢弃，服务端就
-    //   永远停在旧位置（区块中心/其它玩家看到的坐标全错）。
-    //   只在"大跳"（单包位移 > kServerTeleportPullDistance）时才问 Java：正常移动每包
-    //   < 2 格 → 热路径零 JNI；/tp 之后客户端必发位置包（0x46 改了它的位置），所以
-    //   采纳一定发生在这一包上，随后同一包的区块增量/广播逻辑自动补齐 Set Center Chunk。
-    if (runtime.slot && move.has_position) {
-        const double jump_x = move.x - runtime.position.x;
-        const double jump_y = move.y - runtime.position.y;
-        const double jump_z = move.z - runtime.position.z;
-        const double jump = std::sqrt(jump_x * jump_x + jump_y * jump_y + jump_z * jump_z);
-        if (jump > kServerTeleportPullDistance) {
-            double teleport[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-            if (server_sync_take_teleport(runtime.slot->entity_id, teleport)) {
-                runtime.position.x = teleport[0];
-                runtime.position.y = teleport[1];
-                runtime.position.z = teleport[2];
-                runtime.position.yaw = static_cast<float>(teleport[3]);
-                runtime.position.pitch = static_cast<float>(teleport[4]);
-                // PlaySlot::position 是宿主 tick 线程（实体池同步/拾取坐标）读的权威值。
-                play_slot_set_position(runtime.slot, runtime.position, true);
-                // round 143：移动包先于 tick 采纳时，丢弃 native 待采纳项避免重复采纳。
-                discard_pending_java_server_teleport(runtime.slot->entity_id);
-                ++runtime.server_teleports;
-                log_net("play conn=%llu Java /tp adopted: server position -> "
-                        "(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f (client already got "
-                        "Synchronize Player Position(0x%X); chunk center delta follows "
-                        "in this move packet) [server_teleports=%llu]",
-                        static_cast<unsigned long long>(conn_index),
-                        runtime.position.x, runtime.position.y, runtime.position.z,
-                        static_cast<double>(runtime.position.yaw),
-                        static_cast<double>(runtime.position.pitch),
-                        static_cast<unsigned>(mc::net::kPlayClientboundSyncPosition),
-                        static_cast<unsigned long long>(runtime.server_teleports));
-            } else {
-                ++runtime.server_teleport_misses;
-                if (runtime.server_teleport_misses <= 3) {
-                    log_net("play conn=%llu large movement (%.2f blocks > %.2f) but "
-                            "no pending server teleport from Java "
-                            "[server_teleport_misses=%llu]",
-                            static_cast<unsigned long long>(conn_index), jump,
-                            kServerTeleportPullDistance,
-                            static_cast<unsigned long long>(runtime.server_teleport_misses));
-                }
-            }
-        }
-    }
+    // Clients can have position samples in flight when a command or plugin
+    // teleports them. Do not interpret those as steps from the new location.
+    if (runtime.slot && (runtime.slot->java_teleport_ack || runtime.slot->java_teleport_ready))
+        return true;
 
     // 审计 §1.11 修复：先留"写前"服务端位置快照。PlayerMoveEvent 取消时用它回退
     // 服务端局部位置（后续广播/区块/校验都只能看到旧位置 = 玩家原地不动）。
@@ -13113,6 +12916,8 @@ bool handle_play_move(std::uint64_t conn_index, const mc::net::PacketView& packe
         }
     }
 
+    if (runtime.slot && runtime.slot->java_teleport_ready)
+        return apply_adopted_server_teleport(runtime, why);
     if (move_event_cancelled) {
         ++runtime.move_cancelled;
         // 服务端权威位置回退到写前值（Java 侧实体池槽已由 onMove 回滚）。
@@ -19358,7 +19163,7 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
             "TEST INJECTION MCCHAJIAN_TEST_INJECT_CPP_EXCEPTION=1: forced C++ exception "
             "in play packet handler (move packet)");
     }
-    // round 143：tick 线程已采纳的 Java /tp 位置 → 先同步连接局部权威位置，
+    // 在新交互前同步同维度传送后的权威位置，
     // 再做本包处理（移动包位移/交互/区块视图均基于新位置）。
     if (!apply_adopted_server_teleport(runtime, why)) return false;
     // /setidletimeout：记录"玩家动作"包的最后时间。排除后台/保活类包（与原版
@@ -19607,11 +19412,13 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
             why = "play: invalid Accept Teleportation payload";
             return false;
         }
-        // teleport_id 合法即可（PLAY 尚未实现传送状态机，确认包只作信息记录）：
-        // 服务端发出的 teleport_id 有两个来源 —— 进服首屏的 session.teleport_id(=1)，
-        // 以及 Java 侧 /tp 的 Synchronize Player Position(0x46)（由 Java 发号，
-        // native 不参与发号，所以不能把"不是 1"当成客户端状态错乱）。
-        // 本任务（fix-command-visual）新增 /tp 的 0x46，因此这里按 id>0 判合法。
+        // Join and dimension confirmations have their own lifecycle. A stale
+        // or duplicate confirmation must not release a newer same-world /tp.
+        if (runtime.slot && teleport_id > 0) {
+            std::lock_guard guard(runtime.slot->position_mutex);
+            if (runtime.slot->java_teleport_ack == teleport_id)
+                runtime.slot->java_teleport_ack.store(0, std::memory_order_release);
+        }
         log_net_hot("play conn=%llu Accept Teleportation(0x%X) teleport_id=%d %s",
                 static_cast<unsigned long long>(conn_index),
                 static_cast<unsigned>(mc::net::kPlayServerboundAcceptTeleportation),
@@ -22292,7 +22099,7 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
     info.data_to_keep = respawn ? (runtime.slot->keep_on_respawn.load(std::memory_order_acquire) ? 1 : 0) : 3;
     info.portal_cooldown = runtime.slot->portal_cooldown.load(std::memory_order_acquire);
     mc::net::PlaySession sync_session = runtime.session;
-    sync_session.teleport_id = runtime.next_teleport_id;
+    sync_session.teleport_id = runtime.next_teleport_id > 0x3fffff ? 2 : runtime.next_teleport_id;
     sync_session.start_x = x;
     sync_session.start_y = y;
     sync_session.start_z = z;
@@ -22762,6 +22569,48 @@ bool save_ender_eyes(const char* root) noexcept {
     }
 }
 
+// One transaction for the position, the connection handoff and the 0x46
+// packet. Socket writers drain a separate outbox. Even an immediate reply
+// must acquire position_mutex to consume this particular confirmation.
+int send_server_teleport(int entity, int id, double x, double y, double z,
+                         float yaw, float pitch, int relatives) {
+    if (entity <= 0 || id < 0 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(yaw) || !std::isfinite(pitch) || (relatives & ~kVelocityRelatives)) return -1;
+    const auto slot = play_slot_by_entity(entity);
+    if (!slot || slot->closed) return 0;
+    WriteBuffer frame;
+    if (id) {
+        PlaySession session{};
+        session.start_x = x;
+        session.start_y = y;
+        session.start_z = z;
+        session.start_yaw = yaw;
+        session.start_pitch = pitch;
+        session.teleport_id = id;
+        std::string error;
+        if (!append_play_sync_position(frame, session, error, static_cast<std::uint32_t>(relatives)))
+            return -1;
+    }
+    {
+        std::lock_guard guard(slot->position_mutex);
+        auto position = slot->position;
+        position.x = x;
+        position.y = y;
+        position.z = z;
+        position.yaw = yaw;
+        position.pitch = pitch;
+        // ID zero is the compatibility entry for older runtimes which
+        // already wrote their own position packet.
+        if (id && !play_slot_send_frame(slot, frame)) return 0;
+        play_slot_position_locked(*slot, position, true, true, id);
+    }
+    log_net("play conn=%llu Java /tp adopted: server position -> "
+            "(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f [entity_id=%d confirm=%d]",
+            static_cast<unsigned long long>(slot->conn_index), x, y, z,
+            static_cast<double>(yaw), static_cast<double>(pitch), entity, id);
+    return 1;
+}
+
 int fish_hook_publish(int owner,int wire,int dimension,double x,double y,double z,
                       double vx,double vy,double vz,int hooked,bool biting) {
     return fishing::stage(owner,wire,dimension,{x,y,z,vx,vy,vz},hooked,biting);
@@ -22863,9 +22712,6 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
     }
-    // round 143：先采纳 Java /tp 位置 → 本 tick 的实体池同步/掉落物/追踪/红石坐标
-    // 与玩家可见位置全部使用新坐标（修复静态客户端 /tp 被池同步回滚）。
-    adopt_java_server_teleports_tick();
     // round2 红石输入：世界时间（阳光传感器）+ 在线玩家坐标（压力板）。
     // 下一 tick 的 host_blockupdates_tick → mc_redstone_tick_pump 消费这些值。
     {
@@ -22910,10 +22756,8 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     player_death_watch_tick();
     flush_combat_health_sync();
     experience_net_tick();
-    // A projectile can teleport its owner inside this very tick. Publish the
-    // new PlaySlot position before itemdrop_net_sync_players mirrors slots to
-    // the entity pool, otherwise Bukkit sees the old location for one tick.
-    if (projectile_net_tick()) adopt_java_server_teleports_tick();
+    // Projectile teleports publish the owner's position synchronously.
+    (void)projectile_net_tick();
     eye_tick::tick();
     // P1-10：掉落物实体（spawn 队列 drain / 物理 / 拾取 / 客户端 Add-Data-Remove 同步）。
     // 全部在宿主 tick 线程执行（itemdrop 侧车单写者 = 本线程）；无掉落物/无线上玩家时
@@ -25316,8 +25160,6 @@ int mc_acceptor_max_block_modifications(void) {
     return mc::net::g_max_block_modifications.load(std::memory_order_relaxed);
 }
 
-// round 143：Java /tp 主动推送入口（NativeBridge.serverTeleport）。任意线程可调；
-// 最近一次覆盖旧值；tick_world 开头采纳（见 adopt_java_server_teleports_tick）。
 // round 144：doImmediateRespawn 请求入口（NativeBridge.requestImmediateRespawn）。
 void mc_acceptor_request_immediate_respawn(int entity_id) {
     mc::net::request_immediate_respawn(static_cast<std::int32_t>(entity_id));
@@ -25325,16 +25167,6 @@ void mc_acceptor_request_immediate_respawn(int entity_id) {
 
 void mc_acceptor_note_server_teleport(int entity_id, double x, double y, double z,
                                       double yaw, double pitch) {
-    if (entity_id <= 0 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-        !std::isfinite(yaw) || !std::isfinite(pitch)) {
-        return;
-    }
-    std::lock_guard<std::mutex> guard(g_java_tp_mutex);
-    AcceptorJavaServerTeleport entry;
-    entry.x = x;
-    entry.y = y;
-    entry.z = z;
-    entry.yaw = yaw;
-    entry.pitch = pitch;
-    g_java_tp_pending[static_cast<std::int32_t>(entity_id)] = entry;
+    (void)mc::net::send_server_teleport(entity_id, 0, x, y, z, static_cast<float>(yaw),
+                                        static_cast<float>(pitch), 0);
 }

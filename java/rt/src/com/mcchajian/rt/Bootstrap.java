@@ -556,16 +556,9 @@ public final class Bootstrap {
     //  同一类 upcall），只需要 native 侧 FindClass + GetStaticMethodID，不需要
     //  RegisterNatives（加 native 方法反而会让既有绑定计数漂移）。
     //
-    //  两个读取点（都在 native/src/net/acceptor.cpp 的 ServerSyncJni，class 解析一次后缓存）：
-    //   1) {@link #pullGameModeSync(int)}：收到 Serverbound Set Creative Mode Slot(0x37)
-    //      前拉一次 → 判断该玩家当前是否创造模式（修复「/gamemode creative 后创造物品栏
-    //      仍被拒」）。用 version 语义：只有 setGameMode **显式改过**才覆盖 native 的
-    //      Join Game 会话模式（进服时的会话模式继续由 C++ 权威，不在这里编造）。
-    //   2) {@link #takeServerTeleport(int, double[])}：下一次移动包前拉一次 →
-    //      采纳 /tp 的服务端权威位置（PlaySlot.position / 区块中心增量），
-    //      否则客户端先走了、服务端仍停在旧位置。
-    //
-    //  线程：均由连接线程调用；只用 ConcurrentHashMap（无锁共享状态）。
+    //  Native reads explicit game mode revisions before creative interactions.
+    //  A modern host owns the whole teleport transaction. Only the legacy
+    //  host fallback and standalone JVM tests use PENDING_TELEPORT.
     // ==================================================================
 
     /** 每个真实连接玩家的「游戏模式显式设置」状态：{@code [version, gamemodeOrdinal]}。 */

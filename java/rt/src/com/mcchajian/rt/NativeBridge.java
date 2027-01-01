@@ -954,13 +954,11 @@ public final class NativeBridge {
     /** Send one PLAY payload if the target connection has advertised the channel. */
     public static native void sendPlayPluginMessage(int target, String channel, byte[] payload);
 
-    /**
-     * /tp 服务端位置持久化（round 143）：Java 在 {@code McPlayer.teleport()} 发出
-     * 0x46 后主动把服务端权威坐标推给 native（待采纳队列，最近一次覆盖旧值）。
-     * 宿主 tick 线程在下一 tick 开头采纳进 {@code PlaySlot::position}（实体池/掉落物/
-     * 追踪/红石坐标），连接线程在下一个包处理前同步 {@code PlayRuntime::position}。
-     * 修复此前只在"客户端大跳移动包"才采纳 → 静态客户端 /tp 被池同步回滚的问题。
-     */
+    /** Queue 0x46 and publish the same position and confirmation id to the connection. */
+    public static native int sendServerTeleport(int entityId, int teleportId, double x, double y,
+                                                double z, float yaw, float pitch, int relatives);
+
+    /** Compatibility entry for a runtime that writes its own position packet. */
     public static native void serverTeleport(int entityId, double x, double y, double z,
                                              double yaw, double pitch);
 

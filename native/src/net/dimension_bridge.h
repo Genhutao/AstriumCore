@@ -59,6 +59,10 @@ int place_crystal(int op, int actor, int dim, int x, int y, int z, int expected,
                   int wire, int flags, int bx, int by, int bz);
 bool load_ender_eyes(const char* root) noexcept;
 bool save_ender_eyes(const char* root) noexcept;
+// Positive id sends and publishes one same-level teleport. Zero is the
+// unconfirmed compatibility path for a runtime that already sent the frame.
+int send_server_teleport(int entity, int id, double x, double y, double z,
+                         float yaw, float pitch, int relatives);
 // Only the host thread stages line changes. Observer publication follows
 // player tracking so a fishing float never appears before its owner.
 int fish_hook_publish(int owner,int wire,int dimension,double x,double y,double z,
