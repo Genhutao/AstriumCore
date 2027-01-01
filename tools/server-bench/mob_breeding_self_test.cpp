@@ -363,6 +363,8 @@ void persistence(const std::filesystem::path& root) {
 
 // One synthetic room with a flat floor at y=0, and an optional north-south
 // divider spanning the whole room. All dimensions have independent load flags.
+extern "C" std::int64_t mc_store_worldgen_seed(const mc_chunk_store*) { return 0; }
+extern "C" const char* mc_worldgen_biome_key(int) { return nullptr; }
 extern "C" mc_chunk_store* mc_store_dimension_store(int dim) {
     return dim >= 0 && dim < 3 ? &stores[dim] : nullptr;
 }

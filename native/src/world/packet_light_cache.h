@@ -33,6 +33,7 @@ public:
     static bool reusable(const mc_light_chunk& light) noexcept;
     explicit PacketLight(const mc_light_chunk& light);
     void restore(mc_light_chunk& light, int cx, int cz) const;
+    int sample(int x, int y, int z) const noexcept;
     std::size_t bytes() const noexcept { return arrays_.capacity(); }
 };
 
@@ -54,6 +55,9 @@ class PacketLightCache {
 
 public:
     PacketLightCache();
+    // Host tick queries must not wait behind an unrelated chunk build.
+    // -1 means cache miss, -2 means busy. Neither represents darkness.
+    int sample(const mc_chunk_store* store, int x, int y, int z, bool allow_saved);
     void clear() noexcept;
 
     using Build = void (*)(mc_light_chunk*, mc_chunk_store*, int, int, bool);

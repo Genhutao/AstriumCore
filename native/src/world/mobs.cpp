@@ -39,6 +39,8 @@
 #include "mob_navigation.h"
 #include "melee_reach.h"
 #include "mob_worlds.h"
+#include "spawn_rules.h"
+#include "sky_exposure.h"
 #include "dragon_parts.h"
 #include "mob_breeding.h"
 #include "projectiles.h"
@@ -71,7 +73,7 @@ constexpr int kPassiveCapPerPlayer = 6;
 constexpr double kAggroRange = 16.0;
 constexpr int kAttackCooldown = 20;
 constexpr int kAttackDamageMilli = 3000;  // 3.0 (zombie-class melee)
-constexpr double kDespawnRange = 64.0;
+constexpr double kDespawnRange = 32.0;
 constexpr int kDespawnTicks = 600;
 constexpr int kGravityMode = 0;
 
@@ -773,7 +775,7 @@ bool safe_ground_step(mc_chunk_store* store, const Mob& m, double dx, double dz)
 // every member must still pass this host's loaded, distance and cap gates.
 int warped_pack(MobWorld& world, mc_chunk_store* store, const mc_mob_player& player, bool fast,
                 int x, int y, int z, const mc_mob_type_def& type, int& nearby,
-                mc::mobs::SpawnGate gate) {
+                mc::mobs::SpawnGate gate,const mc_mob_player* players,int player_count) {
     int accepted = 1;
     const auto shift = [&]() {
         const int a = static_cast<int>(rng_next(world) % 6u);
@@ -785,8 +787,8 @@ int warped_pack(MobWorld& world, mc_chunk_store* store, const mc_mob_player& pla
         x += shift();
         z += shift();
         const double dx=x+.5-player.x, dz=z+.5-player.z, d2=dx*dx+dz*dz;
-        if (d2 < (fast ? 9. : 196.) || d2 > (fast ? 49. : 1600.) ||
-                !mc_store_has_chunk(store,x>>4,z>>4) ||
+        if ((fast ? d2<9. : !mc::spawning::outside_players(players,player_count,x,y,z)) ||
+                d2 > (fast ? 49. : 1600.) || !mc_store_has_chunk(store,x>>4,z>>4) ||
                 mc_worldgen_biome_at_store(store,x,y,z) != warped_id()) continue;
         int feet = 0;
         const char* next = cavern_spawn(world,store,x,z,y,feet);
@@ -900,8 +902,13 @@ void tick_spawners(MobWorld& world, const mc_mob_player* players, int count, mc:
     }
 }
 
+#include "land_spawn.inl"
+
+// The standalone C probe uses its original deterministic clock-only policy.
+// Production overworld sessions always supply the authoritative light sampler.
 int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_player& p, bool fast, int64_t day_time,
-                      int* hostile_near, int* passive_near, mc::mobs::SpawnGate gate) {
+                      int* hostile_near, int* passive_near, mc::mobs::SpawnGate gate,
+                      const mc_mob_player* players,int player_count) {
     const bool night = (day_time >= 13000 && day_time < 23000);
     if (world.dimension != 0 && (!mc::rules::enabled(mc::rules::Id::SpawnMonsters) ||
         *hostile_near >= (fast ? 6 : kHostileCapPerPlayer))) return 0;
@@ -910,7 +917,7 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
     }
     for (int attempt = 0; attempt < 8; ++attempt) {
         const double angle = rng_unit(world) * 6.283185307179586;
-        const double dist = fast ? (3.0 + rng_unit(world) * 4.0) : (14.0 + rng_unit(world) * 26.0);
+        const double dist = fast ? (3.0 + rng_unit(world) * 4.0) : (24.0 + rng_unit(world) * 16.0);
         const int x = static_cast<int>(std::floor(p.x + std::cos(angle) * dist));
         const int z = static_cast<int>(std::floor(p.z + std::sin(angle) * dist));
         if (!mc_store_has_chunk(store, x >> 4, z >> 4)) continue;
@@ -938,6 +945,7 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
             type = cavern_spawn(world, store, x, z, p.y, sy);
             if (!type) continue;
         }
+        if (!fast && !mc::spawning::outside_players(players,player_count,x,sy,z)) continue;
         const auto* def = mc_mob_type_find(type);
         if (!def || !natural_space(world,store,*def,x,sy,z)) continue;
         const int wire = summon_impl(world, type, x + 0.5, sy, z + 0.5, true);
@@ -946,7 +954,7 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
             if (authorize_spawn(world,wire,mc::mobs::Origin::natural,gate) <= 0) return 0;
             if (hostile) ++(*hostile_near); else ++(*passive_near);
             if (world.dimension == 1 && def->id == 41)
-                return warped_pack(world,store,p,fast,x,sy,z,*def,*hostile_near,gate);
+                return warped_pack(world,store,p,fast,x,sy,z,*def,*hostile_near,gate,players,player_count);
             return 1;
         }
     }
@@ -2302,10 +2310,14 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
 
     if (!peaceful && dimension == 1) tick_spawners(world,players,player_count,gate);
     // 1) 自然刷怪（受上限约束；默认 20 tick 一次；fast 模式每 tick）。
-    if (g_natural_spawning && players != nullptr && player_count > 0 && world.count < kTotalCap &&
-        (g_spawn_fast || (tick_index % 20u) == 0u)) {
+    const bool surface=dimension==0 && !g_spawn_fast && sky.light;
+    if (g_natural_spawning && players && player_count > 0 && world.count < kTotalCap &&
+        (surface || g_spawn_fast || (tick_index % 20u) == 0u)) {
+        int light_budget=1;
         for (int pi = 0; pi < player_count; ++pi) {
             const mc_mob_player& p = players[pi];
+            // Spread work over the second, including the cold lighting budget.
+            if (surface && tick_index%20u!=static_cast<unsigned>(p.entity_id)%20u) continue;
             int hostile_near = peaceful ? kTotalCap : 0, passive_near = 0;
             for (int i = 0; i < world.count; ++i) {
                 if (!world.mobs[i].active) continue;
@@ -2316,7 +2328,14 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 else ++passive_near;
             }
             if (world.count >= kTotalCap) break;
-            if (try_natural_spawn(world, store, p, g_spawn_fast, day_time, &hostile_near, &passive_near, gate) > 0) {
+            // Passive creatures use the slower 400-tick cycle. Stagger its
+            // phase too, keeping the one-second monster cadence independent.
+            const bool animals=tick_index%400u==static_cast<unsigned>(p.entity_id)%400u;
+            const auto accepted=surface ? land_spawn::spawn(world,p,players,player_count,
+                    kHostileCapPerPlayer-hostile_near,animals?kPassiveCapPerPlayer-passive_near:0,light_budget,gate)
+                : try_natural_spawn(world,store,p,g_spawn_fast,day_time,&hostile_near,&passive_near,gate,
+                                    players,player_count);
+            if (accepted>0) {
                 log_mob("natural spawn tick=%llu player=%d count=%d",
                         static_cast<unsigned long long>(tick_index), p.entity_id, world.count);
                 if (g_spawn_fast) break;  // fast 模式每 tick 最多 1 只，便于观察
@@ -2643,17 +2662,18 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             continue;
         }
 
-        // 远距消失（64 格内无玩家连续 600 tick）。
-        if (!m.hatched && !m.love_ticks && !m.cooldown && m.age_ticks > 200 &&
-                nearest_any > kDespawnRange * kDespawnRange) {
-            if (m.out_of_range_ticks <= kDespawnTicks) ++m.out_of_range_ticks;
-            if (m.out_of_range_ticks > kDespawnTicks) {
-                log_mob("mob despawn (out of range) wire=%u", m.wire_id);
-                remove_mob_at(world, i);
+        // Leaving a farm, going through a portal or logging off must not
+        // erase livestock. Only compare with players present in this world.
+        if (m.def && m.def->hostile && !m.hatched && !m.love_ticks && !m.cooldown &&
+            player_count>0 && nearest_any>kDespawnRange*kDespawnRange) {
+            if (m.out_of_range_ticks<=kDespawnTicks) ++m.out_of_range_ticks;
+            if (nearest_any>128.*128. || (m.out_of_range_ticks>kDespawnTicks && rng_next(world)%800u==0)) {
+                log_mob("mob despawn (out of range) wire=%u",m.wire_id);
+                remove_mob_at(world,i);
                 continue;
             }
         } else {
-            m.out_of_range_ticks = 0;
+            m.out_of_range_ticks=0;
         }
 
         // 同步实体池权威坐标/血量（战斗侧车/拾取等按槽读取）。

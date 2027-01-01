@@ -1,0 +1,11 @@
+name: NaturalLightProbe
+version: "1.0"
+main: probe.NaturalLightProbe
+api-version: "1.21"
+commands:
+  naturalprobe:
+    description: Observe natural spawning in a light-controlled room
+    permission: naturalprobe.admin
+permissions:
+  naturalprobe.admin:
+    default: op

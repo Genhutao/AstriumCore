@@ -8492,13 +8492,18 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     const std::int64_t ticks = world_time != nullptr ? mc_worldtime_ticks(world_time) : 0;
     const std::int64_t day_time =
         world_time != nullptr ? mc_worldtime_day_time(world_time) : -1;
+    const auto home=dimension==0 ? play_world_spawn() : PlayWorldSpawn{};
     mc::mobs::tick(dimension, static_cast<std::uint64_t>(ticks), store,
                  players.empty() ? nullptr : players.data(),
                  static_cast<int>(players.size()), day_time, targets.data(), approve_creature_spawn,
                  play_difficulty_state().difficulty == kPlayDifficultyPeaceful,play_difficulty_state().difficulty,
                  {dimension==0 && world_time ? world_sky_darken(*world_time) : 15,
                   published_weather.raining() ? sunlight::in_rain : nullptr,
-                  [](mc_chunk_store* data,int x,int y,int z) { return mc_light_exposed(data,x,y,z,nullptr)!=0; }});
+                  [](mc_chunk_store* data,int x,int y,int z) { return mc_light_exposed(data,x,y,z,nullptr)!=0; },
+                  play_spawn_light_at,biome_zoom_salt(),
+                  published_weather.rain*published_weather.thunder>.9f,
+                  world_time ? mc_worldtime_full_time(world_time)/24000 : 0,
+                  {home.x,home.y,home.z}});
     settle_breeding(dimension);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。

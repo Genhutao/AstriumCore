@@ -94,6 +94,21 @@ PacketLight::PacketLight(const mc_light_chunk& source)
     }
 }
 
+// Read one pair of nibbles without expanding the entire compressed column.
+int PacketLight::sample(int x, int y, int z) const noexcept {
+    if (y<MC_LIGHT_MIN_Y || y>MC_LIGHT_MAX_Y) return -1;
+    const int section=((y-MC_LIGHT_MIN_Y)>>4)+1;
+    if (!(sky_ & block_ & (1u<<section))) return -1;
+    const int index=((y&15)<<8) | ((z&15)<<4) | (x&15);
+    const auto read=[&](int i) {
+        if (encoding_[i]!=2) return encoding_[i] ? 15 : 0;
+        std::size_t offset=0;
+        for (int n=0;n<i;++n) if (encoding_[n]==2) offset+=MC_LIGHT_SECTION_BYTES;
+        return (arrays_[offset+(index>>1)]>>(4*(index&1)))&15;
+    };
+    return read(section) | (read(section+MC_LIGHT_SECTIONS)<<4);
+}
+
 void PacketLight::restore(mc_light_chunk& light, int cx, int cz) const {
     light.cx = cx;
     light.cz = cz;

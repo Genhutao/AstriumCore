@@ -108,6 +108,11 @@ struct SkyConditions {
     int darkening = 15;
     bool (*rain)(mc_chunk_store*, int, int, int) = nullptr;
     bool (*open)(mc_chunk_store*, int, int, int) = nullptr;
+    int (*light)(mc_chunk_store*, int, int, int, int&) = nullptr;
+    std::uint64_t biome_salt{};
+    bool storm{};
+    std::int64_t world_day{};
+    std::array<int,3> spawn{};
 };
 inline constexpr double kAttackReachSq = 2.2 * 2.2;
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,

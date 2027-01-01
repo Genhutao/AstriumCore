@@ -688,6 +688,25 @@ void prepare_chunk_light(mc_light_chunk* lc, mc_chunk_store* store, int cx, int 
 
 } // namespace
 
+int play_spawn_light_at(mc_chunk_store* store,int x,int y,int z,int& builds) {
+    if (!store || y<MC_LIGHT_MIN_Y || y>MC_LIGHT_MAX_Y ||
+        !mc_store_chunk_is_loaded(store,x>>4,z>>4)) return -1;
+    const int cx=x>>4, cz=z>>4;
+    const bool saved=mc_store_dimension(store)==0 && use_saved_chunk_light(store,cx,cz);
+    auto& cache=mc::lighting::packet_cache(store);
+    const int value=cache.sample(store,x,y,z,saved);
+    if (value>=0) return saved && !use_saved_chunk_light(store,cx,cz) ? -1 : value;
+    if (value==-2 || builds<=0) return -1;
+    // At most one cache miss may trigger lighting work for a dimension
+    // this tick. Missing or partially readable light must never mean zero.
+    auto* light=thread_light_chunk();
+    if (!light) return -1;
+    if (!cache.prepare(light,store,cx,cz,saved,&prepare_chunk_light)) --builds;
+    if (!mc::lighting::PacketLight::reusable(*light) ||
+        (mc_light_saved_authoritative(light) && !use_saved_chunk_light(store,cx,cz))) return -1;
+    return mc_light_at(light,x,y,z);
+}
+
 // ---------------------------------------------------------------------------
 //  Chunk Data（0x2C）完整帧：先按需装载存档区块；缺失坐标才发全 air
 // ---------------------------------------------------------------------------

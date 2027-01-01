@@ -47,6 +47,23 @@ void PacketLightCache::clear() noexcept {
     }
 }
 
+int PacketLightCache::sample(const mc_chunk_store* store, int x, int y, int z, bool allow_saved) {
+    if (!shard_limit_) return -1;
+    const int cx=x>>4, cz=z>>4;
+    const auto key=static_cast<std::uint32_t>(cx)*0x9e3779b1U ^
+                   static_cast<std::uint32_t>(cz)*0x85ebca77U;
+    auto& shard=shards_[key>>27];
+    std::unique_lock lock(shard.mutex,std::try_to_lock);
+    if (!lock) return -2;
+    for (const auto& entry:shard.entries) {
+        if (entry.cx!=cx || entry.cz!=cz || entry.allow_saved!=allow_saved) continue;
+        LightStamp stamp;
+        if (!stamp.read(store,cx,cz,allow_saved) || entry.stamp!=stamp) return -1;
+        return entry.light.sample(x,y,z);
+    }
+    return -1;
+}
+
 bool PacketLightCache::prepare(mc_light_chunk* light, mc_chunk_store* store, int cx, int cz,
                                bool allow_saved, Build build) {
     if (!shard_limit_) {

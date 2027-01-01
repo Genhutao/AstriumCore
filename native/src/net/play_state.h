@@ -1633,6 +1633,9 @@ struct PlayChunkLightStats {
     std::uint64_t chunks_light_compute_failed = 0; // 读+算均失败 -> 旧形态（不伪造）
 };
 PlayChunkLightStats play_chunk_light_stats() noexcept;
+// Low nibble is sky, high nibble is block light. A negative value means skip
+// this spawn position. The host supplies a shared cold-build budget per tick.
+int play_spawn_light_at(mc_chunk_store* store,int x,int y,int z,int& builds);
 
 // ===========================================================================
 //  N5：破块 / 放块 / 聊天（serverbound 交互 → store 写入 + clientbound 广播）
