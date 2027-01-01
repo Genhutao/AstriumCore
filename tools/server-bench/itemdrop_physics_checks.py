@@ -7,7 +7,9 @@ import math
 import os
 from pathlib import Path
 import shutil
+import statistics
 import tempfile
+import time
 
 from container_hopper_probe import DEFAULT_DLL, ItemView, ROOT, configure
 
@@ -47,6 +49,9 @@ def exercise(lib, store):
     def advance(slot, count=1):
         for _ in range(count):
             lib.mc_itemdrop_tick(store, .05)
+        return read(slot)
+
+    def read(slot):
         row = ItemView()
         check(lib.mc_itemdrop_view_at(slot, ct.byref(row)), 'inactive', slot)
         check(row.age_ticks > 0, 'not advanced', slot)
@@ -137,6 +142,40 @@ def exercise(lib, store):
     done(slot)
     print('PASS ground drag, ice, slime and refloating a resting drop')
 
+    # Adjacent slots and chunks deliberately use identical local coordinates.
+    # Water appearing over just one column must wake only the overlapping
+    # items; removing it and then breaking supports must take effect immediately.
+    for y in (-16, -1, 239, 240, 241):
+        positions = [(2.5, 5.5), (3.5, 5.5), (18.5, 5.5), (4.5, 5.5),
+                     (6.9, 5.9), (15.9, 5.5), (16.1, 7.5)]
+        wet = [(3, 5), (18, 5), (7, 6), (16, 5), (15, 7)]
+        for x, z in positions:
+            put(int(x), y - 2, int(z), 0)
+            put(int(x), y - 1, int(z), stone)
+            put(int(x), y, int(z), 0)
+        for x, z in wet:
+            put(x, y, z, 0)
+        slots = [drop(x, float(y), z) for x, z in positions]
+        advance(slots[0], 3)
+        check(all(read(n).flags & 1 for n in slots), 'rest before flood', y)
+        for x, z in wet:
+            put(x, y, z, water)
+        advance(slots[0])
+        for index, n in enumerate(slots):
+            close(read(n).vy, 0 if index in (0, 3) else .00049)
+        for x, z in wet:
+            put(x, y, z, 0)
+        advance(slots[0])
+        check(all(read(n).flags & 1 for n in slots), 'drained drops not grounded', y)
+        put(2, y - 1, 5, 0)
+        advance(slots[0])
+        close(read(slots[0]).vy, -.0392)
+        check(all(read(n).flags & 1 for n in slots[1:]), 'cross-column fall', y)
+        for n in slots:
+            lib.mc_itemdrop_despawn(n)
+        check(not lib.mc_itemdrop_active_count(), 'drop cleanup')
+    print('PASS resting rows, neighbouring water, drainage and support removal across chunks and sections')
+
     for z in range(8, 14):
         for y in range(237, 240):
             put(9, y, z, water)
@@ -153,8 +192,37 @@ def exercise(lib, store):
     print('PASS fishing catch reaches player pickup radius without boosting initial velocity')
 
 
-def run(args):
-    lib = configure(args.dll)
+def benchmark(lib, store):
+    # Different IDs avoid merge churn. Tick batches keep ctypes overhead out
+    # of the measurement, and the drops stay far below the despawn age.
+    stone = lib.mc_reg_block_default_state(lib.mc_reg_find_block(b'stone'))
+    for label, y, fraction in [('centred', 241, .5), ('section boundary', 240, .5), ('edge', 241, .03)]:
+        slots = []
+        for i in range(100):
+            x, z = 1 + i % 10, 1 + i // 10
+            lib.mc_store_apply_silent(store, x, y - 1, z, stone)
+            lib.mc_store_apply_silent(store, x, y, z, 0)
+            n = lib.mc_itemdrop_spawn(store, x + fraction, float(y), z + .5, i + 1, 1)
+            check(n >= 0 and lib.mc_itemdrop_set_velocity(n, 0, 0, 0) == 0, 'benchmark spawn', i)
+            slots.append(n)
+        lib.mc_itemdrop_tick(store, 1.)
+        view = ItemView()
+        for n in slots:
+            check(lib.mc_itemdrop_view_at(n, ct.byref(view)) and view.flags & 1, 'not settled', n)
+        timings = []
+        for _ in range(10):
+            started = time.perf_counter_ns()
+            for _ in range(15):
+                lib.mc_itemdrop_tick(store, 1.)
+            timings.append((time.perf_counter_ns() - started) / 300)
+        check(lib.mc_itemdrop_active_count() == len(slots), 'benchmark lost drops')
+        for n in slots:
+            lib.mc_itemdrop_despawn(n)
+        yield label, statistics.median(timings)
+
+
+def fixture(args, dll, action):
+    lib = configure(dll)
     lib.mc_itemdrop_ensure_init()
     lib.mc_itemdrop_tick.argtypes = [ct.c_void_p, ct.c_double]
     lib.mc_itemdrop_set_velocity.argtypes = [ct.c_int, ct.c_double, ct.c_double, ct.c_double]
@@ -165,8 +233,8 @@ def run(args):
         store = lib.mc_store_create()
         check(store, 'store')
         try:
-            check(lib.mc_store_load_region(store, os.fsencode(path), 0, 0, 1, 1, None) == 0, 'load')
-            exercise(lib, store)
+            check(lib.mc_store_load_region(store, os.fsencode(path), 0, 0, 2, 1, None) == 0, 'load')
+            return action(lib, store)
         finally:
             lib.mc_store_destroy(store)
 
@@ -176,4 +244,14 @@ if __name__ == '__main__':
     parser.add_argument('--dll', type=Path, default=DEFAULT_DLL)
     parser.add_argument('--world-dir', type=Path, default=ROOT / 'fixtures/world-20261209')
     parser.add_argument('--out', type=Path)
-    run(parser.parse_args())
+    parser.add_argument('--benchmark-vs', type=Path, help='also compare resting ticks against this baseline DLL')
+    args = parser.parse_args()
+    fixture(args, args.dll, exercise)
+    if args.benchmark_vs:
+        trials = {}
+        for dll in (args.benchmark_vs, args.dll, args.dll, args.benchmark_vs):
+            for label, elapsed in fixture(args, dll, lambda lib, store: list(benchmark(lib, store))):
+                trials.setdefault(label, {}).setdefault(dll, []).append(elapsed)
+        for label, values in trials.items():
+            old, new = [statistics.median(values[path]) for path in (args.benchmark_vs, args.dll)]
+            print(f'100 resting drops, {label}: {old:.0f} -> {new:.0f} ns/tick ({new / old - 1:+.1%})')

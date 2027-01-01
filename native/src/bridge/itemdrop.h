@@ -714,8 +714,56 @@ inline unsigned itemdrop_fluid(const mc_chunk_store* s, const mc_itemdrop_core& 
     return fluid;
 }
 
+// Consecutive resting drops usually share a chunk and elevation. Resolve the
+// two horizontal slices once, but read both cells atomically for every drop.
+// Lifetime: one tick, one chunk, never retained over a plugin callback.
+struct ItemDropRestingRow {
+    double y = MC_ITEMDROP_MIN_Y - 1;
+    const std::uint16_t* support = nullptr;
+    const std::uint16_t* feet = nullptr;
+
+    void invalidate() noexcept { y = MC_ITEMDROP_MIN_Y - 1; }
+
+    bool stable(const mc_chunk_store* store, const mc_itemdrop_core& c, int x, int z) noexcept {
+        if (y != c.y) {
+            const int by = itemdrop_ifloor(c.y);
+            if (by != c.y || by <= -64 || by > 320) return false;
+            const int slice = by + 64;
+            const auto* lower = mc_store_section_ptr(store, x >> 4, z >> 4, (slice - 1) >> 4);
+            const auto* upper = (slice & 15) ? lower :
+                    mc_store_section_ptr(store, x >> 4, z >> 4, slice >> 4);
+            support = lower ? lower + (((slice - 1) & 15) << 8) : nullptr;
+            feet = upper ? upper + ((slice & 15) << 8) : nullptr;
+            y = c.y;
+        }
+        const int column = ((z & 15) << 4) | (x & 15);
+        if (!support) return false;
+        const auto state = [](const std::uint16_t* cells, int index) {
+            return std::atomic_ref<const std::uint16_t>(cells[index]).load(std::memory_order_relaxed);
+        };
+        if (!itemdrop_is_solid_state(state(support, column))) return false;
+        const auto wet = [&](int index) {
+            if (!feet) return false;
+            const auto id = state(feet, index);
+            return id < kItemDropSolidStateCap && (g_itemdrop_solid_by_state[id] & 0x78u);
+        };
+        if (wet(column)) return false;
+        // Near a cell edge a neighbouring fluid may reach the item's AABB.
+        // Within this chunk every occupied cell is on the same cached row.
+        const double dx = c.x - x, dz = c.z - z;
+        if (dx >= .125 && dx <= .875 && dz >= .125 && dz <= .875) return true;
+        const int adjacent_x = itemdrop_ifloor(c.x + (dx < .5 ? -.124 : .124));
+        const int adjacent_z = itemdrop_ifloor(c.z + (dz < .5 ? -.124 : .124));
+        if ((adjacent_x >> 4) != (x >> 4) || (adjacent_z >> 4) != (z >> 4)) return false;
+        const int ox = adjacent_x - x, oz = (adjacent_z - z) * 16;
+        return !(ox && wet(column + ox)) && !(oz && wet(column + oz)) &&
+               !(ox && oz && wet(column + ox + oz));
+    }
+};
+
 /** 单槽一步物理：重力/阻尼/逐轴碰撞 + pickup_delay/age/fire 递减 + 超时/虚空。 */
-__forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noexcept {
+__forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot,
+                                      ItemDropRestingRow& row) noexcept {
     ItemDropBlock& b = g_itemdrop_block;
     mc_itemdrop_core* c = itemdrop_live_core(static_cast<int>(slot));
     if (c == nullptr) {
@@ -734,6 +782,7 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noe
         e.age_ticks >= b.header.timeout_ticks) { /* 5 分钟超时消失 */
         if (itemdrop_events) {
             const auto id = c->id;
+            row.invalidate();
             const bool expire = itemdrop_events->expire(static_cast<int>(slot), static_cast<int>(id),
                                                         itemdrop_dimension(slot, id));
             if (std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_acquire) != id) return;
@@ -758,6 +807,8 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noe
 
     const int bx = itemdrop_ifloor(c->x);
     const int bz = itemdrop_ifloor(c->z);
+    const bool resting = (e.flags & MC_ITEMDROP_FLAG_ON_GROUND) && e.vx == 0 && e.vy == 0 && e.vz == 0;
+    if (resting && row.stable(s, *c, bx, bz)) return;
     const auto fluid = itemdrop_fluid(s, *c);
     if (fluid) {
         // Apply fluid friction before moving. Do not cancel upward motion
@@ -769,8 +820,7 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noe
         e.fall_distance = 0.0;
     } else {
         // A stationary item can start floating when water is poured over it.
-        if ((e.flags & MC_ITEMDROP_FLAG_ON_GROUND) && e.vx == 0.0 && e.vy == 0.0 && e.vz == 0.0 &&
-            itemdrop_solid_at(s, bx, itemdrop_ifloor(c->y - .001), bz)) return;
+        if (resting && itemdrop_solid_at(s, bx, itemdrop_ifloor(c->y - .001), bz)) return;
         e.vy -= 0.04;
     }
 
@@ -1010,6 +1060,7 @@ __forceinline void itemdrop_tick_once(mc_chunk_store* s) noexcept {
     // until the correct dimension has this chunk. Cache consecutive lookups
     // for the common case where many item entities occupy a single chunk.
     ItemDropMask paused{};
+    ItemDropRestingRow row;
     int last_dim = -1, last_x = 0, last_z = 0;
     mc_chunk_store* store = nullptr;
     bool loaded = false;
@@ -1025,11 +1076,12 @@ __forceinline void itemdrop_tick_once(mc_chunk_store* s) noexcept {
             const int cx = itemdrop_ifloor(b.core[i].x) >> 4;
             const int cz = itemdrop_ifloor(b.core[i].z) >> 4;
             if (last_dim != dim || last_x != cx || last_z != cz) {
+                row.invalidate();
                 last_dim = dim; last_x = cx; last_z = cz;
                 store = dim == 0 ? s : mc_store_dimension_store(dim);
                 loaded = store ? mc_store_chunk_is_loaded(store, cx, cz) != 0 : dim == 0;
             }
-            if (loaded) itemdrop_step_slot(store, i);
+            if (loaded) itemdrop_step_slot(store, i, row);
             else paused[w] |= std::uint64_t{1} << (i & 63u);
         }
     }
