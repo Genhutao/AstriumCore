@@ -279,7 +279,56 @@ def fight(r):
     result(f'dragon defeated with an earned stone sword, exit and dragon egg present {r.battle}')
 
 
-def return_home(r, checkpoint):
+def remaining_orbs(packets):
+    """Track the last visible absolute positions of uncollected XP."""
+    from mob_probe import parse_add_entity, parse_remove
+    visible = {}
+    for pid, raw, _ in packets:
+        if pid == 1:
+            row = parse_add_entity(raw)
+            if row['type'] == 49:
+                visible[row['id']] = row['x'], row['y'], row['z']
+        elif pid == 0x7b:
+            uid, off = fp.read_vi(raw)
+            if uid in visible:
+                check(len(raw) == off + 61 and not any(raw[off + 56:off + 60]), 'non-absolute orb update')
+                visible[uid] = struct.unpack_from('>ddd', raw, off)
+        elif pid == 0x4b:
+            for uid in parse_remove(raw):
+                visible.pop(uid, None)
+        elif pid == 0x7a:
+            uid, _ = fp.read_vi(raw)
+            visible.pop(uid, None)
+    return visible
+
+
+def follow_experience(r, complete):
+    # A low initial velocity can leave a bouncing orb behind the central
+    # pedestal. Approach from that side and let attraction finish the pickup.
+    from survival_hunt import path_to
+    for _ in range(4):
+        if r.bot.wait_packet(complete, 1.2):
+            break
+        targets = remaining_orbs(r.bot.packets[:])
+        print('REMAINING END ORBS', targets, flush=True)
+        paths = []
+        for goal in targets.values():
+            steps = path_to(r, goal, 1.9)
+            if steps:
+                paths.append(steps)
+        if not paths:
+            continue
+        for where in min(paths, key=len)[:8]:
+            r.step(*where)
+            if any(complete(p) for p in reversed(r.bot.packets)):
+                break
+    steps = path_to(r, (.5, 65., -2.5), .01)
+    check(steps is not None, 'no safe way back to the rim after collecting XP')
+    for where in steps:
+        r.step(*where)
+
+
+def collect_experience(r, checkpoint):
     from mob_probe import parse_add_entity
     check(r.dimension == 2 and r.pos == (2.5, 64., -4.5), 'wrong podium approach', r.pos)
     check(r.block((0, 68, 0)) == 'dragon_egg', 'dragon egg missing on rejoin')
@@ -318,18 +367,36 @@ def return_home(r, checkpoint):
             r.step(x, 64, z)
         r.step(0, 65, -3)
         result('walked around the exit to collect the scattered XP')
+        follow_experience(r, complete)
     check(r.bot.wait_packet(complete, 10),
-          'missing first-kill experience', previous, [experience(p) for p in r.bot.packets if p[0] == 0x65])
+          'missing first-kill experience', previous, [experience(p) for p in r.bot.packets if p[0] == 0x65],
+          remaining_orbs(r.bot.packets))
     gains = [experience(p) for p in r.bot.packets if p[0] == 0x65]
     check(gains[0][1] == previous and gains[-1][1] == expected, 'observed XP totals', gains)
     r.end_xp = gains[-1]
     result(f'collected the full 12000 dragon XP across restart, level and total {r.end_xp}')
+
+
+def return_home(r, checkpoint):
+    if checkpoint.stage == 'egg':
+        check(r.dimension == 2 and r.pos == (1.5, 65., -2.5), 'unexpected rim position', r.pos)
+        check(r.pocket.total('DRAGON_EGG') == 1 and r.block((0, 68, 0)) in AIR,
+              'egg duplicated or lost on rejoin')
+        r.end_xp = checkpoint.player['XpLevel'], checkpoint.player['XpTotal']
+        check(r.end_xp[1] == checkpoint.data['xp_before_dragon'] + 12000, 'dragon XP changed')
+        result('rejoined on the rim with the earned dragon egg and all experience')
+    else:
+        collect_experience(r, checkpoint)
     mark = len(r.bot.packets)
-    r.step(0, 64, -2)
+    r.step(1 if checkpoint.stage == 'egg' else 0, 64, -2)
     r.cross(mark, 0, end_exit=True)
     check(r.block(OVEN) == 'furnace', 'original furnace lost at the world spawn', r.block(OVEN))
     menu = r.open(OVEN)
     check(menu.kind == 14 and menu.slots[:3] == [EMPTY] * 3 and menu.cursor == EMPTY,
           'changed furnace contents after returning', menu.slots[:3], menu.cursor)
     menu.close()
+    if checkpoint.stage == 'egg':
+        r.pocket.refresh()
+        check(r.pocket.total('DRAGON_EGG') == 1, 'egg missing after leaving the End')
+        result('carried the dragon egg back to the original furnace')
     result('opened the original furnace at spawn and confirmed its inventory was preserved')

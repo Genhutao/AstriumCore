@@ -364,7 +364,7 @@ class Route:
             time.sleep(.04)
         raise AssertionError(('inventory count', key, count, self.pocket.slots, self.pos))
 
-    def select(self, key=None):
+    def select(self, key=None, *, wear=None):
         self.pocket.refresh()
         if key is None:
             target = next((i for i in range(36, 45) if self.pocket.slots[i] == EMPTY), None)
@@ -374,7 +374,7 @@ class Route:
                 self.pocket.swap_hotbar(free, 8)
                 target = 44
         else:
-            target = self.pocket.slot(key, self.sword_hits if key == 'STONE_SWORD' else None)
+            target = self.pocket.slot(key, self.sword_hits if key == 'STONE_SWORD' else wear)
             if target < 36:
                 self.pocket.swap_hotbar(target, 8)
                 target = 44
@@ -1013,10 +1013,12 @@ def main():
                         help='Play from fresh or a verified save to the dragon and back. Stop on failure.')
     parser.add_argument('--via-crystal', action='store_true',
                         help='Add a survival pillar climb and crystal detonation to --journey.')
+    parser.add_argument('--take-egg', action='store_true',
+                        help='Collect the first dragon egg with a real torch before returning in --journey.')
     parser.add_argument('--stage', choices=('reserve', 'eye', 'village', 'equipped', 'mine', 'supplies',
                                             'wing', 'foray', 'gather',
-                                            'farm', 'shaft', 'room', 'frame', 'end', 'island', 'crystal', 'perch',
-                                            'dragon', 'home'),
+                                            'farm', 'harvest', 'shaft', 'room', 'frame', 'end', 'island', 'crystal', 'perch',
+                                            'dragon', 'egg', 'home'),
                         help='Prepare extra gear, hunt, or continue through the stronghold and End.')
     parser.add_argument('--eyes', type=int, choices=range(2, 11),
                         help='Total number of eyes to craft in a gather stage using existing powder.')
@@ -1031,7 +1033,7 @@ def main():
     args = parser.parse_args()
     if args.verify or args.verify_attempt:
         if any((args.verify and args.verify_attempt, args.resume, args.stage, args.bundle, args.journey,
-                args.eyes, args.via_crystal, args.materials, args.blaze, args.pearls, args.eye,
+                args.eyes, args.via_crystal, args.take_egg, args.materials, args.blaze, args.pearls, args.eye,
                 args.fortress, args.input_first)):
             parser.error('choose one read-only check without any stages')
         from survival_stronghold import verify, verify_attempt
@@ -1043,6 +1045,8 @@ def main():
         parser.error('--journey chooses its own stages and eye counts')
     if args.via_crystal and not args.journey:
         parser.error('--via-crystal applies to --journey')
+    if args.take_egg and not args.journey:
+        parser.error('--take-egg applies to --journey')
     if args.eyes and args.stage != 'gather':
         parser.error('--eyes applies to --stage gather')
     if args.stage == 'reserve' and args.resume:
@@ -1051,7 +1055,7 @@ def main():
         parser.error('--stage eye continues a reserve checkpoint. Use --eye to start fresh.')
     if args.stage == 'end' and not args.resume:
         parser.error('--stage end requires --resume with all ten collected eyes')
-    if args.stage in ('island', 'crystal', 'perch', 'dragon', 'home') and not args.resume:
+    if args.stage in ('island', 'crystal', 'perch', 'dragon', 'egg', 'home') and not args.resume:
         parser.error('End stages require --resume from the preceding stage')
     if args.resume and not args.stage and not args.journey:
         parser.error('--resume requires --stage or --journey')
@@ -1074,6 +1078,8 @@ def run(args):
         # edit, which must not silently switch a later leg to another revision.
         for module in ('survival_end', 'survival_spike', 'survival_supplies', 'survival_wing'):
             import_module(module)
+        if args.take_egg:
+            import_module('survival_trophy')
     registry = terrain.Bridge(args.host.resolve().with_name('mcchajian_bridge.dll'))
     if args.resume or args.stage or args.bundle or args.journey:
         from survival_stronghold import bundle, continue_route, journey

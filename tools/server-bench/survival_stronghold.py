@@ -24,7 +24,7 @@ FARM = (10, 89, -13)
 SHAFT = (22, 90, -43)
 TABLE = (23, 90, -43)
 FRAME = (23, -35, -42)
-IN_END = ('end', 'island', 'crystal', 'perch', 'dragon')
+IN_END = ('end', 'island', 'crystal', 'perch', 'dragon', 'egg')
 NATURAL_EYES = {(24, -35, -42), (26, -35, -40)}
 
 
@@ -65,7 +65,8 @@ class Attempt:
         self.leg = {}
         with self.path.open('x', encoding='utf8') as stream:
             stream.write(json.dumps(dict(self.run, event='start', source=args.resume.name if args.resume else None,
-                                         journey=args.journey, via_crystal=args.via_crystal)) + '\n')
+                                         journey=args.journey, via_crystal=args.via_crystal,
+                                         take_egg=getattr(args, 'take_egg', False))) + '\n')
         print('Attempt log', self.path, flush=True)
 
     def report(self, event, **details):
@@ -116,7 +117,6 @@ def check_history(root, current):
                 runs.add(uid)
         else:
             check(not runs, 'missing attempt after annotated history')
-        previous = row
         elapsed = row['elapsed_seconds']
         check(math.isfinite(elapsed) and elapsed > last_time and row['account'] == PLAYER and
               row['seed'] == SEED and tuple(row['spawn']) == SPAWN and
@@ -132,6 +132,22 @@ def check_history(root, current):
         stage = row.get('stage')
         expected = 10 if stage in (*IN_END, 'home') else 1 if stage == 'frame' else 0
         check(frames == placed[:expected], 'unexpected portal frame history', stage, frames)
+        trophies = sum(tag == 'egg' for tag, _ in travel)
+        prior_stage = previous.get('stage') if previous else None
+        check(stage != 'egg' or prior_stage == 'dragon', 'egg requires a preceding dragon kill')
+        expected_eggs = int(stage == 'egg' or stage == 'home' and prior_stage == 'egg')
+        check(trophies == row['items'].get('DRAGON_EGG', 0) == expected_eggs,
+              'dragon egg count or acquisition stage mismatch', stage, trophies)
+        if stage == 'egg':
+            items = Counter(previous['items'])
+            items.update(COBBLESTONE=-3, TORCH=1, END_STONE=2, DRAGON_EGG=1)
+            broken = Counter(previous['mined'])
+            broken.update(wall_torch=1, end_stone=4, torch=1)
+            check(items == Counter(row['items']) and broken == Counter(row['mined']),
+                  'egg bridge, excavation or recovered torch mismatch')
+        if stage == 'home' and prior_stage == 'egg':
+            check(previous['items'] == row['items'] and previous.get('gear') == row.get('gear'),
+                  'trophy inventory changed during the return')
         check(all(row['mined'].get(key, 0) >= count for key, count in mined.items()),
               'mining history decreased', stage)
         mined = row['mined']
@@ -141,6 +157,7 @@ def check_history(root, current):
               'inconsistent eye or combat counts', row.get('stage'), total, frames)
         blazes, endermen, eyes = row['blaze_kills'], row['enderman_kills'], total
         last_time, last_travel = elapsed, travel
+        previous = row
     return len(past) + 1
 
 
@@ -169,11 +186,11 @@ def verify(root, *, quiet=False):
     check(counts == data['items'] and damage == data['damage'], 'inventory or durability mismatch', root)
     if 'gear' in data:
         check(data['gear'] == gear(player['Inventory']), 'individual equipment mismatch', root)
-    if stage in ('dragon', 'home'):
+    if stage in ('dragon', 'egg', 'home'):
         battle = data['battle']
         check(battle['hits'] > 0 and battle['damage'] - battle['healed'] == 200,
               'invalid final battle record', battle)
-    if stage == 'home':
+    if stage in ('egg', 'home'):
         check(player['XpTotal'] == data['xp_total'] and player['XpLevel'] == data['xp_level']
               and data['xp_total'] == data['xp_before_dragon'] + 12000, 'incorrect XP on return')
     if quiet:
@@ -247,6 +264,8 @@ def verify_attempt(path):
             if kind == 'complete':
                 check(saved > 0 and saved == leg and (not first['journey'] or last['stage'] == 'home'),
                       'premature completion', leg)
+                if first.get('take_egg'):
+                    check(data['items'].get('DRAGON_EGG') == 1, 'missing requested dragon egg')
             else:
                 check(event.get('reason'), 'failure without a reason')
             status = kind
@@ -314,7 +333,7 @@ class Checkpoint:
             recorded = json.loads((self.root / 'sha256.json').read_text(encoding='utf8'))
             check(recorded == self.before, 'source save has changed')
         check(self.stage in ('reserve', 'eye', 'village', 'shaft', 'room', 'foray', 'wing', 'equipped', 'gather',
-                            'supplies', 'mine', 'farm', *IN_END),
+                            'supplies', 'mine', 'farm', 'harvest', *IN_END),
               'unsupported starting stage', self.stage)
 
     def restore(self, r):
@@ -376,6 +395,10 @@ def eat(r, target=0):
     while time.monotonic() < deadline:
         check(not any(pid == 0x42 for pid, _, _ in r.bot.packets[beginning:]), 'death while resting')
         hp, food = health(r)
+        # A full-health player with only one empty hunger point should
+        # keep the remaining supplies for a later injury or a long chase.
+        if hp >= max(19., target) and food >= 18:
+            return
         if food >= 20:
             if hp >= target:
                 return
@@ -824,7 +847,7 @@ def finish(r, checkpoint, out, stage, elapsed, attempt):
     if hasattr(r, 'battle'):
         summary['battle'] = r.battle
         summary['xp_before_dragon'] = checkpoint.player['XpTotal']
-    if stage == 'home':
+    if stage in ('egg', 'home'):
         check((player['XpLevel'], player['XpTotal']) == r.end_xp, 'XP after save', player)
         summary['xp_level'], summary['xp_total'] = r.end_xp
         summary.setdefault('xp_before_dragon', checkpoint.player['XpTotal'])
@@ -847,7 +870,7 @@ def bundle(out):
     result(f'checkpoint bundle verified at {archive}')
 
 
-def next_stage(checkpoint, via_crystal=False):
+def next_stage(checkpoint, via_crystal=False, take_egg=False):
     """Choose a leg from verified inventory. No assumed drops or block edits."""
     stage = checkpoint.stage
     items = checkpoint.data['items']
@@ -856,6 +879,8 @@ def next_stage(checkpoint, via_crystal=False):
         return 'eye', None
     if stage == 'island' and not via_crystal:
         return 'perch', None
+    if stage == 'dragon' and not take_egg:
+        return 'home', None
     if stage in IN_END:
         return (*IN_END, 'home')[IN_END.index(stage) + 1], None
     eyes = items['ENDER_EYE']
@@ -870,6 +895,9 @@ def next_stage(checkpoint, via_crystal=False):
         return 'mine', None
     if 'farm' not in visited and (eyes >= 3 or items.get('CARROT', 0) < 5 or checkpoint.data['health'] < 13):
         return 'farm', None
+    food = 3 * items.get('CARROT', 0) + 5 * (items.get('BREAD', 0) + items.get('BAKED_POTATO', 0))
+    if 'farm' in visited and 'harvest' not in visited and food < 12:
+        return 'harvest', None
     powder = items.get('BLAZE_POWDER', 0) + 2 * items.get('BLAZE_ROD', 0)
     batch = min(2, 10 - eyes)
     if powder < batch:
@@ -882,7 +910,7 @@ def journey(args, registry, source):
     leg = copy(args)
     for index in range(1, 33):
         checkpoint = Checkpoint(source)
-        leg.stage, leg.eyes = next_stage(checkpoint, args.via_crystal)
+        leg.stage, leg.eyes = next_stage(checkpoint, args.via_crystal, args.take_egg)
         print('JOURNEY', index, leg.stage, 'eyes', checkpoint.data['items'].get('ENDER_EYE', 0),
               'target', leg.eyes or '-', flush=True)
         source = continue_route(leg, registry, source, checkpoint=checkpoint)
@@ -893,10 +921,13 @@ def journey(args, registry, source):
 
 def continue_route(args, registry, parent, *, checkpoint=None):
     checkpoint = checkpoint or Checkpoint(parent)
-    stages = ('reserve', 'eye', 'village', 'equipped', 'mine', 'supplies', 'farm', 'wing', 'foray', 'gather',
+    stages = ('reserve', 'eye', 'village', 'equipped', 'mine', 'supplies', 'farm', 'harvest', 'wing', 'foray', 'gather',
               'shaft', 'room', 'frame', *IN_END, 'home')
     check((checkpoint.stage == 'reserve') == (args.stage == 'eye'), 'reserve must be followed by eye')
-    check(args.stage != 'home' or checkpoint.stage == 'dragon', 'home requires a defeated dragon save')
+    if args.stage == 'harvest':
+        visited = {tag for tag, _ in checkpoint.data['travel']}
+        check('farm' in visited and 'harvest' not in visited, 'harvest needs the first farm trip and an unused field')
+    check(args.stage != 'home' or checkpoint.stage in ('dragon', 'egg'), 'home requires a defeated dragon save')
     if args.stage in IN_END[1:]:
         previous = IN_END[IN_END.index(args.stage) - 1]
         check(checkpoint.stage == previous or args.stage == 'perch' and checkpoint.stage == 'island',
@@ -905,7 +936,7 @@ def continue_route(args, registry, parent, *, checkpoint=None):
           'need all ten collected eyes to reach the End')
     check(checkpoint.stage != 'wing' or args.stage == 'foray', 'leave the Nether via --stage foray')
     repeat = checkpoint.stage in ('foray', 'gather') and args.stage in ('wing', 'foray', 'gather', 'mine',
-                                                                       'supplies', 'farm')
+                                                                       'supplies', 'farm', 'harvest')
     check(repeat or stages.index(args.stage) > stages.index(checkpoint.stage),
           'checkpoint already at or past requested stage', checkpoint.stage, args.stage)
     out = Path(tempfile.mkdtemp(prefix='survival-' + args.stage + '-', dir=args.out.resolve()))
@@ -940,6 +971,9 @@ def continue_route(args, registry, parent, *, checkpoint=None):
             from survival_supplies import farm
             check(not any(place == 'farm' for place, _ in r.stops), 'farm already harvested')
             farm(r)
+        if args.stage == 'harvest':
+            from survival_supplies import harvest
+            harvest(r)
         if args.stage in ('shaft', 'room', 'frame', 'end') and checkpoint.stage not in ('shaft', 'room'):
             prepare(r)
         if args.stage in ('room', 'frame', 'end') and checkpoint.stage != 'room':
@@ -958,6 +992,11 @@ def continue_route(args, registry, parent, *, checkpoint=None):
         if args.stage == 'dragon':
             from survival_end import fight
             fight(r)
+        if args.stage == 'egg':
+            from survival_end import collect_experience
+            from survival_trophy import collect_egg
+            collect_experience(r, checkpoint)
+            collect_egg(r)
         if args.stage == 'home':
             from survival_end import return_home
             return_home(r, checkpoint)

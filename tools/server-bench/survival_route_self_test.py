@@ -15,11 +15,14 @@ import unittest
 from unittest.mock import patch
 
 from functional_probe import vi
+from survival_end import remaining_orbs
 from survival_hunt import Encounter, fortress_path, path_to
 from survival_route_probe import EMPTY, PLAYER, SEED, SPAWN, Route
-from survival_stronghold import Attempt, check_history, descend, drop_to, received_cobble, verify_attempt
+from survival_stronghold import (NATURAL_EYES, Attempt, check_history, descend, drop_to, eat, next_stage,
+                                 received_cobble, required_frames, verify_attempt)
 from survival_supplies import defend_path, repair_footing
-from survival_wing import Guard
+from survival_trophy import excavation
+from survival_wing import Guard, avoid_flank
 
 
 class RouteTest(unittest.TestCase):
@@ -42,6 +45,85 @@ class RouteTest(unittest.TestCase):
             self.assertTrue(all(math.dist(a, b) == 1 for a, b in zip(path, path[1:])))
             self.r.pos = (wing + .5, 65., 8.5)
             self.assertEqual(fortress_path(self.r), path)
+
+    def test_reward_tracker_retires_only_the_visible_orb(self):
+        initial = struct.pack('>ddd', 0., 88., 0.)
+        moved = struct.pack('>ddd', -4.5, 64., 4.25)
+        packets = [(1, vi(uid) + bytes(16) + vi(kind) + initial + bytes(5), 0)
+                   for uid, kind in ((101, 49), (102, 49), (103, 71), (301, 49))]
+        packets.extend(((0x7a, vi(101)+vi(1)+vi(1), 0), (0x4b, vi(1)+vi(102), 0),
+                        (0x7b, vi(103)+moved+bytes(37), 0), (0x7b, vi(301)+moved+bytes(37), 0)))
+        self.assertEqual(remaining_orbs(packets), {301: (-4.5, 64., 4.25)})
+        packets.append((0x7b, vi(301)+initial+bytes(35)+b'\x08\x00', 0))
+        with self.assertRaises(AssertionError):
+            remaining_orbs(packets)
+
+    def test_surrounded_at_the_blaze_cage(self):
+        self.r.pos = (45.5, 67., 33.5)
+        floor = {(46, 66, 33): 'nether_bricks', (44, 66, 33): 'nether_bricks'}
+        self.r.block = lambda cell: floor.get(cell, 'air')
+        mobs = {26: dict(type=14, x=45.8, y=67., z=34.7)}
+        self.assertIsNone(avoid_flank(self.r, mobs))
+        mobs[82] = dict(type=14, x=45.6, y=67., z=32.22)
+        self.assertEqual(avoid_flank(self.r, mobs), (44, 67, 33))
+        floor[(44, 67, 33)] = 'nether_brick_fence'
+        self.assertEqual(avoid_flank(self.r, mobs), (46, 67, 33))
+        floor[(46, 67, 33)] = 'fire'
+        self.assertIsNone(avoid_flank(self.r, mobs))
+
+    def test_opt_in_egg_and_low_food_branches(self):
+        data = dict(travel=[('supplies', ()), ('farm', ())],
+                    items=dict(ENDER_EYE=7, BLAZE_POWDER=2, CARROT=4))
+        checkpoint = SimpleNamespace(stage='foray', data=data)
+        self.assertEqual(next_stage(checkpoint), ('gather', 9))
+        data['items']['CARROT'] = 3
+        self.assertEqual(next_stage(checkpoint), ('harvest', None))
+        data['travel'].append(('harvest', ()))
+        self.assertEqual(next_stage(checkpoint), ('gather', 9))
+        checkpoint.stage = 'dragon'
+        self.assertEqual(next_stage(checkpoint), ('home', None))
+        self.assertEqual(next_stage(checkpoint, take_egg=True), ('egg', None))
+        checkpoint.stage = 'egg'
+        self.assertEqual(next_stage(checkpoint), ('home', None))
+
+    def test_trophy_uses_a_clear_shaft_and_keeps_off_the_exit(self):
+        self.r.dimension = 2
+        terrain = {(x, y, 0): 'end_stone' for x in range(6) for y in range(64, 67)}
+        egg = 5, 67, 0
+        terrain[egg] = 'dragon_egg'
+        self.r.block = lambda cell: terrain.get(cell, 'air')
+        cost, steps, face = excavation(self.r, egg)
+        self.assertEqual((cost, steps[-1], face), (4, (4, 67, 0), 4))
+        for cell, kind in (((5, 66, 0), 'bedrock'), ((4, 65, 0), 'cave_air'),
+                           ((3, 67, 0), 'end_portal'), ((4, 69, 0), 'end_stone')):
+            with patch.dict(terrain, {cell: kind}):
+                self.assertIsNone(excavation(self.r, egg))
+
+    def test_trophy_cannot_appear_on_the_return_leg(self):
+        frames = [['frame', list(p)] for p in required_frames().values() if p not in NATURAL_EYES]
+        row = dict(stage='dragon', account=PLAYER, permission_level=0, seed=SEED, difficulty=2, spawn=SPAWN,
+                   travel=frames, items={'COBBLESTONE': 3}, mined={}, health=20, food=20,
+                   blaze_kills=0, enderman_kills=0, elapsed_seconds=1., outgoing_play={'0x1d': 1})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            past = root / 'history'
+            past.mkdir()
+            (past / '1.json').write_text(json.dumps(row), encoding='utf8')
+            collected = dict(row, stage='egg', elapsed_seconds=2., items={'DRAGON_EGG': 1, 'TORCH': 1, 'END_STONE': 2},
+                             mined={'wall_torch': 1, 'torch': 1, 'end_stone': 4},
+                             travel=frames+[['egg', [1.5, 65, -2.5]]])
+            home = dict(collected, stage='home', elapsed_seconds=3.)
+            with self.assertRaises(AssertionError):
+                check_history(root, home)
+            self.assertEqual(check_history(root, collected), 2)
+            with self.assertRaises(AssertionError):
+                check_history(root, dict(collected, mined={'end_stone': 4}))
+            with self.assertRaises(AssertionError):
+                check_history(root, dict(collected, items=dict(collected['items'], COBBLESTONE=1)))
+            (past / '2.json').write_text(json.dumps(collected), encoding='utf8')
+            self.assertEqual(check_history(root, home), 3)
+            with self.assertRaises(AssertionError):
+                check_history(root, dict(home, items={}))
 
     def test_planner_requires_a_block_for_each_rise_and_jump_headroom(self):
         terrain = {(0, 66, 0): 'stone', (1, 69, 0): 'dirt', (2, 71, 0): 'grass_block'}
@@ -107,6 +189,26 @@ class RouteTest(unittest.TestCase):
         packets.append((0x4b, vi(1) + vi(401), 0))
         fight.scan()
         self.assertEqual(fight.incoming(), (15., None))
+
+    @patch('survival_hunt.time.monotonic')
+    def test_enderman_counterattack_window(self, clock):
+        clock.return_value = 10.
+        fight = Encounter(self.r)
+        fight.actors[37] = dict(type=41, x=.5, y=67., z=2.)
+        wear = 24
+        guard = SimpleNamespace(target=37, active=True, damage=lambda: wear)
+        self.assertFalse(fight.counter_opening(37, guard))
+        wear += 8
+        clock.return_value += .05
+        self.assertTrue(fight.counter_opening(37, guard))
+        self.assertFalse(fight.counter_opening(37, guard))
+        wear += 8
+        clock.return_value += .11
+        self.assertFalse(fight.counter_opening(37, guard))
+        fight.actors[38] = dict(type=41, x=3., y=67., z=2.)
+        wear += 8
+        clock.return_value += .04
+        self.assertFalse(fight.counter_opening(37, guard))
 
     @patch('survival_wing.time.monotonic')
     def test_return_to_portal_keeps_shield_available_for_late_volleys(self, clock):
@@ -368,6 +470,12 @@ class RouteTest(unittest.TestCase):
         bot.packets.append((0x7a, vi(123) + vi(1) + vi(3), 0))
         with self.assertRaises(AssertionError):
             received_cobble(bot, 0)
+
+    @patch('survival_stronghold.health', return_value=(20., 19))
+    def test_save_food_when_uninjured(self, _):
+        self.r.pocket.total = lambda _: 4
+        eat(self.r, target=19)
+        self.assertEqual(self.sent, [])
 
 
 if __name__ == '__main__':

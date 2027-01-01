@@ -106,13 +106,14 @@ class Guard:
         # Keep all visible threats in the forward half-plane when possible.
         # When surrounded, face the closest projectile (or nearest attacker).
         threats = []
-        incoming = 0
+        incoming = {}
         for uid, mob in self.encounter.actors.items():
             projectile = mob['type'] in (6, 52, 118)
-            if mob['type'] == 52:
-                if incoming == 0:
-                    incoming = self.encounter.incoming(20.)[1]
-                if uid != incoming:
+            if mob['type'] in (52, 118) and 'velocity' in mob:
+                kind = mob['type']
+                if kind not in incoming:
+                    incoming[kind] = self.encounter.incoming(20., kind=kind)[1]
+                if uid != incoming[kind]:
                     continue
             if mob['type'] == 6 and time.monotonic() - mob['moving'] > .22:
                 continue  # embedded arrow
@@ -195,6 +196,39 @@ class Guard:
         print('PASS offhand shield returned after combat, damage', self.wear, '->', damage, flush=True)
 
 
+def avoid_flank(r, actors):
+    """Step out of a crossfire before exposing our back during a jump."""
+    nearby = [(m['x'], m['z']) for m in actors.values() if m['type'] == 14
+              and abs(m['y'] - r.pos[1]) < 2 and math.hypot(m['x'] - r.pos[0], m['z'] - r.pos[2]) < 3.5]
+    if len(nearby) < 2:
+        return None
+
+    def risk(x, z):
+        local = [(a - x, c - z) for a, c in nearby]
+        distances = [math.hypot(dx, dz) for dx, dz in local]
+        bearings = sorted(math.atan2(dx, dz) for (dx, dz), d in zip(local, distances) if d < 2.6)
+        if not bearings:
+            return 0.
+        bearings.append(bearings[0] + math.tau)
+        spread = math.tau - max(b - a for a, b in zip(bearings, bearings[1:]))
+        return 2 * sum(d < 2.05 for d in distances) + spread
+
+    x, y, z = map(math.floor, r.pos)
+    current = risk(r.pos[0], r.pos[2])
+    if current < 4.1:  # a single close opponent, or two in a tight arc
+        return None
+    moves = []
+    for a, c in ((x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)):
+        if (r.block((a, y - 1, c)) != 'nether_bricks'
+                or any(r.block((a, h, c)) != 'air' for h in (y, y + 1))
+                or any(math.hypot(a + .5 - px, c + .5 - pz) < .85 for px, pz in nearby)):
+            continue
+        score = risk(a + .5, c + .5)
+        if score + .65 < current:
+            moves.append((score, abs(c - 8), (a, y, c)))
+    return min(moves)[-1] if moves else None
+
+
 def raid(r, encounter, path):
     from survival_route_probe import EMPTY
     shield = Guard(r, encounter)
@@ -270,11 +304,19 @@ def raid(r, encounter, path):
     contact_start = 0
     blocked_before = shield.wear
     missed_drops = set()
+    last_dodge = 0.
     while True:
         encounter.scan()
         maintain_guard()
         if r.pocket.total('BLAZE_ROD') > rods and r.blaze_kills > kills:
             break
+        if time.monotonic() - last_dodge > 1.:
+            away = avoid_flank(r, encounter.actors)
+            if away:
+                print('GUARD sidestep', r.pos, 'to', away, flush=True)
+                walk(away)
+                last_dodge = time.monotonic()
+                continue
         dist, uid = encounter.nearest(14)
         # Knockback can switch which blaze is closest after every strike.
         # Finish an already-wounded one if it is still within melee reach.

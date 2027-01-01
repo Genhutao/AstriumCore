@@ -344,6 +344,41 @@ def defend_path(r, route):
     return walked
 
 
+def harvest(r):
+    """Supplement a long hunt from a second village with its own mature field."""
+    check(not any(label == 'harvest' for label, _ in r.stops), 'second field already harvested')
+    eat(r, target=15)
+    edge = (-4, 93, -30)
+    walk(r, edge, patrol=bool(r.pocket.total('SHIELD')))
+    if r.pocket.total('SHIELD'):
+        clear_worksite(r)
+    check(r.pos == (-3.5, 93., -29.5), 'no safe approach to the second field', r.pos)
+    r.select()
+    before = r.pocket.total('CARROT')
+    for z in (-29, -28, -27):
+        cell = -4, 93, z
+        check(r.block(cell) == 'carrots' and 'age=7' in r.registry.state_string(r.block_state(cell)),
+              'missing mature carrot', cell)
+        old = r.pocket.total('CARROT')
+        r.dig(cell, 'carrots', 0, 2)
+        r.step(*cell)
+        deadline = time.monotonic() + 4.
+        while r.pocket.total('CARROT') == old and time.monotonic() < deadline:
+            time.sleep(.05)
+            r.pocket.refresh()
+        check(r.pocket.total('CARROT') > old, 'missed carrot pickup', cell)
+    for z in (-28, -29, -30):
+        r.step(-4, 93, z)
+    r.pocket.refresh()
+    collected = r.pocket.total('CARROT') - before
+    check(3 <= collected <= 15, 'unexpected carrot drops', collected)
+    r.harvest['CARROT'] += collected
+    eat(r, target=19)
+    settle(r)
+    r.stops.append(('harvest', r.pos))
+    result(f'collected {collected} carrots from three mature plants at the second village')
+
+
 def farm(r):
     from survival_stronghold import FARM
     from survival_route_probe import FARM_OVEN

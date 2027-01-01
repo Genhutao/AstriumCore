@@ -44,7 +44,7 @@ class Encounter:
                     actor = self.actors[loc['id']]
                     if actor['type'] == 6 and any(actor[a] != loc[a] for a in ('x', 'y', 'z')):
                         actor['moving'] = time.monotonic()
-                    if actor['type'] == 52:
+                    if actor['type'] in (52, 118):
                         _, start = fp.read_vi(raw)
                         actor['velocity'] = struct.unpack_from('>ddd', raw, start + 24)
                     actor.update(loc)
@@ -84,14 +84,14 @@ class Encounter:
                     for uid, a in self.actors.items() if a['type'] == kind and uid not in skip),
                    default=(math.inf, None))
 
-    def incoming(self, radius=15.):
-        """Only consider fireballs approaching this player, not shots flying back."""
+    def incoming(self, radius=15., *, kind=52):
+        """Ignore an outgoing or already missed fireball when aiming a shield."""
         x, y, z = self.r.pos
         nearest = (radius, None)
         for uid, ball in self.actors.items():
-            if ball['type'] != 52 or 'velocity' not in ball:
+            if ball['type'] != kind or 'velocity' not in ball:
                 continue
-            delta = ball['x'] - x, ball['y'] + .5 - y - 1.62, ball['z'] - z
+            delta = ball['x'] - x, ball['y'] + (.5 if kind == 52 else .15625) - y - 1.62, ball['z'] - z
             dist = math.hypot(*delta)
             if dist >= nearest[0]:
                 continue
@@ -100,7 +100,7 @@ class Encounter:
             if towards <= 0:
                 continue
             # Fast-moving balls sometimes pass overhead on a descent.
-            if dist**2 - towards**2 / sum(v*v for v in vel) <= 4.**2:
+            if dist**2 - towards**2 / sum(v*v for v in vel) <= (4. if kind == 52 else 2.)**2:
                 nearest = dist, uid
         return nearest
 
@@ -213,6 +213,20 @@ class Encounter:
         time.sleep(.16)
         return True
 
+    def counter_opening(self, uid, guard):
+        """Watch for a single blocked Normal enderman hit before starting a jump."""
+        mob = self.actors[uid]
+        now = time.monotonic()
+        stamp, wear = mob.get('shield', (0., -1))
+        current = guard.damage()
+        mob['shield'] = (now, current)
+        # A twelve-tick jump plus five ticks to raise the shield must fit
+        # within the twenty-tick attack interval. Use the older sample as
+        # the conservative lower bound for when the shield took damage.
+        return (guard.target == uid and guard.active and wear >= 0 and current == wear + 8
+                and 0 <= now - stamp <= .08 and self.incoming(20.)[1] is None
+                and self.nearest(41, {uid})[0] > 5.5)
+
 
 
 def path_to(r, goal, reach, *, garden=False, climb=0):
@@ -233,6 +247,9 @@ def path_to(r, goal, reach, *, garden=False, climb=0):
         # The north side of the original frame may be the only land exit
         # after an explosion. Crossing straight through is below the delay.
         air += ('short_grass', 'nether_portal', 'torch', 'wall_torch')
+    elif r.dimension == 2:
+        floors.update(('end_stone', 'bedrock', 'cobblestone', 'obsidian'))
+        air += ('wall_torch', 'torch')
     gx, gy, gz = goal
     seen = {start: None}
     blocks = {start: 0} if climb else None
@@ -399,6 +416,7 @@ def pearls(route, amount=1):
             continue
         target = destination(uid)
         elapsed = time.monotonic() - encounter.last_hit
+        jump = None
         if encounter.actors[uid].get('hurt_until', 0.) > time.monotonic():
             if guard:
                 guard.raise_shield()
@@ -408,6 +426,10 @@ def pearls(route, amount=1):
             # The enderman closes after a hit. Keep facing it through the
             # counterattack, then use its regular one-second attack cooldown.
             guard.raise_shield()
+            if uid not in encounter.actors:
+                continue
+            if dist <= 2.75 and elapsed >= .7 and encounter.counter_opening(uid, guard):
+                jump = guard
             if elapsed < .7 or (elapsed < 5 and guard.damage() == blocked_before):
                 time.sleep(.04)
                 continue
@@ -440,9 +462,10 @@ def pearls(route, amount=1):
             time.sleep(remaining)
             continue
         if guard:
-            guard.release()
+            if not jump:
+                guard.release()
             blocked_before = guard.damage()
-        if encounter.swing(uid, min(2.45, max(.4, route.pos[1] + 1.62 - target[1]))):
+        if encounter.swing(uid, min(2.45, max(.4, route.pos[1] + 1.62 - target[1])), jump_guard=jump):
             engaged = None
             route.enderman_kills += 1
             print('ENDERMAN killed', uid, target, 'hits', route.sword_hits, flush=True)
@@ -457,6 +480,10 @@ def pearls(route, amount=1):
             encounter.scan()
             if amount > 1:
                 print('PEARLS', route.pocket.total('ENDER_PEARL'), '/', amount, flush=True)
+            if route.pocket.total('ENDER_PEARL') < amount and route.enderman_kills - previous <= 4:
+                # A real kill with no usable drop is progress. Allow up to
+                # three extra minutes for the search, never an idle loop.
+                encounter.deadline += 45
             if any(route.pocket.total(food) for food in ('CARROT', 'BAKED_POTATO', 'BREAD')):
                 from survival_stronghold import eat
                 eat(route, target=17)
