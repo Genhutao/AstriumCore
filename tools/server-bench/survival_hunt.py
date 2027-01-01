@@ -1,0 +1,371 @@
+"""Movement and melee for the optional survival_route_probe.py --blaze leg."""
+from __future__ import annotations
+
+import heapq
+import math
+import struct
+import time
+
+import functional_probe as fp
+from mob_probe import parse_add_entity, parse_remove, parse_sync_position
+
+
+def require(ok, *context):
+    if not ok:
+        raise AssertionError(context)
+    return ok
+
+
+class Encounter:
+    def __init__(self, route):
+        self.r = route
+        self.bot = route.bot
+        self.offset = route.entity_start
+        self.actors = {}
+        self.last_hit = 0
+        self.misses = 0
+        self.last_volley = 0
+        self.deadline = time.monotonic() + 145
+
+    def scan(self):
+        end = len(self.bot.packets)
+        for pid, raw, _ in self.bot.packets[self.offset:end]:
+            if pid == 1:
+                row = parse_add_entity(raw)
+                if row['type'] == 6:
+                    row['moving'] = time.monotonic()
+                if row['type'] in (6, 14, 41, 71, 118, 150, 115, 32, 124):
+                    self.actors[row['id']] = row
+                if row['type'] == 118:
+                    self.last_volley = time.monotonic()
+            elif pid == 0x23:
+                loc = parse_sync_position(raw)
+                if loc['id'] in self.actors:
+                    actor = self.actors[loc['id']]
+                    if actor['type'] == 6 and any(actor[a] != loc[a] for a in ('x', 'y', 'z')):
+                        actor['moving'] = time.monotonic()
+                    actor.update(loc)
+            elif pid == 0x4b:
+                for wire in parse_remove(raw):
+                    self.actors.pop(wire, None)
+            elif pid == 0x61:
+                uid, offset = fp.read_vi(raw)
+                mob = self.actors.get(uid)
+                if mob and mob['type'] == 14 and raw[offset:] in (
+                        b'\x10\0\x01\xff', b'\x10\0\0\xff'):
+                    # Blaze.DATA_FLAGS_ID bit zero marks the start of its
+                    # sixty-tick charge, followed by a three-shot volley.
+                    if raw[offset + 2] & 1:
+                        mob.setdefault('charged', time.monotonic())
+                    else:
+                        mob.pop('charged', None)
+                elif mob and mob['type'] == 41 and raw[offset:offset+2] == b'\x11\x08':
+                    # The native observer sends DATA_CREEPY first. A former
+                    # target can teleport back while we are pursuing another.
+                    mob['angry'] = bool(raw[offset + 2])
+            elif pid == 0x22 and raw[4] == 2:
+                uid = struct.unpack_from('>i', raw)[0]
+                if uid in self.actors:
+                    self.actors[uid]['hurt_until'] = time.monotonic() + .52
+            elif pid == 0x42:
+                raise AssertionError(('death en route', self.r.pos, self.r.blaze_kills))
+        self.offset = end
+        self.r.pocket.refresh()
+        require(time.monotonic() < self.deadline, 'hunt timeout', self.r.pos, self.actors)
+
+    def nearest(self, kind, skip=()):
+        x, y, z = self.r.pos
+        return min(((math.dist((x, y, z), (a['x'], a['y'], a['z'])), uid)
+                    for uid, a in self.actors.items() if a['type'] == kind and uid not in skip),
+                   default=(math.inf, None))
+
+    def swing(self, uid, aim):
+        mob = self.actors[uid]
+        if mob.get('hurt_until', 0.) > time.monotonic():
+            return False
+        x, y, z = self.r.pos
+        dx, dy, dz = mob['x'] - x, mob['y'] + aim - y - 1.62, mob['z'] - z
+        yaw = math.degrees(math.atan2(-dx, dz))
+        pitch = math.degrees(math.atan2(-dy, math.hypot(dx, dz)))
+        self.bot.send(0x1f, struct.pack('>ffB', yaw, pitch, 1))
+        mark = len(self.bot.packets)
+        self.bot.send(0x19, fp.vi(uid) + fp.vi(1) + b'\0')
+        self.last_hit = time.monotonic()
+        frame = self.bot.wait_packet(lambda p: p[0] == 0x42 or
+                                     (p[0] == 0x22 and p[1][:4] == struct.pack('>i', uid)
+                                      and p[1][4] in (2, 3)), .4, mark)
+        require(not frame or frame[0] != 0x42, 'death in combat', self.r.pos, uid)
+        self.r.pocket.refresh()
+        damage = self.r.pocket.slots[36 + self.r.hot][2].get(3, 0)
+        if damage == self.r.sword_hits:
+            # Environmental damage (e.g. burning) also sends status 2. It
+            # can make the next swing immune. Never count it as a sword hit.
+            self.misses += 1
+            require(self.misses <= 6 and (not frame or frame[1][4] != 3),
+                    'unconfirmed damage or death', self.r.pos, mob, damage)
+            mob['hurt_until'] = time.monotonic() + .52
+            return False
+        require(frame, 'accepted attack missing', self.r.pos, mob, self.bot.error)
+        require(damage == self.r.sword_hits + 1, 'sword damage mismatch', damage, self.r.sword_hits)
+        self.misses = 0
+        self.r.sword_hits += 1
+        mob['swings'] = mob.get('swings', 0) + 1
+        if frame[1][4] != 3:
+            return False
+        require(self.bot.wait_packet(lambda p: p[0] == 0x4b and uid in parse_remove(p[1]),
+                                     2, mark), 'death without removal', uid)
+        time.sleep(.16)
+        return True
+
+
+
+def path_to(r, goal, reach, *, garden=False):
+    """Route over received terrain only. Never request an unseen column."""
+    start = tuple(map(math.floor, r.pos))
+    floors = {'netherrack', 'warped_nylium', 'crimson_nylium', 'blackstone', 'basalt',
+              'soul_soil', 'gravel', 'nether_quartz_ore', 'nether_gold_ore', 'nether_bricks'}
+    air = ('air', 'cave_air', 'void_air')
+    if garden:
+        # The two wart beds beside the spawner are walkable. Drops can
+        # settle among the crops, one eighth of a block below the aisle.
+        start = (start[0], math.ceil(r.pos[1]), start[2])
+        floors.add('soul_sand')
+        air += ('nether_wart', 'fire', 'soul_fire')
+    if not r.dimension:
+        floors.update(('grass_block', 'dirt', 'stone', 'sand', 'coarse_dirt', 'podzol',
+                       'cobblestone', 'oak_planks', 'obsidian'))
+        # The north side of the original frame may be the only land exit
+        # after an explosion. Crossing straight through is below the delay.
+        air += ('short_grass', 'nether_portal', 'torch', 'wall_torch')
+    gx, gy, gz = goal
+    seen = {start: None}
+    queue = [(0., 0, start)]
+    while queue and len(seen) < 2400:
+        _, cost, cell = heapq.heappop(queue)
+        x, y, z = cell
+        if math.dist((x + .5, y, z + .5), goal) <= reach:
+            result = []
+            while cell != start:
+                result.append(cell)
+                cell = seen[cell]
+            return result[::-1]
+        for xx, zz in ((x + 1, z), (x - 1, z), (x, z - 1), (x, z + 1)):
+            if (xx >> 4, zz >> 4) not in r.chunks:
+                continue
+            for yy in ((y,) if garden else (y, y - 1, y + 1)):
+                nxt = xx, yy, zz
+                if nxt in seen or r.block((xx, yy - 1, zz)) not in floors:
+                    continue
+                if any(r.block((xx, h, zz)) not in air for h in range(yy, max(yy, y) + 2)):
+                    continue
+                if yy > y and r.block((x, y + 2, z)) not in air:
+                    continue
+                seen[nxt] = (x, y, z)
+                estimate = abs(xx + .5 - gx) + abs(zz + .5 - gz) + abs(yy - gy) * .25
+                heapq.heappush(queue, (cost + 1 + estimate, cost + 1, nxt))
+                break
+    return None
+
+
+def pearls(route, amount=1):
+    """Follow a visible, naturally spawned enderman on foot and retrieve a real drop."""
+    encounter = Encounter(route)
+    encounter.deadline += 120 + (amount - 1) * 130
+    previous = route.enderman_kills
+    route.select('STONE_SWORD')
+    guard = None
+    if route.pocket.total('SHIELD'):
+        from survival_wing import Guard
+        guard = Guard(route, encounter, species=41)
+    trail = [tuple(map(math.floor, route.pos))]
+    ignored = set()
+    # A provoked enderman can teleport across a ledge that we cannot path
+    # around. Ignore a failed route, never a nearby returning attacker.
+    provoked = set()
+
+    def walk(cell):
+        # Look at the ground while travelling, not into the eyes of a
+        # second enderman directly behind the current target.
+        if guard and not guard.active:
+            route.bot.send(0x1f, struct.pack('>ffB', 0., 62., 1))
+        route.step(*cell, guarded=guard.face if guard and guard.active else False)
+        if cell in trail:
+            # Wandering targets lead the scout in loops. Keep only the
+            # walkable path back to the origin, not every historical step.
+            del trail[trail.index(cell) + 1:]
+        else:
+            trail.append(cell)
+
+    def destination(uid):
+        mob = encounter.actors[uid]
+        return mob['x'], mob['y'], mob['z']
+
+    # These are terrain waypoints near the warped forest, not mob positions.
+    east = [(24.5, 36., -19.5), (41.5, 44., -18.5), (46.5, 45., -21.5),
+            (44.5, 43., -6.5), (41.5, 38., -29.5), (55.5, 33., -37.5),
+            (64.5, 38., -43.5), (64.5, 38., -58.5)]
+    west = [(-13.5, 38., -18.5), (-28.5, 40., -18.5), (-41.5, 52., -20.5),
+            (-56.5, 49., -20.5), (-67.5, 45., -24.5), (-81.5, 32., -25.5),
+            (-86.5, 32., -35.5), (-97.5, 35., -39.5), (-110.5, 32., -41.5)]
+    patrol = east
+    waypoints = iter(patrol)
+    next_point = None
+    engaged = None
+    while True:
+        encounter.scan()
+        threat = min(((math.dist(route.pos, destination(key)), key)
+                      for key, mob in encounter.actors.items() if mob['type'] == 41
+                      and (key in provoked or mob.get('angry'))), default=(math.inf, None))
+        if route.pocket.total('ENDER_PEARL') >= amount and threat[0] > 5.5:
+            break
+        if guard and threat[0] <= 5.5 and threat[1] != engaged and (
+                engaged not in encounter.actors or math.dist(route.pos, destination(engaged)) > 3.15):
+            engaged = guard.target = threat[1]
+            ignored.discard(engaged)
+            guard.raise_shield()
+            blocked_before = guard.damage()
+            print('GUARD returning enderman', engaged, 'at', route.pos, flush=True)
+            time.sleep(.3)
+            continue
+        if engaged in encounter.actors:
+            uid = engaged
+            dist = math.dist(route.pos, destination(uid))
+        else:
+            if guard:
+                guard.release()
+            dist, uid = encounter.nearest(41, ignored)
+        if uid is None:
+            if next_point is None:
+                next_point = next(waypoints, None)
+            if next_point is None:
+                # Natural spawns are throttled. Retrace our own trail out of
+                # the local cap, then check newly received terrain on return.
+                while len(trail) > 1:
+                    walk(trail[-2])
+                    encounter.scan()
+                    if encounter.nearest(41, ignored)[1] is not None:
+                        break
+                ignored.clear()
+                patrol = west if patrol is east else east
+                waypoints = iter(patrol)
+                time.sleep(.4)
+                continue
+            steps = path_to(route, next_point, 2.5)
+            if not steps:
+                next_point = None
+                continue
+            walk(steps[0])
+            continue
+        target = destination(uid)
+        elapsed = time.monotonic() - encounter.last_hit
+        if encounter.actors[uid].get('hurt_until', 0.) > time.monotonic():
+            if guard:
+                guard.raise_shield()
+            time.sleep(.04)
+            continue
+        if uid == engaged and guard:
+            # The enderman closes after a hit. Keep facing it through the
+            # counterattack, then use its regular one-second attack cooldown.
+            guard.raise_shield()
+            if elapsed < .7 or (elapsed < 5 and guard.damage() == blocked_before):
+                time.sleep(.04)
+                continue
+        elif uid == engaged and elapsed < .7:
+            # Back away along cleared ground while the stone sword recharges.
+            if dist < 3.3 and len(trail) > 1:
+                walk(trail[-2])
+            else:
+                time.sleep(.04)
+            continue
+        if dist > 3.15:
+            if uid == engaged and elapsed < 1.4:
+                time.sleep(.04)
+                continue
+            steps = path_to(route, target, 2.85)
+            if not steps:
+                ignored.add(uid)
+                engaged = None
+                print('ENDERMAN unreachable', uid, target, flush=True)
+                continue
+            if guard and (uid != engaged or dist > 5.5):
+                guard.release()
+            walk(steps[0])
+            continue
+        remaining = encounter.last_hit + .7 - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+            continue
+        if guard:
+            guard.release()
+            blocked_before = guard.damage()
+        if encounter.swing(uid, min(2.45, max(.4, route.pos[1] + 1.62 - target[1]))):
+            engaged = None
+            route.enderman_kills += 1
+            print('ENDERMAN killed', uid, target, 'hits', route.sword_hits, flush=True)
+            encounter.scan()
+            drop, loot = encounter.nearest(71)
+            if drop < 4.5:
+                steps = path_to(route, destination(loot), 1.1)
+                if steps:
+                    for cell in steps:
+                        walk(cell)
+            time.sleep(.65)
+            encounter.scan()
+            if amount > 1:
+                print('PEARLS', route.pocket.total('ENDER_PEARL'), '/', amount, flush=True)
+            if any(route.pocket.total(food) for food in ('CARROT', 'BAKED_POTATO', 'BREAD')):
+                from survival_stronghold import eat
+                eat(route, target=17)
+                route.select('STONE_SWORD')
+            if (guard and guard.damage() > 255 and route.pocket.total('SHIELD') and
+                    route.pocket.total('ENDER_PEARL') < amount):
+                guard.remove()
+                guard = Guard(route, encounter, species=41)
+        else:
+            engaged = uid
+            provoked.add(uid)
+            if guard:
+                guard.target = uid
+                guard.raise_shield()
+    if guard:
+        guard.remove()
+    require(route.enderman_kills > previous and route.tool_wear('STONE_SWORD') == route.sword_hits,
+            'enderman attack accounting')
+    route.nether_loot['ENDER_PEARL'] = route.pocket.total('ENDER_PEARL')
+    route.stops.append(('ender_pearl', route.pos))
+    print('PASS collected', route.nether_loot['ENDER_PEARL'], 'natural enderman drop(s) at', route.pos, flush=True)
+    end = trail[0]
+    direct = path_to(route, (end[0] + .5, end[1], end[2] + .5), .01)
+    for cell in (direct if direct is not None else reversed(trail[:-1])):
+        route.step(*cell)
+    require(route.pos == (end[0] + .5, end[1], end[2] + .5), 'missed return path', route.pos, end)
+
+
+def hunt(route):
+    from survival_wing import raid
+    encounter = Encounter(route)
+    route.select('STONE_SWORD')
+    # Follow the central safe lane to the west wing, then the two steps
+    # and the open passage through its south wall. No mob is summoned.
+    trail = [(x, 65, 8) for x in range(-2, -49, -1)]
+    if route.pos == (-1.5, 65., 8.5):
+        for cell in trail[1:]:
+            encounter.scan()
+            route.step(*cell)
+    require(route.pos == (-47.5, 65., 8.5), 'wrong fortress wing', route.pos)
+    earlier = route.blaze_kills
+    raid(route, encounter, trail)
+    require(route.blaze_kills > earlier, 'a blaze rod without a kill')
+    route.stops.append(('blaze_rod', route.pos))
+    for cell in reversed(trail[:-1]):
+        encounter.scan()
+        route.step(*cell)
+    encounter.scan()
+    require(route.tool_wear('STONE_SWORD') == route.sword_hits, 'sword wear', route.sword_hits)
+    rods = route.pocket.total('BLAZE_ROD')
+    route.pocket.craft('BLAZE_POWDER', 2, BLAZE_ROD=[1])
+    route.pocket.close()
+    route.nether_loot['BLAZE_ROD'] = rods - 1
+    route.nether_loot['BLAZE_POWDER'] = 2
+    print('PASS', route.blaze_kills - earlier, 'new blaze kills,', rods,
+          'rods collected, one crafted into two blaze powder', flush=True)

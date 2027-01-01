@@ -1,0 +1,769 @@
+"""Continue the no-command 774 survival route in a copy of a successful Normal save."""
+
+from __future__ import annotations
+
+from collections import Counter
+from copy import copy
+import hashlib
+import json
+import math
+from pathlib import Path
+import shutil
+import struct
+import tempfile
+import time
+import zipfile
+
+import functional_probe as fp
+from survival_hunt import path_to
+from survival_route_probe import (AIR, EMPTY, PLAYER, SEED, SPAWN, SURVIVAL_PACKETS, Route, check, item,
+                                  profile, result, world)
+
+FARM = (10, 89, -13)
+SHAFT = (22, 90, -43)
+TABLE = (23, 90, -43)
+FRAME = (23, -35, -42)
+IN_END = ('end', 'island', 'crystal', 'perch', 'dragon')
+NATURAL_EYES = {(24, -35, -42), (26, -35, -40)}
+
+
+def required_frames():
+    """Approach each empty portal frame from the path outside the ring."""
+    frames = {(x, -43): (x, -35, -42) for x in (23, 24, 25)}
+    frames.update({(27, z): (26, -35, z) for z in (-41, -40, -39)})
+    frames.update({(x, -37): (x, -35, -38) for x in (25, 24, 23)})
+    frames.update({(21, z): (22, -35, z) for z in (-39, -40, -41)})
+    return frames
+
+
+def gear(inventory):
+    return [row for row in inventory if row['id'].endswith(
+        ('_sword', '_pickaxe', ':shield', ':flint_and_steel'))]
+
+
+def hashes(root):
+    """Cover all world files, not only the player data or current dimension."""
+    def digest(path):
+        with path.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+    return {f.relative_to(root).as_posix(): digest(f) for f in sorted(root.rglob('*')) if f.is_file()}
+
+
+def check_history(root, current):
+    """Check every retained leg, including pre-numbered legacy histories."""
+    past = [json.loads(path.read_text(encoding='utf8')) for path in (root / 'history').glob('*.json')]
+    past.sort(key=lambda row: row['elapsed_seconds'])
+    last_time = 0.
+    last_travel = []
+    mined = {}
+    placed = [frame for frame in required_frames().values() if frame not in NATURAL_EYES]
+    blazes = endermen = eyes = 0
+    for row in (*past, current):
+        elapsed = row['elapsed_seconds']
+        check(math.isfinite(elapsed) and elapsed > last_time and row['account'] == PLAYER and
+              row['seed'] == SEED and tuple(row['spawn']) == SPAWN and
+              row['permission_level'] == 0 and row['difficulty'] == 2 and 0 < row['health'] <= 20,
+              'inconsistent journey settings or time', row.get('stage'), elapsed)
+        sent = row['outgoing_play']
+        check(sent and all(int(key, 16) in SURVIVAL_PACKETS and type(count) is int and count > 0
+                           for key, count in sent.items()), 'unexpected recorded PLAY packets', sent)
+        travel = row['travel']
+        check(travel[:len(last_travel)] == last_travel,
+              'changed journey history', row.get('stage'), elapsed)
+        frames = [tuple(position) for tag, position in travel if tag == 'frame']
+        stage = row.get('stage')
+        expected = 10 if stage in (*IN_END, 'home') else 1 if stage == 'frame' else 0
+        check(frames == placed[:expected], 'unexpected portal frame history', stage, frames)
+        check(all(row['mined'].get(key, 0) >= count for key, count in mined.items()),
+              'mining history decreased', stage)
+        mined = row['mined']
+        total = len(frames) + row['items'].get('ENDER_EYE', 0)
+        check(eyes <= total <= 10 and len(set(frames)) == len(frames)
+              and row['blaze_kills'] >= blazes and row['enderman_kills'] >= endermen,
+              'inconsistent eye or combat counts', row.get('stage'), total, frames)
+        blazes, endermen, eyes = row['blaze_kills'], row['enderman_kills'], total
+        last_time, last_travel = elapsed, travel
+    return len(past) + 1
+
+
+def verify(root):
+    """Read a trusted local result. Never open a socket or rewrite the world."""
+    data = json.loads((root / 'results.json').read_text(encoding='utf8'))
+    recorded = json.loads((root / 'sha256.json').read_text(encoding='utf8'))
+    check(recorded and recorded == hashes(root / 'world'), 'save hash mismatch', root)
+    legs = check_history(root, data)
+    player = profile(root, PLAYER)
+    stage = data.get('stage')
+    dimension = ('minecraft:the_end' if stage in IN_END else
+                 'minecraft:the_nether' if stage == 'wing' else 'minecraft:overworld')
+    check(player['Dimension'] == dimension and player['playerGameType'] == 0 and
+          player['Pos'] == data['saved_pos'] and player['Health'] == data['health'] and
+          player['foodLevel'] == data['food'], 'unexpected final player state', root)
+    counts, damage, seen = Counter(), {}, set()
+    for stack in player['Inventory']:
+        slot, name = stack['Slot'], stack['id'].removeprefix('minecraft:').upper()
+        check(0 <= slot < 36 and slot not in seen and stack['count'] > 0, 'invalid inventory slot', stack)
+        seen.add(slot)
+        counts[name] += stack['count']
+        wear = stack.get('components', {}).get('minecraft:damage', 0)
+        if wear:
+            damage[name] = max(damage.get(name, 0), wear)
+    check(counts == data['items'] and damage == data['damage'], 'inventory or durability mismatch', root)
+    if 'gear' in data:
+        check(data['gear'] == gear(player['Inventory']), 'individual equipment mismatch', root)
+    if stage in ('dragon', 'home'):
+        battle = data['battle']
+        check(battle['hits'] > 0 and battle['damage'] - battle['healed'] == 200,
+              'invalid final battle record', battle)
+    if stage == 'home':
+        check(player['XpTotal'] == data['xp_total'] and player['XpLevel'] == data['xp_level']
+              and data['xp_total'] == data['xp_before_dragon'] + 12000, 'incorrect XP on return')
+    result(f'checked {legs} successful legs, {len(recorded)} hashed files and {len(seen)} inventory slots')
+
+
+def saved_inventory(route, data):
+    """Require exact slots on both sides, including multiple tools of a single kind."""
+    route.pocket.refresh()
+    actual = route.pocket.slots
+    keys = {}
+    counts = Counter()
+    damage = {}
+    for row in data['Inventory']:
+        idx, key, count = row['Slot'], row['id'].removeprefix('minecraft:').upper(), row['count']
+        check(0 <= idx < 36 and count > 0, 'extraneous item', row)
+        idx += 36 if idx < 9 else 0
+        check(idx not in keys, 'duplicate slot', row)
+        keys[idx] = key
+        counts[key] += count
+        amount = row.get('components', {}).get('minecraft:damage', 0)
+        if amount:
+            damage[key] = max(damage.get(key, 0), amount)
+        check(actual[idx][:2] == (count, item(key)) and actual[idx][2].get(3, 0) == amount,
+              'wire vs save', row, actual[idx])
+    check(route.pocket.cursor == EMPTY and len(actual) == 46 and
+          set(keys) == {i for i, slot in enumerate(actual) if slot != EMPTY}, 'unknown slot', actual)
+    return counts, damage
+
+
+class Checkpoint:
+    def __init__(self, root):
+        self.root = root.resolve()
+        self.data = data = json.loads((self.root / 'results.json').read_text(encoding='utf8'))
+        check_history(self.root, data)
+        self.player = profile(self.root, PLAYER)
+        self.stage = data.get('stage', 'eye')
+        at_end = self.stage in IN_END
+        if at_end:
+            frames = [tuple(p) for place, p in data['travel'] if place == 'frame']
+            check(len(frames) == len(set(frames)) == 10 and
+                  ['minecraft:the_end', [100.5, 50., .5]] in data['travel'],
+                  'missing ten unique frame insertions and End crossing')
+        if self.stage == 'reserve':
+            items = data['items']
+            check(data['saved_pos'] == [39.5, 67., -13.5] and 'ENDER_EYE' not in items and
+                  items['IRON_INGOT'] == 1 and items['SHIELD'] == 5 and items['STONE_SWORD'] == 3 and
+                  data['blaze_kills'] == data['enderman_kills'] == 0 and
+                  data['travel'][-1][0] == 'supplies', 'missing pre-portal supplies', self.root)
+        else:
+            check(data['blaze_kills'] >= 1 and data['enderman_kills'] >= 1 and
+                  (at_end or data['items'].get('ENDER_EYE', 0) > 0),
+                  'missing valid Normal --eye results', self.root)
+        dimension = ('minecraft:the_end' if at_end else
+                     'minecraft:the_nether' if self.stage == 'wing' else 'minecraft:overworld')
+        check(self.player['Dimension'] == dimension and self.player['playerGameType'] == 0
+              and self.player['Pos'] == data['saved_pos'] and self.player['Health'] == data['health'] > 0,
+              'inconsistent player save')
+        self.before = hashes(self.root / 'world')
+        if (self.root / 'sha256.json').exists():
+            recorded = json.loads((self.root / 'sha256.json').read_text(encoding='utf8'))
+            check(recorded == self.before, 'source save has changed')
+        check(self.stage in ('reserve', 'eye', 'village', 'shaft', 'room', 'foray', 'wing', 'equipped', 'gather',
+                            'supplies', 'mine', 'farm', *IN_END),
+              'unsupported starting stage', self.stage)
+
+    def restore(self, r):
+        check(tuple(self.player['Pos']) == r.pos, 'inexact rejoin', r.pos, self.player['Pos'])
+        counts, damage = saved_inventory(r, self.player)
+        check(counts == self.data['items'] and damage == self.data['damage'],
+              'inventory does not match previous run', counts, damage)
+        r.breaks.update(self.data['mined'])
+        r.harvest.update(self.data.get('harvested', {}))
+        r.eaten.update(self.data.get('eaten', {}))
+        r.hot = next((fp.read_vi(body)[0] for pid, body, _ in reversed(r.bot.packets)
+                      if pid == 0x67), self.player.get('SelectedItemSlot', 0))
+        check(0 <= r.hot <= 8, 'invalid selected hotbar slot', r.hot)
+        r.sword_hits = r.pocket.slots[r.pocket.slot('STONE_SWORD')][2].get(3, 0)
+        if self.stage == 'reserve':
+            r.sword_hits = damage.get('STONE_SWORD', 0)
+            r.shield_uses.extend((0, row.get('components', {}).get('minecraft:damage', 0))
+                                 for row in self.player['Inventory'] if row['id'] == 'minecraft:shield')
+        r.stone_wear = self.data['damage']['STONE_PICKAXE']
+        r.blaze_kills = self.data['blaze_kills']
+        r.enderman_kills = self.data['enderman_kills']
+        if self.stage == 'wing' or self.stage in IN_END:
+            r.dimension, r.entity_start = (1 if self.stage == 'wing' else 2), 0
+        r.stops = list(self.data['travel'])
+        result(f'{PLAYER} rejoined in Normal survival at {r.pos} with matching inventory and no OP')
+
+
+def walk(r, target, *, patrol=False):
+    # The prechecked waypoints alone are fixed. Discover and validate the path
+    # using only the packets received by this session, including changed chunks.
+    r.block(target)
+    x, y, z = target
+    route = path_to(r, (x + .5, y, z + .5), .01)
+    check(route is not None, 'no path', r.pos, target, sorted(r.chunks))
+    if patrol:
+        from survival_supplies import defend_path
+        walked = defend_path(r, route)
+    else:
+        for cell in route:
+            r.step(*cell)
+        walked = len(route)
+    result(f'walked {walked} steps to {r.pos}')
+
+
+def health(r, start=0):
+    for pid, body, _ in reversed(r.bot.packets[start:]):
+        if pid == 0x66:
+            return struct.unpack_from('>f', body)[0], fp.read_vi(body, 4)[0]
+    raise AssertionError('no Set Health packet')
+
+
+def eat(r, target=0):
+    deadline = time.monotonic() + (90 if target else 35)
+    beginning = len(r.bot.packets)
+    while time.monotonic() < deadline:
+        check(not any(pid == 0x42 for pid, _, _ in r.bot.packets[beginning:]), 'death while resting')
+        hp, food = health(r)
+        if food >= 20:
+            if hp >= target:
+                return
+            time.sleep(.25)
+            continue
+        food_item = next((key for key in ('BAKED_POTATO', 'BREAD', 'CARROT')
+                          if r.pocket.total(key)), None)
+        if not food_item:
+            return
+        r.select(food_item)
+        count = r.pocket.total(food_item)
+        before = health(r)
+        start = len(r.bot.packets)
+        r.bot.send(0x40, fp.vi(0) + fp.vi(r.next_seq()) + struct.pack('>ff', 0., 0.))
+        r.wait_for(food_item, count - 1)
+        r.eaten[food_item] += 1
+        check(r.bot.wait_packet(lambda p: p[0] == 0x66 and fp.read_vi(p[1], 4)[0] > before[1], 4, start),
+              'food did not restore hunger', food_item, before, health(r))
+        result(f'ate {food_item}, health and food {before} -> {health(r)}')
+
+
+def village(r):
+    walk(r, FARM)
+    if any(place == 'village' for place, _ in r.stops):
+        eat(r, target=19)
+        return
+    r.select()
+    for z in (-12, -11, -10):
+        for x, crop in ((10, 'wheat'), (11, 'carrots')):
+            pos = (x, 89, z)
+            check('age=7' in r.registry.state_string(r.block_state(pos)), 'immature crop', pos)
+            r.dig(pos, crop, 0, 2)
+        r.step(10, 89, z)
+        r.step(11, 89, z)
+        r.step(10, 89, z)
+    for z in (-11, -12, -13):
+        r.step(10, 89, z)
+    r.wait_for('WHEAT', 3)
+    check(r.pocket.total('CARROT') >= 3, 'missing carrots', r.pocket.slots)
+    for resource in ('WHEAT', 'CARROT', 'WHEAT_SEEDS'):
+        r.harvest[resource] = r.pocket.total(resource)
+    result(f"harvested three wheat and {r.pocket.total('CARROT')} carrots")
+    eat(r, target=19)
+    r.stops.append(('village', r.pos))
+
+
+def enter_nether(r):
+    from survival_hunt import Encounter
+    from survival_wing import Guard
+    walk(r, (35, 77, -27), patrol=r.pocket.total('SHIELD') > 1 and r.pos != (35.5, 77., -26.5))
+    r.step(36, 77, -27)
+    start = len(r.bot.packets)
+    r.step(36, 78, -28)
+    guard = None
+    if r.pocket.total('SHIELD'):
+        encounter = Encounter(r)
+        encounter.scan()
+        if encounter.nearest(32)[0] < 14:
+            guard = Guard(r, encounter, species=32)
+            guard.raise_shield()
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                if any(pid in (0x42, 0x50) for pid, _, _ in r.bot.packets[start:]):
+                    break
+                guard.face(r.pos[0], r.pos[2])
+                time.sleep(.04)
+    r.cross(start, 1)
+    check(r.pos in ((.5, 40., -16.5), (1.5, 40., -16.5)), 'wrong arrival portal', r.pos)
+    r.step(math.floor(r.pos[0]), 40, -18)
+    if r.pos[0] == .5:
+        r.step(1, 40, -18)
+    if guard:
+        guard.remove()
+    # Eat on the sheltered side of the gateway, away from surface hostiles.
+    earliest = time.monotonic() + 10.25
+    eat(r, target=19)
+    return len(r.bot.packets), earliest
+
+
+def gather(r, eyes):
+    from survival_hunt import pearls
+    # A second rod can arrive while the player moves toward the first drop.
+    # Render each also through a real two-by-two recipe, never as free powder.
+    rods = r.pocket.total('BLAZE_ROD')
+    if rods:
+        before = r.pocket.total('BLAZE_POWDER')
+        for _ in range(rods):
+            r.pocket.craft('BLAZE_POWDER', 2, BLAZE_ROD=[1])
+        r.pocket.close()
+        r.wait_for('BLAZE_POWDER', before + 2 * rods)
+    current = r.pocket.total('ENDER_EYE')
+    powder = r.pocket.total('BLAZE_POWDER')
+    goal = eyes or min(10, current + powder)
+    need = goal - current
+    check(0 < need <= powder, 'hunt additional blazes before gathering', current, powder, goal)
+    first, earliest = enter_nether(r)
+    r.step(0, 40, -18)
+    pearls(r, need)
+    for _ in range(need):
+        r.pocket.craft('ENDER_EYE', 1, ENDER_PEARL=[1], BLAZE_POWDER=[2])
+    r.pocket.close()
+    check(r.pocket.total('ENDER_EYE') == goal and r.pocket.total('BLAZE_POWDER') == powder - need,
+          'missing crafted eyes', r.pocket.slots)
+    result(f'crafted {need} more eyes, {goal} now in inventory')
+    r.cross_back((0, 40, -17), first, earliest)
+
+
+def foray(r, stage):
+    """Retake the full trip from the portal to the previously built staircase."""
+    from survival_hunt import hunt
+    if r.dimension:
+        first = len(r.bot.packets)
+        if health(r)[0] < 16:
+            # Returning blazes can see down the full width of the bridge.
+            # Use two mined blocks as cover, then dismantle it from behind.
+            for x in range(-47, -42):
+                r.step(x, 65, 8)
+            for y in (65, 66):
+                r.place((-44, y, 8), 'cobblestone')
+            # Do not wait for full health next to a live spawner. A blaze
+            # can walk around the temporary cover to attack from the side.
+            eat(r, target=16)
+            r.select('STONE_PICKAXE')
+            for y in (65, 66):
+                r.dig((-44, y, 8), 'cobblestone', 15, 5)
+            result(f'rested behind a temporary stone wall, health and food {health(r)}')
+            for x in range(-44, -49, -1):
+                r.step(x, 65, 8)
+        hunt(r)
+        r.descend_bridge()
+        r.cross_back((0, 40, -17), first, 0)
+        return
+    first, earliest = enter_nether(r)
+    # The first two new stair blocks now occupy our original approach.
+    for cell in [(1, 40, -19), (1, 40, -20), (1, 40, -21), (0, 40, -21),
+                 (-1, 40, -21), (-2, 41, -21), (-2, 40, -20)]:
+        r.step(*cell)
+    for step in range(25):
+        check(r.block((-2, 40 + step, -19 + step)) == 'netherrack', 'missing stair', step)
+        r.step(-2, 41 + step, -19 + step)
+    for z in (6, 7, 8):
+        r.step(-2, 65, z)
+    result('ascended all 25 player-built steps after the restart')
+    if stage == 'wing':
+        for x in range(-3, -49, -1):
+            r.step(x, 65, 8)
+        r.stops.append(('wing', r.pos))
+        return
+    hunt(r)
+    r.descend_bridge()
+    r.cross_back((0, 40, -17), first, earliest)
+
+
+def prepare(r):
+    walk(r, SHAFT, patrol=r.pocket.total('SHIELD') > 1)
+    if r.pocket.total('SHIELD'):
+        from survival_supplies import clear_worksite
+        clear_worksite(r, minimum=4.)
+    settle(r)
+    r.pocket.refresh()
+    sticks = r.pocket.total('STICK')
+    bread = r.pocket.total('BREAD')
+    r.pocket.craft('CRAFTING_TABLE', 1, OAK_PLANKS=[1, 2, 3, 4])
+    r.pocket.close()
+    x, y, z = map(math.floor, r.pos)
+    spaces = [(x + dx, y + dy, z + dz)
+              for dx, dz in ((1, 0), (0, -1), (-1, 0), (0, 1)) for dy in (0, 1, -1)]
+    table = next((p for p in spaces if r.block(p) in AIR and
+                  r.block((p[0], p[1] - 1, p[2])) in ('grass_block', 'dirt', 'stone')), None)
+    if not table:
+        # Blast craters sometimes leave the player on a narrow ledge.
+        # Extend it before placing a bench rather than clicking in air.
+        table = next((p for p in spaces if p[1] == y and
+                      all(r.block((p[0], h, p[2])) in AIR for h in range(y - 1, y + 2))), None)
+        check(table, 'no clear and supported space for the table', r.pos)
+        r.select('COBBLESTONE')
+        r.extend_edge(table[0] - x, table[2] - z, 'cobblestone')
+        result('extended the damaged ledge with one cobblestone')
+    if table != TABLE:
+        result(f'chose a clear table location at {table}, original position contains {r.block(TABLE)}')
+    r.place(table, 'crafting_table')
+    bench = r.open(table)
+    bench.craft('BREAD', 1, WHEAT=[1, 2, 3])
+    bench.craft('STONE_PICKAXE', 1, BLACKSTONE=[1, 2, 3], STICK=[5, 8])
+    bench.close()
+    r.pocket.refresh()
+    check(r.pocket.total('BREAD') == bread + 1 and r.pocket.total('STONE_PICKAXE') == 2
+          and r.pocket.total('BLACKSTONE') == 2 and r.pocket.total('STICK') == sticks - 2,
+          'blackstone pick and bread inventory', r.pocket.slots)
+    eat(r)
+    settle(r)
+    r.stops.append(('shaft', r.pos))
+    result('crafted bread and a second stone pickaxe with Nether blackstone')
+
+
+def drop_to(r, y):
+    """Walk off the broken floor. Gravity and drag apply until the first solid surface."""
+    x, height, z = r.pos
+    check(1 <= height - y <= 4 and r.block((math.floor(x), y - 1, math.floor(z))) not in AIR,
+          'unsafe drop', r.pos, y)
+    speed = 0.
+    mark = len(r.bot.packets)
+    while height > y:
+        speed = (speed + .08) * .98
+        height = max(y, height - speed)
+        r.bot.send(0x1d, struct.pack('>dddB', x, height, z, height == y))
+        time.sleep(.05)
+    r.pos = x, float(y), z
+    check(not any(p in (0x42, 0x46, 0x50) for p, _, _ in r.bot.packets[mark:]),
+          'unsupported fall', r.pos)
+
+
+def settle(r):
+    """Recheck support after every nearby explosion, including during combat."""
+    x, top, z = map(math.floor, r.pos)
+    if r.block((x, top - 1, z)) not in AIR:
+        return
+    footing = next((h for h in range(top - 2, top - 6, -1)
+                    if r.block((x, h, z)) not in AIR), None)
+    check(footing is not None, 'unsafe crater at the worksite', r.pos)
+    drop_to(r, footing + 1)
+    result(f'found solid ground below a damaged worksite at {r.pos}')
+
+
+def descend(r):
+    x, original, z = SHAFT
+    check(r.pos[0] == x + .5 and r.pos[2] == z + .5 and original - 4 <= r.pos[1] <= original,
+          'unexpected entrance', r.pos)
+    # A saved night-time worksite can acquire a new creeper on rejoin.
+    # Guard before breaking the topsoil and follow any shallow crater down.
+    settle(r)
+    if r.pocket.total('SHIELD'):
+        from survival_supplies import clear_worksite
+        clear_worksite(r, minimum=7.)
+    settle(r)
+    top = int(r.pos[1])
+    r.select()
+    counts = Counter()
+    stone = r.pocket.total('COBBLESTONE')
+    deepslate = r.pocket.total('COBBLED_DEEPSLATE')
+    tool = None
+    wear = 0
+    sealed = False
+    times = {'grass_block': 18, 'dirt': 15, 'stone': 12, 'deepslate': 23,
+             'chiseled_stone_bricks': 12}
+    y = top - 1
+    while y >= -32:
+        pos = x, y, z
+        block = r.block(pos)
+        check(block in times, 'unexpected shaft contents', pos, block)
+        below = r.block((x, y - 1, z))
+        landing = y
+        if y == -32:
+            check(block == 'chiseled_stone_bricks' and
+                  all(r.block((x, h, z)) in AIR for h in range(-35, -32)) and
+                  r.block((x, -36, z)) == 'stone_bricks', 'unsafe roof opening')
+            landing = -35
+        elif y >= original - 4 and below in AIR:
+            # Explosions can leave a floating grass block above a crater.
+            # Only remove it after checking the entire drop and its floor.
+            base = next((h for h in range(y - 2, y - 5, -1) if r.block((x, h, z)) not in AIR), None)
+            check(base is not None and r.block((x, base, z)) in times, 'unsafe gap', pos)
+            landing = base + 1
+            result(f'checked the shallow gap below {pos}, landing at {landing}')
+        else:
+            check(below in times, 'unsafe shaft', y, below)
+        if block not in ('grass_block', 'dirt'):
+            if tool is None:
+                r.pocket.refresh()
+                idx = r.pocket.slot('STONE_PICKAXE', wear)
+                if idx < 36:
+                    r.pocket.swap_hotbar(idx, 8)
+                    idx = 44
+                tool = idx
+                r.hot = tool - 36
+                r.bot.send(0x34, struct.pack('>h', r.hot))
+                time.sleep(.1)
+            wear += 1
+        r.dig(pos, block, times[block])
+        counts[block] += 1
+        drop_to(r, landing)
+        y = landing
+        if not sealed and y <= top - 3:
+            # Seal the shaft from below before a zombie can follow us.
+            # The roof must stand on a real side face above eye height.
+            roof = x, y + 2, z
+            for dx, dz, face in ((-1, 0, 5), (1, 0, 4), (0, -1, 3), (0, 1, 2)):
+                anchor = x + dx, y + 2, z + dz
+                if r.block(anchor) not in times:
+                    continue
+                r.select('DIRT')
+                amount = r.pocket.total('DIRT')
+                r.update(r.interact(anchor, face), roof, ('dirt',))
+                r.wait_for('DIRT', amount - 1)
+                r.select()
+                # Selecting dirt may have swapped the pick into storage.
+                # Look it up again by its verified wear before mining on.
+                tool = None
+                sealed = True
+                result(f'sealed the shaft from below at {roof}')
+                break
+            check(sealed, 'no solid wall to seal the entrance', roof)
+        if tool is not None and y % 20 == 0:
+            r.pocket.refresh()
+            check(r.pocket.slots[tool][2].get(3) == wear,
+                  'shaft tool wear', y, wear, r.pocket.slots[tool])
+            print('SHAFT', y, 'fresh stone pick damage', wear, flush=True)
+        y -= 1
+    r.wait_for('COBBLESTONE', stone + counts['stone'])
+    r.wait_for('COBBLED_DEEPSLATE', deepslate + counts['deepslate'])
+    check(r.pocket.slots[tool][2].get(3) == wear, 'final tool wear', wear, r.pocket.slots[tool])
+    result(f'mined through {dict(counts)} to the stronghold at {r.pos}')
+    r.stops.append(('room', r.pos))
+
+
+def fill_ring(r, activate):
+    check(r.pos == (22.5, -35., -42.5), 'not in the stronghold', r.pos)
+    centre = [(x, -35, z) for x in range(23, 26) for z in range(-41, -38)]
+    # Visit every frame from the outside, stepping around the two torches.
+    # The waypoint key is where the player stands, not a frame to replace.
+    frames = required_frames()
+    route = ([(x, -43) for x in range(23, 28)] + [(27, z) for z in range(-42, -37)]
+             + [(26, -38)] + [(x, -37) for x in range(26, 20, -1)]
+             + [(21, z) for z in range(-38, -42, -1)])
+    def ring():
+        return {p: r.registry.state_string(r.block_state(p)) for p in frames.values()}
+
+    expected = ring()
+    check(all(v.startswith('minecraft:end_portal_frame[') for v in expected.values())
+          and {p for p, v in expected.items() if 'eye=true' in v} == NATURAL_EYES
+          and all(r.block(p) in AIR for p in centre), 'unexpected starting ring', expected)
+    r.select('ENDER_EYE')
+    amount = r.pocket.total('ENDER_EYE')
+    check(amount >= (10 if activate else 1), 'not enough collected eyes', amount)
+    used = 0
+    for x, z in route:
+        r.step(x, -35, z)
+        pos = frames.get((x, z))
+        if pos is None or 'eye=true' in expected[pos]:
+            continue
+        start = r.interact(pos)
+        r.update(start, pos, ('end_portal_frame',))
+        used += 1
+        r.wait_for('ENDER_EYE', amount - used)
+        expected[pos] = expected[pos].replace('eye=false', 'eye=true')
+        check(ring() == expected, 'frame insertion changed an orientation or neighbor', pos, ring())
+        if used < 10:
+            check(all(r.block(p) in AIR for p in centre), 'premature portal activation', used)
+        r.stops.append(('frame', pos))
+        if not activate:
+            check(pos == FRAME, 'unexpected first eye position', pos)
+            result('placed one earned eye in the twelve-frame ring, 3/12 loaded, no premature portal')
+            return
+    check(used == 10, 'unfilled frames', used)
+    for pos in centre:
+        r.update(start, pos, ('end_portal',))
+    result('ten collected eyes activated twelve frames and all nine portal cells')
+    r.step(22, -34, -41)
+    travel = len(r.bot.packets)
+    r.step(23, -35, -41)
+    r.cross(travel, 2)
+
+
+def finish(r, checkpoint, out, stage, elapsed):
+    player = profile(out, PLAYER)
+    expected = ('minecraft:the_end' if stage in IN_END else
+                'minecraft:the_nether' if stage == 'wing' else 'minecraft:overworld')
+    check(player.get('Dimension') == expected and player.get('playerGameType') == 0
+          and tuple(player['Pos']) == r.pos and player.get('Health', 0) > 0,
+          'invalid final position or player state', player.get('Pos'), r.pos)
+    counts, damage = saved_inventory(r, player)
+    if stage == 'eye':
+        r.check_loot(player, counts, damage)
+    r.check_session(1 if stage in ('wing', 'end', 'home') or checkpoint.stage == 'wing' else
+                    2 if stage in ('eye', 'foray', 'gather') else 0)
+    check(checkpoint.before == hashes(checkpoint.root / 'world'), 'source save changed')
+    history = out / 'history'
+    if (checkpoint.root / 'history').exists():
+        shutil.copytree(checkpoint.root / 'history', history)
+    history.mkdir(exist_ok=True)
+    index = len(list(history.glob('*.json')))
+    shutil.copyfile(checkpoint.root / 'results.json', history / f'{index:03d}-{checkpoint.stage}.json')
+    summary = dict(checkpoint.data, stage=stage, saved_pos=r.pos, health=player['Health'],
+                   food=player['foodLevel'], items=counts, damage=damage, travel=r.stops,
+                   gear=gear(player['Inventory']),
+                   harvested=r.harvest, eaten=r.eaten,
+                   blaze_kills=r.blaze_kills, enderman_kills=r.enderman_kills,
+                   mined=r.breaks, elapsed_seconds=round(checkpoint.data['elapsed_seconds'] + elapsed, 2),
+                   outgoing_play={hex(pid): n for pid, n in sorted(r.bot.sent.items())})
+    if hasattr(r, 'battle'):
+        summary['battle'] = r.battle
+        summary['xp_before_dragon'] = checkpoint.player['XpTotal']
+    if stage == 'home':
+        check((player['XpLevel'], player['XpTotal']) == r.end_xp, 'XP after save', player)
+        summary['xp_level'], summary['xp_total'] = r.end_xp
+        summary.setdefault('xp_before_dragon', checkpoint.player['XpTotal'])
+    (out / 'sha256.json').write_text(json.dumps(hashes(out / 'world'), indent=2) + '\n', encoding='utf8')
+    (out / 'results.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf8')
+    result('survivor position and inventory match disk, original checkpoint unchanged')
+
+
+def bundle(out):
+    archive = out.with_suffix('.zip')
+    with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED) as z:
+        for path in sorted(out.rglob('*')):
+            rel = path.relative_to(out)
+            if path.is_file() and (rel.parts[0] in ('world', 'history') or
+                                   rel.as_posix() in ('results.json', 'sha256.json', 'host.log',
+                                                      'server.properties')):
+                z.write(path, rel.as_posix())
+    with zipfile.ZipFile(archive) as z:
+        check(z.testzip() is None, 'corrupt checkpoint archive')
+    result(f'checkpoint bundle verified at {archive}')
+
+
+def next_stage(checkpoint, via_crystal=False):
+    """Choose a leg from verified inventory. No assumed drops or block edits."""
+    stage = checkpoint.stage
+    items = checkpoint.data['items']
+    visited = {place for place, _ in checkpoint.data['travel']}
+    if stage == 'reserve':
+        return 'eye', None
+    if stage == 'island' and not via_crystal:
+        return 'perch', None
+    if stage in IN_END:
+        return (*IN_END, 'home')[IN_END.index(stage) + 1], None
+    eyes = items['ENDER_EYE']
+    if stage == 'wing':
+        return 'foray', None
+    if stage in ('shaft', 'room') or eyes >= 10:
+        check(eyes >= 10, 'shaft or room checkpoint lacks enough eyes for the End', eyes)
+        return {'shaft': 'room', 'room': 'end'}.get(stage, 'shaft'), None
+    if stage == 'mine':
+        return 'supplies', None
+    if 'supplies' not in visited:
+        return 'mine', None
+    if 'farm' not in visited and (eyes >= 3 or items.get('CARROT', 0) < 5 or checkpoint.data['health'] < 13):
+        return 'farm', None
+    powder = items.get('BLAZE_POWDER', 0) + 2 * items.get('BLAZE_ROD', 0)
+    batch = min(2, 10 - eyes)
+    if powder < batch:
+        return 'wing', None
+    return 'gather', eyes + batch
+
+
+def journey(args, registry, source):
+    """Run the remaining legs once, keeping each successful world as evidence."""
+    leg = copy(args)
+    for index in range(1, 33):
+        checkpoint = Checkpoint(source)
+        leg.stage, leg.eyes = next_stage(checkpoint, args.via_crystal)
+        print('JOURNEY', index, leg.stage, 'eyes', checkpoint.data['items'].get('ENDER_EYE', 0),
+              'target', leg.eyes or '-', flush=True)
+        source = continue_route(leg, registry, source, checkpoint=checkpoint)
+        if leg.stage == 'home':
+            return source
+    raise AssertionError(('route exceeded the 32-stage budget', source))
+
+
+def continue_route(args, registry, parent, *, checkpoint=None):
+    checkpoint = checkpoint or Checkpoint(parent)
+    stages = ('reserve', 'eye', 'village', 'equipped', 'mine', 'supplies', 'farm', 'wing', 'foray', 'gather',
+              'shaft', 'room', 'frame', *IN_END, 'home')
+    check((checkpoint.stage == 'reserve') == (args.stage == 'eye'), 'reserve must be followed by eye')
+    check(args.stage != 'home' or checkpoint.stage == 'dragon', 'home requires a defeated dragon save')
+    if args.stage in IN_END[1:]:
+        previous = IN_END[IN_END.index(args.stage) - 1]
+        check(checkpoint.stage == previous or args.stage == 'perch' and checkpoint.stage == 'island',
+              'need the preceding End stage', previous)
+    check(args.stage != 'end' or checkpoint.data['items'].get('ENDER_EYE', 0) >= 10,
+          'need all ten collected eyes to reach the End')
+    check(checkpoint.stage != 'wing' or args.stage == 'foray', 'leave the Nether via --stage foray')
+    repeat = checkpoint.stage in ('foray', 'gather') and args.stage in ('wing', 'foray', 'gather', 'mine',
+                                                                       'supplies', 'farm')
+    check(repeat or stages.index(args.stage) > stages.index(checkpoint.stage),
+          'checkpoint already at or past requested stage', checkpoint.stage, args.stage)
+    out = Path(tempfile.mkdtemp(prefix='survival-' + args.stage + '-', dir=args.out.resolve()))
+    print('Resuming', checkpoint.root, 'in', out, flush=True)
+    started = time.monotonic()
+    with world(args, out, checkpoint.root) as bot:
+        r = Route(bot, registry, blaze=args.stage == 'eye', pearls=args.stage == 'eye', resume=checkpoint)
+        if args.stage == 'eye':
+            r.gravel()
+            r.portal()
+            r.return_home(fortress=True)
+        if checkpoint.stage == 'eye' and (args.stage == 'village' or
+                                          not any(place == 'village' for place, _ in r.stops)):
+            village(r)
+        if args.stage in ('equipped', 'wing', 'foray', 'supplies', 'mine') and not r.pocket.total('SHIELD'):
+            from survival_wing import equip
+            walk(r, (39, 67, -14))
+            equip(r)
+        if args.stage in ('supplies', 'mine'):
+            from survival_supplies import branch, fell, forge
+            if checkpoint.stage != 'mine':
+                fell(r)
+                branch(r)
+            if args.stage == 'supplies':
+                forge(r)
+        if args.stage in ('wing', 'foray'):
+            foray(r, args.stage)
+        if args.stage == 'gather':
+            gather(r, args.eyes)
+        if args.stage == 'farm':
+            from survival_supplies import farm
+            check(not any(place == 'farm' for place, _ in r.stops), 'farm already harvested')
+            farm(r)
+        if args.stage in ('shaft', 'room', 'frame', 'end') and checkpoint.stage not in ('shaft', 'room'):
+            prepare(r)
+        if args.stage in ('room', 'frame', 'end') and checkpoint.stage != 'room':
+            descend(r)
+        if args.stage in ('frame', 'end'):
+            fill_ring(r, args.stage == 'end')
+        if args.stage == 'island':
+            from survival_end import land
+            land(r)
+        if args.stage == 'crystal':
+            from survival_spike import eastern
+            eastern(r)
+        if args.stage == 'perch':
+            from survival_end import approach
+            approach(r)
+        if args.stage == 'dragon':
+            from survival_end import fight
+            fight(r)
+        if args.stage == 'home':
+            from survival_end import return_home
+            return_home(r, checkpoint)
+    finish(r, checkpoint, out, args.stage, time.monotonic() - started)
+    return out

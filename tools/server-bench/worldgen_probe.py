@@ -399,7 +399,7 @@ def hm_value(longs, col):
     return (longs[col // 7] >> ((col % 7) * 9)) & 0x1FF
 
 
-def parse_chunk_payload(data, decode_blocks=True, section_count=24):
+def parse_chunk_payload(data, decode_blocks=True, section_count=24, *, known_entities=None):
     """Decode the 0x2C payload. decode_blocks=False skips block-state expansion
     (still decodes heightmaps / block counts / biomes / light) for fast scans.
     section_count: overworld 24 (y -64..319)；nether/end 16 (y 0..255, store 段 4..19)。"""
@@ -479,17 +479,20 @@ def parse_chunk_payload(data, decode_blocks=True, section_count=24):
     assert off == data_end, (off, data_end)
     nbe, off = read_vi(data, off)
     spawners = {}
+    seen_entities = set()
     for _ in range(nbe):
         xz, y = struct.unpack_from('>Bh', data, off)
         kind, off = read_vi(data, off + 3)
-        if kind != 9:
-            raise ValueError(f'unexpected generated block entity type: {kind}')
         pos = cx * 16 + (xz >> 4), y, cz * 16 + (xz & 15)
-        if pos in spawners:
-            raise ValueError(f'duplicate spawner at {pos}')
+        if kind != 9 and (known_entities is None or known_entities.get(pos) != kind):
+            raise ValueError(f'unexpected generated block entity type: {kind} at {pos}')
+        if pos in seen_entities:
+            raise ValueError(f'duplicate block entity at {pos}')
+        seen_entities.add(pos)
         value, size = nbt_decode(data[off:], network=True)
         off += size
-        spawners[pos] = value
+        if kind == 9:
+            spawners[pos] = value
     block_entities_end = off
     masks = []
     for _ in range(4):

@@ -1,0 +1,292 @@
+"""Mine a second iron ore, make an offhand shield and fight in the fortress."""
+
+from __future__ import annotations
+
+import math
+import struct
+import time
+
+import functional_probe as fp
+from survival_hunt import path_to, require
+
+
+def equip(r):
+    from survival_route_probe import TABLE, result
+    before = r.pocket.total('OAK_PLANKS')
+    dirt = r.pocket.total('DIRT')
+    r.step(39, 66, -13)
+    r.step(38, 67, -13)
+    r.select()
+    for h in (68, 67):
+        r.dig((37, h, -13), 'oak_log', 60, 5)
+    r.step(37, 67, -13)
+    r.wait_for('OAK_LOG', 2)
+    for _ in range(2):
+        r.pocket.craft('OAK_PLANKS', 4, OAK_LOG=[1])
+    r.pocket.close()
+    r.step(38, 67, -13)
+    r.step(39, 66, -13)
+    r.step(39, 67, -14)
+    r.select('STONE_PICKAXE')
+    r.descend()
+    for x, z in ((39, -19), (38, -19), (37, -19), (37, -18)):
+        for y in (62, 61):
+            r.dig((x, y, z), 'stone', 12, 5 if z == -19 else 2)
+            r.stone_wear += 1
+        if z == -19:
+            r.step(x, 61, z)
+    r.dig((37, 60, -18), 'iron_ore', 23)
+    r.stone_wear += 1
+    r.step(37, 60, -18)
+    r.wait_for('RAW_IRON', 1)
+    r.wait_for('COBBLESTONE', 8)
+    r.step(37, 61, -19)
+    r.place((37, 60, -18), 'dirt')
+    for x in range(38, 41):
+        r.step(x, 61, -19)
+    r.ascend()
+    r.smelt(extra=True)
+    bench = r.open(TABLE)
+    bench.craft('SHIELD', 1, OAK_PLANKS=[1, 3, 4, 5, 6, 8], IRON_INGOT=[2])
+    bench.close()
+    r.wait_for('SHIELD', 1)
+    require(r.pocket.total('OAK_PLANKS') == before + 1 and r.pocket.total('DIRT') == dirt - 1
+            and r.tool_wear('STONE_PICKAXE') == r.stone_wear, 'shield ingredients', r.pocket.slots)
+    r.stops.append(('shield', r.pos))
+    result('second oak and an iron branch mine supplied a shield at the original bench')
+
+
+class Guard:
+    def __init__(self, route, encounter, species=14):
+        from survival_route_probe import EMPTY, item
+        self.r = route
+        self.encounter = encounter
+        self.species = species
+        self.target = None
+        self.active = False
+        self.yaw = None
+        route.select('SHIELD')
+        self.shields = route.pocket.total('SHIELD')
+        require(route.pocket.slots[45] == EMPTY, 'occupied offhand')
+        self.swap()
+        route.wait_for('SHIELD', self.shields - 1)
+        require(route.pocket.slots[45][1] == item('SHIELD'), 'failed to equip shield', route.pocket.slots)
+        route.select('STONE_SWORD')
+        self.wear = self.damage()
+
+    def damage(self):
+        self.r.pocket.refresh()
+        return self.r.pocket.slots[45][2].get(3, 0)
+
+    def swap(self):
+        self.r.bot.player_action(6, 0, 0, 0, 0, self.r.next_seq())
+
+    def face(self, x, z):
+        self.encounter.scan()
+        # Keep all visible threats in the forward half-plane when possible.
+        # When surrounded, face the closest projectile (or nearest attacker).
+        threats = []
+        for uid, mob in self.encounter.actors.items():
+            projectile = mob['type'] in (6, 118)
+            if mob['type'] == 6 and time.monotonic() - mob['moving'] > .22:
+                continue  # embedded arrow
+            if not projectile and mob['type'] != self.species:
+                continue
+            if self.target is not None and uid != self.target and not projectile and not mob.get('angry'):
+                continue
+            dx, dz = mob['x'] - x, mob['z'] - z
+            dist = math.hypot(dx, dz)
+            if .01 < dist < 20:
+                threats.append((dist if projectile else dist + 8,
+                                math.atan2(-dx, dz)))
+        yaw = 180.
+        if threats:
+            closest, centre = min(threats)
+            # A projectile about to arrive can be several metres to the
+            # side of its shooter. Face the imminent shot head-on instead
+            # of splitting the angle with a distant enemy behind us.
+            arc = [math.remainder(a - centre, 2 * math.pi) for dist, a in threats
+                   if closest >= 5 or dist < 5]
+            if max(arc) - min(arc) < math.pi:
+                centre += .5 * (min(arc) + max(arc))
+            yaw = math.degrees(centre)
+        if not self.active or self.yaw is None or abs(yaw - self.yaw) > 3:
+            self.r.bot.send(0x1f, struct.pack('>ffB', yaw, 45. if self.species == 41 else 0., 1))
+            self.yaw = yaw
+
+    def raise_shield(self):
+        self.face(self.r.pos[0], self.r.pos[2])
+        if not self.active:
+            seq, mark = self.r.next_seq(), len(self.r.bot.packets)
+            pitch = 45. if self.species == 41 else 0.
+            self.r.bot.send(0x40, fp.vi(1) + fp.vi(seq) + struct.pack('>ff', self.yaw, pitch))
+            self.active = True
+            require(self.r.bot.wait_packet(lambda p: p[0] == 4 and fp.read_vi(p[1])[0] == seq,
+                                           3, mark), 'shield not acknowledged', seq)
+
+    def release(self):
+        if self.active:
+            self.r.bot.player_action(5, 0, 0, 0, 0, self.r.next_seq())
+            self.active = False
+            time.sleep(.05)
+
+    def remove(self):
+        from survival_route_probe import EMPTY, item
+        self.release()
+        damage = self.damage()
+        self.r.shield_uses.append((self.wear, damage))
+        self.r.select()
+        self.swap()
+        self.r.wait_for('SHIELD', self.shields)
+        returned = self.r.pocket.slots[36 + self.r.hot]
+        require(self.r.pocket.slots[45] == EMPTY and returned[:2] == (1, item('SHIELD')) and
+                returned[2].get(3, 0) == damage >= self.wear,
+                'shield return', damage, self.r.pocket.slots)
+        print('PASS offhand shield returned after combat, damage', self.wear, '->', damage, flush=True)
+
+
+def raid(r, encounter, path):
+    from survival_route_probe import EMPTY
+    shield = Guard(r, encounter)
+    rods = r.pocket.total('BLAZE_ROD')
+    kills = r.blaze_kills
+    # Resident blazes can reach the foot of the ramp while the old save is
+    # loading. Raise the shield below the doorway before taking the first step.
+    shield.raise_shield()
+    time.sleep(.32)
+    for cell in ((-48, 66, 7), (-48, 67, 6)):
+        shield.face(r.pos[0], r.pos[2])
+        r.step(*cell, guarded=shield.face)
+        path.append(cell)
+    start = len(path)
+
+    def maintain_guard():
+        nonlocal shield, blocked_before
+        # Swap between volleys, before the last shield breaks during the
+        # retreat. Keep the partial shield for a later, shorter encounter.
+        damage = shield.damage()
+        reserve = r.pocket.total('SHIELD')
+        if not reserve:
+            return
+        if r.pocket.slots[45] == EMPTY:
+            require(reserve == shield.shields - 1, 'unexpected shield count after break')
+            r.shield_uses.append((shield.wear, None))
+        elif (damage > 215 and r.pocket.slots[r.pocket.slot('SHIELD')][2].get(3, 0) < damage - 60
+              and time.monotonic() > encounter.last_volley + .6 and encounter.nearest(118)[0] > 5):
+            shield.remove()
+        else:
+            return
+        shield = Guard(r, encounter)
+        blocked_before = shield.wear
+        shield.raise_shield()
+        time.sleep(.30)
+    def walk(cell):
+        x, y, z = cell
+        for height in (y, y + 1):
+            if r.block((x, height, z)) in ('fire', 'soul_fire'):
+                shield.release()
+                r.clear_fire(x, height, z)
+        shield.raise_shield()
+        r.step(*cell, guarded=shield.face)
+        if len(path) > start and path[-2] == cell:
+            path.pop()
+        else:
+            path.append(cell)
+
+    def distance(uid):
+        mob = encounter.actors[uid]
+        return mob['x'], mob['y'], mob['z']
+
+    encounter.deadline = time.monotonic() + 210
+    shield.raise_shield()
+    time.sleep(.30)
+    wait = 0
+    last = None
+    pursued = None
+    contact_start = 0
+    blocked_before = shield.wear
+    missed_drops = set()
+    while True:
+        encounter.scan()
+        maintain_guard()
+        if r.pocket.total('BLAZE_ROD') > rods and r.blaze_kills > kills:
+            break
+        dist, uid = encounter.nearest(14)
+        # Knockback can switch which blaze is closest after every strike.
+        # Finish an already-wounded one if it is still within melee reach.
+        if pursued in encounter.actors and dist > 1.65 and (
+                gap := math.dist(r.pos, distance(pursued))) < 5.0:
+            dist, uid = gap, pursued
+        elif dist <= 3.0:
+            _, dist, uid = min((-mob.get('swings', 0), d, actor)
+                               for actor, mob in encounter.actors.items()
+                               if mob['type'] == 14 and (d := math.dist(r.pos, distance(actor))) <= 3.)
+        loot_range, loot = encounter.nearest(71, missed_drops)
+        if uid != last:
+            print('GUARD', r.pos, 'wear', shield.damage(), 'target', uid,
+                  distance(uid) if uid else '-', flush=True)
+            last = uid
+        if dist <= 3.0 and not (loot_range < 5 and r.blaze_kills > kills):
+            shield.raise_shield()
+            if encounter.actors[uid].get('hurt_until', 0) > time.monotonic():
+                time.sleep(.04)
+                continue
+            if dist < 2.1:
+                if not contact_start:
+                    contact_start = time.monotonic()
+                if shield.damage() == blocked_before and time.monotonic() - contact_start < 1.6:
+                    time.sleep(.04)
+                    continue
+            # Cover all three shots before lowering the shield. A half-second
+            # gap still overlaps the final projectile of a six-tick volley.
+            now = time.monotonic()
+            if (max(encounter.last_hit + .7, encounter.last_volley + 1.) > now
+                    or any('charged' in mob and 2.4 <= now - mob['charged'] < 4.
+                           for mob in encounter.actors.values())
+                    or encounter.nearest(118)[0] < 4):
+                time.sleep(.05)
+                continue
+            shield.release()
+            blocked_before = shield.damage()
+            contact_start = 0
+            if encounter.swing(uid, 1.55):
+                r.blaze_kills += 1
+                pursued = None
+                print('BLAZE', uid, 'killed at', r.pos, 'hits', r.sword_hits, flush=True)
+            elif encounter.actors[uid].get('swings'):
+                pursued = uid
+            shield.raise_shield()
+            continue
+        contact_start = 0
+        if loot_range < 6 and r.blaze_kills > kills:
+            # Loot can rest on a fence a block above the aisle. The host
+            # collects within a 1.5 block sphere, including vertical offset.
+            steps = path_to(r, distance(loot), 1.42, garden=True)
+            if steps is None or not steps and wait > 20:
+                missed_drops.add(loot)
+                continue
+        elif r.pos[2] > -7 and r.pos[0] == -47.5:
+            steps = [(-48, 67, math.floor(r.pos[2]) - 1)]
+        elif uid:
+            steps = path_to(r, distance(uid), 2.45, garden=True)
+            if steps is None:
+                pursued = None
+        else:
+            steps = []
+        if steps:
+            wait = 0
+            walk(steps[0])
+        else:
+            shield.raise_shield()
+            wait += 1
+            if wait % 30 == 0:
+                print('GUARD waiting', r.pos, 'wear', shield.damage(), 'distance', dist, loot_range,
+                      'drop', distance(loot) if loot else None, flush=True)
+            time.sleep(.1)
+    # Keep blocking until we are well around the corner. Removing the shield
+    # at the upper step still exposes us to the last incoming volley.
+    start -= 9
+    while len(path) > start:
+        maintain_guard()
+        walk(path[-2])
+    shield.remove()

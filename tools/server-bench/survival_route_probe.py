@@ -35,6 +35,7 @@ SEED = 2357701890557313181
 SPAWN = (38, 67, -14)
 TABLE = (39, 67, -15)
 OVEN = (38, 67, -14)
+FARM_OVEN = (11, 89, -13)
 AIR = ('air', 'cave_air', 'void_air')
 item = lru_cache(maxsize=None)(fp.item_id)
 
@@ -49,6 +50,9 @@ def result(message):
     print('PASS', message, flush=True)
 
 
+SURVIVAL_PACKETS = frozenset((0, 0x0a, 0x11, 0x12, 0x19, 0x1b, 0x1d, 0x1e, 0x1f, 0x28, 0x2a, 0x34, 0x3f, 0x40))
+
+
 class Survivor(fp.Bot):
     def __init__(self, port):
         super().__init__(port, 1, PLAYER, [])
@@ -56,8 +60,7 @@ class Survivor(fp.Bot):
 
     def send(self, pid, body=b''):
         if self.state == 'play':
-            check(pid in {0, 0x0a, 0x11, 0x12, 0x1b, 0x1d, 0x1e, 0x1f, 0x28, 0x34,
-                          0x3f}, 'unexpected outbound PLAY packet', hex(pid))
+            check(pid in SURVIVAL_PACKETS, 'unexpected outbound PLAY packet', hex(pid))
             self.sent[pid] += 1
         super().send(pid, body)
 
@@ -69,17 +72,28 @@ def login(bot):
     return bot
 
 
+def normal_difficulty(bot):
+    frame = check(bot.wait_packet(lambda p: p[0] == 0x0a, 15, start=0),
+                  'missing difficulty packet')
+    check(len(frame[1]) == 2 and frame[1][0] == 2, 'expected Normal difficulty on wire', frame[1])
+    return frame[1][0]
+
+
 @contextmanager
-def world(args, out):
-    # Only the initial generator, seed and spawn are configured before the host starts.
-    source = args.world_dir.resolve()
+def world(args, out, resume=None):
     fresh = out / 'world'
-    (fresh / 'region').mkdir(parents=True)
-    shutil.copyfile(source / 'level.dat', fresh / 'level.dat')
-    terrain.patch_leveldat(fresh, noise=True, spawn=SPAWN)
+    if resume is None:
+        # Only the initial generator, seed and spawn are configured before the host starts.
+        (fresh / 'region').mkdir(parents=True)
+        shutil.copyfile(args.world_dir.resolve() / 'level.dat', fresh / 'level.dat')
+        terrain.patch_leveldat(fresh, noise=True, spawn=SPAWN)
+        check(not any((fresh / 'region').iterdir()) and not (fresh / 'playerdata').exists(),
+              'survival route requires a blank world')
+    else:
+        # A replay always forks the whole save and leaves the original evidence untouched.
+        check(not fresh.is_relative_to(resume / 'world'), 'output within source world')
+        shutil.copytree(resume / 'world', fresh)
     check(terrain.leveldat_seed(fresh) == SEED, 'fixture seed changed', terrain.leveldat_seed(fresh))
-    check(not any((fresh / 'region').iterdir()) and not (fresh / 'playerdata').exists(),
-          'survival route requires a blank world')
     (out / 'tools/codegen').mkdir(parents=True)
     shutil.copyfile(ROOT / 'tools/codegen/deps-cp.txt', out / 'tools/codegen/deps-cp.txt')
     (out / 'plugins').mkdir()
@@ -91,13 +105,14 @@ def world(args, out):
                       'spawn-protection=0\n', encoding='utf8')
     port = fp.free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
-    env.update(ASTRIUM_LITE='0', MCCHAJIAN_INVENTORY_DEFAULT='empty',
-               MCCHAJIAN_OPS_JSON=str(out / 'ops.json'))
+    env.update(ASTRIUM_LITE='0', MCCHAJIAN_OPS_JSON=str(out / 'ops.json'))
     cp = os.pathsep.join(map(str, (args.classes.resolve(), args.demo.resolve())))
     cmd = [str(args.host.resolve()), '40', '--fast', '--no-probe', '--net-port', str(port),
            '--bind-ip', '127.0.0.1', '--store-attach', str(fresh / 'region'), '--store-area', '4',
-           '--hold-seconds', '600', '--classes', cp, '--world-time', '6000',
+           '--hold-seconds', '1200', '--classes', cp,
            '--plugins', str(out / 'plugins'), '--server-properties', str(config)]
+    if resume is None:
+        cmd.extend(['--world-time', '6000'])
     log = out / 'host.log'
     with log.open('wb') as stream:
         proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=stream, stderr=subprocess.STDOUT)
@@ -149,6 +164,22 @@ class Menu:
         click_raw(self.bot, self.window, self.state, slot, button, mode)
         self.sync(start)
 
+    def swap_hotbar(self, source, button):
+        # Normal inventory swaps emit 0x14 deltas followed by 0x5e. Keep
+        # accepting a full correction but require a real two-way exchange.
+        dest = 36 + button
+        check(not self.window and self.cursor == EMPTY and 9 <= source < 36 and 36 <= dest < 45,
+              'unexpected swap', self.window, source, button)
+        left, right = self.slots[source], self.slots[dest]
+        start = len(self.bot.packets)
+        click_raw(self.bot, 0, self.state, source, button, 2)
+        reply = self.bot.wait_packet(lambda p: p[0] == 0x5e or
+                                     (p[0] == 0x12 and fp.read_vi(p[1])[0] == 0), 6, start)
+        check(reply and (reply[0] == 0x12 or reply[1] == b'\0'), 'missing inventory swap', reply)
+        self.refresh()
+        check(self.slots[source] == right and self.slots[dest] == left and self.cursor == EMPTY,
+              'hotbar swap', source, left, right, self.slots)
+
     def refresh(self):
         """Apply real server deltas and full menus to the same 36 storage slots."""
         check(self.window == 0, 'refresh expects the player inventory')
@@ -185,8 +216,11 @@ class Menu:
     def total(self, key):
         return sum(n for n, k, _ in self.slots[self.storage:self.hotbar + 9] if k == item(key))
 
-    def slot(self, key):
-        idx = next((i for i in range(self.storage, self.hotbar + 9) if self.slots[i][1] == item(key)), None)
+    def slot(self, key, wear=None):
+        candidates = (i for i in range(self.storage, self.hotbar + 9)
+                      if self.slots[i][1] == item(key) and
+                      (wear is None or self.slots[i][2].get(3, 0) == wear))
+        idx = min(candidates, key=lambda i: self.slots[i][2].get(3, 0), default=None)
         check(idx is not None, 'missing stack', key, self.slots)
         return idx
 
@@ -215,27 +249,41 @@ class Menu:
 
 
 class Route:
-    def __init__(self, bot, registry):
+    def __init__(self, bot, registry, blaze=False, pearls=False, resume=None):
         self.bot = bot
         self.registry = registry
+        self.difficulty = normal_difficulty(bot)
         self.pos = bot.pos
         self.seq = 0
         self.hot = 0
         self.dimension = 0
         self.stops = []
         self.breaks = Counter()
+        self.nether_loot = Counter()
+        self.harvest = Counter()
+        self.eaten = Counter()
+        self.repairs = 0
+        self.shield_uses = []
+        self.stone_wear = 1
+        self.blaze, self.pearls, self.armed = blaze, pearls, blaze or pearls
+        self.sword_hits = self.blaze_kills = self.enderman_kills = 0
         self.chunks, self.changes = {}, {}
         self.offset = 0
+        self.entity_start = 0
         self.pocket = Menu(bot)
         check(bot.wait_packet(lambda p: p[:2] == (0x22, struct.pack('>iB', bot.entity_id, 24)), 15),
               'server did not confirm permission level zero')
-        check(fp.join_game_mode(bot) == 0 and self.pos == (38.5, 67., -13.5),
-              'unexpected player mode or spawn', fp.join_game_mode(bot), self.pos)
+        check(fp.join_game_mode(bot) == 0, 'unexpected game mode', fp.join_game_mode(bot))
+        if resume is not None:
+            self.pocket.refresh()
+            resume.restore(self)
+            return
+        check(self.pos == (38.5, 67., -13.5), 'unexpected initial spawn', self.pos)
         check(self.pocket.slots == [EMPTY] * 46 and self.pocket.cursor == EMPTY, 'initial inventory',
               [(i, slot) for i, slot in enumerate(self.pocket.slots) if slot != EMPTY])
         result(f'{PLAYER} spawned non-OP in survival with 46 empty slots at {self.pos}, seed {SEED}')
 
-    def block(self, xyz):
+    def block_state(self, xyz):
         x, y, z = xyz
         column = x >> 4, z >> 4
         end = len(self.bot.packets)
@@ -257,10 +305,14 @@ class Route:
                 self.chunks[column] = check(frame, 'missing chunk', column)[1]
             if isinstance(self.chunks[column], bytes):
                 self.chunks[column] = terrain.parse_chunk_payload(
-                    self.chunks[column], section_count=16 if self.dimension else 24)
+                    self.chunks[column], section_count=16 if self.dimension else 24,
+                    known_entities=None if self.dimension else {OVEN: 0, FARM_OVEN: 0})
             section = (y + (0 if self.dimension else 64)) >> 4
             state = terrain.section_state(self.chunks[column], section, y & 15, z & 15, x & 15)
-        return self.registry.block_name(state)
+        return state
+
+    def block(self, xyz):
+        return self.registry.block_name(self.block_state(xyz))
 
     def next_seq(self):
         self.seq += 1
@@ -277,6 +329,7 @@ class Route:
 
     def update(self, start, pos, allowed):
         def matches(p):
+            check(p[0] != 0x42, 'player died while interacting with a block', pos)
             state = decode_block_updates([p], 0).get(pos)
             return state is not None and self.registry.block_name(state) in allowed
         frame = self.bot.wait_packet(matches, 8, start)
@@ -307,11 +360,16 @@ class Route:
     def select(self, key=None):
         self.pocket.refresh()
         if key is None:
-            target = next(i for i in range(36, 45) if self.pocket.slots[i] == EMPTY)
+            target = next((i for i in range(36, 45) if self.pocket.slots[i] == EMPTY), None)
+            if target is None:
+                free = next((i for i in range(9, 36) if self.pocket.slots[i] == EMPTY), None)
+                check(free is not None, 'no slot available for an empty hand')
+                self.pocket.swap_hotbar(free, 8)
+                target = 44
         else:
-            target = self.pocket.slot(key)
+            target = self.pocket.slot(key, self.sword_hits if key == 'STONE_SWORD' else None)
             if target < 36:
-                self.pocket.click(target, 8, 2)
+                self.pocket.swap_hotbar(target, 8)
                 target = 44
                 check(self.pocket.slots[target][1] == item(key), 'hotbar swap', key)
         self.hot = target - 36
@@ -335,21 +393,60 @@ class Route:
 
     def open(self, pos):
         self.select()
-        return Menu(self.bot, self.interact(pos), 12 if pos == TABLE else 14)
+        return Menu(self.bot, self.interact(pos), 12 if self.block(pos) == 'crafting_table' else 14)
 
-    def step(self, x, y, z):
+    def clear_fire(self, x, y, z):
+        # A missed small fireball can ignite the bridge behind the player.
+        # Extinguish the exact burning cell and wait for the block update.
+        cell = x, y, z
+        if self.block(cell) not in ('fire', 'soul_fire'):
+            return
+        self.pocket.refresh()
+        sword = self.pocket.slots[36 + self.hot][1] == item('STONE_SWORD')
+        self.select()
+        self.dig(cell, self.block(cell), 0)
+        if sword:
+            self.select('STONE_SWORD')
+        result(f'extinguished a fire blocking the path at {cell}')
+
+    def step(self, x, y, z, guarded=False):
         a, b, c = self.pos
-        dx, dy, dz = x + .5 - a, y - b, z + .5 - c
-        check(abs(dx) + abs(dz) == 1 and dy in (-1, 0, 1), 'unreachable step', self.pos, x, y, z)
+        entering_end = self.dimension in (0, 2) and self.block((x, y, z)) == 'end_portal'
+        floor = self.block((x, y - 1, z))
+        surface = y - {'farmland': 1 / 16, 'soul_sand': 1 / 8}.get(floor, 0)
+        dx, dy, dz = x + .5 - a, surface - b, z + .5 - c
+        check(abs(dx) + abs(dz) == 1 and dy in (-1, -1 / 8, -1 / 16, 0, 1 / 16, 1 / 8, 1),
+              'unreachable step', self.pos, x, y, z)
         for height in (y, y + 1):
             cell = (x, height, z)
-            check(self.block(cell) in AIR + ('short_grass', 'nether_portal', 'water'),
+            if not guarded and self.dimension == 1:
+                self.clear_fire(*cell)
+            check(self.block(cell) in AIR + ('short_grass', 'nether_portal', 'water', 'nether_wart',
+                                            'torch', 'wall_torch') or
+                  height == y and entering_end,
                   'blocked path', cell, self.block(cell))
         check(self.block((x, y - 1, z)) not in AIR + ('short_grass', 'water'),
               'no support', (x, y - 1, z))
         # Walk at most .20 blocks per 50 ms. Jump into the next cell only
         # after clearing its upper edge. On a descent, walk off before falling.
-        if dy == 1:
+        if guarded:
+            if dy == 1:
+                # Approach the face slowly, jump, and only cross the edge of
+                # the collision box after clearing the ledge.
+                heights = (0., 0., 0., 0., .42, .753, 1.001, 1.166, 1.20, 1.20, 1.176, 1.024)
+                frames = [(i / 31, heights[i - 1] if i <= len(heights) else 1.) for i in range(1, 32)]
+            elif dy == -1:
+                # Feet leave the high step when less than 0.3 m overlaps.
+                frames = [(i / 25, 0.) for i in range(1, 21)]
+                frames += [((20 + i) / 25, h) for i, h in enumerate(
+                    (-.0784, -.234, -.464, -.768, -1.), 1)]
+            else:
+                length = 60 if floor == 'soul_sand' or b % 1 == .875 else 24
+                frames = [(step / length, dy if step / length >= (.2 if dy > 0 else .8) else 0)
+                          for step in range(1, length + 1)]
+        elif abs(dy) == 1 / 16:
+            frames = [(t, dy if t >= (.2 if dy > 0 else .8) else 0) for t in (.2, .4, .6, .8, 1)]
+        elif dy == 1:
             frames = [(0, .42), (.06, .753), (.13, 1.001), (.30, 1.166),
                       (.48, 1.20), (.66, 1.20), (.84, 1.176), (1, 1.024), (1, 1)]
         else:
@@ -357,11 +454,18 @@ class Route:
             if dy == -1:
                 frames += [(1, -.0784), (1, -.234), (1, -.464), (1, -.768), (1, -1)]
         start = len(self.bot.packets)
-        for t, h in frames:
-            ground = h == dy or dy == -1 and h == 0 and t < .8
+        for i, (t, h) in enumerate(frames):
+            ground = abs(dy) <= .125 or h == dy or h == 0 and (dy == 1 or t < .8)
+            if guarded:
+                guarded(a + t * dx, c + t * dz)
             self.bot.send(0x1d, struct.pack('>dddB', a + t * dx, b + h, c + t * dz, ground))
             time.sleep(.05)
-        self.pos = (x + .5, float(y), z + .5)
+            if entering_end and any(pid == 0x50 for pid, _, _ in self.bot.packets[start:]):
+                # Stop sending movement in the old coordinate system immediately.
+                return
+        self.pos = (x + .5, float(surface), z + .5)
+        check(not any(pid == 0x42 for pid, _, _ in self.bot.packets[start:]),
+              'died during the walk', self.pos)
         check(not any(pid == 0x46 for pid, _, _ in self.bot.packets[start:]),
               'unexpected movement correction', self.pos, self.bot.pos)
 
@@ -395,16 +499,27 @@ class Route:
                 self.dig((40, y, z), 'stone', 23, face=3)
             self.step(40, 61, z)
         self.dig((41, 62, -21), 'stone', 23, face=4)
-        self.wait_for('COBBLESTONE', 11)
+        if self.armed:
+            self.dig((41, 61, -21), 'stone', 23, face=4)
+            self.step(41, 61, -21)
+            self.dig((42, 62, -21), 'stone', 23, face=4)
+        stone = 13 if self.armed else 11
+        self.wait_for('COBBLESTONE', stone)
+        if self.armed:
+            self.step(40, 61, -21)
         # The last dirt step is cleared with the pick still equipped.
-        check(self.tool_wear('WOODEN_PICKAXE') == 12, 'eleven stone and one dirt')
-        result('walked down a mined staircase and collected eleven cobblestone with the wooden pickaxe')
+        check(self.tool_wear('WOODEN_PICKAXE') == stone + 1, 'wooden pick wear')
+        result(f'walked down a mined staircase and collected {stone} cobblestone with the wooden pickaxe')
         self.step(40, 61, -20)
         self.step(40, 61, -19)
         self.ascend()
         bench = self.open(TABLE)
         bench.craft('STONE_PICKAXE', 1, COBBLESTONE=[1, 2, 3], STICK=[5, 8])
         bench.craft('FURNACE', 1, COBBLESTONE=[1, 2, 3, 4, 6, 7, 8, 9])
+        if self.armed:
+            bench.craft('STICK', 4, OAK_PLANKS=[1, 4])
+            bench.craft('STONE_SWORD', 1, COBBLESTONE=[1, 4], STICK=[7])
+            result('crafted a stone sword from two additional mined blocks and a stick')
         bench.close()
         self.place(OVEN, 'furnace')
         result('crafted stone pickaxe and furnace and placed the furnace')
@@ -419,19 +534,27 @@ class Route:
         self.ascend()
         result('mined iron ore with a stone pickaxe, collected raw iron and walked back to the furnace')
 
-    def smelt(self):
+    def smelt(self, input_first=False, extra=False):
         furnace = self.open(OVEN)
-        check(furnace.slots[:3] == [EMPTY] * 3 and not furnace.total('IRON_INGOT'), 'furnace contents')
-        # Stage fuel first so the first burn tick cannot race the click
-        # returning the other six planks to player storage.
+        already = furnace.total('IRON_INGOT')
+        check(furnace.slots[:3] == [EMPTY] * 3 and (extra or not already), 'furnace contents')
+        # The alternate order lets ignition land between splitting off the
+        # first plank and returning the other six to player storage.
+        if not extra:
+            self.input_first = input_first
+        if input_first:
+            furnace.click(furnace.slot('RAW_IRON'), mode=1)
+        remaining = furnace.total('OAK_PLANKS') - 1
+        check(extra or remaining == (4 if self.armed else 6), 'initial fuel count', remaining)
         planks = furnace.slot('OAK_PLANKS')
         furnace.click(planks)
         start = len(self.bot.packets)
         furnace.click(1, button=1)
-        check(furnace.cursor[:2] == (6, item('OAK_PLANKS')), 'single fuel', furnace.slots, furnace.cursor)
+        check(furnace.cursor[:2] == (remaining, item('OAK_PLANKS')), 'single fuel', furnace.slots, furnace.cursor)
         furnace.click(planks)
-        check(furnace.total('OAK_PLANKS') == 6 and furnace.cursor == EMPTY, 'fuel consumption')
-        furnace.click(furnace.slot('RAW_IRON'), mode=1)
+        check(furnace.total('OAK_PLANKS') == remaining and furnace.cursor == EMPTY, 'fuel consumption')
+        if not input_first:
+            furnace.click(furnace.slot('RAW_IRON'), mode=1)
         check(furnace.slots[0][:2] == (1, item('RAW_IRON')), 'furnace input', furnace.slots)
 
         def finished(packet):
@@ -450,11 +573,12 @@ class Route:
         check(any(k == 0 and v > 0 for k, v in progress) and
               any(k == 2 and 0 < v < 200 for k, v in progress), 'burn and cook progress', progress[:8])
         furnace.click(2, mode=1)
-        check(furnace.slots[:3] == [EMPTY] * 3 and furnace.total('IRON_INGOT') == 1,
+        check(furnace.slots[:3] == [EMPTY] * 3 and furnace.total('IRON_INGOT') == already + 1,
               'furnace output', furnace.slots)
         furnace.close()
-        self.wait_for('IRON_INGOT', 1)
-        result('smelted raw iron with one plank and took the iron ingot from the output slot')
+        self.wait_for('IRON_INGOT', already + 1)
+        order = 'input first' if input_first else 'fuel first'
+        result(f'smelted raw iron with one plank ({order}) and took the iron ingot from the output slot')
 
     def gravel(self):
         self.step(40, 66, -14)
@@ -492,46 +616,80 @@ class Route:
 
     def tool_wear(self, key):
         self.pocket.refresh()
-        damage = self.pocket.slots[self.pocket.slot(key)][2].get(3, 0)
+        slot = self.pocket.slot(key, self.sword_hits if key == 'STONE_SWORD' else None)
+        damage = self.pocket.slots[slot][2].get(3, 0)
         print('TOOL', key, 'damage', damage, flush=True)
         return damage
 
-    def audit(self, out, elapsed):
+    def check_loot(self, player, saved, damage, reserve=False):
+        expected = Counter(DIRT=7, STONE_PICKAXE=1, WOODEN_PICKAXE=1, OAK_PLANKS=6)
+        expected['IRON_INGOT' if reserve else 'FLINT_AND_STEEL'] = 1
+        expected += self.nether_loot
+        expected += self.harvest
+        expected -= self.eaten
+        wear = dict(WOODEN_PICKAXE=12, STONE_PICKAXE=self.stone_wear)
+        if not reserve:
+            wear['FLINT_AND_STEEL'] = 1
+        if self.armed:
+            expected.update(STONE_SWORD=1, STICK=3)
+            expected['OAK_PLANKS'] -= 2
+            wear['WOODEN_PICKAXE'] = 14
+            if self.sword_hits:
+                wear['STONE_SWORD'] = self.sword_hits
+        if self.blaze:
+            expected.update(COBBLESTONE=8 - self.repairs, OAK_PLANKS=1)
+            expected['DIRT'] -= 1
+            supplied = any(place == 'supplies' for place, _ in self.stops)
+            if supplied:
+                # Ten logs, 31 stone, four ore. Spend three planks as fuel
+                # and make four shields, four sticks and two stone swords.
+                expected.update(COBBLESTONE=27, OAK_PLANKS=11, STICK=2, STONE_SWORD=2)
+            shields = Counter({0: 5 if supplied else 1})
+            for before, after in self.shield_uses:
+                check(shields[before] > 0, 'unaccounted shield', before, after, shields)
+                shields[before] -= 1
+                if after is not None:
+                    shields[after] += 1
+            actual = Counter(row.get('components', {}).get('minecraft:damage', 0)
+                             for row in player['Inventory'] if row['id'] == 'minecraft:shield')
+            check(actual == +shields, 'unexpected shield wear', actual, shields)
+            expected['SHIELD'] = sum(shields.values())
+            if max(actual, default=0):
+                wear.update(SHIELD=max(actual))
+        check(saved == expected and damage == wear,
+              'saved totals', saved, damage, expected, wear)
+
+    def audit(self, out, elapsed, reserve=False):
         """Read-only check of the normal disconnect save, with no save command."""
         player = profile(out, PLAYER)
         check(player.get('Dimension') == 'minecraft:overworld' and player.get('playerGameType') == 0
               and tuple(player['Pos']) == self.pos and player.get('Health', 0) > 0,
               'incorrect player save', player.get('Dimension'), player.get('Pos'), self.pos)
-        saved = Counter()
-        damage = {}
-        seen = set()
-        for row in player['Inventory']:
-            check(row['Slot'] not in seen and row['count'] > 0, 'illegal item row', row)
-            seen.add(row['Slot'])
-            key = row['id'].removeprefix('minecraft:').upper()
-            saved[key] += row['count']
-            amount = row.get('components', {}).get('minecraft:damage', 0)
-            if amount:
-                damage[key] = amount
-        expected = Counter(DIRT=7, STONE_PICKAXE=1, WOODEN_PICKAXE=1, OAK_PLANKS=6, FLINT_AND_STEEL=1)
-        check(saved == expected and damage == dict(WOODEN_PICKAXE=12, STONE_PICKAXE=1, FLINT_AND_STEEL=1),
-              'saved totals', saved, damage)
-        self.pocket.refresh()
-        for key, count in saved.items():
-            check(self.pocket.total(key) == count and
-                  self.pocket.slots[self.pocket.slot(key)][2].get(3, 0) == damage.get(key, 0),
-                  'final wire vs disk', key, self.pocket.slots, damage)
-        check(not any(pid == 0x22 and body[:4] == struct.pack('>i', self.bot.entity_id)
-                      and 24 < body[4] <= 28 for pid, body, _ in self.bot.packets), 'permission escalation')
-        check(sum(pid == 0x50 for pid, _, _ in self.bot.packets) == 2 and
-              sum(pid == 0x46 for pid, _, _ in self.bot.packets) == 3,
-              'unaccounted death or teleport')
-        summary = dict(seed=SEED, spawn=SPAWN, account=PLAYER, permission_level=0,
+        from survival_stronghold import gear, saved_inventory
+        saved, damage = saved_inventory(self, player)
+        self.check_loot(player, saved, damage, reserve)
+        self.check_session(0 if reserve else 2)
+        summary = dict(seed=SEED, spawn=SPAWN, account=PLAYER, permission_level=0, input_first=self.input_first,
+                       difficulty=self.difficulty,
                        elapsed_seconds=round(elapsed, 2), travel=self.stops, saved_pos=self.pos,
-                       health=player['Health'], items=saved, damage=damage, mined=self.breaks,
+                       health=player['Health'], food=player['foodLevel'], items=saved, damage=damage,
+                       mined=self.breaks, harvested=self.harvest, eaten=self.eaten, gear=gear(player['Inventory']),
+                       blaze_kills=self.blaze_kills, enderman_kills=self.enderman_kills,
                        outgoing_play={hex(pid): n for pid, n in sorted(self.bot.sent.items())})
+        if reserve:
+            summary['stage'] = 'reserve'
         (out / 'results.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf8')
         result('wire inventory, tool wear, survival mode, dimension and position match disconnect save')
+
+    def check_session(self, crossings):
+        check(not any(pid == 0x42 for pid, _, _ in self.bot.packets), 'survivor died during the route')
+        check(not any(pid == 0x22 and body[:4] == struct.pack('>i', self.bot.entity_id)
+                      and 24 < body[4] <= 28 for pid, body, _ in self.bot.packets), 'permission escalation')
+        check(all(body[0] == self.difficulty for pid, body, _ in self.bot.packets if pid == 0x0a),
+              'difficulty changed during the route')
+        check(sum(pid == 0x50 for pid, _, _ in self.bot.packets) == crossings and
+              sum(pid == 0x46 for pid, _, _ in self.bot.packets) == 1 + crossings,
+              'unaccounted death or teleport')
 
     def portal(self):
         # The terrain generator already places a complete 5x5 obsidian ring here.
@@ -572,10 +730,11 @@ class Route:
         self.cross(travel, 1)
         check(time.monotonic() - start >= 3.6, 'survival portal delay skipped')
 
-    def cross(self, travel, dimension):
-        target = 'minecraft:the_nether' if dimension else 'minecraft:overworld'
-        reset = check(self.bot.wait_packet(lambda p: p[0] == 0x50, 30, travel),
+    def cross(self, travel, dimension, *, end_exit=False):
+        target = ('minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end')[dimension]
+        reset = check(self.bot.wait_packet(lambda p: p[0] in (0x50, 0x42), 30, travel),
                       'no dimension change', target, self.bot.pos)
+        check(reset[0] != 0x42, 'death while entering portal', target, self.pos)
         boundary = self.bot.packets.index(reset, travel) + 1
         respawn = reset[1]
         _, off = fp.read_vi(respawn)
@@ -587,15 +746,149 @@ class Route:
         self.pos = struct.unpack_from('>ddd', sync, off)
         self.stops.append((target, self.pos))
         self.dimension, self.offset = dimension, boundary
+        self.entity_start = boundary
         self.chunks.clear()
         self.changes.clear()
         x, y, z = map(math.floor, self.pos)
+        if end_exit:
+            floor, feet, head = (self.block((x, h, z)) for h in (y - 1, y, y + 1))
+            check(dimension == 0 and math.dist((x, y, z), SPAWN) <= 3 and
+                  self.pos == (x + .5, y, z + .5) and
+                  floor in ('grass_block', 'dirt', 'stone', 'crafting_table', 'furnace', 'cobblestone')
+                  and feet in AIR and head in AIR, 'unsafe return from End', self.pos, floor, feet, head)
+            result(f'returned alive to the overworld spawn at {self.pos}')
+            return
+        if dimension == 2:
+            check(self.pos == (100.5, 50., .5), 'incorrect End arrival', self.pos)
+            check(all(self.block((xx, y - 1, zz)) == 'obsidian'
+                      and all(self.block((xx, yy, zz)) in AIR for yy in range(y, y + 3))
+                      for xx in range(x - 2, x + 3) for zz in range(z - 2, z + 3)),
+                  'unsafe obsidian platform')
+            check(not self.bot.error and not self.bot.kicked, 'disconnected', self.bot.error)
+            result(f'entered {target} in survival at {self.pos} on a clear 5 by 5 platform')
+            return
         check(self.pos == (x + .5, y, z + .5) and self.block((x, y, z)) == 'nether_portal'
               and self.block((x, y - 1, z)) == 'obsidian', 'expected portal at floor level', self.pos)
         check(not self.bot.error and not self.bot.kicked, 'disconnected', self.bot.error)
         result(f'entered {target} in survival at {self.pos} with a supported portal')
 
-    def return_home(self):
+    def nether_mine(self, fortress):
+        # Descend a three-block-high staircase and follow a level gallery
+        # underneath it. Every mined cell is checked against received terrain.
+        steps = [(0, 40, -18), (0, 39, -19), (0, 38, -20), (-1, 37, -20),
+                 (-2, 36, -20), (-3, 35, -20), (-3, 35, -19), (-2, 35, -19),
+                 (-1, 35, -19), (0, 35, -19), (1, 35, -19)]
+        check(self.pos == (.5, 40., -17.5), 'Nether route start', self.pos)
+        if fortress:
+            # An additional 19 two-high cells supply the staircase blocks.
+            steps.extend((1, 35, z) for z in range(-20, -30, -1))
+            steps.extend((x, 35, -29) for x in range(2, 6))
+            steps.extend((5, 35, z) for z in range(-28, -23))
+        self.select('STONE_PICKAXE')
+        times = {'netherrack': 3, 'basalt': 10, 'blackstone': 12,
+                 'nether_quartz_ore': 23, 'nether_gold_ore': 23}
+        for x, y, z in steps[1:]:
+            a, b, c = map(math.floor, self.pos)
+            face = {(0, -1): 3, (0, 1): 2, (1, 0): 4, (-1, 0): 5}[x - a, z - c]
+            for height in range(b + 1, y - 1, -1):
+                pos = (x, height, z)
+                kind = self.block(pos)
+                if kind in AIR:
+                    continue
+                check(kind in times, 'unexpected Nether vein', pos, kind)
+                self.dig(pos, kind, times[kind], 1 if height < b else face)
+                self.stone_wear += 1
+            self.step(x, y, z)
+        # Nether gold ore drops 2-6 nuggets, unlike ordinary gold ore.
+        for kind in ('basalt', 'blackstone', 'netherrack'):
+            self.nether_loot[kind.upper()] = check(self.breaks[kind], 'no mined', kind)
+        self.nether_loot['QUARTZ'] = check(self.breaks['nether_quartz_ore'], 'no quartz ore')
+        for key, count in self.nether_loot.items():
+            self.wait_for(key, count)
+        until = time.monotonic() + 5
+        while self.pocket.total('GOLD_NUGGET') < 2 and time.monotonic() < until:
+            time.sleep(.05)
+            self.pocket.refresh()
+        gold = self.pocket.total('GOLD_NUGGET')
+        check(self.breaks['nether_gold_ore'] == 1 and 2 <= gold <= 6, 'gold nugget yield', gold)
+        self.nether_loot['GOLD_NUGGET'] = gold
+        check(self.tool_wear('STONE_PICKAXE') == self.stone_wear, 'Nether mining durability')
+        for cell in reversed(steps[:-1]):
+            self.step(*cell)
+        result(f'mined and collected Nether materials on foot: {dict(self.nether_loot)}')
+
+    def extend_edge(self, dx=0, dz=1, kind='netherrack'):
+        # Sneak with the player's feet still supported by 0.2m of the
+        # block. Look back at the exposed side face to extend the floor.
+        x, y, z = map(math.floor, self.pos)
+        face = {(0, -1): 2, (0, 1): 3, (-1, 0): 4, (1, 0): 5}[dx, dz]
+        target = (x + dx, y - 1, z + dz)
+        floor = self.block((x, y - 1, z))
+        check(self.block(target) in AIR and floor not in AIR and
+              (kind != 'netherrack' or floor == kind), 'bridge edge', self.pos, self.block(target), floor)
+        before = self.pocket.total(kind.upper())
+        self.bot.send(0x2a, b'\x20')
+
+        def sneak(i):
+            self.bot.send(0x1d, struct.pack('>dddB', x + .5 + i * .06 * dx, y,
+                                           z + .5 + i * .06 * dz, 1))
+            time.sleep(.05)
+
+        for i in range(1, 11):
+            sneak(i)
+        pitch = math.degrees(math.atan2(1.27 + .5, .1))
+        self.bot.send(0x1f, struct.pack('>ffB', math.degrees(math.atan2(dx, -dz)), pitch, 1))
+        start = len(self.bot.packets)
+        self.bot.send(0x3f, fp.vi(0) + struct.pack('>q', fp.pack_block_pos(x, y - 1, z)) + fp.vi(face)
+                      + struct.pack('>fff', .5 + .5 * dx, .5, .5 + .5 * dz) + b'\0\0' + fp.vi(self.next_seq()))
+        self.update(start, target, (kind,))
+        self.wait_for(kind.upper(), before - 1)
+        for i in range(9, -1, -1):
+            sneak(i)
+        self.bot.send(0x2a, b'\0')
+        time.sleep(.1)
+
+    def fortress(self):
+        for cell in [(-1, 40, -18), (-2, 40, -18), (-2, 40, -19), (-2, 40, -20)]:
+            self.step(*cell)
+        check(self.pocket.total('NETHERRACK') == 50, 'Nether building materials')
+        for step in range(25):
+            if step:
+                self.extend_edge()
+            self.place((-2, 40 + step, -19 + step), 'netherrack')
+            self.step(-2, 41 + step, -19 + step)
+            if (step + 1) % 5 == 0:
+                result(f'ascended {step + 1} built steps to {self.pos}')
+        self.nether_loot['NETHERRACK'] -= 49
+        self.wait_for('NETHERRACK', 1)
+        self.select('STONE_PICKAXE')
+        self.dig((-2, 65, 6), 'nether_brick_fence', 15, 2)
+        self.stone_wear += 1
+        for z in (6, 7, 8):
+            check(self.block((-2, 64, z)) == 'nether_bricks', 'fortress deck', z)
+            self.step(-2, 65, z)
+            if z == 6:
+                self.wait_for('NETHER_BRICK_FENCE', 1)
+        self.nether_loot['NETHER_BRICK_FENCE'] = 1
+        self.stops.append(('fortress', self.pos))
+        result('walked onto the Nether fortress and collected a nether brick fence')
+        if self.blaze:
+            from survival_hunt import hunt
+            from survival_stronghold import eat
+            eat(self, target=19)
+            hunt(self)
+        self.descend_bridge()
+
+    def descend_bridge(self):
+        for z in (7, 6, 5):
+            self.step(-2, 65, z)
+        for step in reversed(range(25)):
+            self.step(-2, 40 + step, -20 + step)
+        for cell in [(-2, 41, -21), (-1, 40, -21), (0, 40, -21), (1, 40, -21),
+                     (1, 40, -20), (1, 40, -19), (1, 40, -18), (0, 40, -18)]:
+            self.step(*cell)
+
+    def return_home(self, materials=False, fortress=False):
         x, y, z = map(math.floor, self.pos)
         solid = {'netherrack', 'basalt', 'blackstone', 'nether_bricks', 'obsidian',
                  'soul_sand', 'soul_soil', 'crimson_nylium', 'warped_nylium', 'gravel',
@@ -609,19 +902,63 @@ class Route:
         check(exits, 'arrival trapped by walls, thin air, fire or lava', self.pos)
         self.step(*exits[0])
         first = len(self.bot.packets)
+        earliest = time.monotonic() + 10.25
         result(f'walked out of arrival portal onto safe terrain at {self.pos}')
-        # Server portal cooldown is 200 live ticks. Remain outside the frame
-        # until the cooldown has passed, then use the ordinary survival delay.
-        check(not self.bot.wait_packet(lambda p: p[0] in (0x42, 0x46, 0x50), 10.25, first),
+        if materials or fortress or self.pearls:
+            self.nether_mine(fortress)
+        if self.pearls:
+            from survival_hunt import pearls
+            pearls(self)
+        if fortress:
+            self.fortress()
+        if self.blaze and self.pearls:
+            self.pocket.craft('ENDER_EYE', 1, ENDER_PEARL=[1], BLAZE_POWDER=[2])
+            self.pocket.close()
+            self.nether_loot['ENDER_PEARL'] -= 1
+            self.nether_loot['BLAZE_POWDER'] -= 1
+            self.nether_loot['ENDER_EYE'] += 1
+            result('combined a hunted ender pearl and blaze powder into an eye of ender')
+        self.cross_back((x, y, z), first, earliest)
+
+    def cross_back(self, portal, first, earliest):
+        # Rest on the sheltered side. A dangerous surface portal is a poor
+        # place to lower the shield with only a fraction of a heart left.
+        from survival_stronghold import eat, health
+        if health(self)[0] < 13:
+            eat(self, target=17)
+        # Stay outside the frame until the cooldown has elapsed. The margin
+        # also covers earlier hosts that kept 200 rather than 10 player ticks.
+        check(not self.bot.wait_packet(lambda p: p[0] in (0x42, 0x46, 0x50),
+                                       max(.1, earliest - time.monotonic()), first),
               'unexpected death or teleport away from portal')
         travel = len(self.bot.packets)
-        self.step(x, y, z)
+        self.step(*portal)
         self.cross(travel, 0)
         a, b, c = map(math.floor, self.pos)
         check(a in range(35, 38) and (b, c) == (78, -28),
               'returned to a different portal', self.pos)
+        # Creepers can remove the approach during the survival portal delay.
+        # Rebuild a foothold from an adjacent solid face, using actual stone
+        # kept from the mine. The player is still standing on the frame.
+        for x in sorted({a, 35, 36}, key=lambda xx: abs(xx - a)):
+            foot = x, b - 2, c + 1
+            if self.block(foot) not in AIR:
+                continue
+            self.select('COBBLESTONE')
+            source = self.pocket.total('COBBLESTONE')
+            for dx, dy, dz, face in ((0, -1, 0, 1), (0, 0, -1, 3), (1, 0, 0, 4),
+                                     (-1, 0, 0, 5), (0, 0, 1, 2)):
+                block = x + dx, b - 2 + dy, c + 1 + dz
+                if self.block(block) in AIR + ('water', 'lava', 'fire', 'nether_portal'):
+                    continue
+                self.update(self.interact(block, face), foot, ('cobblestone',))
+                self.wait_for('COBBLESTONE', source - 1)
+                self.repairs += 1
+                result(f'rebuilt the damaged approach at {foot} using mined cobblestone')
+                break
+            check(self.block(foot) not in AIR, 'no adjacent support for a repair', foot)
         self.step(a, b - 1, c + 1)
-        result('returned through the original activated frame and walked out onto netherrack')
+        result('returned through the original activated frame onto a supported approach')
 
     def start(self):
         for height in (68, 67):
@@ -649,22 +986,107 @@ class Route:
 
 
 def main():
-    args = arguments(__doc__).parse_args()
+    parser = arguments(__doc__)
+    parser.add_argument('--input-first', action='store_true',
+                        help='Insert the raw iron before the fuel and verify cursor return across ignition.')
+    parser.add_argument('--materials', action='store_true',
+                        help='Mine quartz, gold nuggets, basalt, blackstone and netherrack before returning.')
+    parser.add_argument('--fortress', action='store_true',
+                        help='Also build an ascending bridge and visit the Nether fortress on foot.')
+    parser.add_argument('--blaze', action='store_true',
+                        help='Continue from the fortress to hunt blazes and craft blaze powder.')
+    parser.add_argument('--pearls', action='store_true',
+                        help='Hunt naturally spawned Nether endermen before returning.')
+    parser.add_argument('--eye', action='store_true',
+                        help='Hunt both species and craft an eye of ender.')
+    parser.add_argument('--journey', action='store_true',
+                        help='Play from fresh or a verified save to the dragon and back. Stop on failure.')
+    parser.add_argument('--via-crystal', action='store_true',
+                        help='Add a survival pillar climb and crystal detonation to --journey.')
+    parser.add_argument('--stage', choices=('reserve', 'eye', 'village', 'equipped', 'mine', 'supplies',
+                                            'wing', 'foray', 'gather',
+                                            'farm', 'shaft', 'room', 'frame', 'end', 'island', 'crystal', 'perch',
+                                            'dragon', 'home'),
+                        help='Prepare extra gear, hunt, or continue through the stronghold and End.')
+    parser.add_argument('--eyes', type=int, choices=range(2, 11),
+                        help='Total number of eyes to craft in a gather stage using existing powder.')
+    parser.add_argument('--resume', type=Path,
+                        help='Continue from a previous Normal run directory without modifying it.')
+    parser.add_argument('--verify', type=Path,
+                        help='Read an unpacked checkpoint and check its history, save and inventories offline.')
+    parser.add_argument('--bundle', action='store_true',
+                        help='Pack the final world and results into a verified ZIP beside the run.')
+    args = parser.parse_args()
+    if args.verify:
+        if any((args.resume, args.stage, args.bundle, args.journey, args.eyes, args.via_crystal,
+                args.materials, args.blaze, args.pearls, args.eye, args.fortress, args.input_first)):
+            parser.error('--verify is a read-only check and cannot run any stages')
+        from survival_stronghold import verify
+        verify(args.verify.resolve())
+        return
+    if args.journey and (args.stage or args.eyes):
+        parser.error('--journey chooses its own stages and eye counts')
+    if args.via_crystal and not args.journey:
+        parser.error('--via-crystal applies to --journey')
+    if args.eyes and args.stage != 'gather':
+        parser.error('--eyes applies to --stage gather')
+    if args.stage == 'reserve' and args.resume:
+        parser.error('--stage reserve starts in a fresh world')
+    if args.stage == 'eye' and not args.resume:
+        parser.error('--stage eye continues a reserve checkpoint. Use --eye to start fresh.')
+    if args.stage == 'end' and not args.resume:
+        parser.error('--stage end requires --resume with all ten collected eyes')
+    if args.stage in ('island', 'crystal', 'perch', 'dragon', 'home') and not args.resume:
+        parser.error('End stages require --resume from the preceding stage')
     args.out.mkdir(parents=True, exist_ok=True)
+    registry = terrain.Bridge(args.host.resolve().with_name('mcchajian_bridge.dll'))
+    if args.resume or args.stage or args.bundle or args.journey:
+        from survival_stronghold import bundle, continue_route, journey
+    if args.resume:
+        if not args.stage and not args.journey:
+            parser.error('--resume requires --stage or --journey')
+        out = (journey if args.journey else continue_route)(args, registry, args.resume)
+        if args.bundle:
+            bundle(out)
+        return
+    if args.stage or args.journey:
+        args.eye = True
+    reserve = args.journey or args.stage == 'reserve'
     out = Path(tempfile.mkdtemp(prefix='survival-route-', dir=args.out.resolve()))
     print('Isolated survival host', out, flush=True)
-    registry = terrain.Bridge(args.host.resolve().with_name('mcchajian_bridge.dll'))
     started = time.monotonic()
     with world(args, out) as bot:
-        route = Route(bot, registry)
+        route = Route(bot, registry, args.blaze or args.eye, args.pearls or args.eye)
         route.start()
         route.mine()
-        route.smelt()
-        route.gravel()
-        route.portal()
-        route.return_home()
+        route.smelt(args.input_first)
+        if route.blaze:
+            from survival_wing import equip
+            equip(route)
+        if route.armed:
+            from survival_stronghold import village, walk
+            village(route)
+            walk(route, (39, 67, -14))
+        if reserve:
+            # A first pearl can require several fights. Prepare spare shields
+            # before facing the spawner using the same mine and workbench.
+            from survival_supplies import branch, fell, forge
+            fell(route)
+            branch(route)
+            forge(route)
+            route.wait_for('IRON_INGOT', 1)
+        else:
+            route.gravel()
+            route.portal()
+            route.return_home(args.materials, args.fortress or route.blaze)
     result('clean shutdown after disconnect')
-    route.audit(out, time.monotonic() - started)
+    route.audit(out, time.monotonic() - started, reserve)
+    from survival_stronghold import hashes
+    (out / 'sha256.json').write_text(json.dumps(hashes(out / 'world'), indent=2) + '\n', encoding='utf8')
+    if args.journey or (args.stage and not reserve):
+        out = (journey if args.journey else continue_route)(args, registry, out)
+    if args.bundle:
+        bundle(out)
 
 
 if __name__ == '__main__':

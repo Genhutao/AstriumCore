@@ -1,0 +1,291 @@
+"""Restock equipment from the two existing mine branches and trees on the route."""
+
+import math
+import time
+
+from survival_hunt import Encounter, path_to
+from survival_route_probe import AIR, OVEN, TABLE, EMPTY, check, item, result
+from survival_stronghold import eat, settle, walk
+
+
+def fell(r):
+    walk(r, (35, 73, -22))
+    r.select()
+    for y in (74, 73, 72):
+        r.dig((35, y, -21), 'oak_log', 60, 2 if y > 72 else 1)
+    r.step(35, 72, -21)
+    for y in (75, 76, 77):
+        r.dig((35, y, -21), 'oak_log', 60, 0)
+    r.wait_for('OAK_LOG', 6)
+    walk(r, (39, 67, -14))
+    r.step(39, 66, -13)
+    r.step(38, 67, -13)
+    r.step(37, 67, -13)
+    for y in (69, 70, 71, 72):
+        r.dig((37, y, -13), 'oak_log', 60, 0)
+    r.wait_for('OAK_LOG', 10)
+    before = r.pocket.total('OAK_PLANKS')
+    for _ in range(10):
+        r.pocket.craft('OAK_PLANKS', 4, OAK_LOG=[1])
+    r.pocket.close()
+    r.wait_for('OAK_PLANKS', before + 40)
+    r.step(38, 67, -13)
+    r.step(39, 66, -13)
+    r.step(39, 67, -14)
+    result('gathered ten more oak logs, crafted forty planks')
+
+
+def branch(r):
+    ore = {(45, 61, -21), (47, 60, -20), (44, 63, -26), (40, 59, -26)}
+    cobble = r.pocket.total('COBBLESTONE')
+    wear = r.stone_wear
+
+    def dig(cell, face):
+        iron = cell in ore
+        r.dig(cell, 'iron_ore' if iron else 'stone', 23 if iron else 12, face)
+        r.stone_wear += 1
+
+    def dig_step(x, y, z):
+        a, b, c = (round(r.pos[0] - .5), round(r.pos[1]), round(r.pos[2] - .5))
+        face = {(0, -1): 3, (0, 1): 2, (1, 0): 4, (-1, 0): 5}[x - a, z - c]
+        for yy in range(b + 1, y - 1, -1):
+            if (x, yy, z) != (42, 62, -21):  # removed for the first sword
+                dig((x, yy, z), face if yy >= b else 1)
+        r.step(x, y, z)
+
+    r.select('STONE_PICKAXE')
+    r.descend()
+    for cell in ((40, 61, -20), (40, 61, -21), (41, 61, -21)):
+        r.step(*cell)
+    for x in range(42, 48):
+        dig_step(x, 61, -21)
+    dig_step(47, 60, -20)
+    r.wait_for('RAW_IRON', 2)
+    for x in range(47, 43, -1):
+        r.step(x, 61, -21)
+    for z in range(-22, -27, -1):
+        dig_step(44, 61, z)
+    dig((44, 63, -26), 0)
+    r.wait_for('RAW_IRON', 3)
+    for x in range(43, 39, -1):
+        dig_step(x, min(61, x + 19), -26)
+    r.wait_for('RAW_IRON', 4)
+    r.wait_for('COBBLESTONE', cobble + r.stone_wear - wear - 4)
+    for x in range(41, 45):
+        r.step(x, min(61, x + 19), -26)
+    for z in range(-25, -20):
+        r.step(44, 61, z)
+    for x in range(43, 39, -1):
+        r.step(x, 61, -21)
+    r.step(40, 61, -20)
+    r.step(40, 61, -19)
+    r.ascend()
+    check(r.tool_wear('STONE_PICKAXE') == r.stone_wear, 'branch tool wear')
+    result('four iron ore drops collected in the extended original mine')
+
+
+def clear_worksite(r, minimum=1.2):
+    # Stay at the workbench. Let approaching mobs enter legal melee reach,
+    # and wait for the server's hurt and removal packets before opening a menu.
+    from survival_wing import Guard
+    fight = Encounter(r)
+    guard = Guard(r, fight, species=115)
+    ready = time.monotonic() + minimum
+    while time.monotonic() < ready:
+        fight.scan()
+        settle(r)
+        # A mob on the lip of a two-block crater may be close but its
+        # body can be completely occluded by the upper wall.
+        screened = {uid for uid, mob in fight.actors.items() if abs(mob['y'] - r.pos[1]) > 1.5}
+        targets = [fight.nearest(kind, screened) for kind in (150, 115, 32, 124)]
+        distance, uid = min(targets, key=lambda x: x[0])
+        now = time.monotonic()
+        if distance <= 18:
+            guard.species = fight.actors[uid]['type']
+            guard.target = uid
+            guard.raise_shield()
+        if distance < 3.0 and now - fight.last_hit > .68:
+            actor = fight.actors[uid]
+            if actor['type'] == 32 or now < actor.get('hurt_until', 0):
+                time.sleep(.04)
+                continue
+            guard.release()
+            if fight.swing(uid, .65 if actor['type'] == 124 else 1.25):
+                result(f"defended the workbench against hostile type {actor['type']}")
+            ready = max(ready, now + 1.6)
+        time.sleep(.04)
+    guard.remove()
+
+
+def cook(r, pos, raw, cooked, amount):
+    fuel = (amount * 2 + 2) // 3
+    before = r.pocket.total(cooked)
+    clear_worksite(r)
+    oven = r.open(pos)
+    check(oven.slots[:3] == [EMPTY] * 3 and oven.total(raw) == amount, 'expected full input', oven.slots)
+    source = oven.slot('OAK_PLANKS')
+    planks = oven.total('OAK_PLANKS')
+    oven.click(source)
+    for _ in range(fuel):
+        oven.click(1, button=1)
+    oven.click(source)
+    check(oven.slots[1][:2] == (fuel, item('OAK_PLANKS')) and oven.total('OAK_PLANKS') == planks - fuel,
+          'fuel split', oven.slots)
+    oven.click(oven.slot(raw), mode=1)
+    check(oven.slots[0][:2] == (amount, item(raw)), 'batch not deposited', oven.slots)
+    oven.close()
+    # Stay outside the GUI while the furnace runs. The mine exits to open
+    # ground, and a second mob can reach us after we have killed the first.
+    deadline = time.monotonic() + 30 + 10 * amount
+    minimum = amount * 10 + .5
+    while True:
+        clear_worksite(r, minimum)
+        oven = r.open(pos)
+        if oven.slots[:3] == [EMPTY, EMPTY, (amount, item(cooked), {})]:
+            break
+        check(time.monotonic() < deadline, 'batch smelting timeout', oven.slots[:3])
+        oven.close()
+        minimum = 1.0
+    oven.click(2, mode=1)
+    check(oven.total(cooked) == before + amount and oven.slots[:3] == [EMPTY] * 3,
+          'furnace batch transfer', oven.slots)
+    oven.close()
+    r.wait_for(cooked, before + amount)
+    r.wait_for('OAK_PLANKS', planks - fuel)
+
+
+def forge(r):
+    planks = r.pocket.total('OAK_PLANKS')
+    cook(r, OVEN, 'RAW_IRON', 'IRON_INGOT', 4)
+    shields = r.pocket.total('SHIELD')
+    swords = r.pocket.total('STONE_SWORD')
+    # The oven can survive a nearby creeper explosion while the adjacent
+    # crafting table is destroyed. Rebuild from collected materials only.
+    if r.block(TABLE) in AIR:
+        if not r.pocket.total('CRAFTING_TABLE'):
+            r.pocket.craft('CRAFTING_TABLE', 1, OAK_PLANKS=[1, 2, 3, 4])
+            r.pocket.close()
+            planks -= 4
+        x, y, z = TABLE
+        for level in range(y - 2, y):
+            if r.block((x, level, z)) in AIR:
+                r.place((x, level, z), 'cobblestone')
+        r.place(TABLE, 'crafting_table')
+        result('replaced the destroyed crafting table with survival materials')
+    bench = r.open(TABLE)
+    for _ in range(4):
+        bench.craft('SHIELD', 1, OAK_PLANKS=[1, 3, 4, 5, 6, 8], IRON_INGOT=[2])
+    bench.craft('STICK', 4, OAK_PLANKS=[1, 4])
+    for _ in range(2):
+        bench.craft('STONE_SWORD', 1, COBBLESTONE=[1, 4], STICK=[7])
+    bench.close()
+    r.wait_for('SHIELD', shields + 4)
+    r.wait_for('STONE_SWORD', swords + 2)
+    check(r.pocket.total('OAK_PLANKS') == planks - 29, 'plank conservation', r.pocket.slots)
+    clear_worksite(r)
+    eat(r)
+    r.stops.append(('supplies', r.pos))
+    result('smelted four ingots, crafted four backup shields and two swords')
+
+
+def defend_path(r, route):
+    """Follow the visible route while warding off nearby surface hostiles."""
+    from survival_stronghold import drop_to
+    from survival_wing import Guard
+    fight = Encounter(r)
+    guard = Guard(r, fight, species=115)
+    walked = 0
+    while route:
+        cell = route[0]
+        while True:
+            fight.scan()
+            distance, uid = min((fight.nearest(k) for k in (32, 115, 150, 124)), key=lambda p: p[0])
+            if uid is None or distance > (16 if fight.actors[uid]['type'] == 115 else 8):
+                guard.release()
+                break
+            kind = fight.actors[uid]['type']
+            guard.species = kind
+            guard.target = uid
+            guard.raise_shield()
+            if distance > 2.8 or abs(fight.actors[uid]['y'] - r.pos[1]) > 1.5:
+                break
+            if kind == 32:
+                # A nearby creeper can detonate before four sword strikes.
+                # Block the blast and re-check each subsequent foothold.
+                time.sleep(.04)
+                continue
+            if time.monotonic() < max(fight.last_hit + .72, fight.actors[uid].get('hurt_until', 0)):
+                time.sleep(.04)
+                continue
+            guard.release()
+            if fight.swing(uid, .65 if kind == 124 else 1.25):
+                result(f'defended the route against hostile type {kind}')
+        a, b, c = map(math.floor, r.pos)
+        x, y, z = cell
+        if r.block((a, b - 1, c)) in AIR or r.block((x, y - 1, z)) in AIR:
+            if r.block((a, b - 1, c)) in AIR:
+                floor = next((h for h in range(b - 2, b - 6, -1) if r.block((a, h, c)) not in AIR), None)
+                check(floor is not None, 'lost support above unsafe drop', r.pos)
+                drop_to(r, floor + 1)
+            tx, ty, tz = route[-1]
+            route = path_to(r, (tx + .5, ty, tz + .5), .01)
+            check(route is not None, 'no surviving path after terrain change', r.pos, (tx, ty, tz))
+            result(f'replanned around a damaged path from {r.pos}')
+            continue
+        flat = r.pos[1] == cell[1]
+        r.step(*cell, guarded=guard.face if flat and guard.active else False)
+        walked += 1
+        route = route[1:]
+    guard.remove()
+    return walked
+
+
+def farm(r):
+    from survival_stronghold import FARM
+    from survival_route_probe import FARM_OVEN
+    eat(r)
+    walk(r, FARM, patrol=True)
+    r.select()
+    prior = {k: r.pocket.total(k) for k in ('WHEAT', 'POTATO', 'WHEAT_SEEDS')}
+    for z in (-12, -11, -10):
+        r.step(10, 89, z)
+    r.step(11, 89, -10)
+    for z in (-9, -8):
+        pos = (11, 89, z)
+        check('age=7' in r.registry.state_string(r.block_state(pos)), 'immature potatoes', pos)
+        r.dig(pos, 'potatoes', 0, 2)
+        r.step(*pos)
+    time.sleep(.6)
+    for harvested, z in enumerate((-8, -7, -6), 1):
+        pos = (10, 89, z)
+        check('age=7' in r.registry.state_string(r.block_state(pos)), 'immature wheat', pos)
+        r.dig(pos, 'wheat', 0, 5 if z == -8 else 2)
+        r.step(*pos)
+        # The deferred drop and pickup delay can outlast a whole row of steps.
+        r.wait_for('WHEAT', prior['WHEAT'] + harvested)
+    for z in (-7, -8):
+        r.step(10, 89, z)
+    r.step(11, 89, -8)
+    for z in (-9, -10, -11, -12):
+        r.step(11, 89, z)
+    r.step(10, 89, -12)
+    r.step(*FARM)
+    potatoes = r.pocket.total('POTATO')
+    check(2 <= potatoes <= 10 and not prior['POTATO'], 'missing potato harvest', potatoes)
+    for crop, old in prior.items():
+        r.harvest[crop] += r.pocket.total(crop) - old
+    table = (10, 89, -12)
+    r.pocket.craft('CRAFTING_TABLE', 1, OAK_PLANKS=[1, 2, 3, 4])
+    r.pocket.close()
+    r.place(table, 'crafting_table')
+    bench = r.open(table)
+    bench.craft('FURNACE', 1, COBBLESTONE=[1, 2, 3, 4, 6, 7, 8, 9])
+    bench.craft('BREAD', 1, WHEAT=[1, 2, 3])
+    bench.close()
+    r.wait_for('BREAD', 1)
+    r.place(FARM_OVEN, 'furnace')
+    result(f'harvested {potatoes} potatoes and three wheat, crafted a loaf and placed a village oven')
+    cook(r, FARM_OVEN, 'POTATO', 'BAKED_POTATO', potatoes)
+    eat(r, target=19)
+    r.stops.append(('farm', r.pos))
+    result(f'baked {potatoes} potatoes using the remaining oak planks')
