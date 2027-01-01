@@ -820,9 +820,9 @@ public final class NativeBridge {
     /** Each row: entity ID, base block XYZ, flags, beam XYZ, spawn origin. ID 0 selects all. */
     public static native int[] crystalSnapshots(int dimension, int entityId);
     public static native int[] crystalTrackers(int dimension, int entityId);
-    /** One row per ghast fireball: id, dimension, owner, player flag, xyz, velocity, power, age, fire. */
+    /** One row per fireball: id, dimension, owner, player flag, xyz, velocity, power, age, fire, type (52/118). */
     public static native double[] worldFireballs(int dimension, int entityId);
-    /** Operations remove, velocity xyz, and explosion power + incendiary flag. */
+    /** Operations remove, velocity xyz, power + incendiary flag, and owner ID + player flag. */
     public static native boolean worldFireballAction(int entityId, int operation, double[] values);
     public static native int[] worldFireballTrackers(int dimension, int entityId);
     /** Server-thread transaction on the End fight or a specific crystal. */

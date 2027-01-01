@@ -1,6 +1,8 @@
 // Pure geometry and transaction checks. Run without a JVM or world files.
 #include "../../native/src/world/nether_portal.h"
 #include "../../native/src/world/large_fireball.h"
+#include "../../native/src/world/blaze.h"
+#include "../../native/gen/mob_attributes.gen.h"
 #include "../../native/src/world/blast_trace.h"
 
 #include <array>
@@ -151,11 +153,58 @@ void flight() {
     wet.advance(false);
     REQUIRE(!wet.valid() && wet.removed);
 }
+void small_fireballs() {
+    using namespace mc::mobs;
+    using namespace mc::fireballs;
+    REQUIRE(!defaults(-1) && !defaults(157) && !defaults(1000000));
+    int despawns=0;
+    for (int id=0;id<157;++id) {
+        const auto* row=defaults(id);
+        REQUIRE(row!=nullptr);
+        if (!row->peaceful) ++despawns;
+    }
+    REQUIRE(despawns==37);
+    const auto* base=defaults(blaze::type);
+    REQUIRE(!base->peaceful && base->fire_immune && base->range*base->range==blaze::range_sq &&
+            base->attack==6.f);
+    REQUIRE(!defaults(41)->peaceful && defaults(41)->attack==7.f && !defaults(41)->fire_immune);
+    REQUIRE(defaults(43)->peaceful && defaults(43)->fire_immune);
+    REQUIRE(defaults(112)->peaceful && defaults(112)->fire_immune);
+    blaze::Volley volley;
+    int cooldown=0;
+    for (int tick=0;tick<1780;++tick) {
+        if (cooldown>0) --cooldown;
+        const int phase=tick%178;
+        REQUIRE(volley.advance(cooldown,true,tick==0)==(phase==60 || phase==66 || phase==72));
+        REQUIRE(volley.charging()==(phase<78));
+    }
+    cooldown=0;
+    REQUIRE(!volley.advance(cooldown,true,true) && volley.charging());
+    cooldown=1;
+    REQUIRE(!volley.advance(cooldown,false,false) && !volley.charging() && cooldown==0);
+    REQUIRE(!volley.advance(cooldown,true,false) && cooldown==60);
+    cooldown=0;
+    REQUIRE(!volley.advance(cooldown,true,true) && cooldown==60);
+    auto b=launch_small(500,1,6,{.5,64.,3.5},{.5,64.9,.5},[]{return .5;});
+    REQUIRE(b.valid() && !b.player && b.wire==500 && b.owner==6 && b.dimension==1);
+    REQUIRE(b.type()==118 && b.power==0. && b.fire);
+    REQUIRE(b.position.x==.5 && std::abs(b.position.y-65.4)<1e-9 && b.position.z==3.5);
+    REQUIRE(std::abs(b.velocity.z+.1)<1e-9 && b.velocity.x==0 && b.velocity.y==0);
+    b.reflect(99,1.,2.,3);
+    REQUIRE(b.owner==6 && !b.player && b.last_deflection==0);
+    const double power[]{1.,1.},dry[]{0.,0.},clear[]{0.,0.},owner[]{9.,1.};
+    const double fraction[]{.5,0.},missing[]{0.,1.},invalid[]{2147483648.,1.};
+    REQUIRE(!b.edit(2,power,2) && b.edit(2,dry,2) && !b.fire);
+    REQUIRE(!b.edit(3,fraction,2) && !b.edit(3,missing,2) && !b.edit(3,invalid,2));
+    REQUIRE(b.edit(3,owner,2) && b.owner==9 && b.player && b.valid());
+    REQUIRE(b.edit(3,clear,2) && b.owner==0 && !b.player && b.valid());
+}
 } // namespace
 
 int main() {
     frames();
     rays();
     flight();
+    small_fireballs();
     std::printf("PASS %d assertions across 760 portals, blast rays and fireball flight\n",checks);
 }

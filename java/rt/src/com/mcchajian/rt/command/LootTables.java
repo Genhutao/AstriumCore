@@ -1032,7 +1032,7 @@ public final class LootTables {
             }
             // 逐键 AND 求值。可用上下文：
             //   type            击杀实体类型
-            //   flags.is_on_fire 击杀时是否着火（mob 子系统无燃烧状态 → false）
+            //   flags.is_on_fire 击杀时的燃烧状态
             //   equipment        仅 direct_attacker 主手附魔 (#minecraft:smelts_loot = 火焰附加)
             //   type_specific    fishofthieves 的 trophy / treasured（mob 无该数据 → false）
             //   components       鱼变体等组件（不跟踪变体 → 不匹配）

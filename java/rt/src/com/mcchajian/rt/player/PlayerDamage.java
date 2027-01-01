@@ -54,7 +54,7 @@ public final class PlayerDamage {
         var type = nativeType(typeId);
         if (!allowed(type)) return null;
         var builder = DamageSource.builder(type);
-        if (attacker instanceof org.bukkit.entity.LargeFireball shot) {
+        if (attacker instanceof org.bukkit.entity.SizedFireball shot) {
             builder.withDirectEntity(shot);
             if (shot.getShooter() instanceof org.bukkit.entity.Entity owner) builder.withCausingEntity(owner);
         } else if (attacker != null) builder.withDirectEntity(attacker).withCausingEntity(attacker);

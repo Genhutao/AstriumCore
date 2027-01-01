@@ -41,11 +41,11 @@ public final class CombatMob implements InvocationHandler {
     private boolean onGround;
     private double width, height, eyeHeight, vx, vy, vz;
     private Vector pendingVelocity;
-    private org.bukkit.event.entity.EntityDamageByEntityEvent lastHit;
+    private org.bukkit.event.entity.EntityDamageEvent lastHit;
     private boolean dying;
     private DragonParts dragonParts;
 
-    public static void deathCallback(org.bukkit.event.entity.EntityDamageByEntityEvent hit, boolean active) {
+    public static void deathCallback(org.bukkit.event.entity.EntityDamageEvent hit, boolean active) {
         if (!Proxy.isProxyClass(hit.getEntity().getClass()) ||
                 !(Proxy.getInvocationHandler(hit.getEntity()) instanceof CombatMob target)) {
             throw new IllegalArgumentException("Death callback requires a live mob handle");
@@ -160,6 +160,15 @@ public final class CombatMob implements InvocationHandler {
         };
     }
 
+    /** Living types marked fireImmune by the 1.21.11 entity registry. */
+    public static boolean fireImmune(EntityType type) {
+        return switch (type) {
+            case BLAZE, ENDER_DRAGON, GHAST, MAGMA_CUBE, SHULKER, STRIDER, VEX, WARDEN,
+                    WITHER, WITHER_SKELETON, ZOGLIN, ZOMBIFIED_PIGLIN -> true;
+            default -> false;
+        };
+    }
+
     private synchronized boolean sample() {
         MobViews.requirePrimary();
         return McEntity.sampleMob(slot, id, state);
@@ -201,6 +210,12 @@ public final class CombatMob implements InvocationHandler {
             case "getWorld" -> world;
             case "getServer" -> org.bukkit.Bukkit.getServer();
             case "isValid", "isInWorld" -> refresh() && !pendingSpawn;
+            case "getFireTicks" -> !sample() || fireImmune(type) ? 0 : CombatState.fireTicks(slot);
+            case "setFireTicks" -> {
+                if (!sample()) throw new IllegalStateException("Mob is no longer in the world");
+                CombatState.setFireTicks(slot, fireImmune(type) ? 0 : (int)args[0]);
+                yield null;
+            }
             case "getAge" -> { refresh(); yield growthTicks == 0 ? cooldown : -growthTicks; }
             case "isAdult" -> { refresh(); yield growthTicks == 0; }
             case "canBreed" -> { refresh(); yield growthTicks == 0 && cooldown == 0; }

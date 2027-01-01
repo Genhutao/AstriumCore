@@ -15,6 +15,8 @@ import org.bukkit.entity.Player;
 import org.bukkit.entity.EnderCrystal;
 import org.bukkit.entity.Ghast;
 import org.bukkit.entity.LargeFireball;
+import org.bukkit.entity.SizedFireball;
+import org.bukkit.entity.SmallFireball;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.SpectralArrow;
 import org.bukkit.entity.ThrowableProjectile;
@@ -44,7 +46,7 @@ final class EntityQueries {
                 && type != EntityType.SPECTRAL_ARROW && type != EntityType.ENDER_PEARL
                 && type != EntityType.EXPERIENCE_BOTTLE && type != EntityType.EGG
                 && type != EntityType.SNOWBALL && type != EntityType.END_CRYSTAL
-                && type != EntityType.FIREBALL && !type.isAlive()) {
+                && type != EntityType.FIREBALL && type != EntityType.SMALL_FIREBALL && !type.isAlive()) {
             throw new IllegalArgumentException("No runtime entity view for " + raw);
         }
         return key;
@@ -60,7 +62,7 @@ final class EntityQueries {
     private static boolean readable(Entity entity) {
         return entity instanceof Item || entity instanceof LivingEntity || entity instanceof ExperienceOrb
                 || entity instanceof AbstractArrow || entity instanceof ThrowableProjectile
-                || entity instanceof EnderCrystal || entity instanceof LargeFireball;
+                || entity instanceof EnderCrystal || entity instanceof SizedFireball;
     }
 
     // Select one native pool before taking entity snapshots. Inverted-only
@@ -71,6 +73,7 @@ final class EntityQueries {
             case "minecraft:experience_orb" -> ExperienceOrb.class;
             case "minecraft:end_crystal" -> EnderCrystal.class;
             case "minecraft:fireball" -> LargeFireball.class;
+            case "minecraft:small_fireball" -> SmallFireball.class;
             case "minecraft:arrow", "minecraft:spectral_arrow" -> AbstractArrow.class;
             case "minecraft:ender_pearl", "minecraft:experience_bottle", "minecraft:egg", "minecraft:snowball"
                     -> ThrowableProjectile.class;
@@ -230,8 +233,9 @@ final class EntityQueries {
             UUID owner = entity.getOwnerUniqueId();
             if (owner != null) root.put("Owner", uuid(owner));
         }
-        if (entity instanceof LargeFireball shot) {
-            if (key == null || "ExplosionPower".equals(key)) root.putByte("ExplosionPower", (byte) shot.getYield());
+        if (entity instanceof SizedFireball shot) {
+            if (shot instanceof LargeFireball && (key == null || "ExplosionPower".equals(key)))
+                root.putByte("ExplosionPower", (byte) shot.getYield());
             if (key == null || "Item".equals(key)) root.put("Item", stackTag(shot.getDisplayItem()));
             return;
         }

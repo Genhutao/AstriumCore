@@ -15,6 +15,12 @@ public final class FireballTest {
     }
 
     private static void snapshots() {
+        int immune = 0;
+        for (var type : org.bukkit.entity.EntityType.values())
+            if (com.mcchajian.rt.entity.CombatMob.fireImmune(type)) immune++;
+        check(immune == 12 && com.mcchajian.rt.entity.CombatMob.fireImmune(org.bukkit.entity.EntityType.BLAZE)
+                && !com.mcchajian.rt.entity.CombatMob.fireImmune(org.bukkit.entity.EntityType.ENDERMAN),
+                "living fire immunity registry");
         double[] row = {485, 1, 65535, 0, -2.5, 94, -99, -.25, 0, .8, 1, 12, 1};
         check(FireballView.valid(row, 0, 1), "valid row");
         check(!FireballView.valid(row, 0, 2) && !FireballView.valid(row, 1, 1) &&
@@ -35,6 +41,25 @@ public final class FireballTest {
         row[3] = 1;
         row[12] = 0;
         check(FireballView.valid(row, 0, 1), "reflected, non-incendiary");
+        double[] typed = Arrays.copyOf(row, 14);
+        for (int type : new int[]{118, 52, 0, 119, -1}) {
+            typed[13] = type;
+            check(FireballView.valid(typed, 0, 1) == (type == 52 || type == 118), "type " + type);
+        }
+        typed[13] = 118;
+        for (var template : List.of(row, typed)) {
+            var ambiguous = new double[13 * 14];
+            for (int offset = 0; offset < ambiguous.length; offset += template.length) {
+                System.arraycopy(template, 0, ambiguous, offset, template.length);
+                ambiguous[offset] += offset;
+            }
+            check(FireballView.stride(ambiguous, 1) == template.length, "ambiguous legacy row width");
+            check(FireballView.valid(ambiguous, template.length, 1), "second shot");
+        }
+        check(FireballEvents.fireTicks(5f) == 100 && FireballEvents.fireTicks(1.25f) == 25 &&
+                FireballEvents.fireTicks(-1f) == 0 && FireballEvents.fireTicks(Float.NaN) == 0 &&
+                FireballEvents.fireTicks(Float.POSITIVE_INFINITY) == 0 &&
+                FireballEvents.fireTicks(Float.MAX_VALUE) == 1_000_000, "bounded combustion");
     }
 
     private static void selection() {
@@ -75,6 +100,6 @@ public final class FireballTest {
     public static void main(String[] args) {
         snapshots();
         selection();
-        System.out.println("PASS ghast snapshots and bounded, same-world EntityExplodeEvent edits");
+        System.out.println("PASS ghast and blaze snapshots, combustion, bounded same-world EntityExplodeEvent edits");
     }
 }

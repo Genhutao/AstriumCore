@@ -33,7 +33,8 @@ final class WorldEntityQuery {
                 || org.bukkit.entity.EnderCrystal.class.isAssignableFrom(type)) result |= CRYSTALS;
         if (type.isAssignableFrom(ExperienceOrb.class) || type.isAssignableFrom(Proxy.class)
                 || ExperienceOrb.class.isAssignableFrom(type)) result |= ORBS;
-        if (type.isAssignableFrom(org.bukkit.entity.LargeFireball.class) || type.isAssignableFrom(Proxy.class))
+        if (type.isAssignableFrom(org.bukkit.entity.LargeFireball.class) ||
+                type.isAssignableFrom(org.bukkit.entity.SmallFireball.class) || type.isAssignableFrom(Proxy.class))
             result |= FIREBALLS;
         if (type.isAssignableFrom(org.bukkit.entity.Arrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.SpectralArrow.class) ||

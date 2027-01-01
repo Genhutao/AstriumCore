@@ -13,7 +13,7 @@ import org.bukkit.Material;
 import org.bukkit.SoundCategory;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.LivingEntity;
-import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.inventory.ItemStack;
 
@@ -26,17 +26,20 @@ final class MobDeath {
     private final int directReward;
     private final McPlayer killer;
 
-    MobDeath(EntityDamageByEntityEvent hit, int dimension, int lootContext, boolean loot,
+    MobDeath(EntityDamageEvent hit, int dimension, int lootContext, boolean loot,
              boolean hostile, boolean xpCapacity, int[] fallback) {
         this.dimension = dimension;
         this.killer = hit.getDamageSource().getCausingEntity() instanceof McPlayer player ? player : null;
         LivingEntity entity = (LivingEntity) hit.getEntity();
         this.position = entity.getLocation().clone();
         if (entity instanceof org.bukkit.entity.Ageable age && !age.isAdult()) loot = false;
-        var drops = loot ? rolls(entity.getName(), killer != null, lootContext, fallback) : new ArrayList<ItemStack>();
+        boolean onFire = loot && (hit.getDamageSource().getDamageType() == org.bukkit.damage.DamageType.ON_FIRE ||
+                entity.getFireTicks() > 0);
+        var drops = loot ? rolls(entity.getName(), killer != null, lootContext, onFire, fallback)
+                : new ArrayList<ItemStack>();
         if (loot && killer != null && entity.getType() == org.bukkit.entity.EntityType.GHAST &&
                 hit.getDamageSource().getDamageType() == org.bukkit.damage.DamageType.FIREBALL &&
-                hit.getDamager() instanceof org.bukkit.entity.LargeFireball &&
+                hit.getDamageSource().getDirectEntity() instanceof org.bukkit.entity.LargeFireball &&
                 drops.stream().noneMatch(stack -> stack.getType() == Material.MUSIC_DISC_TEARS)) {
             // Insert before the event so plugins can still veto, remove or replace the rare drop.
             drops.add(new ItemStack(Material.MUSIC_DISC_TEARS));
@@ -113,9 +116,9 @@ final class MobDeath {
         }
     }
 
-    private static List<ItemStack> rolls(String name, boolean playerKill, int context, int[] fallback) {
+    private static List<ItemStack> rolls(String name, boolean playerKill, int context, boolean onFire, int[] fallback) {
         try {
-            var rolled = LootTables.evaluateEntity(name, playerKill, context & 255, false, (context & 256) != 0);
+            var rolled = LootTables.evaluateEntity(name, playerKill, context & 255, onFire, (context & 256) != 0);
             if (rolled != null) return new ArrayList<>(rolled);
         } catch (RuntimeException | LinkageError failure) {
             System.err.println("[mobs] loot table fallback for " + name + ": " + failure);

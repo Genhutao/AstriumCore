@@ -12,6 +12,7 @@
 #include "play_chunk_scope.h"
 #include "play_state.h"
 #include "../world/mobs.h"
+#include "../world/blaze.h"
 
 namespace mc::net::mob_views {
 
@@ -57,6 +58,21 @@ inline void append_ghast_charging(WriteBuffer& frame, std::int32_t wire, bool ch
     append_play_mob_age(frame,wire,charging);
 }
 
+inline void append_blaze_charging(WriteBuffer& frame, std::int32_t wire, bool charging) {
+    WriteBuffer payload;
+    payload.append_varint(wire);
+    payload.append_u8(16); // Blaze.DATA_FLAGS_ID, bit 0
+    payload.append_varint(0); // byte
+    payload.append_u8(charging ? 1 : 0);
+    payload.append_u8(0xff);
+    packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
+}
+
+inline std::uint8_t entity_flags(std::uint32_t flags) noexcept {
+    return static_cast<std::uint8_t>(((flags & MC_MOB_FLAG_GLOWING) ? kPlayEntityFlagGlowing : 0) |
+                                     ((flags & MC_MOB_FLAG_BURNING) ? kPlayEntityFlagOnFire : 0));
+}
+
 inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_view& v) {
     if (v.wire_id == 0U || v.wire_id > 0x7FFFFFFFU || v.net_type <= 0) {
         return false;
@@ -75,9 +91,10 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
     }
     if (v.net_type == 57 && (v.flags & MC_MOB_FLAG_CHARGING))
         append_ghast_charging(frame,static_cast<int>(v.wire_id),true);
-    if (v.flags & MC_MOB_FLAG_GLOWING) {
-        append_play_entity_flags(frame,static_cast<std::int32_t>(v.wire_id),kPlayEntityFlagGlowing);
-    }
+    if (v.net_type == mc::mobs::blaze::type && (v.flags & MC_MOB_FLAG_CHARGING))
+        append_blaze_charging(frame,static_cast<int>(v.wire_id),true);
+    if (const auto flags=entity_flags(v.flags))
+        append_play_entity_flags(frame,static_cast<std::int32_t>(v.wire_id),flags);
     if (v.flags & (MC_MOB_FLAG_BABY | MC_MOB_FLAG_COLD_CHICKEN | MC_MOB_FLAG_WARM_CHICKEN)) {
         const int variant = (v.flags & MC_MOB_FLAG_COLD_CHICKEN) ? 0 :
                             (v.flags & MC_MOB_FLAG_WARM_CHICKEN) ? 2 : -1;

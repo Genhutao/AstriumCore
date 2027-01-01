@@ -136,6 +136,7 @@
 #include "../world/blaze_spawner.h"
 #include "../world/nether_portal.h"
 #include "../world/large_fireball.h"
+#include "../../gen/mob_attributes.gen.h"
 #include "../world/blast_trace.h"
 #include "../world/block_tags.h"
 #include "../bridge/command_blocks.h"
@@ -7574,6 +7575,8 @@ void entity_tracking_net_tick() {
 // ===========================================================================
 void append_level_event(WriteBuffer& frame, mc::containers::Position p, int event_id, int data);
 namespace fireball_tick {
+bool mark_fire(mc_mob_view& mob,mc_chunk_store* store,std::uint64_t now);
+void burn(int dim,const mc_mob_view& mob,std::uint64_t now);
 bool deflect(const PlaySlotPtr& player, int wire);
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
 bool active(int wire);
@@ -8397,6 +8400,9 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
     static mc_mob_view buffer[mc::mobs::kCapacity+1];
     int vn = mc::mobs::snapshot(dimension, buffer, mc::mobs::kCapacity);
+    const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
+    bool fire_damage=false;
+    for (int i=0;i<vn;++i) fire_damage|=fireball_tick::mark_fire(buffer[i],store,now);
     if (dying) {
         // The dead dragon is visual only. It cannot be targeted again or
         // occupy a slot needed by a plugin during the death animation.
@@ -8446,13 +8452,18 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
             if (charging) append_level_event(changed,{static_cast<int>(std::floor(v.x)),
                 static_cast<int>(std::floor(v.y)),static_cast<int>(std::floor(v.z))},1015,0);
         }
+        if (!created && v.net_type == mc::mobs::blaze::type &&
+            ((tr.flags ^ v.flags) & MC_MOB_FLAG_CHARGING)) {
+            mob_views::append_blaze_charging(changed,static_cast<int>(v.wire_id),
+                                              (v.flags & MC_MOB_FLAG_CHARGING) != 0);
+        }
         if (!created && ((tr.flags ^ v.flags) & MC_MOB_FLAG_BABY)) {
             mc::net::append_play_mob_age(changed,static_cast<std::int32_t>(v.wire_id),
                     (v.flags & MC_MOB_FLAG_BABY) != 0);
         }
-        if (!created && ((tr.flags ^ v.flags) & MC_MOB_FLAG_GLOWING)) {
+        if (!created && ((tr.flags ^ v.flags) & (MC_MOB_FLAG_GLOWING | MC_MOB_FLAG_BURNING))) {
             mc::net::append_play_entity_flags(changed,static_cast<std::int32_t>(v.wire_id),
-                    (v.flags & MC_MOB_FLAG_GLOWING) ? mc::net::kPlayEntityFlagGlowing : 0);
+                                             mob_views::entity_flags(v.flags));
         }
         const bool moved = std::fabs(v.x - tr.x) > 0.001 || std::fabs(v.y - tr.y) > 0.001 ||
                            std::fabs(v.z - tr.z) > 0.001;
@@ -8534,6 +8545,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     static mc_mob_attack_event attacks[mc::mobs::kCapacity];
     const int n = mc::mobs::take_attacks(dimension, attacks, mc::mobs::kCapacity);
     for (int i = 0; i < n; ++i) settle_mob_attack_on_player(attacks[i], dimension);
+    if (fire_damage) for (const auto& v : views) fireball_tick::burn(dimension,v,now);
 }
 
 thread_local const std::vector<std::int32_t>* dragon_viewers = nullptr;
@@ -10104,6 +10116,7 @@ struct ClientStateJni {
     jmethodID end_gateway = nullptr;
     jmethodID player_portal = nullptr, portal_create = nullptr, portal_exit = nullptr;
     jmethodID fireball_launch = nullptr, fireball_hit = nullptr, fireball_prime = nullptr;
+    jmethodID fireball_combust = nullptr;
     jmethodID fireball_deflect = nullptr, fireball_damage = nullptr, fireball_death = nullptr;
     jmethodID fireball_death_applied = nullptr, block_explosion = nullptr, blast_ignite = nullptr;
     jmethodID dragon_egg = nullptr;
@@ -10533,6 +10546,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.fireball_launch = optional("networkFireballLaunch","(II)Z");
     jni.fireball_hit = optional("networkFireballHit","(IIIIIII)Z");
     jni.fireball_prime = optional("networkFireballPrime","(II)J");
+    jni.fireball_combust = optional("networkFireballCombust","(IIII)I");
     jni.fireball_deflect = optional("networkFireballDeflect","(III)Z");
     jni.fireball_damage = optional("networkFireballDamage","(IIIID)D");
     jni.fireball_death = optional("networkFireballDeath","(IIIIIZZZ[I)[B");
@@ -11001,7 +11015,7 @@ bool prepare_mob_death(HostActionCall& call, jobject hit, const mc_mob_view& mob
             }
         }
     }
-    const auto result = static_cast<jbyteArray>(ranged_source ? env->CallStaticObjectMethod(
+    const auto result = static_cast<jbyteArray>((ranged_source || damage_type==31) ? env->CallStaticObjectMethod(
         call.jni.bootstrap_cls, call.jni.fireball_death, dimension, ranged_source,
         static_cast<jint>(mob.wire_id), damage_type, loot, static_cast<jboolean>(drops),
         static_cast<jboolean>(type->hostile != 0), static_cast<jboolean>(xp_capacity), fallback) :
@@ -21473,7 +21487,7 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
     (void)play_slot_send_frame(slot, frame);
     if (push) entity_track_knockback(slot->entity_id,source,push);
     if (after <= 0.0) {
-        slot->death = {owner,owner && !play_slot_by_entity(owner) ? "Ghast" : "",dtype,dmg};
+        slot->death = {owner,owner && !play_slot_by_entity(owner) ? mob_display_name(owner) : "",dtype,dmg};
     }
     log_net_hot("play survival damage: player=%d cause=%s dmg=%.2f (mult=%.2f) health "
                 "%.2f -> %.2f type=%d", slot->entity_id, cause, dmg, mult, before, after,
@@ -22688,13 +22702,30 @@ void fireball_snapshots(int dim, int wire, std::vector<double>& out) {
         if (b.removed || b.dimension!=dim || (wire && wire!=b.wire)) continue;
         out.insert(out.end(),{static_cast<double>(b.wire),static_cast<double>(dim),
             static_cast<double>(b.owner),b.player?1.:0.,b.position.x,b.position.y,b.position.z,
-            b.velocity.x,b.velocity.y,b.velocity.z,b.power,static_cast<double>(b.age),b.fire?1.:0.});
+            b.velocity.x,b.velocity.y,b.velocity.z,b.power,static_cast<double>(b.age),b.fire?1.:0.,
+            static_cast<double>(b.type())});
     }
 }
 
 bool fireball_action(int wire, int operation, const double* values, int count) {
     auto* b=fireball_tick::find(wire);
-    return b && b->edit(operation,values,count);
+    if (!b) return false;
+    auto edited=*b;
+    if (!edited.edit(operation,values,count)) return false;
+    if (operation==3 && edited.owner) {
+        if (edited.player) {
+            const auto p=play_slot_by_entity(edited.owner);
+            if (!p || p->dimension!=edited.dimension || !p->player_ready || p->closed ||
+                p->respawning || p->portal_travel_pending) return false;
+        } else {
+            mc_mob_view owner{};
+            int dim=-1;
+            if (!mc::mobs::lookup(static_cast<std::uint32_t>(edited.owner),dim,owner) ||
+                dim!=edited.dimension || !(owner.health>0)) return false;
+        }
+    }
+    *b=edited;
+    return true;
 }
 
 void fireball_trackers(int dim, int wire, std::vector<std::int32_t>& out) {

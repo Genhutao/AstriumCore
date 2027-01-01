@@ -1,5 +1,6 @@
 package com.mcchajian.rt.bukkit;
 
+import com.mcchajian.rt.entity.CombatMob;
 import com.mcchajian.rt.entity.MobViews;
 import com.mcchajian.rt.entity.WireEntityUuid;
 import com.mcchajian.rt.player.PlayerRegistry;
@@ -18,8 +19,14 @@ import org.bukkit.damage.DamageType;
 import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LargeFireball;
+import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.SizedFireball;
+import org.bukkit.entity.SmallFireball;
+import org.bukkit.event.block.BlockIgniteEvent;
+import org.bukkit.event.entity.EntityCombustByEntityEvent;
 import org.bukkit.event.Event;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDamageEvent.DamageCause;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.ExplosionPrimeEvent;
@@ -35,7 +42,7 @@ public final class FireballEvents {
         return dimension >= 0 && dimension <= 2 ? BukkitBridge.world(dimension) : null;
     }
 
-    public static LargeFireball source(World world, int wire) {
+    public static SizedFireball source(World world, int wire) {
         return world instanceof McWorld level && wire > 0 ? FireballView.byId(level, wire) : null;
     }
 
@@ -74,7 +81,7 @@ public final class FireballEvents {
 
     public static long prime(int dimension, int wire) {
         var shot = source(level(dimension), wire);
-        if (shot == null) return -1;
+        if (!(shot instanceof LargeFireball)) return -1;
         var event = new ExplosionPrimeEvent(shot);
         call(event);
         return event.isCancelled() || !shot.isValid() ? -1 :
@@ -91,7 +98,7 @@ public final class FireballEvents {
         var player = PlayerRegistry.get(actor);
         if (!canDeflect(player, world)) return false;
         var shot = source(world, wire);
-        if (shot == null) return false;
+        if (!(shot instanceof LargeFireball)) return false;
         var source = DamageSource.builder(DamageType.PLAYER_ATTACK)
                 .withDirectEntity(player).withCausingEntity(player).build();
         var event = new EntityDamageByEntityEvent(player, shot, DamageCause.ENTITY_ATTACK, source, 1.);
@@ -102,7 +109,7 @@ public final class FireballEvents {
 
     // The host settles one victim at a time, including any lethal callback, on the world thread.
     // Keep a single resolved hit, never an unbounded map of non-lethal attacks.
-    private record Strike(int dimension, int wire, int mob, int type, EntityDamageByEntityEvent event) {}
+    private record Strike(int dimension, int wire, int mob, int type, EntityDamageEvent event) {}
     private record Pending(int dimension, int wire, int mob, MobDeath death) {}
     private static Strike lastStrike;
     private static Pending pending;
@@ -118,7 +125,10 @@ public final class FireballEvents {
         McWorld.requireEntityThread();
         lastStrike = null;
         if (mob <= 0 || !(amount > 0) || !Float.isFinite((float) amount)) return -1;
+        boolean burning = wire == 0 && type == 31;
+        if (!burning && (wire <= 0 || type == 31)) return -1;
         var damageType = switch (type) {
+            case 31 -> DamageType.ON_FIRE;
             case 14 -> DamageType.FIREBALL;
             case 46 -> DamageType.UNATTRIBUTED_FIREBALL;
             case 9 -> DamageType.EXPLOSION;
@@ -127,22 +137,25 @@ public final class FireballEvents {
         };
         if (damageType == null) return -1;
         var world = level(dimension);
+        if (world == null) return -1;
         Entity direct = source(world, wire);
         if (direct == null && (type == 9 || type == 35)) direct = DragonEvents.crystal(world, wire);
-        if (direct == null) return -1;
+        if (direct == null && !burning) return -1;
         var victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(mob));
-        if (victim == null || victim.isDead()) return -1;
-        var builder = DamageSource.builder(damageType).withDirectEntity(direct);
-        if (direct instanceof LargeFireball shot) {
+        if (victim == null || victim.isDead() || (burning || direct instanceof SmallFireball) &&
+                CombatMob.fireImmune(victim.getType())) return -1;
+        var builder = DamageSource.builder(damageType);
+        if (direct != null) builder.withDirectEntity(direct);
+        if (direct instanceof SizedFireball shot) {
+            if (shot instanceof SmallFireball && (type == 9 || type == 35)) return -1;
             if (shot.getShooter() instanceof Entity owner) builder.withCausingEntity(owner);
-        } else {
-            builder.withCausingEntity(direct);
-        }
-        var cause = type == 9 || type == 35 ? DamageCause.ENTITY_EXPLOSION : DamageCause.PROJECTILE;
+        } else if (direct != null) builder.withCausingEntity(direct);
+        var cause = burning ? DamageCause.FIRE_TICK :
+                type == 9 || type == 35 ? DamageCause.ENTITY_EXPLOSION : DamageCause.PROJECTILE;
         var strike = new PlayerProtection(victim, builder.build(), cause, amount, 0, false, 0, 0);
         call(strike.event());
-        if (!strike.accept() || !direct.isValid() || !victim.isValid() || victim.isDead()) return -1;
-        lastStrike = new Strike(dimension, wire, mob, type, (EntityDamageByEntityEvent) strike.event());
+        if (!strike.accept() || direct != null && !direct.isValid() || !victim.isValid() || victim.isDead()) return -1;
+        lastStrike = new Strike(dimension, wire, mob, type, strike.event());
         return strike.event().getFinalDamage();
     }
 
@@ -169,11 +182,38 @@ public final class FireballEvents {
         return true;
     }
 
+    static int fireTicks(float seconds) {
+        if (!(seconds > 0) || !Float.isFinite(seconds)) return 0;
+        return Math.min(1_000_000, Math.round(seconds * 20f));
+    }
+
+    /** The host calls this only for a surviving target after a non-zero, accepted hit. */
+    public static int combust(int dimension, int wire, int target, int ticks) {
+        var world = level(dimension);
+        if (world == null || wire <= 0 || target <= 0 || ticks <= 0) return 0;
+        var shot = source(world, wire);
+        if (shot == null || !shot.isIncendiary()) return 0;
+        LivingEntity victim = PlayerRegistry.get(target);
+        if (victim == null) victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(target));
+        if (!burnable(world, victim)) return 0;
+        var event = new EntityCombustByEntityEvent(shot, victim, ticks / 20f);
+        call(event);
+        return event.isCancelled() || !shot.isValid() || !shot.isIncendiary() || !burnable(world, victim)
+                ? 0 : fireTicks(event.getDuration());
+    }
+
+    private static boolean burnable(McWorld world, LivingEntity target) {
+        return target != null && target.getWorld() == world && target.isValid() && !target.isDead() &&
+                !CombatMob.fireImmune(target.getType()) &&
+                (!(target instanceof McPlayer player) || (player.isOnline() && !PlayerTeleports.transferring(player) &&
+                        player.getGameMode() != GameMode.CREATIVE && player.getGameMode() != GameMode.SPECTATOR));
+    }
+
     private static Entity explosionSource(McWorld world, int wire, int kind) {
         if (wire <= 0 || world == null) return null;
         return switch (kind) {
             case 0 -> CrystalView.byId(world, wire);
-            case 1 -> FireballView.byId(world, wire);
+            case 1 -> FireballView.byId(world, wire) instanceof LargeFireball large ? large : null;
             case 2 -> MobViews.byUuid(world, WireEntityUuid.MOB.encode(wire)) instanceof EnderDragon dragon
                     ? dragon : null;
             default -> null;
@@ -183,16 +223,21 @@ public final class FireballEvents {
     /** Post-blast fire is a separate proposal for each candidate, after entity damage and block removal. */
     public static boolean ignite(int dimension, int wire, int kind, int x, int y, int z) {
         var world = level(dimension);
-        if (world == null || wire <= 0 || kind < 0 || kind > 2) return false;
-        if (org.bukkit.event.block.BlockIgniteEvent.getHandlerList().getRegisteredListeners().length == 0) return true;
-        Entity source = explosionSource(world, wire, kind);
+        if (world == null || wire <= 0 || kind < 0 || kind > 3) return false;
+        if (kind != 3 && BlockIgniteEvent.getHandlerList().getRegisteredListeners().length == 0) return true;
+        Entity source;
+        if (kind == 3) {
+            if (!(source(world, wire) instanceof SmallFireball shot) || !shot.isIncendiary()) return false;
+            source = shot;
+        } else source = explosionSource(world, wire, kind);
         if (source == null || !world.isChunkLoaded(x >> 4, z >> 4)) return false;
         var target = world.getBlockAt(x, y, z);
         if (!target.isEmpty()) return false;
-        var event = new org.bukkit.event.block.BlockIgniteEvent(target,
-                org.bukkit.event.block.BlockIgniteEvent.IgniteCause.EXPLOSION, source);
+        var cause = kind == 3 ? BlockIgniteEvent.IgniteCause.FIREBALL : BlockIgniteEvent.IgniteCause.EXPLOSION;
+        var event = new BlockIgniteEvent(target, cause, source);
         call(event);
-        return !event.isCancelled() && source.isValid() && target.isEmpty();
+        return !event.isCancelled() && source.isValid() && target.isEmpty() &&
+                (!(source instanceof SmallFireball shot) || shot.isIncendiary());
     }
 
     /** The return value is a subset of the original indices, never arbitrary plugin-provided addresses. */

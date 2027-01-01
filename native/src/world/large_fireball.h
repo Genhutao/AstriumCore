@@ -6,10 +6,11 @@
 #include <cstdint>
 #include <numbers>
 
-// Large fireballs are separate from throwable inventory items. They have a
+// Ghast and blaze fireballs are separate from throwable inventory items. They have a
 // mob or player owner and fly along an accelerating, drag-limited direction.
 namespace mc::fireballs {
 inline constexpr int kType = 52;
+inline constexpr int kSmall = 118;
 inline constexpr int kLimit = 512;
 inline constexpr int kMaxAge = 600;
 inline constexpr double kMaxPower = 32.;
@@ -39,8 +40,10 @@ struct Ball {
     bool fire=true, fresh=true, removed=false;
     unsigned generation{};
     std::uint64_t last_deflection{};
+    bool small{};
+    int type() const noexcept { return small ? kSmall : kType; }
     bool valid() const {
-        return wire>0 && owner>0 && dimension>=0 && dimension<=2 && age>=0 && age<kMaxAge &&
+        return wire>0 && owner>=0 && (!player || owner) && dimension>=0 && dimension<=2 && age>=0 && age<kMaxAge &&
                std::abs(position.x)<30000000. && std::abs(position.z)<30000000. &&
                position.y>=-64 && position.y<320 && velocity.length2()<=64. &&
                power>=0 && power<=kMaxPower && !removed;
@@ -60,13 +63,21 @@ struct Ball {
             return true;
         }
         if (op==2 && count==2 && args[0]>=0 && args[0]<=kMaxPower && (args[1]==0 || args[1]==1)) {
+            if (small && args[0]!=0.) return false;
             power=args[0];
             fire=args[1]!=0;
+            return true;
+        }
+        if (op==3 && count==2 && args[0]>=0. && args[0]<=2147483647. &&
+            args[0]==std::floor(args[0]) && (args[1]==0. || (args[1]==1. && args[0]>0.))) {
+            owner=static_cast<int>(args[0]);
+            player=args[1]!=0;
             return true;
         }
         return false;
     }
     void reflect(int actor, double yaw, double pitch, std::uint64_t now) {
+        if (small) return;
         velocity=look(yaw,pitch);
         player=true;
         owner=actor;
@@ -85,5 +96,18 @@ inline Ball launch(int wire,int dim,int owner,Vec origin,Vec aim) {
     const Vec horizontal=Vec{toward.x,0,toward.z}.unit();
     const auto start=origin+horizontal*4.+Vec{0,2.5,0};
     return {wire,dim,owner,false,start,(aim-start).unit()*.1};
+}
+// Aim from the middle of the blaze's body. The muzzle is half a block
+// above that centre. Horizontal dispersion uses two independent triangles.
+template<class Random>
+inline Ball launch_small(int wire,int dim,int owner,Vec feet,Vec target,Random&& random) {
+    const double deviation=2.297*.5*std::sqrt(std::sqrt((target-feet).length2()));
+    const double x=random()-random(), z=random()-random();
+    const Vec center=feet+Vec{0.,.9,0.};
+    const auto direction=target-center+Vec{x*deviation,0.,z*deviation};
+    Ball shot{wire,dim,owner,false,center+Vec{0.,.5,0.},direction.unit()*.1};
+    shot.small=true;
+    shot.power=0.;
+    return shot;
 }
 } // namespace mc::fireballs

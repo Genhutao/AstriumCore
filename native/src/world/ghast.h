@@ -73,9 +73,9 @@ inline constexpr double eye = 2.6;
 // 64 blocks diagonally can traverse over a hundred voxel boundaries. A
 // melee ray's 24-cell budget would silently blind the ghast at long range.
 inline bool sight(const mc_chunk_store* store, const State& mob, double x, double y, double z,
-                  double target_eye) noexcept {
+                  double target_eye, double source_eye = eye) noexcept {
     if (!(target_eye > 0 && target_eye <= 4)) return false;
-    const collision::Ray ray(mob.x, mob.y + eye, mob.z, x, y + target_eye, z);
+    const collision::Ray ray(mob.x, mob.y + source_eye, mob.z, x, y + target_eye, z);
     int cx = static_cast<int>(std::floor(mob.x)) >> 4;
     int cz = static_cast<int>(std::floor(mob.z)) >> 4;
     if (!mc_store_chunk_is_loaded(store, cx, cz)) return false;

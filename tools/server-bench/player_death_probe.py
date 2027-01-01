@@ -208,6 +208,12 @@ def server(out: Path, args, name, *, compatibility=None, max_players=8):
            '--bind-ip', '127.0.0.1', '--store-attach', str(out / 'world/region'), '--store-area', '4',
            '--hold-seconds', '300', '--classes', classes, '--max-players', str(max_players), '--world-time', '6000',
            '--plugins', str(out / 'plugins')]
+    if args.mob_combat or args.defense or args.knockback or args.mob_worlds or args.shield:
+        # These fixtures assert the unscaled three-point zombie hit and its
+        # shield wear. difficulty_probe independently verifies all four levels.
+        props = out / 'combat.properties'
+        props.write_text('difficulty=normal\n', encoding='ascii')
+        cmd.extend(['--server-properties', str(props)])
     for protocol, directory in (compatibility or {}).items():
         cmd.extend([f'--compat-{protocol}', str(directory.resolve(strict=True))])
     with (out / f'{name}.log').open('wb') as stream:

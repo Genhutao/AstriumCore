@@ -1,0 +1,11 @@
+name: BlazeFireballProbe
+version: "1.0"
+main: probe.BlazeFireballProbe
+api-version: "1.21"
+commands:
+  blazeprobe:
+    description: Observe blaze shots and veto specific stages
+    permission: blazeprobe.admin
+permissions:
+  blazeprobe.admin:
+    default: op
