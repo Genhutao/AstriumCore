@@ -246,6 +246,43 @@ void check_end_light(Client& client, int p, int update, int respawn) {
     }
 }
 
+void check_bobber(Client& client, const Tables& tables, int spawn_packet, int metadata_packet) {
+    // From each pinned release's minecraft:entity_type registry. The
+    // owner's runtime ID and the hooked entity's ID are not registry keys.
+    constexpr int wire_types[] = {
+        117, 117, 118, 123, 123, 123, 125, 129, 129, 149,
+        148, 149, 150, 150, 152, 156, 156, 157, 160, 162,
+    };
+    const int protocol = tables.protocol();
+    require(protocol >= 759 && protocol <= 778, "missing fishing bobber profile");
+    const int type = wire_types[protocol - 759];
+    require(tables.client(Registry::entity, 156) == type && tables.backend(Registry::entity, type) == 156,
+            "fishing bobber entity map");
+    auto spawn = [](int kind, bool fixed) {
+        WriteBuffer frame;
+        frame.append_varint(65);
+        frame.raw().insert(frame.raw().end(), 16, 2);
+        frame.append_varint(kind);
+        frame.raw().insert(frame.raw().end(), 24, 0);
+        if (!fixed) frame.append_u8(0); // LP zero
+        frame.append_u8(4);
+        frame.append_u8(7);
+        frame.append_u8(10);
+        frame.append_varint(243); // owner
+        if (fixed) frame.raw().insert(frame.raw().end(), 6, 0);
+        return frame.raw();
+    };
+    require(convert(client, 1, spawn(156, false), spawn_packet) == spawn(type, protocol <= 772),
+            "fishing bobber owner, orientation or velocity");
+    for (const auto& state : {Bytes{65, 8, 1, 0, 9, 8, 0, 255},
+                              Bytes{65, 8, 1, 0xf4, 1, 9, 8, 1, 255}}) {
+        auto expected = state;
+        if (protocol <= 760) expected[expected.size() - 3] = 7;
+        require(convert(client, 0x61, state, metadata_packet) == expected,
+                "fishing bobber hooked entity or bite flag");
+    }
+}
+
 void check_end(int p, const std::filesystem::path& directory) {
     std::string error;
     auto tables = Tables::open(p, directory, error);
@@ -253,6 +290,7 @@ void check_end(int p, const std::filesystem::path& directory) {
     Client client(tables);
     const auto mapped = [&](int id) { return p == 773 ? id : tables->client(Registry::clientbound, id); };
     check_end_light(client, p, mapped(0x2f), mapped(0x50));
+    check_bobber(client, *tables, mapped(1), mapped(0x61));
     check_sign(client, p, mapped(0x06), p == 773 ? 7 : tables->client(Registry::block_entity, 7));
     if (p == 778) {
         const auto commands = [](bool modern, const std::string& registry) {
