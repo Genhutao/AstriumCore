@@ -287,6 +287,7 @@ public final class Bootstrap {
         // 默认运行（无插件、无异步任务）时零线程、零输出 —— 43 行默认输出不变。
         com.mcchajian.rt.bukkit.ChunkRequests.reset();
         com.mcchajian.rt.bukkit.PlayerTeleports.reset();
+        com.mcchajian.rt.bukkit.Fishing.reset();
         com.mcchajian.rt.bukkit.FireballEvents.reset();
         com.mcchajian.rt.scheduler.McScheduler.reset();
         // P5b：复位 Bukkit 桥状态，创建 SimplePluginManager 与 Server 代理（先于插件实例化）
@@ -1132,6 +1133,7 @@ public final class Bootstrap {
         com.mcchajian.rt.mod.FabricEventHooks.onTickStart(tick);
         com.mcchajian.rt.bukkit.ChunkRequests.tick();
         com.mcchajian.rt.bukkit.PlayerTeleports.tick();
+        com.mcchajian.rt.bukkit.Fishing.tick();
         com.mcchajian.rt.bukkit.FireballEvents.reset();
         com.mcchajian.rt.scheduler.McScheduler.instance().tick(tick);
         // 数据包函数：/schedule 到期执行 + #minecraft:load（首个 tick 一次）/ #minecraft:tick。

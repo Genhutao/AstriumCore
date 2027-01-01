@@ -779,6 +779,16 @@ public final class NativeBridge {
     /** Native item identities in loaded chunks, optionally restricted to one wire ID. */
     public static native long[] itemDropSnapshot(int dimension, int entityId);
 
+    /** Main-thread fishing line. A zero wire allocates, hookedWire -1 removes, 0 detaches, positive attaches. */
+    public static native int fishHookPublish(int owner, int wire, int dimension,
+                                              double x, double y, double z,
+                                              double vx, double vy, double vz,
+                                              int hookedWire, boolean biting);
+    /** Add a pull impulse to the owner's target in the same dimension. */
+    public static native boolean fishHookPull(int owner, int target, double ax, double ay, double az);
+    /** Award actual fishing experience orbs near the owner. */
+    public static native boolean fishHookXp(int owner, int amount);
+
     /** Tick-thread admission. Every returned positive ID must be committed or cancelled. */
     public static native int reserveArrow();
     /** Null cancels a reservation (launch=true) or removes a published arrow. */

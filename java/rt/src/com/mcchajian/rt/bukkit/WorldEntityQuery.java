@@ -21,8 +21,8 @@ import org.bukkit.util.BoundingBox;
 final class WorldEntityQuery {
     private WorldEntityQuery() {}
 
-    private static final int DROPS = 1, MOBS = 2, ORBS = 4, PROJECTILES = 8, CRYSTALS = 16, FIREBALLS = 32;
-    static final int ALL = DROPS | MOBS | ORBS | PROJECTILES | CRYSTALS | FIREBALLS;
+    private static final int DROPS = 1, MOBS = 2, ORBS = 4, PROJECTILES = 8, CRYSTALS = 16, FIREBALLS = 32, HOOKS = 64;
+    static final int ALL = DROPS | MOBS | ORBS | PROJECTILES | CRYSTALS | FIREBALLS | HOOKS;
 
     private static int sources(Class<?> type) {
         if (type == null || type.isAssignableFrom(Entity.class)) return ALL;
@@ -36,6 +36,8 @@ final class WorldEntityQuery {
         if (type.isAssignableFrom(org.bukkit.entity.LargeFireball.class) ||
                 type.isAssignableFrom(org.bukkit.entity.SmallFireball.class) || type.isAssignableFrom(Proxy.class))
             result |= FIREBALLS;
+        if (type.isAssignableFrom(org.bukkit.entity.FishHook.class) ||
+                org.bukkit.entity.FishHook.class.isAssignableFrom(type)) result |= HOOKS;
         if (type.isAssignableFrom(org.bukkit.entity.Arrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.SpectralArrow.class) ||
                 type.isAssignableFrom(org.bukkit.entity.ThrownExpBottle.class) ||
@@ -73,6 +75,7 @@ final class WorldEntityQuery {
         if (!projectiles.isEmpty()) result.addAll(projectiles);
         if (!crystals.isEmpty()) result.addAll(crystals);
         if (!fireballs.isEmpty()) result.addAll(fireballs);
+        if ((sources & HOOKS) != 0) Fishing.addTo(result, world, box, anchors);
         return result;
     }
 

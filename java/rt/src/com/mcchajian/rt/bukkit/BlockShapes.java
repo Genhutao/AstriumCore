@@ -96,6 +96,7 @@ public final class BlockShapes implements VoxelShape {
 
     static int stateCount() { return FLAGS.length; }
     static boolean air(int state) { return (FLAGS[state] & AIR) != 0; }
+    static boolean hasCollision(int state) { return SHAPES[IDS[state * TYPES + COLLISION]].bounds != null; }
     static int fluid(int state) { return FLAGS[state] & 3; }
     static boolean source(int state) { return (FLAGS[state] & SOURCE) != 0; }
     static boolean dependsOnAbove(int state, int kind) {

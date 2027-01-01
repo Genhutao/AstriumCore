@@ -725,6 +725,17 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         return new CombatItem(slot, stack.clone());
     }
 
+    /** Idle fishing ticks check both hands without cloning metadata or exposing live slot aliases. */
+    public synchronized boolean hasFishingRod() {
+        return isFishingRod(heldSlot) || isFishingRod(InventoryLayout.SLOT_OFFHAND);
+    }
+
+    private boolean isFishingRod(int slot) {
+        var item = slots[slot];
+        return opaqueOrigins[slot] == null && !isEmpty(item) && !item.isModItem()
+                && item.getType() == org.bukkit.Material.FISHING_ROD;
+    }
+
     public synchronized CombatEquipmentData heldCombatData() {
         final ItemStack stack = slots[heldSlot];
         if (opaqueOrigins[heldSlot] != null || isEmpty(stack) || stack.isModItem()) {

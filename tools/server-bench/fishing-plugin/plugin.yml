@@ -1,0 +1,11 @@
+name: FishingProbe
+version: "1.0"
+main: probe.FishingProbe
+api-version: "1.21"
+commands:
+  fishprobe:
+    description: Observe fishing callbacks from the real host
+    permission: fishingprobe.admin
+permissions:
+  fishingprobe.admin:
+    default: op

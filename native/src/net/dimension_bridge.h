@@ -59,6 +59,12 @@ int place_crystal(int op, int actor, int dim, int x, int y, int z, int expected,
                   int wire, int flags, int bx, int by, int bz);
 bool load_ender_eyes(const char* root) noexcept;
 bool save_ender_eyes(const char* root) noexcept;
+// Only the host thread stages line changes. Observer publication follows
+// player tracking so a fishing float never appears before its owner.
+int fish_hook_publish(int owner,int wire,int dimension,double x,double y,double z,
+                      double vx,double vy,double vz,int hooked,bool biting);
+bool fish_hook_pull(int owner,int target,double ax,double ay,double az);
+bool fish_hook_xp(int owner,int amount);
 bool launch_ender_eye(int actor, int dimension, double x, double y, double z, int tx, int ty, int tz);
 // Only populated during the synchronous dragon bar refresh.
 const std::vector<std::int32_t>* current_dragon_viewers();

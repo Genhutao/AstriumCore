@@ -4070,6 +4070,28 @@ jlongArray JNICALL mc_jni_mobSnapshot(JNIEnv* env, jclass, jint dimension, jint 
     return mob_snapshot_rows(env,dimension,wanted,false);
 }
 
+jint JNICALL mc_jni_fishHookPublish(JNIEnv* env,jclass,jint owner,jint wire,jint dim,
+        jdouble x,jdouble y,jdouble z,jdouble vx,jdouble vy,jdouble vz,jint hooked,jboolean biting) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"fishHookPublish")) return 0;
+    return mc::net::fish_hook_publish(owner,wire,dim,x,y,z,vx,vy,vz,hooked,biting==JNI_TRUE);
+    MC_JNI_GUARD_END(env,"mc_jni_fishHookPublish",0)
+}
+
+jboolean JNICALL mc_jni_fishHookPull(JNIEnv* env,jclass,jint owner,jint target,jdouble x,jdouble y,jdouble z) {
+    MC_JNI_GUARD_BEGIN
+    return world_data_for_java(env,"fishHookPull") && mc::net::fish_hook_pull(owner,target,x,y,z)
+            ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env,"mc_jni_fishHookPull",JNI_FALSE)
+}
+
+jboolean JNICALL mc_jni_fishHookXp(JNIEnv* env,jclass,jint owner,jint amount) {
+    MC_JNI_GUARD_BEGIN
+    return world_data_for_java(env,"fishHookXp") && mc::net::fish_hook_xp(owner,amount)
+            ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env,"mc_jni_fishHookXp",JNI_FALSE)
+}
+
 jboolean JNICALL mc_jni_launchEnderEye(JNIEnv* env, jclass, jint actor, jint dimension,
         jdouble x, jdouble y, jdouble z, jint tx, jint ty, jint tz) {
     MC_JNI_GUARD_BEGIN
@@ -5530,6 +5552,19 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("mobTrackers"), const_cast<char*>("(II)[I"), to_jni_fn(&mc_jni_mobTrackers)},
             };
             rc = env_->RegisterNatives(local, mobs, static_cast<jint>(std::size(mobs)));
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"fishHookPublish","(IIIDDDDDDIZ)I")) {
+                    JNINativeMethod entries[] = {
+                        {const_cast<char*>("fishHookPublish"),const_cast<char*>("(IIIDDDDDDIZ)I"),
+                            to_jni_fn(&mc_jni_fishHookPublish)},
+                        {const_cast<char*>("fishHookPull"),const_cast<char*>("(IIDDD)Z"),
+                            to_jni_fn(&mc_jni_fishHookPull)},
+                        {const_cast<char*>("fishHookXp"),const_cast<char*>("(II)Z"),
+                            to_jni_fn(&mc_jni_fishHookXp)}
+                    };
+                    rc=env_->RegisterNatives(local,entries,3);
+                } else env_->ExceptionClear();
+            }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
                 if (env_->GetStaticMethodID(local,"launchEnderEye","(IIDDDIII)Z")) {
                     JNINativeMethod eye = {const_cast<char*>("launchEnderEye"),

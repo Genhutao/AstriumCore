@@ -141,14 +141,14 @@ public final class LootTables {
         }
     }
 
-    private record CommandContext(ToolInfo tool, Predicate<JsonObject> location, float luck) {}
+    private record CommandContext(ToolInfo tool, Predicate<JsonObject> location, float luck, Boolean openWater) {}
     private static final ThreadLocal<CommandContext> COMMAND_CONTEXT = new ThreadLocal<>();
 
     /** Command loot has zero luck, a location and optional tool, and can carry components. */
     public static List<ItemStack> commandRoll(ToolInfo tool, Predicate<JsonObject> location,
                                                Supplier<List<ItemStack>> roll) {
         var prior = COMMAND_CONTEXT.get();
-        COMMAND_CONTEXT.set(new CommandContext(tool, location, 0));
+        COMMAND_CONTEXT.set(new CommandContext(tool, location, 0, null));
         try {
             return roll.get();
         } finally {
@@ -247,11 +247,18 @@ public final class LootTables {
     public static List<ItemStack> apiRoll(String id, java.util.Random rng, float luck,
                                           Predicate<JsonObject> location, String entity, boolean playerKill,
                                           int looting, boolean onFire, boolean smeltsLoot) {
+        return apiRoll(id, rng, luck, location, entity, playerKill, looting, onFire, smeltsLoot, null, null);
+    }
+
+    public static List<ItemStack> apiRoll(String id, java.util.Random rng, float luck,
+                                          Predicate<JsonObject> location, String entity, boolean playerKill,
+                                          int looting, boolean onFire, boolean smeltsLoot,
+                                          ToolInfo tool, Boolean openWater) {
         if (!Float.isFinite(luck)) throw new IllegalArgumentException("Loot luck must be finite");
         var prior = COMMAND_CONTEXT.get();
         var oldEntity = ENTITY_CONTEXT.get();
         var oldBlock = BLOCK_CONTEXT.get();
-        COMMAND_CONTEXT.set(new CommandContext(null, location, luck));
+        COMMAND_CONTEXT.set(new CommandContext(tool, location, luck, openWater));
         BLOCK_CONTEXT.remove();
         if (entity == null && !playerKill && looting <= 0) ENTITY_CONTEXT.remove();
         else ENTITY_CONTEXT.set(new EntityContext(entity == null ? "" : entity, playerKill,
@@ -1113,7 +1120,17 @@ public final class LootTables {
                     final JsonObject ts = val.getAsJsonObject();
                     final String tsType = string(ts, "type", tableId);
                     boolean actual = false;
-                    if ("fishofthieves:trophy".equals(tsType)) {
+                    if ("minecraft:fishing_hook".equals(tsType)) {
+                        var command = COMMAND_CONTEXT.get();
+                        if (command == null || command.openWater == null || !"this".equals(entity)
+                                || !"minecraft:fishing_bobber".equals(ctx.entityType)) return false;
+                        if (!ts.has("in_open_water")) {
+                            if (ts.size() != 1) return false;
+                            continue;
+                        }
+                        if (ts.size() != 2) return false;
+                        actual = command.openWater;
+                    } else if ("fishofthieves:trophy".equals(tsType)) {
                         actual = false;  // 本运行时不跟踪奖杯鱼
                     } else if ("fishofthieves:treasured".equals(tsType)) {
                         actual = false;  // 本运行时不跟踪珍藏鱼

@@ -15,9 +15,11 @@ public final class WireEntityUuidSelfTest {
 
     private static UUID expected(WireEntityUuid family, int id) {
         ByteBuffer b = ByteBuffer.allocate(16);
-        if (family == WireEntityUuid.MOB || family == WireEntityUuid.END_CRYSTAL || family == WireEntityUuid.FIREBALL) {
+        if (family == WireEntityUuid.MOB || family == WireEntityUuid.END_CRYSTAL || family == WireEntityUuid.FIREBALL
+                || family == WireEntityUuid.FISHING_BOBBER) {
             String prefix = family == WireEntityUuid.MOB ? "MCMOBS" :
-                    family == WireEntityUuid.END_CRYSTAL ? "MCCRYS" : "MCFIRE";
+                    family == WireEntityUuid.END_CRYSTAL ? "MCCRYS" :
+                    family == WireEntityUuid.FISHING_BOBBER ? "MCFISH" : "MCFIRE";
             b.put(prefix.getBytes(StandardCharsets.US_ASCII));
             b.put((byte) (0x40 | (id >>> 24 & 15))).put((byte) (id >>> 16));
             b.put((byte) (0x80 | (id >>> 8 & 63))).put((byte) id);

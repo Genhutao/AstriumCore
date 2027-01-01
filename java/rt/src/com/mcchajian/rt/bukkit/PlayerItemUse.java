@@ -246,6 +246,14 @@ final class PlayerItemUse {
         var item = inv.combatItem(hand == EquipmentSlot.HAND ? -1 : InventoryLayout.SLOT_OFFHAND);
         if (item == null) return "EMPTY";
         if (cooldown(group(item.before())) > 0) return "COOLDOWN";
+        if (item.before().getType() == Material.FISHING_ROD) {
+            completing = true;
+            try {
+                return Fishing.use(owner, item, hand, yaw, pitch) ? "THROWN" : "UNAVAILABLE";
+            } finally {
+                completing = false;
+            }
+        }
         var thrown = PlayerThrowables.forItem(item.before().getType());
         if (thrown != null) {
             completing = true;

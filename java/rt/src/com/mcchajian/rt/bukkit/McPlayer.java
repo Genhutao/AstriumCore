@@ -4080,7 +4080,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.entity.FishHook getFishHook() {
-        throw new UnsupportedOperationException("not implemented: getFishHook（缺钓鱼/鱼钩实体子系统：native 无鱼钩实体）");
+        return Fishing.active(this);
     }
 
     @Override

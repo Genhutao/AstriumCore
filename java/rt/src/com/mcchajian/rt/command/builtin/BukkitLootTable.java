@@ -77,6 +77,14 @@ public final class BukkitLootTable implements LootTable {
         else DEPTH.set(previous);
     }
 
+    /** A game catch uses the actual tool and the open-water history of this approach. */
+    public static List<ItemStack> fishing(org.bukkit.Location origin, ItemStack rod, float luck, boolean openWater) {
+        int dimension = ((McWorld) origin.getWorld()).dimensionId();
+        return LootTables.apiRoll("minecraft:gameplay/fishing", ThreadLocalRandom.current(), luck,
+                condition -> PredicateLocation.matchesLoot(condition, dimension, origin),
+                "minecraft:fishing_bobber", false, 0, false, false, LootTables.ToolInfo.forCommand(rod), openWater);
+    }
+
     @SuppressWarnings("deprecation")
     private List<ItemStack> roll(Random rng, LootContext context) {
         if (context == null) throw new IllegalArgumentException("LootContext cannot be null");
@@ -98,7 +106,8 @@ public final class BukkitLootTable implements LootTable {
         boolean smelts = weapon != null && weapon.getEnchantmentLevel(Enchantment.FIRE_ASPECT) > 0;
         return LootTables.apiRoll(id, rng, context.getLuck(),
                 condition -> PredicateLocation.matchesLoot(condition, dimension, origin),
-                entity == null ? null : EntityQueries.type(entity), killer != null, looting, burning(entity), smelts);
+                entity == null ? null : EntityQueries.type(entity), killer != null, looting, burning(entity), smelts,
+                null, entity instanceof org.bukkit.entity.FishHook hook ? hook.isInOpenWater() : null);
     }
 
     @Override public Collection<ItemStack> populateLoot(Random random, LootContext context) {

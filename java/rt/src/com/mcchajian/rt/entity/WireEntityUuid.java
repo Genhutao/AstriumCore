@@ -8,13 +8,14 @@ public enum WireEntityUuid {
     EXPERIENCE_ORB(0x4d43585000003000L),
     MOB(0x4d434d4f42534000L),
     END_CRYSTAL(0x4d43435259534000L),
-    FIREBALL(0x4d43464952454000L);
+    FIREBALL(0x4d43464952454000L),
+    FISHING_BOBBER(0x4d43464953484000L);
 
     private final long prefix;
 
     WireEntityUuid(long prefix) { this.prefix = prefix; }
 
-    private boolean usesSplitId() { return this == MOB || this == END_CRYSTAL || this == FIREBALL; }
+    private boolean usesSplitId() { return this != ITEM && this != EXPERIENCE_ORB; }
 
     private long most(int id) {
         return prefix | (usesSplitId() ? (id >>> 16) & 0xfff : id & 0xffff0fffL);

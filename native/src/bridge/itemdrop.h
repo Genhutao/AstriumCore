@@ -519,7 +519,14 @@ extern std::uint8_t g_itemdrop_solid_by_state[kItemDropSolidStateCap];
 
 __forceinline bool itemdrop_is_solid_state(std::uint32_t state) noexcept {
     return state != 0u && state < kItemDropSolidStateCap &&
-           g_itemdrop_solid_by_state[state] != 0u;
+           (g_itemdrop_solid_by_state[state] & 1u) != 0u;
+}
+
+// Retain the existing 32 KiB state table. Bit 0 is solid, 1..2 select ground
+// friction, 3..6 contain fluid amount (0..8), and 7 distinguishes lava from water.
+__forceinline std::uint8_t itemdrop_surface(const mc_chunk_store* s, int x, int y, int z) noexcept {
+    const auto state = s ? mc_store_get(s, x, y, z) : 0u;
+    return state < kItemDropSolidStateCap ? g_itemdrop_solid_by_state[state] : 0;
 }
 
 __forceinline bool itemdrop_solid_at(const mc_chunk_store* s, int x, int y, int z) noexcept {
@@ -681,6 +688,32 @@ __forceinline int itemdrop_spawn_impl(mc_chunk_store* s, double x, double y, dou
 
 /* ---------------------------------------------------------------- tick 热路径 */
 
+// Fluid movement starts when a quarter-block item overlaps more than 0.1
+// blocks of fluid. Probe that horizontal plane, including a partly overlapping
+// neighbouring cell. Never sample another dimension or ask the store to load.
+inline unsigned itemdrop_fluid(const mc_chunk_store* s, const mc_itemdrop_core& c) noexcept {
+    if (!s) return 0;
+    const double plane = c.y + static_cast<double>(0.1f);
+    const int y = itemdrop_ifloor(plane);
+    const double depth = plane - y;
+    const int min_x = itemdrop_ifloor(c.x - .124), max_x = itemdrop_ifloor(c.x + .124);
+    const int min_z = itemdrop_ifloor(c.z - .124), max_z = itemdrop_ifloor(c.z + .124);
+    if (max_x > min_x + 1 || max_z > min_z + 1) return 0;
+    unsigned fluid = 0;
+    for (int x = min_x; x <= max_x; ++x) for (int z = min_z; z <= max_z; ++z) {
+        const auto here = itemdrop_surface(s, x, y, z);
+        const unsigned amount = (here >> 3) & 15u;
+        if (!amount) continue;
+        if (depth >= static_cast<double>(static_cast<float>(amount) / 9.0f)) {
+            const auto above = itemdrop_surface(s, x, y + 1, z);
+            if (!(above & 0x78u) || ((above ^ here) & 128u)) continue;
+        }
+        if (!(here & 128u)) return 1;
+        fluid = 2;
+    }
+    return fluid;
+}
+
 /** 单槽一步物理：重力/阻尼/逐轴碰撞 + pickup_delay/age/fire 递减 + 超时/虚空。 */
 __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noexcept {
     ItemDropBlock& b = g_itemdrop_block;
@@ -723,76 +756,62 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noe
         return;
     }
 
-    /* ---- 静止快路（稳态最常见：100 个掉落物里绝大多数已经躺在地上）----
-     * 只做 1 次脚下实心检查维持接地；不跑重力/位移/三轴碰撞。
-     * 地面被挖掉（脚下变 air）→ 清 on_ground，下一 tick 恢复自由落体。 */
-    if (e.vx == 0.0 && e.vy == 0.0 && e.vz == 0.0 &&
-        (e.flags & MC_ITEMDROP_FLAG_ON_GROUND) != 0u) {
-        if (itemdrop_solid_at(s, itemdrop_ifloor(c->x),
-                              itemdrop_ifloor(c->y - 1.0e-3), itemdrop_ifloor(c->z))) {
-            e.fall_distance = 0.0;
-            return;
-        }
-        e.flags &= ~static_cast<std::uint32_t>(MC_ITEMDROP_FLAG_ON_GROUND);
-    }
-
-    /* ---- 重力 + 空气阻尼（vanilla ItemEntity 同系数：0.04 / 0.98）---- */
-    const bool on_ground = (e.flags & MC_ITEMDROP_FLAG_ON_GROUND) != 0u;
-    if (!on_ground) {
-        e.vy -= 0.04;
-    }
-    e.vx *= 0.98;
-    e.vy *= 0.98;
-    e.vz *= 0.98;
-
     const int bx = itemdrop_ifloor(c->x);
     const int bz = itemdrop_ifloor(c->z);
+    const auto fluid = itemdrop_fluid(s, *c);
+    if (fluid) {
+        // Apply fluid friction before moving. Do not cancel upward motion
+        // imparted by a fishing rod, or clamp falling velocity at the surface.
+        const double drag = fluid == 1 ? 0.99f : 0.95f;
+        e.vx *= drag;
+        e.vz *= drag;
+        if (e.vy < 0.06f) e.vy += 0.0005f;
+        e.fall_distance = 0.0;
+    } else {
+        // A stationary item can start floating when water is poured over it.
+        if ((e.flags & MC_ITEMDROP_FLAG_ON_GROUND) && e.vx == 0.0 && e.vy == 0.0 && e.vz == 0.0 &&
+            itemdrop_solid_at(s, bx, itemdrop_ifloor(c->y - .001), bz)) return;
+        e.vy -= 0.04;
+    }
 
-    /* ---- y 轴 ---- */
+    // Gravity acts before movement, air resistance after. Resolve the vertical
+    // collision first, then permit horizontal travel on the same tick.
     double ny = c->y + e.vy;
-    int by = itemdrop_ifloor(ny);
+    const int by = itemdrop_ifloor(ny);
     if (itemdrop_solid_at(s, bx, by, bz)) {
-        if (e.vy <= 0.0) {
-            ny = static_cast<double>(by) + 1.0;
-        } else {
-            ny = static_cast<double>(by) - 1.0;
-        }
+        ny = e.vy <= 0.0 ? static_cast<double>(by) + 1.0 : static_cast<double>(by) - .25;
         e.vy = 0.0;
     }
     c->y = ny;
-
-    /* ---- x / z 轴（点碰撞：目标格实心 → 该轴不移动）---- */
-    const int body_y = itemdrop_ifloor(c->y);
+    const int body_y = itemdrop_ifloor(ny);
     const double nx = c->x + e.vx;
-    if (!itemdrop_solid_at(s, itemdrop_ifloor(nx), body_y, bz)) {
-        c->x = nx;
-    } else {
+    if (e.vx != 0 && itemdrop_ifloor(nx) != bx && itemdrop_solid_at(s, itemdrop_ifloor(nx), body_y, bz))
         e.vx = 0.0;
-    }
+    else c->x = nx;
     const double nz = c->z + e.vz;
-    if (!itemdrop_solid_at(s, itemdrop_ifloor(c->x), body_y, itemdrop_ifloor(nz))) {
-        c->z = nz;
-    } else {
+    if (e.vz != 0 && itemdrop_ifloor(nz) != bz &&
+            itemdrop_solid_at(s, itemdrop_ifloor(c->x), body_y, itemdrop_ifloor(nz)))
         e.vz = 0.0;
-    }
+    else c->z = nz;
 
-    /* ---- 落地判定（脚下 1e-3 格内是实心 → on_ground）---- */
-    const bool grounded = (e.vy <= 0.0) &&
-                          itemdrop_solid_at(s, itemdrop_ifloor(c->x),
-                                            itemdrop_ifloor(c->y - 1.0e-3),
-                                            itemdrop_ifloor(c->z));
-    if (grounded) {
+    const auto floor = e.vy <= 0.0 && itemdrop_ifloor(ny - .001) != body_y ?
+            itemdrop_surface(s, itemdrop_ifloor(c->x), body_y - 1, itemdrop_ifloor(c->z)) : 0u;
+    float drag = 0.98f;
+    if (floor & 1u) {
+        static constexpr float friction[]{0.6f, 0.8f, 0.98f, 0.989f};
+        drag *= friction[(floor >> 1) & 3u];
         e.flags |= MC_ITEMDROP_FLAG_ON_GROUND;
         e.vy = 0.0;
-        e.vx = 0.0;
-        e.vz = 0.0;
         e.fall_distance = 0.0;
+        if (std::abs(e.vx) < 1e-5) e.vx = 0;
+        if (std::abs(e.vz) < 1e-5) e.vz = 0;
     } else {
         e.flags &= ~static_cast<std::uint32_t>(MC_ITEMDROP_FLAG_ON_GROUND);
-        if (e.vy < 0.0) {
-            e.fall_distance -= e.vy;
-        }
+        if (!fluid && e.vy < 0.0) e.fall_distance -= e.vy;
     }
+    e.vx *= drag;
+    e.vy *= .98;
+    e.vz *= drag;
 }
 
 /** 合并扫描：同 item_id + **同 DataComponentPatch 字节** + 距离 <= 0.5 格 +

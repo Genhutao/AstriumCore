@@ -33,6 +33,7 @@
 #include "itemdrop.h"
 #include "itemdrop_dimension.h"
 #include "../world/itemdrop_storage.h"
+#include "../world/blast_resistance.h"
 #include "../net/dimension_bridge.h"
 
 #include <atomic>
@@ -46,6 +47,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <jni.h>
@@ -879,14 +881,25 @@ void mc_itemdrop_ensure_init(void) {
                     sizeof(mcchajian::bridge::hot::g_itemdrop_solid_by_state));
         const std::uint32_t blocks = mc_reg_block_count();
         for (std::uint32_t bi = 0; bi < blocks; ++bi) {
-            if ((mc_reg_flags(bi) & MC_REG_FLAG_SOLID) == 0u) {
-                continue;
-            }
+            const char* key = mc_reg_block_name(bi);
+            const std::string_view name = key ? key : "";
+            const bool lava = name == "lava";
+            const bool leveled = lava || name == "water";
+            const unsigned solid = (mc_reg_flags(bi) & MC_REG_FLAG_SOLID) ? 1u : 0u;
+            const unsigned friction = name == "slime_block" ? 1u : name == "blue_ice" ? 3u :
+                    (name == "ice" || name == "frosted_ice" || name == "packed_ice") ? 2u : 0u;
             const std::uint32_t lo = mc_reg_block_min_state(bi);
             const std::uint32_t hi = mc_reg_block_max_state(bi);
             const std::uint32_t cap = mcchajian::bridge::hot::kItemDropSolidStateCap;
             for (std::uint32_t st = lo; st <= hi && st < cap; ++st) {
-                mcchajian::bridge::hot::g_itemdrop_solid_by_state[st] = 1u;
+                // Waterlogged blocks and plants hold a source. Falling fluid also has amount eight.
+                unsigned amount = 0;
+                if (mc::blast::has_fluid(st)) {
+                    const unsigned level = leveled ? st - lo : 0u;
+                    amount = level < 8u ? 8u - level : 8u;
+                }
+                mcchajian::bridge::hot::g_itemdrop_solid_by_state[st] =
+                        static_cast<std::uint8_t>(solid | (friction << 1) | (amount << 3) | (lava ? 128u : 0u));
             }
         }
         g_solid_runtime_done.store(0u, std::memory_order_release);

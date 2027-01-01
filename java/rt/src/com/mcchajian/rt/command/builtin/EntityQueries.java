@@ -45,7 +45,7 @@ final class EntityQueries {
                 && type != EntityType.EXPERIENCE_ORB && type != EntityType.ARROW
                 && type != EntityType.SPECTRAL_ARROW && type != EntityType.ENDER_PEARL
                 && type != EntityType.EXPERIENCE_BOTTLE && type != EntityType.EGG
-                && type != EntityType.SNOWBALL && type != EntityType.END_CRYSTAL
+                && type != EntityType.SNOWBALL && type != EntityType.END_CRYSTAL && type != EntityType.FISHING_BOBBER
                 && type != EntityType.FIREBALL && type != EntityType.SMALL_FIREBALL && !type.isAlive()) {
             throw new IllegalArgumentException("No runtime entity view for " + raw);
         }
@@ -62,6 +62,7 @@ final class EntityQueries {
     private static boolean readable(Entity entity) {
         return entity instanceof Item || entity instanceof LivingEntity || entity instanceof ExperienceOrb
                 || entity instanceof AbstractArrow || entity instanceof ThrowableProjectile
+                || entity instanceof org.bukkit.entity.FishHook
                 || entity instanceof EnderCrystal || entity instanceof SizedFireball;
     }
 
@@ -72,6 +73,7 @@ final class EntityQueries {
             case "minecraft:item" -> Item.class;
             case "minecraft:experience_orb" -> ExperienceOrb.class;
             case "minecraft:end_crystal" -> EnderCrystal.class;
+            case "minecraft:fishing_bobber" -> org.bukkit.entity.FishHook.class;
             case "minecraft:fireball" -> LargeFireball.class;
             case "minecraft:small_fireball" -> SmallFireball.class;
             case "minecraft:arrow", "minecraft:spectral_arrow" -> AbstractArrow.class;

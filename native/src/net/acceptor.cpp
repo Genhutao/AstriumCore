@@ -882,6 +882,17 @@ struct PlayerDeathContext {
     double damage = 0;
 };
 
+struct FishingWatch {
+    std::int32_t wire;
+    std::int32_t hooked;
+    std::uint64_t revision;
+    bool biting;
+};
+
+namespace fishing {
+void forget(WriteBuffer& frame,std::vector<FishingWatch>& prior);
+}
+
 struct PortalTravelTarget {
     int dimension;
     double x, y, z;
@@ -965,6 +976,7 @@ struct PlaySlot : PlayOutbox {
     // Sorted only while holding mob_publish_mutex. Never publish before the frame is accepted.
     std::vector<std::int32_t> published_arrows;
     std::vector<std::int32_t> published_eyes;
+    std::vector<FishingWatch> published_bobbers;
     std::vector<std::int32_t> published_crystals;
     std::vector<std::int32_t> published_breath, published_fireballs;
     PlayChunkScope crystal_scope{};
@@ -14771,6 +14783,7 @@ bool handle_play_client_command(std::uint64_t conn_index,
         runtime.slot->published_arrows.clear();
         append_play_remove_entities(frame, runtime.slot->published_eyes.data(), runtime.slot->published_eyes.size());
         runtime.slot->published_eyes.clear();
+        fishing::forget(frame,runtime.slot->published_bobbers);
         append_play_remove_entities(frame, runtime.slot->published_crystals.data(), runtime.slot->published_crystals.size());
         runtime.slot->published_crystals.clear();
         append_play_remove_entities(frame, runtime.slot->published_breath.data(), runtime.slot->published_breath.size());
@@ -22221,6 +22234,7 @@ void experience_net_tick() {
 #include "enderman_tick.inl"
 #include "projectile_tick.inl"
 #include "ender_eye_tick.inl"
+#include "fishing_tick.inl"
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -22297,6 +22311,7 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
     runtime.slot->published_arrows.clear();
     append_play_remove_entities(frame, runtime.slot->published_eyes.data(), runtime.slot->published_eyes.size());
     runtime.slot->published_eyes.clear();
+    fishing::forget(frame,runtime.slot->published_bobbers);
     append_play_remove_entities(frame, runtime.slot->published_crystals.data(), runtime.slot->published_crystals.size());
     runtime.slot->published_crystals.clear();
     append_play_remove_entities(frame, runtime.slot->published_breath.data(), runtime.slot->published_breath.size());
@@ -22742,6 +22757,19 @@ bool save_ender_eyes(const char* root) noexcept {
     }
 }
 
+int fish_hook_publish(int owner,int wire,int dimension,double x,double y,double z,
+                      double vx,double vy,double vz,int hooked,bool biting) {
+    return fishing::stage(owner,wire,dimension,{x,y,z,vx,vy,vz},hooked,biting);
+}
+
+bool fish_hook_pull(int owner,int target,double x,double y,double z) {
+    return fishing::pull(owner,target,x,y,z);
+}
+
+bool fish_hook_xp(int owner,int amount) {
+    return fishing::award(owner,amount);
+}
+
 bool launch_ender_eye(int actor, int dimension, double x, double y, double z, int tx, int ty, int tz) {
     return eye_tick::admit(actor,dimension,x,y,z,tx,ty,tz);
 }
@@ -22937,6 +22965,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     // 按 0x33/0x34/0x36/0x51/0x23 下发给观察者。无 PLAY 连接时一次空判断即返回
     // （默认运行零成本、零输出，43 行基线逐字不变）。
     entity_tracking_net_tick();
+    fishing::tick();
     PlayWorldSnapshot snapshot = make_world_snapshot(*world_time);
     PlayWorldSnapshot previous;
     std::vector<PlaySlotPtr> weather_slots;
