@@ -5,7 +5,7 @@ namespace sunlight {
 
 bool in_rain(mc_chunk_store* store, int x, int y, int z) {
     return published_weather.raining() && store && mc_store_dimension(store)==0 &&
-           mc::sky::raining_at(store,x,y,z,mc_chunk_height_flags());
+           mc::sky::raining_at(store,x,y,z,mc_chunk_height_flags(),biome_zoom_salt());
 }
 
 bool exposed(mc_chunk_store* store, const mc_mob_view& mob) {

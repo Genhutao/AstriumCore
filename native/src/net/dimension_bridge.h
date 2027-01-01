@@ -32,6 +32,8 @@ struct mc_worldtime;
 namespace mc::net {
 // Host tick thread only. Uses the rain and thunder levels published to players.
 int world_sky_darken(const ::mc_worldtime& clock) noexcept;
+bool world_raining(const ::mc_worldtime& clock) noexcept;
+std::uint64_t biome_zoom_salt() noexcept;
 // Connection identities with a published item generation in the current client level.
 void item_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void arrow_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);

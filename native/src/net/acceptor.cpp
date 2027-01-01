@@ -21125,6 +21125,18 @@ void Acceptor::stop() noexcept {
 //    · 广播写 socket 走 play_slot_send_frame()（每连接 write_mutex），与连接
 //      线程自己的 KeepAlive/区块写互斥，帧边界不会交织。
 // ---------------------------------------------------------------------------
+std::uint64_t biome_zoom_salt() noexcept {
+    const auto current=play_join_game_config().level_seed;
+    struct ZoomSeed { std::int64_t source,value; };
+    static thread_local ZoomSeed saved{current,mc_net_join_game_hashed_seed(current)};
+    if (saved.source!=current) saved={current,mc_net_join_game_hashed_seed(current)};
+    return static_cast<std::uint64_t>(saved.value);
+}
+
+bool world_raining(const ::mc_worldtime& clock) noexcept {
+    return has_published_weather ? published_weather.raining() : clock.raining!=0;
+}
+
 int world_sky_darken(const ::mc_worldtime& clock) noexcept {
     const auto weather = has_published_weather ? published_weather :
         mc::sky::Weather{clock.raining ? 1.0f : 0.0f, clock.thundering ? 1.0f : 0.0f};

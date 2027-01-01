@@ -53,6 +53,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "tick_control.h"          // /tick：冻结/单步/冲刺/目标速率
 #include "../world/worldsave.h"  // P0：World.save() -> 脏区块落盘（mc_world_dirty_flush）
+#include "../world/sky_exposure.h"
 #include "../world/worldgen.h"   // /fillbiome：群系 key -> 线缆 biome id
 #include "../bridge/biome_overrides.h" // /fillbiome：群系覆盖 + 区块重发 + biomes.dat
 #include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
@@ -3345,6 +3346,19 @@ bool valid_dimension_position(int dim, int x, int y, int z) {
            (dim == 0 ? y >= -64 && y < 320 : y >= 0 && y < 256);
 }
 
+jint JNICALL mc_jni_worldPrecipitation(JNIEnv* env,jclass,jint dim,jint x,jint y,jint z) {
+    MC_JNI_GUARD_BEGIN
+    if (!valid_dimension_position(dim,x,y,z)) return -1;
+    auto* store=locate_store(world_data_for_java(env,"worldPrecipitation"),dim);
+    if (!store || !mc_store_chunk_is_loaded(store,x>>4,z>>4)) return -1;
+    if (dim!=0) return 0;
+    const auto* wt=worldtime_for_java(env,"worldPrecipitation");
+    if (!wt) return -1;
+    if (!mc::net::world_raining(*wt)) return 0;
+    return mc::sky::precipitation_at(store,x,y,z,mc_chunk_height_flags(),mc::net::biome_zoom_salt());
+    MC_JNI_GUARD_END(env,"mc_jni_worldPrecipitation",-1)
+}
+
 jint JNICALL mc_jni_worldRollbackInDimension(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
                                               jint expected, jint prior) {
     MC_JNI_GUARD_BEGIN
@@ -5547,6 +5561,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                 if (env_->GetStaticMethodID(local,"mobHead","(III[B)[B")) {
                     JNINativeMethod entry={const_cast<char*>("mobHead"),const_cast<char*>("(III[B)[B"),
                                            to_jni_fn(&mc_jni_mobHead)};
+                    rc=env_->RegisterNatives(local,&entry,1);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldPrecipitation","(IIII)I")) {
+                    JNINativeMethod entry={const_cast<char*>("worldPrecipitation"),const_cast<char*>("(IIII)I"),
+                                          to_jni_fn(&mc_jni_worldPrecipitation)};
                     rc=env_->RegisterNatives(local,&entry,1);
                 } else env_->ExceptionClear();
             }

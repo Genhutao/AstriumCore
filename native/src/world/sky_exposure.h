@@ -1,37 +1,30 @@
 #pragma once
 
-#include <string_view>
+#include "biome_climate.h"
 #include "gameplay_sky.h"
 #include "light.h"
 #include "worldgen.h"
 
 namespace mc::sky {
 
-// The air temperature controls whether precipitation reaches an entity as
-// rain. Unknown biomes cannot be treated as a reliable source of water.
-inline bool liquid_at(std::string_view key, int y) noexcept {
-    if (key.starts_with("minecraft:")) key.remove_prefix(10);
-    if (key.empty() || key=="desert" || key.ends_with("badlands") ||
-        key=="savanna" || key=="savanna_plateau" || key=="windswept_savanna" ||
-        key.starts_with("snowy_") || key=="ice_spikes" || key=="grove" ||
-        key=="frozen_peaks" || key=="jagged_peaks" || key=="frozen_river" ||
-        key=="frozen_ocean" || key=="the_void" || key=="the_end" ||
-        key.starts_with("end_") || key=="small_end_islands" || key=="nether_wastes" ||
-        key=="warped_forest" || key=="crimson_forest" || key=="basalt_deltas" ||
-        key=="soul_sand_valley") return false;
-    // Cool biomes cross the snow line at elevation. These use the sea-level
-    // lapse rate, without the small horizontal temperature-noise adjustment.
-    if (key.starts_with("windswept_") || key=="stony_shore") return y<=143;
-    if (key=="taiga" || key=="old_growth_spruce_taiga") return y<=206;
-    if (key=="old_growth_pine_taiga") return y<=270;
-    return true;
+// The caller supplies weather intensity and a loaded overworld position.
+// A roof and the biome's own precipitation setting are independent checks.
+inline climate::Precipitation precipitation_at(const mc_chunk_store* store,int x,int y,int z,
+                                              const std::uint8_t* motion_blocking,std::uint64_t salt) {
+    if (!mc_light_exposed(store,x,y,z,motion_blocking)) return climate::none;
+    const int corner=climate::corner(salt,x,y,z);
+    const int bx=((x-2)&~3)+(corner&4);
+    const int by=std::clamp(((y-2)&~3)+((corner&2)<<1),-64,319);
+    const int bz=((z-2)&~3)+((corner&1)<<2);
+    const int id=mc_worldgen_biome_at_store(store,bx,by,bz);
+    const auto* key=mc_worldgen_biome_key(id);
+    const auto* biome=key ? climate::resolve(id,key) : nullptr;
+    return biome ? climate::precipitation(*biome,x,y,z) : climate::unknown;
 }
 
-inline bool raining_at(const mc_chunk_store* store, int x, int y, int z,
-                       const std::uint8_t* motion_blocking) {
-    if (!mc_light_exposed(store,x,y,z,motion_blocking)) return false;
-    const auto* key=mc_worldgen_biome_key(mc_worldgen_biome_at_store(store,x,y,z));
-    return key && liquid_at(key,y);
+inline bool raining_at(const mc_chunk_store* store,int x,int y,int z,
+                       const std::uint8_t* motion_blocking,std::uint64_t salt) {
+    return precipitation_at(store,x,y,z,motion_blocking,salt)==climate::rain;
 }
 
 } // namespace mc::sky

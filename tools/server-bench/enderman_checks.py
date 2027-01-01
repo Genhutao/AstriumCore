@@ -167,7 +167,9 @@ def climate(admin, mode):
         sheltered('glass cover')
         command(admin, '/fill 3 -56 4 5 -56 6 glass', 'Successfully filled')
         for name in ('desert', 'snowy_plains', 'plains'):
-            command(admin, '/fillbiome 0 -60 4 3 -53 7 ' + name, 'biome entry/entries set')
+            # Cover all eight perturbed quart centres around the mob, including
+            # neighbours across x=0 and z=8.
+            command(admin, '/fillbiome -4 -64 0 7 -49 11 ' + name, 'biome entry/entries set')
             if name == 'desert':
                 roof('air')
             if name != 'plains':

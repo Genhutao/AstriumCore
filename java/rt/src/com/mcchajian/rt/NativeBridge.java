@@ -398,6 +398,9 @@ public final class NativeBridge {
     /** Effective wire ID in a loaded chunk, including /fillbiome. Missing data returns -1. */
     public static native int worldBiomeWireAt(int dimension, int x, int y, int z);
 
+    /** Loaded position only. -1 unavailable, 0 dry or sheltered, 1 rain, 2 snow. */
+    public static native int worldPrecipitation(int dimension, int x, int y, int z);
+
     /** Immutable [generation seed, possible wire IDs...] for a world's biome source. */
     public static native long[] worldBiomeSource(int dimension);
     public static native int worldSampleBiome(long seed, int dimension, int x, int z);
