@@ -3,6 +3,7 @@
 #include "protocol_compat_component.h"
 #include "protocol_compat_sign.h"
 #include "lp_vec3.h"
+#include "../world/furnace_data.h"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@ class Payload {
     Reader in_;
     WriteBuffer& out_;
     std::array<std::uint8_t, 8>* settings_;
+    bool omit_end_sky_;
     unsigned tags_left_ = 32768;
     // Only a recipe-book suggestion can be omitted. Actual inventory
     // contents and world entities must never be dropped or substituted.
@@ -233,7 +235,9 @@ class Payload {
         case 1: case 2: case 3: case 12: case 19: case 31: case 44: case 46: case 61: case 71:
             return value();
         case 4: return tooltip();
-        case 20: case 22: case 34: return true;  // unit values, including intangible_projectile
+        case 20: case 34: return true;
+        case 22: // intangible_projectile has a Codec.unit fallback, encoded as empty anonymous NBT.
+            return in_.remaining() >= 2 && in_.current()[0] == 10 && in_.current()[1] == 0 && bytes(2);
         case 10: case 35: case 69: return text();
         case 11:  // Lore
             if (!number(n, 256)) return false;
@@ -363,6 +367,31 @@ class Payload {
         return byte(id) && id <= 127;
     }
 
+    bool classic_cooldown() {
+        // Through 1.21.1 the cooldown payload starts with an item ID.
+        // Resolve the group against 774 before remapping that item.
+        std::string group;
+        std::int32_t ticks{};
+        if (in_.read_string(group, 32767) != ok ||
+            in_.read_varint(ticks) != ok || ticks < 0 || !in_.empty()) return false;
+        const auto colon = group.find(':');
+        constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_.-";
+        if (!colon || colon == std::string::npos || colon + 1 == group.size() ||
+            group.find_first_not_of(alphabet) != colon ||
+            group.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.-/", colon + 1)
+                != std::string::npos) return false;
+        // A plugin can set a valid group unrelated to any item. The
+        // server still enforces its timer. Such groups have no overlay
+        // on this wire, so an empty result suppresses just this packet.
+        const int source = furnace_item_id_by_name(group.c_str());
+        if (source <= 0) return true;
+        const auto item = tables_.client(Registry::item, source);
+        if (item <= 0) return true;
+        out_.append_varint(item);
+        out_.append_varint(ticks);
+        return true;
+    }
+
     bool click() {
         std::int32_t n{};
         if (!window() || !value() || !bytes(3) || !value() || !number(n, 128)) return false;
@@ -486,12 +515,18 @@ class Payload {
                 else if (index != 8 || serializer != 3) return false;
             }
             out_.append_u8(index);
-            // 1.20.5–1.21.8 have both the compound-tag and particle-list
-            // serializers between block state and optional integer / pose.
-            // 1.20.2/4 lack the particle list but still have the tag.
-            const bool shifted = tables_.protocol() < 773 && (serializer == 16 ||
-                ((serializer == 19 || serializer == 20) && tables_.protocol() >= 766));
-            out_.append_varint(serializer + (shifted ? 1 : 0));
+            // Registry order, independent of metadata slot numbers. 761
+            // has one optional state at 14 (0 = absent), then NBT at 15,
+            // particle at 16, optional integer at 18 and pose at 19.
+            int wire_type = serializer;
+            if (tables_.format().pre_1_19_4()) {
+                if (serializer == 14 || serializer == 15) return false;
+                if (serializer == 19 || serializer == 20) --wire_type;
+            } else if (tables_.protocol() < 773 && (serializer == 16 ||
+                       ((serializer == 19 || serializer == 20) && tables_.protocol() >= 766))) {
+                ++wire_type;
+            }
+            out_.append_varint(wire_type);
             switch (serializer) {
             case 0: case 8: if (!bytes(1)) return false; break;
             case 1: case 12: case 19: case 20:
@@ -920,6 +955,7 @@ class Payload {
             out_.append_i64(death_point);
         }
         if (tables_.format().portal_cooldown()) out_.append_varint(cooldown);
+        omit_end_sky_ = dimension == 2;
         return true;
     }
 
@@ -936,16 +972,17 @@ class Payload {
         // for a debug generator that cannot be represented.
         std::uint8_t mode{}, previous{}, debug{}, flag{};
         const bool keep_world_flags = tables_.protocol() < 778;
+        std::int32_t index{};
         if (!tables_.format().known_packs()) {
             // The combined registry refers to dimension types by resource
             // key. The four holder indices are pinned by the generator.
             constexpr std::array dimensions{"minecraft:overworld", "minecraft:overworld_caves",
                                             "minecraft:the_end", "minecraft:the_nether"};
-            std::int32_t index{};
             if (in_.read_varint(index) != ok || index < 0 ||
                 static_cast<unsigned>(index) >= dimensions.size()) return false;
             out_.append_string(dimensions[static_cast<unsigned>(index)]);
-        } else if (!value()) return false;
+        } else if (!number(index, 3)) return false;
+        omit_end_sky_ = tables_.protocol() < 773 && index == 2;
         if (!text() || !(keep_world_flags ? bytes(8) : in_.advance(8)) ||
             in_.read_u8(mode) != ok || mode > 3 ||
             in_.read_u8(previous) != ok || (previous != 255 && previous > 3) ||
@@ -995,6 +1032,71 @@ class Payload {
         return true;
     }
 
+    bool legacy_server_data() {
+        // 1.19.3 encodes both the description and the data-URL icon as
+        // optional values. Later clients receive the original PNG bytes.
+        out_.append_u8(1);
+        std::uint8_t icon{};
+        if (!chat_component() || !boolean(icon)) return false;
+        if (icon) {
+            constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string encoded("data:image/png;base64,");
+            std::int32_t size{};
+            if (in_.read_varint(size) != ok || size <= 0 || size > 24558 ||
+                in_.remaining() != static_cast<std::size_t>(size)) return false;
+            const auto* raw = in_.current();
+            encoded.reserve(encoded.size() + 4U * ((static_cast<unsigned>(size) + 2U) / 3U));
+            for (int i = 0; i < size; i += 3) {
+                const auto bits = (raw[i] << 16) | (i + 1 < size ? raw[i+1] << 8 : 0) |
+                                  (i + 2 < size ? raw[i+2] : 0);
+                encoded.push_back(alphabet[bits >> 18]);
+                encoded.push_back(alphabet[(bits >> 12) & 63]);
+                encoded.push_back(i + 1 < size ? alphabet[(bits >> 6) & 63] : '=');
+                encoded.push_back(i + 2 < size ? alphabet[bits & 63] : '=');
+            }
+            out_.append_string(encoded);
+            if (!in_.advance(static_cast<std::size_t>(size))) return false;
+        }
+        out_.append_u8(0);  // offline preview does not enforce signed chat
+        return in_.empty();
+    }
+
+    bool legacy_damage() {
+        // Entity Event carried the damage feedback through 1.19.3. The
+        // earlier wire cannot identify an attacker or an impact position.
+        std::int32_t entity{}, type{}, cause{}, direct{};
+        std::uint8_t located{};
+        if (in_.read_varint(entity) != ok || entity <= 0 ||
+            in_.read_varint(type) != ok || type < 0 || type >= 50 ||
+            in_.read_varint(cause) != ok || cause < 0 || in_.read_varint(direct) != ok || direct < 0 ||
+            in_.read_u8(located) != ok || located > 1) return false;
+        if (located) {
+            for (int i = 0; i < 3; ++i) {
+                std::int64_t coordinate{};
+                if (in_.read_i64(coordinate) != ok || !std::isfinite(std::bit_cast<double>(coordinate))) return false;
+            }
+        }
+        if (!in_.empty()) return false;
+        out_.append_i32(entity);
+        switch (type) {
+        case 43: out_.append_u8(33); break;  // thorns
+        case 6:  out_.append_u8(36); break;  // drown
+        case 31: out_.append_u8(37); break;  // on_fire
+        case 42: out_.append_u8(44); break;  // sweet_berry_bush
+        case 17: out_.append_u8(57); break;  // freeze
+        default: out_.append_u8(2); break;
+        }
+        return true;
+    }
+
+    bool legacy_hurt_animation() {
+        std::int32_t entity{}, angle{};
+        if (!number(entity) || !entity || in_.read_i32(angle) != ok ||
+            !std::isfinite(std::bit_cast<float>(angle)) || !in_.empty()) return false;
+        out_.append_u8(1);  // ClientboundAnimatePacket.HURT, no yaw field
+        return true;
+    }
+
     bool classic_time() {
         std::int64_t day{};
         std::uint8_t running{};
@@ -1017,6 +1119,7 @@ class Payload {
         if (!bytes(8) || in_.read_i32(flags) != ok || (flags & ~255) || !in_.empty()) return false;
         out_.append_u8(static_cast<std::uint8_t>(flags & 31));
         out_.append_varint(teleport);
+        if (tables_.format().pre_1_19_4()) out_.append_u8(0);  // no forced dismount
         return true;
     }
 
@@ -1076,12 +1179,19 @@ class Payload {
         // BitSet.toByteArray(), little-endian and trimmed at the high end.
         // Our dimensions have at most 24 sections plus two light edges.
         std::array<unsigned, 4> masks{};
-        for (auto& mask : masks) {
+        for (unsigned pos = 0; pos < masks.size(); ++pos) {
             std::int32_t words{};
             std::int64_t bits{};
             if (in_.read_varint(words) != ok || words < 0 || words > 1 ||
                 (words && in_.read_i64(bits) != ok) || bits < 0 || bits >= (1LL << 26)) return false;
-            mask = static_cast<unsigned>(bits);
+            const auto mask = masks[pos] = static_cast<unsigned>(bits);
+            // data/minecraft/dimension_type/the_end.json changed from
+            // has_skylight=false to true at 1.21.9. Strip only sky and
+            // empty-sky on an older End wire. Validate all source masks.
+            if (omit_end_sky_ && (pos == 0 || pos == 2)) {
+                out_.append_varint(0);
+                continue;
+            }
             if (!tables_.format().since_26_3()) {
                 out_.append_varint(words);
                 if (words) out_.append_i64(bits);
@@ -1094,9 +1204,18 @@ class Payload {
         if ((masks[0] & masks[2]) || (masks[1] & masks[3])) return false;
         for (unsigned band = 0; band < 2; ++band) {
             std::int32_t count{}, size{};
-            if (!number(count, 26) || count != std::popcount(masks[band])) return false;
-            for (int i = 0; i < count; ++i)
-                if (!number(size, 2048) || size != 2048 || !bytes(2048)) return false;
+            const bool omit = omit_end_sky_ && !band;
+            if (in_.read_varint(count) != ok || count != std::popcount(masks[band])) return false;
+            out_.append_varint(omit ? 0 : count);
+            for (int i = 0; i < count; ++i) {
+                if (in_.read_varint(size) != ok || size != 2048) return false;
+                if (omit) {
+                    if (!in_.advance(2048)) return false;
+                } else {
+                    out_.append_varint(size);
+                    if (!bytes(2048)) return false;
+                }
+            }
         }
         return in_.empty();
     }
@@ -1295,6 +1414,12 @@ class Payload {
             return true;
         }
         if (parser == 43) {
+            // 1.19.3 has a singleton TimeArgument with an implicit zero
+            // minimum. Reject any request that would change its bounds.
+            if (tables_.format().pre_1_19_4()) {
+                std::int32_t minimum{};
+                return in_.read_i32(minimum) == ok && minimum == 0;
+            }
             // TimeArgument's 26.4 MinMaxBounds uses a bit mask plus optional
             // signed 32-bit bounds. The 774 wire value is the minimum.
             if (tables_.protocol() == 778) out_.append_u8(1);
@@ -1412,12 +1537,14 @@ class Payload {
 
 public:
     Payload(const Tables& tables, PacketView packet, WriteBuffer& output, bool to_backend,
-            std::array<std::uint8_t, 8>* settings = nullptr)
+            std::array<std::uint8_t, 8>* settings = nullptr, bool omit_end_sky = false)
         : tables_(tables), to_backend_(to_backend), modern_(tables.format().modern()),
           full_tables_(tables.format().full_tables()), in_(packet.payload, packet.length), out_(output),
-          settings_(settings) {
+          settings_(settings), omit_end_sky_(omit_end_sky) {
         out_.clear();
     }
+
+    bool omit_end_sky() const noexcept { return omit_end_sky_; }
 
     // Old absolute teleports and 26.3+ PositionPath both require a separate
     // velocity frame. Keep it adjacent, including a zero when motion stops.
@@ -1489,7 +1616,7 @@ public:
             in_.read_varint(data) != ok || data != 0 || !in_.empty()) return false;
         out_.append_u8(yaw);
         out_.append_u8(pitch);
-        packet_append(result, 3, out_.raw());
+        packet_append(result, tables_.format().pre_1_19_4() ? 0x02 : 0x03, out_.raw());
         return true;
     }
 
@@ -1519,7 +1646,7 @@ public:
             // The display count is a signed short. The server's actual
             // reward stays intact and is applied on authoritative pickup.
             out_.append_u16(static_cast<std::uint16_t>(std::min(value, 32767)));
-            packet_append(result, 0x02, out_.raw());
+            packet_append(result, tables_.format().pre_1_19_4() ? 0x01 : 0x02, out_.raw());
         }
         return true;
     }
@@ -1610,6 +1737,7 @@ public:
             switch (id) {
             case 0x11: return window() && in_.empty();
             case 0x13: return window() && bytes(4) && in_.empty();
+            case 0x16: return classic_cooldown();
             case 0x3d: return false;  // no named ghost recipe without an unambiguous resource key
             case 0x44: return !in_.empty() &&
                 !(*in_.current() & (tables_.format().json_components() ? 0xe0U : 0xc0U)) && tail();
@@ -1679,6 +1807,7 @@ public:
             case 0x50: return play_login(true);
             case 0x52: return section_updates();
             case 0x54:
+                if (tables_.format().pre_1_19_4()) return legacy_server_data();
                 if (tables_.protocol() <= 765) {
                     // Before 1.20.5 the secure-chat bit was part of Server
                     // Data. Compatibility sessions are offline loopback only.
@@ -1715,7 +1844,13 @@ public:
             for (int i = 0; i <= n; ++i) if (!stack()) return false;  // plus carried item
             return in_.empty();
         case 0x14: return window() && value() && bytes(2) && stack() && in_.empty();
-        case 0x19: return value() && field(Registry::damage) && tail();
+        case 0x19:
+            if (tables_.format().pre_1_19_4()) return legacy_damage();
+            return value() && field(Registry::damage) && tail();
+        case 0x29:
+            if (tables_.format().pre_1_19_4()) return legacy_hurt_animation();
+            changed = false;
+            return true;
         case 0x24: return explosion();
         case 0x2e: return level_particles();
         case 0x3d: return value() && recipe_display() && in_.empty();
@@ -1826,6 +1961,7 @@ bool Client::classic_entity(const PacketView& frame, int& tracked) {
 
 bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::string& why) {
     Reader input(data, length);
+    bool omit_end_sky = omit_end_sky_;
     outgoing_.clear();
     std::size_t copied = 0;
     while (!input.empty()) {
@@ -1838,7 +1974,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
         bool changed{};
         int type = frame.id;
         int tracked = 0;
-        Payload payload(*tables_, frame, payload_, false, &book_settings_);
+        Payload payload(*tables_, frame, payload_, false, &book_settings_, omit_end_sky);
         if (tables_->format().separate_orb_spawn()) {
             if (!classic_entity(frame, tracked)) {
                 why = "invalid entity lifecycle for " + std::to_string(protocol());
@@ -1859,6 +1995,20 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
                     why = "invalid experience-orb spawn or value for " + std::to_string(protocol());
                     return false;
                 }
+                copied = input.position();
+                continue;
+            }
+        }
+        if (tables_->format().pre_1_19_4()) {
+            if (frame.id == 0x19) type = 0x22;  // Entity Event
+            if (frame.id == 0x29) type = 0x02;  // Animate
+            if (frame.id == 0) {
+                // Bundles did not exist. Translate the enclosed frames in order.
+                if (frame.length) {
+                    why = "invalid bundle delimiter";
+                    return false;
+                }
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
                 copied = input.position();
                 continue;
             }
@@ -1938,10 +2088,28 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
                   ": " + std::to_string(frame.id);
             return false;
         }
+        omit_end_sky = payload.omit_end_sky();
+        if (frame.id == 0x16 && changed && payload_.empty() && tables_->format().pre_1_21_2()) {
+            if (offset != copied) outgoing_.append(data + copied, offset - copied);
+            copied = input.position();
+            continue;
+        }
         if (!changed && frame.id == id) continue;
         if (offset != copied) outgoing_.append(data + copied, offset - copied);
         if (changed) packet_append(outgoing_, id, payload_.raw());
         else packet_append(outgoing_, id, frame.payload, frame.length);
+        if (tables_->format().pre_1_19_4() && frame.id == 0x19 && !input.empty()) {
+            // The survival path also appends a generic hurt status in
+            // the same batch. DamageEvent has already become that status
+            // (or its more specific version) for the 1.19.3 client.
+            Reader next = input;
+            PacketView status;
+            if (packet_next(next, status) == FrameStatus::ok &&
+                status.id == 0x22 && status.length == 5 && status.payload[4] == 2 &&
+                payload_.size() == 5 && std::equal(status.payload, status.payload + 4, payload_.data())) {
+                input = next;
+            }
+        }
         if (frame.id == 0x30) tables_->append_join_features(outgoing_);
         copied = input.position();
     }
@@ -1950,6 +2118,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
         data = outgoing_.data();
         length = outgoing_.size();
     }
+    omit_end_sky_ = omit_end_sky;
     return true;
 }
 

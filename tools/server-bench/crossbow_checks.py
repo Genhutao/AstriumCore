@@ -8,7 +8,7 @@ from arrow_checks import arrow_spawns, meta, position, removed
 
 
 def charged_wire(bot, start, free=False):
-    marker = b'\x01\x00\x16' if free else b'\x00\x00'
+    marker = b'\x01\x00\x16\x0a\x00' if free else b'\x00\x00'
     stack = (fp.vi(1) + fp.vi(fp.item_id('CROSSBOW')) + b'\x01\x00\x2f\x01' +
              fp.vi(1) + fp.vi(fp.item_id('ARROW')) + marker)
     return any(stack in bytes(body) for pid, body, _ in bot.packets[start:] if pid in (0x12, 0x14, 0x61, 0x64))

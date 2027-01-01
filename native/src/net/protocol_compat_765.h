@@ -133,7 +133,8 @@ inline bool charges(const Tables& tables, Reader& in, WriteBuffer& out) {
             tables.client(Registry::item, item) <= 0 ||
             in.read_varint(added) != ok || added < 0 || added > 1 ||
             in.read_varint(removed) != ok || removed ||
-            (added && (in.read_varint(marker) != ok || marker != 22))) return false;
+            (added && (in.read_varint(marker) != ok || marker != 22 || in.remaining() < 2 ||
+                       in.current()[0] != 10 || in.current()[1] != 0 || !in.advance(2)))) return false;
         string(out, "id", item == 895 ? "minecraft:arrow" : "minecraft:spectral_arrow");
         field(out, 1, "Count");
         out.append_u8(1);

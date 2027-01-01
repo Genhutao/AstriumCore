@@ -24,6 +24,7 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
+    constexpr bool pre_1_19_4() const noexcept { return protocol < 762; }
     constexpr bool legacy_light_flags() const noexcept { return protocol < 763; }
     constexpr bool portal_cooldown() const noexcept { return protocol >= 763; }
     constexpr bool configuration() const noexcept { return protocol >= 764; }
@@ -47,6 +48,7 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{761, "--compat-761", "1.19.3", "1.19.3", 3, 74, 0x20},
     Format{762, "--compat-762", "1.19.4", "1.19.4", 6, 116, 0x24},
     Format{763, "--compat-763", "1.20.1", "1.20/1.20.1", 6, 145, 0x24},
     Format{764, "--compat-764", "1.20.2", "1.20.2", 6, 145, 0x25},
@@ -152,6 +154,9 @@ private:
     // Named recipe mutations include all eight settings.
     // Only the ordered writer accesses this copy.
     std::array<std::uint8_t, 8> book_settings_{};
+    // Only the ordered writer observes dimension changes. Until 1.21.9
+    // the stock End dimension has no sky light engine.
+    bool omit_end_sky_ = false;
     // Old clients have a dedicated experience-orb spawn, no chicken
     // variants and, before 1.21.2, different arrow metadata.
     std::unordered_map<int, int> classic_entities_;

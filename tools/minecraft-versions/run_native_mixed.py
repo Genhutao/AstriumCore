@@ -31,13 +31,13 @@ from verify_native773 import SOURCES, official
 from viaproxy import LOOPBACK, check_java, encode_string, encode_varint
 
 # Protocol IDs from the pinned reports. Gold block changes both item and state.
-PLAYER = {762: 122, 763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148,
+PLAYER = {761: 117, 762: 122, 763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148,
           769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
           774: 155, 775: 155, 776: 156, 777: 159, 778: 161}
-GOLD_ITEM = {762: 75, 763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92,
+GOLD_ITEM = {761: 72, 762: 75, 763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92,
              770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
              775: 92, 776: 126, 777: 128, 778: 140}
-GOLD_STATE = {762: 2087, 763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
+GOLD_STATE = {761: 2039, 762: 2087, 763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
               770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137,
               775: 2338, 776: 2338, 777: 3830, 778: 3830}
 # golden_dandelion, cinnabar, abandoned_camp_map (26.3 and 26.4).
@@ -51,7 +51,7 @@ def read_posture(protocol, fields):
     # EntityDataSerializers registers one additional type before Pose
     # in 1.20.5 through 1.21.8. Check the observer's wire format.
     require(protocol in PLAYER, f'unsupported posture protocol {protocol}')
-    serializer = 21 if 766 <= protocol <= 772 else 20
+    serializer = 19 if protocol == 761 else 21 if 766 <= protocol <= 772 else 20
     require(len(fields) == 7 and fields[:2] == b'\0\0' and fields[3] == 6 and
             fields[5] < 128 and fields[-1] == 255, 'invalid player posture metadata')
     require(fields[4] == serializer,

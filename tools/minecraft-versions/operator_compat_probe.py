@@ -67,7 +67,8 @@ def read_tree(data, protocol):
             elif typ == time:
                 if protocol >= 778:
                     require(data.read(1)[0] == 1, 'wrong time MinMaxBounds flags')
-                require(data.unpack('>i')[0] == 0, 'wrong time minimum')
+                if protocol >= 762:
+                    require(data.unpack('>i')[0] == 0, 'wrong time minimum')
             elif typ == integer:
                 bounds = data.read(1)[0]
                 require(bounds <= 3, 'invalid integer parser flags')

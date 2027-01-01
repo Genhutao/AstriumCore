@@ -27,12 +27,17 @@ from arrow_checks import arrow_spawns, meta, position
 
 sys.path.insert(0, str(ROOT / 'tools/minecraft-versions'))
 from release_wire import RecordedWire, ReplayWire, configure, login, read_join, read_position, teleport_ack
+from release_chunks import read_chunk
 from run_native773 import TABLES, TARGET, profile_for
-from viaproxy import LOOPBACK
+from run_play393_dual import sha256_file, write_json
+from viaproxy import LOOPBACK, check_java
 
 # Independent registry IDs from the release reports: arrow, crossbow, pearl,
 # pearl entity, charged_projectiles and intangible_projectile. Through 765 items use NBT.
 IDS = {
+    761: (736, 1112, 925, 95, None, None),
+    762: (757, 1137, 948, 28, None, None),
+    763: (761, 1143, 952, 28, None, None),
     764: (761, 1143, 952, 28, None, None),
     765: (798, 1182, 990, 29, None, None),
     766: (801, 1189, 993, 32, 29, 19), 767: (802, 1192, 993, 32, 29, 19),
@@ -47,6 +52,9 @@ IDS = {
 
 # The item registry and entity type registry use independent numbers.
 SPECTRAL = {
+    761: (1083, 88),
+    762: (1108, 94),
+    763: (1113, 94),
     764: (1113, 94),
     765: (1152, 95),
     766: (1159, 99), 767: (1159, 99), 768: (1201, 117), 769: (1211, 116),
@@ -58,6 +66,9 @@ SPECTRAL = {
 # Experience bottle item, thrown entity, orb entity. Protocols before
 # 1.21.5 carry the orb value in a dedicated spawn instead of entity data.
 BOTTLE = {
+    761: (1016, 96, 28),
+    762: (1040, 33, 34),
+    763: (1044, 33, 34),
     764: (1044, 33, 34),
     765: (1083, 34, 35),
     766: (1088, 37, 38), 767: (1088, 37, 38), 768: (1129, 47, 48), 769: (1138, 46, 47),
@@ -70,6 +81,9 @@ BOTTLE = {
 # Snowball item, egg item, snowball, thrown egg, chicken, chicken variant serializer.
 # From 770 onward the two egg colours follow the ordinary egg in the registry.
 HATCH = {
+    761: (845, 860, 87, 94, 13, None),
+    762: (868, 883, 92, 24, 15, None),
+    763: (872, 887, 92, 24, 15, None),
     764: (872, 887, 92, 24, 15, None),
     765: (909, 924, 93, 25, 16, None), 766: (912, 927, 97, 28, 19, None),
     767: (912, 927, 97, 28, 19, None), 768: (936, 951, 114, 38, 25, None),
@@ -139,13 +153,17 @@ class Client:
         else:
             self.wire = ReplayWire(trace)
         self.uid = login(self.wire, port, profile, self.name)
-        configure(self.wire, profile)
+        if self.p >= 764:
+            configure(self.wire, profile)
+        self.legacy_chunks = set()
+        self.legacy_hurt, self.damage_fence = [], False
         self.entity, self.seq, self.loaded = 0, 0, False
         self.pose = None
         self.acks, self.stuck, self.removed = set(), set(), set()
         self.ground_pose, self.stopped, self.initial = set(), set(), set()
         self.motion_pending = None
         self.shots, self.inventory, self.health = [], [], []
+        self.cooldowns = []
         self.wait(lambda: self.loaded and self.entity and self.pose, 'initial PLAY')
 
     def send(self, name, data=b''):
@@ -187,7 +205,15 @@ class Client:
         elif pid == cb['PLAYER_POSITION']:
             self.pose, token = read_position(row, p, self.pose)
             self.send('ACCEPT_TELEPORTATION', teleport_ack(p, token, self.pose))
-        elif pid == cb['CHUNK_BATCH_FINISHED']:
+        elif p < 764 and pid == cb['LEVEL_CHUNK_WITH_LIGHT']:
+            # No batch envelope on this wire. Wait for actual terrain,
+            # including the spawn chunk, before issuing range commands.
+            chunk = read_chunk(row, p)
+            if chunk['full']:
+                self.legacy_chunks.add((chunk['x'], chunk['z']))
+            if not self.loaded and self.pose is not None and len(self.legacy_chunks) >= 9:
+                self.loaded = (math.floor(self.pose[0]) >> 4, math.floor(self.pose[2]) >> 4) in self.legacy_chunks
+        elif pid == cb.get('CHUNK_BATCH_FINISHED'):
             assert row.varint() >= 0
             row.finish()
             self.send('CHUNK_BATCH_RECEIVED', struct.pack('>f', 20.0))
@@ -203,8 +229,17 @@ class Client:
             row.finish()
         elif pid in (cb['CONTAINER_SET_CONTENT'], cb['CONTAINER_SET_SLOT']):
             self.inventory.append(bytes(row.data[row.offset:]))
+        elif p == 761 and pid == cb['COMMAND_SUGGESTIONS']:
+            assert row.varint() == 913 and not self.damage_fence
+            self.damage_fence = True
         elif pid == cb['SET_HEALTH']:
             self.health.append(row.unpack('>f')[0])
+        elif pid == cb['COOLDOWN']:
+            key = row.varint() if p < 768 else row.string()
+            assert key == (IDS[p][2] if p < 768 else 'minecraft:ender_pearl'), (p, key)
+            self.cooldowns.append(row.varint())
+            row.finish()
+            assert self.cooldowns in ([20], [20, 0]), self.cooldowns
         elif pid == cb.get('ADD_EXPERIENCE_ORB'):
             entity = row.varint()
             xyz = row.unpack('>ddd')
@@ -260,6 +295,8 @@ class Client:
         elif pid == cb['ENTITY_EVENT']:
             entity, status = row.unpack('>iB')
             row.finish()
+            if p == 761 and entity == self.entity and status in (2, 33, 36, 37, 44, 57):
+                self.legacy_hurt.append(status)
             if status == 3:
                 self.breaks.append(entity)
         elif pid == cb['SET_ENTITY_DATA']:
@@ -275,7 +312,7 @@ class Client:
                 row.finish()
                 return
             if any(s[0] == entity and s[2] in (self.arrow, self.spectral) for s in self.shots):
-                # 1.20.5 to 1.21.1 have no in_ground tracker. Slot 10 is a
+                # 1.19.3 to 1.21.1 have no in_ground tracker. Slot 10 is a
                 # colour field. Require the short layout *and* the independent
                 # position and motion corrections before marking an impact.
                 impact = entity in self.ground_pose
@@ -329,7 +366,7 @@ class Client:
         p = self.p
         arrow, bow, pearl, pearl_kind, charges, free = IDS[p]
         if admin:
-            # Chunk Batch Finished precedes publication of the online player.
+            # The first chunks can precede publication of the online player.
             # Do not race the operator against that last stage of login.
             assert wait_until(lambda: self.name in expect(admin,'/list','There are'), 6), self.name
             expect(admin, '/gamemode survival ' + self.name, 'Survival')
@@ -387,6 +424,10 @@ class Client:
                 # Match the three nested item IDs and the two unit markers together.
                 paid = simple_stack(p,item,1)
                 virtual = fp.vi(1) + fp.vi(item) + b'\1\0' + fp.vi(free)
+                # Codec.unit without a stream codec uses an empty compound.
+                # Historical recordings predate both this fix and cooldowns.
+                if admin or 'cooldown' in self.reference:
+                    virtual += b'\x0a\x00'
                 signature = fp.vi(charges) + fp.vi(3) + paid + virtual + virtual
                 outer = fp.vi(bow)
             self.wait(lambda: any(outer in packet and signature in packet for packet in self.inventory[prior:]),
@@ -431,6 +472,9 @@ class Client:
         self.wait(lambda: thrown[0] in self.removed and self.pose[2] > 4.9 and 15. in self.health,
                   'pearl arrival, removal and damage')
         assert self.pose[2] < 5.1 and len(self.shots) == 2 + len(volley) + bool(reward)
+        if admin or 'cooldown' in self.reference:
+            assert self.cooldowns and self.cooldowns[0] == 20, self.cooldowns
+            reward['cooldown'] = self.cooldowns[0]
         hatching = {}
         if admin or 'egg' in self.reference:
             snow_item, egg_item, snowball, egg, chicken, serializer = HATCH[p]
@@ -468,6 +512,18 @@ class Client:
                 if admin:
                     assert self.chicks[child] == births[0][1]
                 hatching.update(egg=wire,material=name,child=child,child_uuid=self.chicks[child])
+        if p == 761:
+            # Pearl cost uses the owner's direct health update. A separate
+            # real poison tick exercises the 774 DamageEvent + status pair.
+            # Wait for a response after that pair before counting events.
+            self.legacy_hurt.clear()
+            if admin:
+                expect(admin, f'/effect give {self.name} poison 3 0', 'Applied effect poison')
+            self.wait(lambda: self.legacy_hurt and self.health[-1] == 14., 'poison tick and damage status')
+            self.send('COMMAND_SUGGESTION', fp.vi(913) + fp.mcstr('/li'))
+            self.wait(lambda: self.damage_fence, 'post-damage response')
+            assert self.legacy_hurt == [2], ('expected one poison damage response', self.legacy_hurt)
+            reward.update(hurt=self.legacy_hurt, poison_health=self.health[-1])
         if not admin:
             assert self.wire.trace.read(1) == b'', 'trailing replay data'
         return {'protocol': p, 'port': self.port, 'player': self.name, 'wire': self.name + '.bin.gz',
@@ -485,7 +541,13 @@ def main():
     parser.add_argument('--demo', type=Path, default=ROOT / 'java/demo/build/classes')
     parser.add_argument('--out', type=Path, default=ROOT / 'build')
     parser.add_argument('--replay', type=Path, help='Validate saved results and both directions without starting a host')
+    parser.add_argument('--stock-out', type=Path, help='Also replay each capture with the original server codec')
+    parser.add_argument('--references', type=Path, help='Folder containing RELEASE/server.jar')
+    parser.add_argument('--java', type=Path, help='JDK 21 java executable')
+    parser.add_argument('--java25', type=Path, help='JDK 25 java executable')
     args = parser.parse_args()
+    if args.stock_out and not all((args.replay, args.references, args.java, args.java25)):
+        parser.error('--stock-out requires --replay, --references, --java and --java25')
     if args.replay:
         recorded = json.loads((args.replay / 'results.json').read_text(encoding='utf-8'))
         args.protocols = [row['protocol'] for row in recorded]
@@ -497,13 +559,30 @@ def main():
     native = next(iter(tables.values()), args.tables / 'native770-tables')
     profiles = [profile_for(tables.get(p, native), TARGET.get(p, '1.21.11')) for p in args.protocols]
     for p, folder in tables.items():
-        assert (folder / TABLES[p][0]).is_file()
+        if sha256_file(folder / TABLES[p][0]) != TABLES[p][1]:
+            parser.error(f'Unverified native table for {p}')
     if args.replay:
         for index, (profile, reference) in enumerate(zip(profiles, recorded, strict=True)):
             with ExitStack() as stack:
                 client = Client(stack, args.replay, reference['port'], profile, reference)
                 assert client.check(None, -9.5 + index * 2) == reference
             print('PASS replay', profile.release, profile.protocol)
+        if args.stock_out:
+            from verify_native773 import official
+            destination = args.stock_out.resolve()
+            if any(destination.is_relative_to(path.resolve(strict=True))
+                   for path in (args.tables, args.replay, args.references)):
+                parser.error('Output inside inputs')
+            destination.mkdir(parents=True)
+            java = [check_java(runtime)[0] for runtime in (args.java, args.java25)]
+            results = {}
+            for profile in profiles:
+                trace = args.replay.resolve() / f'Bolt{profile.protocol}.bin.gz'
+                result = official(java[profile.protocol >= 775], args.references, profile.release,
+                                  [trace], destination, expected=(1, 0, 0))
+                results[profile.release] = dict(result, trace_sha256=sha256_file(trace))
+                print('PASS stock', profile.release, result['frames'], 'frames', flush=True)
+            write_json(destination / 'report.json', results)
         return
     args.out.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='projectile-compat-', dir=args.out.resolve()))
@@ -524,7 +603,9 @@ def main():
         position(admin, admin, 4.5, 17.5)
         expect(admin, '/gamerule naturalRegeneration false', 'is now set to: false')
         expect(admin, '/gamerule doMobSpawning false', 'is now set to: false')
-        expect(admin, '/fill -20 -59 6 20 -56 6 stone', 'Successfully filled')
+        # Two blocks per release with room for both side arrows.
+        right = max(20, 2 * len(profiles) - 7)
+        expect(admin, f'/fill -20 -59 6 {right} -56 6 stone', 'Successfully filled')
         for index, profile in enumerate(profiles):
             with ExitStack() as stack:
                 client = Client(stack, out, admin.port, profile)

@@ -1,4 +1,4 @@
-"""Bind stock 1.19.4–1.20.4 packet classes to resource names.
+"""Bind stock 1.19.3–1.20.4 packet classes to resource names.
 
 The original ConnectionProtocol has no key strings. Its dispatch tables
 supply all numbers. Check each pinned server JAR's classes against its
@@ -283,6 +283,56 @@ WIRE_KEYS_763 = {
 }
 
 
+# 1.19.3 ConnectionProtocol dispatch. The clientbound changes predate
+# bundling and registry-based damage. CHAT_SESSION_UPDATE is serverbound 32.
+WIRE_KEYS_761 = {
+    'aaa': 'seen_advancements', 'aab': 'select_trade', 'aac': 'set_beacon', 'aad': 'set_carried_item',
+    'aae': 'set_command_block', 'aaf': 'set_command_minecart', 'aag': 'set_creative_mode_slot',
+    'aah': 'set_jigsaw_block', 'aai': 'set_structure_block', 'aaj': 'sign_update', 'aak': 'swing',
+    'aal': 'teleport_to_entity', 'aam': 'use_item_on', 'aan': 'use_item', 'ul': 'add_entity',
+    'um': 'add_experience_orb', 'un': 'add_player', 'uo': 'animate', 'up': 'award_stats',
+    'uq': 'block_changed_ack', 'ur': 'block_destruction', 'us': 'block_entity_data',
+    'ut': 'block_event', 'uu': 'block_update', 'uv': 'boss_event', 'uw': 'change_difficulty',
+    'ux': 'clear_titles', 'uy': 'command_suggestions', 'uz': 'commands', 'va': 'container_close',
+    'vb': 'container_set_content', 'vc': 'container_set_data', 'vd': 'container_set_slot',
+    've': 'cooldown', 'vf': 'custom_chat_completions', 'vg': 'custom_payload', 'vh': 'delete_chat',
+    'vi': 'disconnect', 'vj': 'disguised_chat', 'vk': 'entity_event', 'vl': 'explode',
+    'vm': 'forget_level_chunk', 'vn': 'game_event', 'vo': 'horse_screen_open',
+    'vp': 'initialize_border', 'vq': 'keep_alive', 'vs': 'level_chunk_with_light', 'vt': 'level_event',
+    'vu': 'level_particles', 'vv': 'light_update', 'vx': 'login', 'vy': 'map_item_data',
+    'vz': 'merchant_offers', 'wa$a': 'move_entity_pos', 'wa$b': 'move_entity_pos_rot',
+    'wa$c': 'move_entity_rot', 'wb': 'move_vehicle', 'wc': 'open_book', 'wd': 'open_screen',
+    'we': 'open_sign_editor', 'wf': 'ping', 'wg': 'place_ghost_recipe', 'wh': 'player_abilities',
+    'wi': 'player_chat', 'wj': 'player_combat_end', 'wk': 'player_combat_enter',
+    'wl': 'player_combat_kill', 'wm': 'player_info_remove', 'wn': 'player_info_update',
+    'wo': 'player_look_at', 'wp': 'player_position', 'wq': 'recipe', 'wr': 'remove_entities',
+    'ws': 'remove_mob_effect', 'wt': 'resource_pack', 'wu': 'respawn', 'wv': 'rotate_head',
+    'ww': 'section_blocks_update', 'wx': 'select_advancements_tab', 'wy': 'server_data',
+    'wz': 'set_action_bar_text', 'xa': 'set_border_center', 'xb': 'set_border_lerp_size',
+    'xc': 'set_border_size', 'xd': 'set_border_warning_delay', 'xe': 'set_border_warning_distance',
+    'xf': 'set_camera', 'xg': 'set_carried_item', 'xh': 'set_chunk_cache_center',
+    'xi': 'set_chunk_cache_radius', 'xj': 'set_default_spawn_position', 'xk': 'set_display_objective',
+    'xl': 'set_entity_data', 'xm': 'set_entity_link', 'xn': 'set_entity_motion', 'xo': 'set_equipment',
+    'xp': 'set_experience', 'xq': 'set_health', 'xr': 'set_objective', 'xs': 'set_passengers',
+    'xt': 'set_player_team', 'xu': 'set_score', 'xv': 'set_simulation_distance',
+    'xw': 'set_subtitle_text', 'xx': 'set_time', 'xy': 'set_title_text', 'xz': 'set_titles_animation',
+    'ya': 'sound_entity', 'yb': 'sound', 'yc': 'stop_sound', 'yd': 'system_chat', 'ye': 'tab_list',
+    'yf': 'tag_query', 'yg': 'take_item_entity', 'yh': 'teleport_entity', 'yi': 'update_advancements',
+    'yj': 'update_attributes', 'yk': 'update_enabled_features', 'yl': 'update_mob_effect',
+    'ym': 'update_recipes', 'yn': 'update_tags', 'ys': 'accept_teleportation',
+    'yt': 'block_entity_tag_query', 'yu': 'change_difficulty', 'yv': 'chat_ack', 'yw': 'chat_command',
+    'yx': 'chat', 'yy': 'chat_session_update', 'yz': 'client_command', 'za': 'client_information',
+    'zb': 'command_suggestion', 'zc': 'container_button_click', 'zd': 'container_click',
+    'ze': 'container_close', 'zf': 'custom_payload', 'zg': 'edit_book', 'zh': 'entity_tag_query',
+    'zi': 'interact', 'zj': 'jigsaw_generate', 'zk': 'keep_alive', 'zl': 'lock_difficulty',
+    'zm$a': 'move_player_pos', 'zm$b': 'move_player_pos_rot', 'zm$c': 'move_player_rot',
+    'zm$d': 'move_player_status_only', 'zn': 'move_vehicle', 'zo': 'paddle_boat', 'zp': 'pick_item',
+    'zq': 'place_recipe', 'zr': 'player_abilities', 'zs': 'player_action', 'zt': 'player_command',
+    'zu': 'player_input', 'zv': 'pong', 'zw': 'recipe_book_change_settings',
+    'zx': 'recipe_book_seen_recipe', 'zy': 'rename_item', 'zz': 'resource_pack',
+}
+
+
 WIRE_KEYS_762 = {
     'aaa': 'container_button_click', 'aab': 'container_click', 'aac': 'container_close',
     'aad': 'custom_payload', 'aae': 'edit_book', 'aaf': 'entity_tag_query', 'aag': 'interact',
@@ -333,7 +383,8 @@ WIRE_KEYS_762 = {
 
 
 def packet_report(path, protocol=765):
-    symbols = {762: WIRE_KEYS_762, 763: WIRE_KEYS_763, 764: WIRE_KEYS_764, 765: WIRE_KEYS}[protocol]
+    symbols = {761: WIRE_KEYS_761, 762: WIRE_KEYS_762, 763: WIRE_KEYS_763,
+               764: WIRE_KEYS_764, 765: WIRE_KEYS}[protocol]
     report = {}
     seen = set()
     for line in path.read_text('ascii').splitlines():

@@ -20,9 +20,10 @@ from threading import Thread
 import time
 
 from release_wire import RecordedWire, ReplayWire, configure, login, read_join, read_position, settings, teleport_ack
+from release_chunks import bitset, chunk_lighting
 from run_native773 import TABLES, TARGET, profile_for
 from run_play393_dual import sha256_file
-from viaproxy import LOOPBACK
+from viaproxy import LOOPBACK, Payload
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server-bench'))
 import dragon_battle_probe as battle
@@ -39,6 +40,7 @@ from worldgen_probe import leveldat_seed
 # Gateway block entity and block. Particles: breath, explosion, emitter.
 # Last: raw sound_event ID (the network holder adds one).
 IDS = {
+    761: (23, 22, 1, 19, 34, 47, 21, 576, 8, 23, 22, 465),
     762: (27, 26, 1, 22, 41, 57, 21, 600, 8, 23, 22, 508),
     763: (27, 26, 1, 22, 41, 57, 21, 603, 8, 23, 22, 517),
     764: (27, 26, 1, 22, 41, 57, 21, 603, 8, 23, 22, 517),
@@ -186,7 +188,7 @@ def cloud(data, p):
     radius, = data.unpack('>f')
     check(3 <= radius <= 7.001 and data.unpack('>BB') == (slot, 8), 'cloud size or waiting slot', radius)
     waiting = data.read(1)[0]
-    check(waiting <= 1 and data.unpack('>BB') == (slot + 1, 17 if p < 773 else 16),
+    check(waiting <= 1 and data.unpack('>BB') == (slot + 1, 17 if 762 <= p < 773 else 16),
           'cloud particle header', p)
     check(data.varint() == IDS[p][8], 'cloud particle ID', p)
     if p >= 773:
@@ -215,6 +217,9 @@ class Observer:
         self.gate_pos = (x+.5, float(y), z+.5)
         self.portals = portals
         self.terrain = []
+        self.verify_sky = True
+        self.walk_back = True
+        self.nether_clock = None
         self.unbatched = set()
         self.dimensions = ['O']
         self.landings = []
@@ -282,6 +287,22 @@ class Observer:
         if c['outer'] and tuple(self.pose[:3]) == self.away:
             self.arrived = True
 
+    def end_light(self, data, kind):
+        # The stock End type first sets has_skylight in 1.21.9 (773).
+        # Check bounds, section counts and all 2048-byte arrays before
+        # checking both sky masks against that version's registry contract.
+        start = data.offset
+        sky, _ = chunk_lighting(data, self.p, 16)
+        data.finish()
+        masks = Payload(data.data[start + (1 if self.p < 763 else 0):])
+        present, _, empty = [bitset(masks, 18, byte_array=self.p >= 777) for _ in range(3)]
+        if self.p < 773:
+            check(not (present or empty), 'unexpected legacy End skylight', self.p, kind, present, empty)
+        elif kind == 'gateway':
+            check(sky and (present | empty) == (1 << 18) - 1, 'missing End skylight', self.p, present, empty)
+        self.count['end_light_' + kind] += 1
+        self.count['end_sky_' + kind] += sky
+
     def pump(self):
         pid, data = self.wire.receive()
         p, cb, c = self.p, self.profile.cb, self.count
@@ -335,6 +356,25 @@ class Observer:
                 self.move((11.5, -59., 12.5))
             elif self.portals and self.dimensions[-1] == 'O' and pos == END_LEDGE:
                 self.move((6.5, -59., 6.5))
+        elif pid == cb['SET_TIME'] and self.walk_back and self.dimensions[-1] == 'N' and c['landed_N']:
+            now, = data.unpack('>q')
+            # Remaining on the panel refreshes its ten-tick cooldown.
+            # Wait on it, then step diagonally off either axis before
+            # walking back in. Use host ticks so replays remain deterministic.
+            if self.nether_clock is None:
+                self.nether_clock = now
+            elif not c['left_panel'] and now - self.nether_clock >= 20:
+                x, y, z = self.landings[0]
+                self.move((x + 1., y, z + 1.))
+                self.nether_clock = now
+                c['left_panel'] += 1
+            elif c['left_panel'] and not c['reentered'] and now - self.nether_clock >= 40:
+                self.move(self.landings[0])
+                c['reentered'] += 1
+        elif pid == cb['LIGHT_UPDATE'] and self.in_end and self.verify_sky:
+            data.varint()
+            data.varint()
+            self.end_light(data, 'update')
         elif pid == cb['LEVEL_CHUNK_WITH_LIGHT']:
             self.terrain.append(self.dimensions[-1])
             body = bytes(data.data[data.offset:])
@@ -342,7 +382,9 @@ class Observer:
             for source, target, key in ((self.inner, self.away, 'inner'), (self.outer, self.home, 'outer')):
                 if self.in_end and coords == (source[0] >> 4, source[2] >> 4):
                     opened = bool(c['dragon_removed'])
-                    crystals.gateway_chunk(body, source, target, protocol=p, kind=be, present=opened)
+                    offset = crystals.gateway_chunk(body, source, target, protocol=p, kind=be, present=opened)
+                    if self.verify_sky:
+                        self.end_light(Payload(body[offset:]), 'gateway')
                     c[key if opened else 'before_death_' + key] += 1
             if p < 764 and self.pose and not self.waiting_for_pose:
                 # There is no batch envelope or client acknowledgement
@@ -482,8 +524,13 @@ class Observer:
         c = self.count
         check(self.arrived and ''.join(self.dimensions) == ('ONOEE' if self.portals else 'OEE') and
               c['positions'] >= 4 and c['inner'] and c['outer'] and c['cooldown'] and c['refresh'] and
-              c['moves'] == (4 if self.portals else 1), 'gateway transfer', self.name, self.dimensions, c)
+              c['moves'] == (4 + 2 * self.walk_back if self.portals else 1),
+              'gateway transfer', self.name, self.dimensions, c)
+        if self.verify_sky:
+            check(c['end_light_gateway'] >= 2, 'missing gateway lighting samples', self.name, c)
         if self.portals:
+            if self.walk_back:
+                check(c['left_panel'] == c['reentered'] == 1, 'Nether portal cooldown path', self.name, c)
             check(c['landed_N'] and c['landed_O'] and c['landed_E'] and c['before_death_inner'] and
                   self.terrain.count('N') >= 9 and self.landings[2:] == [battle.LANDING, self.away],
                   'incomplete portal passage', self.landings, c)
@@ -566,8 +613,8 @@ def nether_round_trip(admin, bots):
     for bot in bots:
         command(admin, f'/tp {bot.name} 11.5 -59 13.5', 'Teleported')
     barrier(bots, lambda b: b.count['landed_N'], 'enter Nether and receive destination terrain', 55)
-    # Stay inside the automatically created return portal until its
-    # vanilla cooldown expires. The observers step out on arrival.
+    # The observers must leave the destination panel and walk back into
+    # it. Standing on it holds the player cooldown at its initial value.
     barrier(bots, lambda b: b.count['landed_O'], 'return to original Overworld gate', 40)
     # Creation uses the first bottom cell. Reuse chooses whichever bottom
     # cell is closer to the scaled position, possibly its neighbour.
@@ -661,8 +708,9 @@ def stock(args, rows):
             runtime, version = java[protocol >= 775]
             trace = args.replay.resolve() / ('Core774.bin.gz' if known else f'Arena{protocol}.bin.gz')
             check(sha256_file(trace) == row['digest'], 'changed trace', trace)
+            moves = 6 if 'left_panel' in row['counters'] else 4
             record = official(runtime, args.references, release, [trace], destination,
-                              expected=(int(not known), int(known), 4 if args.portals else 1),
+                              expected=(int(not known), int(known), moves if args.portals else 1),
                               terrain=row['terrain'])
             group = result['native'] if protocol == 774 else result['adapted']
             key = ('known' if known else 'full') if protocol == 774 else release
@@ -708,6 +756,8 @@ def main():
         for (profile, known), row in zip(profiles, report['observers'], strict=True):
             bot = Observer(out, report['port'], profile, report['seed'], replay=True, known=known,
                            portals=args.portals)
+            bot.verify_sky = 'end_light_gateway' in row['counters']
+            bot.walk_back = 'left_panel' in row['counters']
             bot.run()
             check(json.loads(json.dumps(bot.validate(args.ghast))) == row, 'trace mismatch', bot.name)
             print('PASS replay', bot.name)

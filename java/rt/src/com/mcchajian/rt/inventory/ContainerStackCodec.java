@@ -436,7 +436,8 @@ public final class ContainerStackCodec {
                         case UNBREAKABLE, GLIDER, INTANGIBLE_PROJECTILE -> {
                             if (type == UNBREAKABLE) unbreakable = true;
                             requireUnit(value, key);
-                            wire = NO_PAYLOAD;
+                            // The fallback stream codec for this unit keeps the empty compound.
+                            wire = type == INTANGIBLE_PROJECTILE ? nbt.networkTag(value) : NO_PAYLOAD;
                         }
                         case CUSTOM_NAME, ITEM_NAME -> wire = textValue(nbt, value, canonicalText);
                         case LORE -> wire = loreValue(nbt, value, canonicalText);

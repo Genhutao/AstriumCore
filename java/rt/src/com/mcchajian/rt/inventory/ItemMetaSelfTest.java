@@ -194,6 +194,27 @@ public final class ItemMetaSelfTest {
         final byte[] bare = new ItemStack(Material.STONE, 64).componentPatchBytes();
         check("wire/empty_patch", Arrays.equals(bare, new byte[] {0, 0}), "patch=" + hex(bare));
 
+        final ItemStack side = new ItemStack(Material.SPECTRAL_ARROW, 1);
+        side.setData(io.papermc.paper.datacomponent.DataComponentTypes.INTANGIBLE_PROJECTILE);
+        final byte[] marker = hexToBytes("01 00 16 0A 00");
+        check("wire/intangible_compound", Arrays.equals(side.componentPatchBytes(), marker),
+                "patch=" + hex(side.componentPatchBytes()));
+        final byte[] loaded = hexToBytes("01 00 2f 03 01 ff06 0000 01 8c0a 0100 16 0a00 01 ff06 0100 16 0a00");
+        final ItemMetaImpl charges = ItemComponentCodec.decodePatch(loaded);
+        check("wire/multishot_roundtrip", Arrays.equals(ItemComponentCodec.encodePatch(charges), loaded)
+                && charges.chargedShots.projectiles().size() == 3
+                && charges.chargedShots.projectiles().get(1).isSimilar(side), "patch=" + hex(loaded));
+        for (final String malformed : List.of("01 00 16", "01 00 16 0a", "01 00 16 00",
+                "01 00 16 0a 01 00 01 78 01 00", "01 00 2f 01 01 ff06 0100 16")) {
+            boolean rejected = false;
+            try {
+                ItemComponentCodec.decodePatch(hexToBytes(malformed));
+            } catch (final IllegalStateException | java.io.UncheckedIOException expected) {
+                rejected = true;
+            }
+            check("wire/reject_bad_intangible", rejected, "patch=" + malformed);
+        }
+
         // 单组件：custom_name literal（注意 DataComponentPatch 顺序：added, removed, 条目）
         final ItemStack named = new ItemStack(Material.DIAMOND_SWORD, 1);
         updateDisplayName(named, "Excalibur");

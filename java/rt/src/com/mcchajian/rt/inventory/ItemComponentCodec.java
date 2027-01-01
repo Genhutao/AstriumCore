@@ -278,7 +278,13 @@ public final class ItemComponentCodec {
             writeVarInt(out, ENCHANTMENT_GLINT_OVERRIDE);
             append(out, boolValue(meta.glintOverride));
         }
-        if (meta.intangibleProjectile) writeVarInt(out, INTANGIBLE_PROJECTILE);
+        if (meta.intangibleProjectile) {
+            writeVarInt(out, INTANGIBLE_PROJECTILE);
+            // Unlike unbreakable and glider this unit has no explicit stream
+            // codec. Vanilla encodes Codec.unit through anonymous NBT.
+            out.write(10);
+            out.write(0);
+        }
         if (Boolean.TRUE.equals(meta.glider)) writeVarInt(out, GLIDER);
         if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) {
             writeVarInt(out, STORED_ENCHANTMENTS);
@@ -375,6 +381,11 @@ public final class ItemComponentCodec {
                         meta.runtimeSetDataComponent(id, Integer.valueOf(readVarInt(in)));
                         break;
                     case INTANGIBLE_PROJECTILE:
+                        if (in.readUnsignedByte() != 10 || in.readUnsignedByte() != 0) {
+                            throw new IllegalStateException("Expected an empty intangible_projectile compound");
+                        }
+                        meta.runtimeSetDataComponent(id, Boolean.TRUE);
+                        break;
                     case GLIDER:
                     case UNBREAKABLE:
                         meta.runtimeSetDataComponent(id, Boolean.TRUE);

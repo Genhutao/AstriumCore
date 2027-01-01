@@ -208,7 +208,7 @@ def server(out: Path, args, name, *, compatibility=None, max_players=8):
            '--bind-ip', '127.0.0.1', '--store-attach', str(out / 'world/region'), '--store-area', '4',
            '--hold-seconds', '300', '--classes', classes, '--max-players', str(max_players), '--world-time', '6000',
            '--plugins', str(out / 'plugins')]
-    if args.mob_combat or args.defense or args.knockback or args.mob_worlds or args.shield:
+    if any(getattr(args, opt, False) for opt in ('mob_combat', 'defense', 'knockback', 'mob_worlds', 'shield')):
         # These fixtures assert the unscaled three-point zombie hit and its
         # shield wear. difficulty_probe independently verifies all four levels.
         props = out / 'combat.properties'

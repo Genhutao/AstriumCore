@@ -20,7 +20,7 @@ final class StockTerrain {
     }
 }
 
-// Shared by the pinned 762–778 stock replay drivers. An ItemStack or
+// Shared by the pinned 761–778 stock replay drivers. An ItemStack or
 // HashedStack is accepted here only in its plain, component-free form.
 // The two complete packets already passed decode -> encode -> decode using
 // the original release. Allow only reordering of changed-slot map entries.
@@ -28,7 +28,8 @@ final class StockClick {
     private record Snapshot(String header, java.util.Map<Integer, String> changed, String cursor) {}
 
     static boolean matches(int protocol, int id) {
-        return id == (protocol < 764 ? 11 : protocol <= 765 ? 13 : protocol <= 767 ? 14 : protocol <= 770 ? 16 :
+        return id == (protocol == 761 ? 10 : protocol < 764 ? 11 : protocol <= 765 ? 13 :
+                      protocol <= 767 ? 14 : protocol <= 770 ? 16 :
                       protocol <= 774 ? 17 : 18);
     }
 

@@ -550,6 +550,7 @@ def gateway_chunk(data, source, target, *, protocol=774, kind=22, age=200, prese
             gateway_tag(data[start:off], source, target, age=age, classic=protocol < 766, named=protocol < 764)
             seen += 1
     check(seen == int(present), 'unexpected gateway count in chunk', protocol, source, count, seen, present)
+    return off  # First byte of the chunk's light masks, including legacy trustEdges.
 
 
 def gateway_hop(bot, mark, source, target, destination, return_to):

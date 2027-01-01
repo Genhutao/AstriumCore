@@ -45,7 +45,7 @@ public final class CrossbowComponentSelfTest {
         var ammo = new ItemStack(Material.ARROW);
         var extra = ammo.clone();
         extra.setData(INTANGIBLE_PROJECTILE);
-        assert Arrays.equals(extra.componentPatchBytes(), new byte[]{1,0,22});
+        assert Arrays.equals(extra.componentPatchBytes(), new byte[]{1,0,22,10,0});
         var data = ChargedProjectiles.chargedProjectiles().add(ammo).addAll(List.of(extra, extra)).build();
         extra.unsetData(INTANGIBLE_PROJECTILE);
         assert !extra.hasData(INTANGIBLE_PROJECTILE);
@@ -63,7 +63,7 @@ public final class CrossbowComponentSelfTest {
             expected.write(1);
             expected.write((id & 127) | 128);
             expected.write(id >>> 7);
-            expected.writeBytes(i == 0 ? new byte[]{0,0} : new byte[]{1,0,22});
+            expected.writeBytes(i == 0 ? new byte[]{0,0} : new byte[]{1,0,22,10,0});
         }
         var bytes = expected.toByteArray();
         assert Arrays.equals(bytes, bow.componentPatchBytes()) : Arrays.toString(bow.componentPatchBytes());
@@ -95,7 +95,7 @@ public final class CrossbowComponentSelfTest {
         oversized[3] = 65;
         reject(() -> ItemComponentCodec.decodePatch(oversized));
         var nested = bytes.clone();
-        nested[nested.length - 1] = 47;
+        nested[nested.length - 3] = 47;
         reject(() -> ItemComponentCodec.decodePatch(nested));
         reject(() -> ItemComponentCodec.decodePatch(Arrays.copyOf(bytes, bytes.length + 1)));
         reject(() -> ChargedProjectiles.chargedProjectiles(List.of(new ItemStack(Material.STONE))));

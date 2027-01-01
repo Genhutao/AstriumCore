@@ -15,6 +15,8 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{761, 299716, "ae94a191ebed801f737b7a01f5e16b48c1c300041a5a4cd61900b640d8f348e2", "ASTR761\x01",
+        {1186, 119, 1392, 0, 75, 33, 0, 39, 972, 23232, 38, 24, 13, 93, 0, 48, 63, 107, 51}},
     Profile{762, 307788, "9f54ee30d3e8a892dfdb9de40fb6e4c1911746e437eabd9bbbfaf098cda66574", "ASTR762\x01",
         {1228, 124, 1454, 0, 75, 33, 42, 39, 998, 23725, 40, 25, 13, 96, 0, 49, 63, 111, 51}},
     Profile{763, 344228, "965eb1fcb0d8284833559dc566c6f95ec8fac052a0f7ba637c4923dd09c70990", "ASTR763\x01",
@@ -162,7 +164,7 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(size_nbt) != ok || size_nbt < 4 || size_nbt > 1048576 ||
             input.read_bytes(static_cast<unsigned>(size_nbt), data) != ok ||
             data[0] != 10 || data[1] || data[2] || data[size_nbt - 1] ||
-            !frames(input, result->tags_, 0x6e, 1)) return {};
+            !frames(input, result->tags_, format->pre_1_19_4() ? 0x6a : 0x6e, 1)) return {};
         result->full_.assign(data, data + size_nbt);
     } else if (!format->known_packs()) {
         if (!frames(input, result->full_, 5, 1) ||
@@ -183,11 +185,11 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(length) != ok || length < 1 || static_cast<std::size_t>(length) >= kMaxPacketLength ||
             input.read_bytes(static_cast<std::size_t>(length), start) != ok) return {};
         Reader recipe(start, static_cast<std::size_t>(length));
-        const int expected = version == 762 ? 1089 : version <= 765 ? 1174 : version == 766 ? 1175 : 1290;
+        const int expected = version <= 762 ? 1089 : version <= 765 ? 1174 : version == 766 ? 1175 : 1290;
         if (recipe.read_varint(count) != ok || count != expected) return {};
         result->recipe_catalog_.assign(start, start + length);
         std::uint16_t pairs{};
-        if (input.read_u16(pairs) != ok || pairs != (version == 762 ? 1031 : expected - 14)) return {};
+        if (input.read_u16(pairs) != ok || pairs != (version <= 762 ? 1031 : expected - 14)) return {};
         result->recipe_names_.resize(1459);
         result->recipe_displays_.reserve(pairs);
         for (unsigned i = 0; i < pairs; ++i) {
@@ -272,7 +274,7 @@ void Tables::append_join_features(WriteBuffer& frames) const {
     WriteBuffer features;
     features.append_varint(1);
     features.append_string("minecraft:vanilla");
-    packet_append(frames, 0x6b, features.raw());
+    packet_append(frames, format_.pre_1_19_4() ? 0x67 : 0x6b, features.raw());
     frames.append(tags_.data(), tags_.size());
 }
 
