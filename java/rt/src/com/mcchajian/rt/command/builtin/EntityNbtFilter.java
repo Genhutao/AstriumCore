@@ -20,6 +20,7 @@ final class EntityNbtFilter {
             "foodExhaustionLevel", "XpLevel", "XpP", "XpTotal", "SelectedItem", "SelectedItemSlot",
             "Inventory", "EnderItems", "Item", "Age", "PickupDelay", "Owner", "Thrower", "Value",
             "Count", "LeftOwner", "HasBeenShot", "life", "inGround", "pickup", "damage", "crit",
+            "powered", "ignited", "Fuse", "ExplosionRadius",
             "PierceLevel", "item", "weapon", "Duration", "ExplosionPower", "ShowBottom",
             "beam_target", "Invulnerable");
 

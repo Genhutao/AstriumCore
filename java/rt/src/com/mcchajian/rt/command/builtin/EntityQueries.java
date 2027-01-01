@@ -193,6 +193,16 @@ final class EntityQueries {
                             point.getBlockX(), point.getBlockY(), point.getBlockZ()}));
                 }
             }
+            if (entity instanceof org.bukkit.entity.Creeper creeper && (key == null ||
+                    "powered".equals(key) || "ignited".equals(key) || "Fuse".equals(key) || "ExplosionRadius".equals(key))) {
+                var state = com.mcchajian.rt.bukkit.CreeperActions.snapshot(creeper);
+                if (state != null) {
+                    root.putByte("powered", (byte) (state.powered() ? 1 : 0));
+                    root.putByte("ignited", (byte) (state.ignited() ? 1 : 0));
+                    root.put("Fuse", new Nbt.ShortTag((short) state.maxFuse()));
+                    root.putByte("ExplosionRadius", (byte) state.radius());
+                }
+            }
             if (entity instanceof Ghast ghast && (key == null || "ExplosionPower".equals(key)))
                 root.putByte("ExplosionPower", (byte) ghast.getExplosionPower());
             if (entity instanceof Item dropped) itemTags(root, dropped, key);

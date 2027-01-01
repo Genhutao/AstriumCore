@@ -11,6 +11,7 @@ struct Source {
     Vec pos;
     bool current() const {
         if (kind!=0 && !mc::rules::enabled(mc::rules::Id::MobGriefing)) return false;
+        if (kind==4) return mc::mobs::creeper::active(dim,wire);
         if (kind==2) return wire>0 && mc::mobs::end::state().wire==wire;
         if (kind==1) return fireball_tick::active(wire);
         return wire>0 && mc::mobs::end::arena(dim).find(wire);

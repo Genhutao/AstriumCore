@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 #include "mcchajian/registry/api.h"
 #include "mcchajian/bridge/abi.h"
@@ -339,6 +341,110 @@ void combat(const char* dir) {
     CHECK(m.attack_cooldown==40 && !f.charging());
 }
 
+void fuses(const char* dir) {
+    // Real lookup, ray hits and dense row removal. Walking towards a target
+    // must never grant the old fallback melee hit while the fuse is active.
+    reset();
+    auto& world=worlds[1];
+    int id=summon(1,"creeper",7.5,65.,8.5);
+    CHECK(id>0);
+    mc_mob_player player{4,9.5,65.,8.5};
+    TargetState target{1.62,true};
+    creeper::Row state{};
+    const auto read=[&] { CHECK(creeper::read(1,id,state)); };
+    CHECK(!creeper::read(0,id,state));
+    read();
+    CHECK(state==(creeper::Row{0,30,0,3,0,0,-1,1}));
+    CHECK(!creeper::action(1,id,0,2,state[7]));
+    CHECK(!creeper::action(1,id,1,0,state[7]));
+    CHECK(!creeper::action(1,id,1,32768,state[7]));
+    CHECK(!creeper::action(1,id,2,31,state[7]));
+    CHECK(!creeper::action(1,id,3,33,state[7]));
+    CHECK(!creeper::action(1,id,4,-2,state[7]));
+    int step=0;
+    const auto advance=[&](int expected) {
+        tick(1,++step,&world,&player,1,6000,&target);
+        read();
+        CHECK(state[2]==expected);
+        mc_mob_attack_event ev{};
+        CHECK(take_attacks(1,&ev,1)==0);
+    };
+    for (int i=1;i<=8;++i) advance(i);
+    CHECK(only(32).flags&MC_MOB_FLAG_SWELLING);
+    world.wall=true;
+    for (int i=7;i>=0;--i) advance(i);
+    CHECK(!(only(32).flags&MC_MOB_FLAG_SWELLING));
+    world.wall=false;
+    player.x=only(32).x+1.;
+    for (int i=1;i<=3;++i) advance(i);
+    player.x=only(32).x+6.;
+    advance(4);
+    player.x=only(32).x+8.;
+    advance(3);
+    target.attackable=false;
+    advance(2);
+    CHECK(creeper::action(1,id,0,1,state[7]));
+    CHECK(!creeper::action(1,id,1,32,state[7]));
+    read();
+    CHECK(creeper::action(1,id,1,36,state[7]));
+    read();
+    CHECK(creeper::action(1,id,3,8,state[7]));
+    read();
+    CHECK(creeper::action(1,id,4,99,state[7]));
+    advance(3);
+    CHECK(state[0]==1 && state[1]==36 && state[3]==8 && state[4]==1 && state[5]==99);
+    const auto cow=summon(1,"cow",10.,65.,8.);
+    CHECK(cow>0);
+    hot::combat_state()->slots[mc_mobs_pool_slot_of_wire(cow)].fire_until_tick=73;
+    CHECK(mc_mobs_save(dir)==2);
+    const auto path=save_path(dir,1);
+    std::vector<Record> rows;
+    CHECK(load_records(path,1,rows) && rows.size()==2 && rows[1].state.fire_ticks==73);
+    CHECK(rows[0].state.explosive.power()==16.f && rows[0].state.explosive.elapsed==3);
+    rows[1].state.explosive.ignited=true;
+    CHECK(!save_records(path,1,rows));
+    rows[1].state.explosive.ignited=false;
+    rows[0].state.explosive.elapsed=37;
+    CHECK(!save_records(path,1,rows));
+    reset();
+    world.loaded=false;
+    CHECK(mc_mobs_load(dir)==2 && !creeper::read(1,id,state));
+    world.loaded=true;
+    tick(1,100,&world,&player,1,6000,&target);
+    mc_mob_view views[3]{};
+    CHECK(snapshot(1,views,3)==2);
+    CHECK(views[0].net_type==32 && views[1].net_type==30 && views[0].wire_id!=static_cast<unsigned>(id));
+    id=static_cast<int>(views[0].wire_id);
+    read();
+    CHECK(state[0]==1 && state[1]==36 && state[2]==4 && state[3]==8 && state[4]==1 && state[5]==0);
+    CHECK(hot::combat_state()->slots[views[1].pool_slot].fire_until_tick==73);
+    CHECK(!creeper::begin(1,id,state[7]));
+    for (int i=5;i<=36;++i) advance(i);
+    CHECK(!creeper::begin(1,id,state[7]-1));
+    CHECK(creeper::begin(1,id,state[7]) && creeper::active(1,id));
+    CHECK(!creeper::action(1,id,4,-1,state[7]) && !creeper::begin(1,id,state[7]));
+    creeper::finish(1,id,false);
+    read();
+    CHECK(!state[2] && !state[4] && state[6]==-1 && !creeper::active(1,id));
+    CHECK(creeper::action(1,id,5,0,state[7]));
+    read();
+    CHECK(creeper::begin(1,id,state[7]));
+    creeper::finish(1,id,true);
+    creeper::finish(1,id,true);
+    CHECK(!creeper::read(1,id,state) && !mc_itemdrop_active_count());
+    CHECK(snapshot(1,views,3)==1 && views[0].net_type==30);
+    {
+        std::fstream file(path,std::ios::in|std::ios::out|std::ios::binary);
+        std::string magic(8,' ');
+        file.read(magic.data(),8);
+        CHECK(magic=="MCMOBS8\n");
+        file.seekp(30);
+        file.put('X');
+    }
+    rows.clear();
+    CHECK(!load_records(path,1,rows) && rows.empty());
+}
+
 void drops() {
     reset();
     const int tear = furnace_item_id_by_name("minecraft:ghast_tear");
@@ -433,6 +539,7 @@ int main(int argc, char** argv) {
     shorelines();
     cages(argv[1]);
     combat(argv[1]);
+    fuses(argv[1]);
     drops();
     mc_mobs_shutdown();
     std::printf("PASS ghast spawn, sight, flight, combat, storage and loot checks=%u\n",checks);

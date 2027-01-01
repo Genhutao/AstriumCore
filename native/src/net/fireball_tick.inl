@@ -136,12 +136,13 @@ int owner(int wire) {
 struct Cause {
     int dimension;
     int wire;
-    int kind; // 0 crystal, 1 large fireball, 3 small fireball, 4 burning
+    int kind; // 0 crystal, 1 large fireball, 3 small fireball, 4 creeper, 5 burning
     int owner;
     bool player;
     bool valid() const {
         if (kind==1 || kind==3) return active(wire);
-        if (kind==4) return wire==0;
+        if (kind==4) return mc::mobs::creeper::active(dimension,wire);
+        if (kind==5) return wire==0;
         return !wire || mc::mobs::end::arena(dimension).find(wire)!=nullptr;
     }
     PlaySlotPtr credit() const {
@@ -254,13 +255,15 @@ void explode(int dim, int wire, int kind, int actor, bool player, Vec center,
         if (!(impact>0)) continue;
         const auto push=(feet+Vec{0,at.eye_height,0}-center).unit()*impact;
         const CombatMotion motion{push.x,push.y,push.z};
-        (void)end_world::hurt(p,type,wire,scale_hostile_damage(damage(impact)),kind ? "fireball_explosion" : "end_crystal",&motion);
+        (void)end_world::hurt(p,type,wire,scale_hostile_damage(damage(impact)),
+                              kind==4 ? "creeper" : kind ? "fireball_explosion" : "end_crystal",&motion);
     }
     if (wire && cause.valid()) {
         static thread_local MobList affected;
         collect(dim,affected);
         for (const auto& m : affected) {
-            if (m.net_type==mc::mobs::kDragonType || m.health<=0) continue;
+            if (m.net_type==mc::mobs::kDragonType || m.health<=0 ||
+                (kind==4 && static_cast<int>(m.wire_id)==wire)) continue;
             const Vec feet{m.x,m.y,m.z};
             const auto delta=feet-center;
             const double dist=std::sqrt(delta.length2());
@@ -300,12 +303,40 @@ bool mark_fire(mc_mob_view& mob,mc_chunk_store* store,std::uint64_t now) {
     return (until-now)%20==0;
 }
 
+void detonate(int dim,const mc_mob_view& m) {
+    namespace creeper=mc::mobs::creeper;
+    const int wire=static_cast<int>(m.wire_id);
+    creeper::Row state{};
+    if (!creeper::read(dim,wire,state) || !creeper::begin(dim,wire,state[7])) return;
+    // Hold the original wire through prime, damage, ignition and block
+    // selection. Listeners can cancel priming without consuming this mob.
+    float radius=static_cast<float>((std::min)(32,state[3]*(state[0] ? 2 : 1)));
+    bool fire=false;
+    HostActionCall call;
+    if (call.env && call.jni.creeper_prime) {
+        const auto result=call.env->CallStaticLongMethod(call.jni.bootstrap_cls,call.jni.creeper_prime,
+                                                         dim,wire,radius);
+        if (call.failed("networkCreeperPrime") || result<0) {
+            creeper::finish(dim,wire,false);
+            return;
+        }
+        radius=std::bit_cast<float>(static_cast<std::uint32_t>(result));
+        fire=(result>>32)&1;
+    }
+    if (!(radius>=0.f && radius<=mc::fireballs::kMaxPower) || !creeper::active(dim,wire)) {
+        creeper::finish(dim,wire,false);
+        return;
+    }
+    explode(dim,wire,4,wire,false,{m.x,m.y,m.z},radius,fire);
+    creeper::finish(dim,wire,true);
+}
+
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now) {
     if (!(mob.flags & MC_MOB_FLAG_BURNING) || mob.pool_slot<0 ||
         mc_mobs_pool_slot_of_wire(mob.wire_id)!=mob.pool_slot) return;
     const auto until=mcchajian::bridge::hot::combat_state()->slots[mob.pool_slot].fire_until_tick;
     if (until>now && (until-now)%20==0)
-        (void)damage_mob({dim,0,4,0,false},mob,31,1.,0.,{});
+        (void)damage_mob({dim,0,5,0,false},mob,31,1.,0.,{});
 }
 
 void combust(Ball& b,const PlaySlotPtr& victim,const mc_mob_view* mob) {

@@ -24,6 +24,9 @@ static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(double) == 8);
 // v7 appends End structures, crystals, ritual and a pending kill reward to
 // those same records. The defeated bit denotes absence after a kill, while
 // previous is independent and remains true during repeated fights.
+// v8 carries remaining fire, plus creeper settings when non-default.
+// The header distinguishes v5, v6 and v7 payloads without an empty arena.
+constexpr char kCombat[] = "MCMOBS8\n";
 constexpr char kArena[] = "MCMOBS7\n";
 constexpr char kBattle[] = "MCMOBS6\n";
 constexpr char kTraits[] = "MCMOBS5\n";
@@ -33,7 +36,7 @@ constexpr char kMagic[] = "MCMOBS2\n";
 constexpr char kLegacy[] = "MCMOBS1\n";
 constexpr std::size_t kMagicBytes = 8;
 constexpr std::size_t kNameLimit = 4096;
-constexpr std::size_t kMaxSize = 128 + (kNameLimit + 113) * kCapacity + 26 * end::kMaxCrystals + 56 * end::kMaxBreaths;
+constexpr std::size_t kMaxSize = 128 + (kNameLimit + 125) * kCapacity + 26 * end::kMaxCrystals + 56 * end::kMaxBreaths;
 
 struct Reader {
     const std::uint8_t* current;
@@ -65,6 +68,7 @@ bool valid(const Record& record) {
         std::isfinite(s.vx) && std::isfinite(s.vy) && std::isfinite(s.vz) &&
         std::isfinite(s.yaw) && std::isfinite(s.pitch) && std::isfinite(s.health) && s.health > 0 &&
         s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
+        s.fire_ticks >= 0 && s.explosive.valid() && (!s.explosive.changed() || record.name=="creeper") &&
         s.growth_ticks <= breeding::growth && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
         (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::spawner &&
         (s.origin != Origin::spawner || (record.name == "blaze" && !s.hatched &&
@@ -79,7 +83,7 @@ bool valid(const Record& record) {
         (s.love_ticks || (!s.love_item && s.breeder == std::array<std::uint8_t,16>{}));
 }
 
-bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits, Record& record) {
+bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits, bool combat, Record& record) {
     std::uint16_t length;
     if (!reader.next(length) || !length || length > kNameLimit || reader.remaining < length) return false;
     record.name.assign(reinterpret_cast<const char*>(reader.current), length);
@@ -98,6 +102,18 @@ bool decode(Reader& reader, bool legacy, bool effects, bool hatches, bool traits
                 !reader.next(s.love_item) || !reader.next(s.breeder)) return false;
     } else if (s.hatched) {
         s.origin = Origin::egg;
+    }
+    if (combat) {
+        std::uint8_t special{};
+        if (!reader.next(s.fire_ticks) || !reader.next(special) || special>1) return false;
+        if (special) {
+            std::uint8_t flags{};
+            auto& c=s.explosive;
+            if (record.name!="creeper" || !reader.next(c.length) || !reader.next(c.elapsed) ||
+                !reader.next(c.radius) || !reader.next(flags) || flags>3) return false;
+            c.powered=(flags&1)!=0;
+            c.ignited=(flags&2)!=0;
+        }
     }
     s.on_ground = grounded != 0;
     return valid(record);
@@ -194,9 +210,10 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::ifstream input(path, std::ios::binary);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool extended = !std::memcmp(bytes.data(), kArena, kMagicBytes);
-    const bool battle = extended || !std::memcmp(bytes.data(), kBattle, kMagicBytes);
-    const bool traits = battle || !std::memcmp(bytes.data(), kTraits, kMagicBytes);
+    const bool combat = !std::memcmp(bytes.data(), kCombat, kMagicBytes);
+    bool extended = !std::memcmp(bytes.data(), kArena, kMagicBytes);
+    bool battle = extended || !std::memcmp(bytes.data(), kBattle, kMagicBytes);
+    const bool traits = combat || battle || !std::memcmp(bytes.data(), kTraits, kMagicBytes);
     const bool hatches = traits || !std::memcmp(bytes.data(), kHatched, kMagicBytes);
     const bool effects = hatches || !std::memcmp(bytes.data(), kEffects, kMagicBytes);
     Reader reader{bytes.data() + kMagicBytes, bytes.size() - kMagicBytes};
@@ -209,6 +226,12 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
         int stored_dimension;
         if (!reader.next(stored_dimension) || stored_dimension != dimension) return false;
     }
+    if (combat) {
+        std::uint8_t payload{};
+        if (!reader.next(payload) || payload<5 || payload>7) return false;
+        extended=payload==7;
+        battle=payload>=6;
+    }
     std::uint8_t killed = 0;
     if (extended && !arena) return false;
     if (battle && ((!extended && dimension != 2) || !defeated || !reader.next(killed) || killed > 1)) return false;
@@ -217,7 +240,7 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::vector<Record> staged;
     staged.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (!decode(reader, legacy, effects, hatches, traits, staged.emplace_back())) return false;
+        if (!decode(reader, legacy, effects, hatches, traits, combat, staged.emplace_back())) return false;
     }
     end::Arena staged_arena;
     if (extended && !decode_arena(reader, staged_arena)) return false;
@@ -257,7 +280,10 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     if (!battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool traits = battle || std::any_of(records.begin(),records.end(), [](const Record& row){
+    const bool combat = std::any_of(records.begin(), records.end(), [](const Record& row) {
+        return row.state.fire_ticks || row.state.explosive.changed();
+    });
+    const bool traits = combat || battle || std::any_of(records.begin(),records.end(), [](const Record& row){
         const auto& state = row.state;
         return state.cooldown || state.love_ticks || state.origin != (state.hatched ? Origin::egg : Origin::legacy);
     });
@@ -265,9 +291,10 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
+    if (combat) append(bytes,static_cast<std::uint8_t>(extended ? 7 : battle ? 6 : 5));
     if (battle) append(bytes, static_cast<std::uint8_t>(defeated));
     append(bytes, static_cast<std::uint32_t>(records.size()));
     for (const auto& row : records) {
@@ -284,6 +311,17 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             append(bytes, row.state.love_ticks);
             append(bytes, row.state.love_item);
             append(bytes, row.state.breeder);
+        }
+        if (combat) {
+            const auto& c=row.state.explosive;
+            append(bytes,row.state.fire_ticks);
+            append(bytes,static_cast<std::uint8_t>(c.changed()));
+            if (c.changed()) {
+                append(bytes,c.length);
+                append(bytes,c.elapsed);
+                append(bytes,c.radius);
+                append(bytes,static_cast<std::uint8_t>((c.powered ? 1 : 0)|(c.ignited ? 2 : 0)));
+            }
         }
     }
     if (extended) encode_arena(bytes,*arena);

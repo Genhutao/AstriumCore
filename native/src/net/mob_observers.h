@@ -13,6 +13,7 @@
 #include "play_state.h"
 #include "../world/mobs.h"
 #include "../world/blaze.h"
+#include "../world/creeper.h"
 
 namespace mc::net::mob_views {
 
@@ -73,6 +74,23 @@ inline std::uint8_t entity_flags(std::uint32_t flags) noexcept {
                                      ((flags & MC_MOB_FLAG_BURNING) ? kPlayEntityFlagOnFire : 0));
 }
 
+inline constexpr unsigned creeper_flags = MC_MOB_FLAG_SWELLING | MC_MOB_FLAG_POWERED | MC_MOB_FLAG_IGNITED;
+inline void append_creeper(WriteBuffer& frame,const mc_mob_view& v) {
+    WriteBuffer payload;
+    payload.append_varint(static_cast<int>(v.wire_id));
+    payload.append_u8(16);
+    payload.append_varint(1);
+    payload.append_varint((v.flags & MC_MOB_FLAG_SWELLING) ? 1 : -1);
+    payload.append_u8(17);
+    payload.append_varint(8);
+    payload.append_u8((v.flags & MC_MOB_FLAG_POWERED) ? 1 : 0);
+    payload.append_u8(18);
+    payload.append_varint(8);
+    payload.append_u8((v.flags & MC_MOB_FLAG_IGNITED) ? 1 : 0);
+    payload.append_u8(0xff);
+    packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
+}
+
 inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_view& v) {
     if (v.wire_id == 0U || v.wire_id > 0x7FFFFFFFU || v.net_type <= 0) {
         return false;
@@ -89,6 +107,7 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
         append_play_dragon(frame, static_cast<int>(v.wire_id), static_cast<float>(v.health),
                            static_cast<int>(v.flags >> MC_MOB_DRAGON_PHASE_SHIFT));
     }
+    if (v.net_type == mc::mobs::creeper::type && (v.flags & creeper_flags)) append_creeper(frame,v);
     if (v.net_type == 57 && (v.flags & MC_MOB_FLAG_CHARGING))
         append_ghast_charging(frame,static_cast<int>(v.wire_id),true);
     if (v.net_type == mc::mobs::blaze::type && (v.flags & MC_MOB_FLAG_CHARGING))

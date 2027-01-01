@@ -1,0 +1,11 @@
+name: CreeperProbe
+version: "1.0"
+main: probe.CreeperProbe
+api-version: "1.21"
+commands:
+  creepprobe:
+    description: Verify live creepers and survival ignition callbacks
+    permission: creepprobe.admin
+permissions:
+  creepprobe.admin:
+    default: op

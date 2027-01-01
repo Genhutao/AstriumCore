@@ -140,6 +140,7 @@ public final class FireballEvents {
         if (world == null) return -1;
         Entity direct = source(world, wire);
         if (direct == null && (type == 9 || type == 35)) direct = DragonEvents.crystal(world, wire);
+        if (direct == null && type == 9) direct = CreeperActions.source(world, wire);
         if (direct == null && !burning) return -1;
         var victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(mob));
         if (victim == null || victim.isDead() || (burning || direct instanceof SmallFireball) &&
@@ -216,6 +217,7 @@ public final class FireballEvents {
             case 1 -> FireballView.byId(world, wire) instanceof LargeFireball large ? large : null;
             case 2 -> MobViews.byUuid(world, WireEntityUuid.MOB.encode(wire)) instanceof EnderDragon dragon
                     ? dragon : null;
+            case 4 -> CreeperActions.source(world, wire);
             default -> null;
         };
     }
@@ -223,7 +225,7 @@ public final class FireballEvents {
     /** Post-blast fire is a separate proposal for each candidate, after entity damage and block removal. */
     public static boolean ignite(int dimension, int wire, int kind, int x, int y, int z) {
         var world = level(dimension);
-        if (world == null || wire <= 0 || kind < 0 || kind > 3) return false;
+        if (world == null || wire <= 0 || kind < 0 || kind > 4) return false;
         if (kind != 3 && BlockIgniteEvent.getHandlerList().getRegisteredListeners().length == 0) return true;
         Entity source;
         if (kind == 3) {
@@ -245,7 +247,7 @@ public final class FireballEvents {
                                int[] xyz) {
         if (wire <= 0 || xyz == null || xyz.length % 3 != 0 || xyz.length > 3 * 65536 ||
                 !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) ||
-                !Float.isFinite(yield) || yield < 0 || kind < 0 || kind > 2) return null;
+                !Float.isFinite(yield) || yield < 0 || kind < 0 || kind > 4 || kind == 3) return null;
         var world = level(dimension);
         if (world == null) return null;
         if (EntityExplodeEvent.getHandlerList().getRegisteredListeners().length == 0) {

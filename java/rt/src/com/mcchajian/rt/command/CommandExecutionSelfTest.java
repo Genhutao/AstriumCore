@@ -3848,6 +3848,12 @@ public final class CommandExecutionSelfTest {
                 "Test passed, count: 1");
         expectContains(op, "selector.fireball nbt",
                 "/execute unless entity @e[type=fireball,nbt={ExplosionPower:1b}]", "Test passed, count: 1");
+        expectContains(op, "selector.small fireball nbt",
+                "/execute unless entity @e[type=small_fireball,nbt={Item:{id:'minecraft:fire_charge'}}]",
+                "Test passed, count: 1");
+        expectContains(op, "selector.creeper powers",
+                "/execute unless entity @e[type=creeper,nbt={powered:1b,ignited:1b,Fuse:40s,ExplosionRadius:2b}]",
+                "Test passed, count: 1");
         expectContains(op, "selector.fireball not player", "/item clear @e[type=fireball] mainhand",
                 "Invalid player selector");
         expectContains(op, "selector.no implicit entity mutation", "/item clear @e[type=#arrows] mainhand",

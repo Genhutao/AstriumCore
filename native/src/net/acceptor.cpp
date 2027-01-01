@@ -7577,6 +7577,7 @@ void append_level_event(WriteBuffer& frame, mc::containers::Position p, int even
 namespace fireball_tick {
 bool mark_fire(mc_mob_view& mob,mc_chunk_store* store,std::uint64_t now);
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now);
+void detonate(int dim,const mc_mob_view& mob);
 bool deflect(const PlaySlotPtr& player, int wire);
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
 bool active(int wire);
@@ -7590,7 +7591,7 @@ bool attack_crystal(const PlaySlotPtr& attacker, int target, const projectiles::
 
 namespace {
 
-void feed_animal(const PlaySlotPtr&, int, int, int);
+void interact_mob(const PlaySlotPtr&, int, int, int);
 void settle_breeding(int dimension);
 
 struct PendingEntityAttack {
@@ -7923,7 +7924,7 @@ void combat_net_tick() {
             continue;
         }
         if (request.hand >= 0) {
-            feed_animal(attacker, attacker_slot, target_id, request.hand);
+            interact_mob(attacker, attacker_slot, target_id, request.hand);
             continue;
         }
         if (fireball_tick::deflect(attacker,target_id) ||
@@ -8401,7 +8402,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     static mc_mob_view buffer[mc::mobs::kCapacity+1];
     int vn = mc::mobs::snapshot(dimension, buffer, mc::mobs::kCapacity);
     const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
-    bool fire_damage=false;
+    bool fire_damage=false, detonate=false;
     for (int i=0;i<vn;++i) fire_damage|=fireball_tick::mark_fire(buffer[i],store,now);
     if (dying) {
         // The dead dragon is visual only. It cannot be targeted again or
@@ -8444,6 +8445,12 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
                         v.wire_id, v.net_type, v.x, v.y, v.z, v.health);
         } else if ((v.flags & MC_MOB_FLAG_HURT) != 0U && (tr.flags & MC_MOB_FLAG_HURT) == 0U) {
             mc::net::append_play_entity_status(changed, static_cast<std::int32_t>(v.wire_id), 2);
+        }
+        if (v.net_type==mc::mobs::creeper::type) {
+            if (!created && ((tr.flags ^ v.flags) & mob_views::creeper_flags)) mob_views::append_creeper(changed,v);
+            if ((v.flags & MC_MOB_FLAG_PRIMED_NOW) && !(tr.flags & MC_MOB_FLAG_PRIMED_NOW))
+                append_play_sound_effect(changed,450,v.x,v.y,v.z,1.f,.5f,kPlaySoundSourceHostile);
+            if (v.flags & MC_MOB_FLAG_DETONATE) detonate=true;
         }
         if (!created && v.net_type == mc::mobs::kGhastType &&
             ((tr.flags ^ v.flags) & MC_MOB_FLAG_CHARGING)) {
@@ -8545,6 +8552,8 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     static mc_mob_attack_event attacks[mc::mobs::kCapacity];
     const int n = mc::mobs::take_attacks(dimension, attacks, mc::mobs::kCapacity);
     for (int i = 0; i < n; ++i) settle_mob_attack_on_player(attacks[i], dimension);
+    if (detonate) for (const auto& v : views)
+        if (v.flags & MC_MOB_FLAG_DETONATE) fireball_tick::detonate(dimension,v);
     if (fire_damage) for (const auto& v : views) fireball_tick::burn(dimension,v,now);
 }
 
@@ -10117,6 +10126,7 @@ struct ClientStateJni {
     jmethodID player_portal = nullptr, portal_create = nullptr, portal_exit = nullptr;
     jmethodID fireball_launch = nullptr, fireball_hit = nullptr, fireball_prime = nullptr;
     jmethodID fireball_combust = nullptr;
+    jmethodID creeper_prime = nullptr, creeper_use = nullptr;
     jmethodID fireball_deflect = nullptr, fireball_damage = nullptr, fireball_death = nullptr;
     jmethodID fireball_death_applied = nullptr, block_explosion = nullptr, blast_ignite = nullptr;
     jmethodID dragon_egg = nullptr;
@@ -10547,6 +10557,8 @@ bool client_state_actions_ensure(std::string& why) {
     jni.fireball_hit = optional("networkFireballHit","(IIIIIII)Z");
     jni.fireball_prime = optional("networkFireballPrime","(II)J");
     jni.fireball_combust = optional("networkFireballCombust","(IIII)I");
+    jni.creeper_prime = optional("networkCreeperPrime","(IIF)J");
+    jni.creeper_use = optional("networkCreeperUse","(IIII)I");
     jni.fireball_deflect = optional("networkFireballDeflect","(III)Z");
     jni.fireball_damage = optional("networkFireballDamage","(IIIID)D");
     jni.fireball_death = optional("networkFireballDeath","(IIIIIZZZ[I)[B");
@@ -10819,14 +10831,21 @@ void animal_status(int dimension, int wire, std::uint8_t status) {
     broadcast_visible_mob(frame, dimension, wire);
 }
 
-void feed_animal(const PlaySlotPtr& slot, int pool, int wire, int hand) {
+struct CreeperUse {
+    int wire, actor;
+    void* context;
+    bool (*current)(void*);
+};
+thread_local const CreeperUse* pending_creeper=nullptr;
+
+void interact_mob(const PlaySlotPtr& slot, int pool, int wire, int hand) {
     const int id = slot->entity_id;
     const int dimension = slot->dimension;
     const auto mode = slot->gamemode.load(std::memory_order_acquire);
     const auto* store = dimension ? mc_store_dimension_store(dimension) : mc_store_current();
-    const auto valid = [&] {
+    mc_mob_view view{};
+    auto valid = [&] {
         int world = -1;
-        mc_mob_view view{};
         double x{}, y{}, z{};
         if (!store || !available_for_combat(slot) || slot->dimension != dimension ||
             slot->gamemode != mode || combat_has_pending_teleport(id) || host_player_slot(id) != pool ||
@@ -10843,6 +10862,22 @@ void feed_animal(const PlaySlotPtr& slot, int pool, int wire, int hand) {
     auto& inv = inventory_jni();
     HostActionCall call;
     auto* env = call.env;
+    if (view.net_type==mc::mobs::creeper::type) {
+        if (!env || !call.jni.creeper_use || (mode!=0 && mode!=1 && mode!=2)) return;
+        CreeperUse use{wire,id,&valid,[](void* ctx) { return (*static_cast<decltype(valid)*>(ctx))(); }};
+        const auto* previous=pending_creeper;
+        pending_creeper=&use;
+        const int rc=env->CallStaticIntMethod(call.jni.bootstrap_cls,call.jni.creeper_use,dimension,wire,id,hand);
+        pending_creeper=previous;
+        if (call.failed("networkCreeperUse") || !rc) return;
+        if (rc==2 || rc==3) {
+            WriteBuffer sound;
+            append_play_sound_effect(sound,rc==2 ? 611 : 595,view.x,view.y,view.z,1.f,1.f,kPlaySoundSourcePlayers);
+            (void)broadcast_visible_mob(sound,dimension,wire);
+        }
+        (void)inventory_send_container_sync(slot,slot->conn_index,"creeper ignition");
+        return;
+    }
     if (!env || !inv.animal_food || !inv.commit_animal_food) return;
     const auto preview = env->CallStaticLongMethod(inv.cls, inv.animal_food, id, hand);
     if (call.failed("animalFood") || !preview) return;
@@ -11208,6 +11243,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
                            std::optional<CombatMotion>* push, int ranged_source, const CombatMotion* blast) {
     const auto saved = blast ? read_player_motion(slot) : CombatMotion{};
     const bool fireball = ranged_source>0 && fireball_tick::active(ranged_source);
+    const bool creeper = type==9 && ranged_source>0 && mc::mobs::creeper::active(dimension,ranged_source);
     HostActionCall call;
     auto& jni = call.jni;
     auto* env = call.env;
@@ -11219,7 +11255,8 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
         const int dragon = type == 5 && ranged_source > 0 && mc::mobs::end::state().wire == ranged_source
             ? ranged_source : 0;
         const auto* mob = actor ? mc_mobs_type_by_id(mc_mobs_net_type(actor->wire_id))
-                                : dragon ? mc_mobs_type_by_id(mc::mobs::kDragonType) : nullptr;
+                                : dragon ? mc_mobs_type_by_id(mc::mobs::kDragonType)
+                                : creeper ? mc_mobs_type_by_id(mc::mobs::creeper::type) : nullptr;
         if (actor && (!mob || !mob->name || mc_mobs_pool_slot_of_wire(actor->wire_id) != actor->pool_slot)) {
             return MC_COMBAT_INVALID;
         }
@@ -11232,7 +11269,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
             event.hit = env->CallStaticObjectMethod(jni.bootstrap_cls, jni.incoming_damage_method,
                 victim->entity_id, type, damage, resistance,
                 actor ? static_cast<jint>(actor->wire_id) : ranged_source,
-                actor ? actor->pool_slot : dragon ? mc_mobs_pool_slot_of_wire(dragon) :
+                actor ? actor->pool_slot : (dragon || creeper) ? mc_mobs_pool_slot_of_wire(ranged_source) :
                     (fireball ? -2 : -1),
                 name, mob ? static_cast<jdouble>(mob->max_health) : 0.0);
         }
@@ -11257,6 +11294,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
     if (!std::isfinite(damage) || !(damage > 0 || absorbed) || !available_for_combat(victim) ||
         victim->dimension != dimension || host_player_slot(victim->entity_id) != slot ||
         (fireball && !fireball_tick::active(ranged_source)) ||
+        (creeper && !mc::mobs::creeper::active(dimension,ranged_source)) ||
         (ranged_source && combat_has_pending_teleport(victim->entity_id))) return MC_COMBAT_INVALID;
     before = mc_entity_health(slot);
     if (!(before > 0)) return MC_COMBAT_INVALID;
@@ -21501,7 +21539,8 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
         mc::net::append_play_set_health(frame, static_cast<float>(after), 20, 5.0f);
     }
     const int source = ranged_source > 0 ? ranged_source : -1;
-    const int owner = ranged_source>0 ? fireball_tick::owner(ranged_source) : 0;
+    const int owner = dtype==9 && mc::mobs::creeper::active(slot->dimension,source) ? source :
+                      ranged_source>0 ? fireball_tick::owner(ranged_source) : 0;
     mc::net::append_play_damage_event(frame, slot->entity_id, dtype, owner>0 ? owner : source, source);
     mc::net::append_play_entity_status(frame, slot->entity_id, 2 /* hurt */);
     (void)play_slot_send_frame(slot, frame);
@@ -22725,6 +22764,24 @@ void fireball_snapshots(int dim, int wire, std::vector<double>& out) {
             b.velocity.x,b.velocity.y,b.velocity.z,b.power,static_cast<double>(b.age),b.fire?1.:0.,
             static_cast<double>(b.type())});
     }
+}
+
+bool creeper_action(int dimension,int wire,int op,int value,int revision) {
+    if (op==4 && value>0) {
+        if (pending_creeper && pending_creeper->wire==wire && pending_creeper->actor==value &&
+            !pending_creeper->current(pending_creeper->context)) return false;
+        if (const auto p=play_slot_by_entity(value)) {
+            if (!available_for_combat(p) || p->dimension!=dimension || !p->player_ready ||
+                combat_has_pending_teleport(value) || host_player_slot(value)<0 ||
+                mc_entity_health(host_player_slot(value))<=0.) return false;
+        } else {
+            int world=-1;
+            mc_mob_view source{};
+            if (!mc::mobs::lookup(static_cast<unsigned>(value),world,source) ||
+                world!=dimension || !(source.health>0)) return false;
+        }
+    }
+    return mc::mobs::creeper::action(dimension,wire,op,value,revision);
 }
 
 bool fireball_action(int wire, int operation, const double* values, int count) {

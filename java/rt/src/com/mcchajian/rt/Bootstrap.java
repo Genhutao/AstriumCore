@@ -2060,6 +2060,14 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
     }
 
+    public static int networkCreeperUse(int dimension, int wire, int actor, int hand) {
+        return com.mcchajian.rt.bukkit.CreeperActions.use(dimension, wire, actor, hand);
+    }
+
+    public static long networkCreeperPrime(int dimension, int wire, float radius) {
+        return com.mcchajian.rt.bukkit.CreeperActions.prime(dimension, wire, radius);
+    }
+
     public static boolean networkFireballLaunch(int dimension, int wire) {
         return com.mcchajian.rt.bukkit.FireballEvents.launch(dimension, wire);
     }

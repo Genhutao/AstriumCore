@@ -58,7 +58,12 @@ enum {
     MC_MOB_FLAG_WARM_CHICKEN = 1u << 7,
     MC_MOB_DRAGON_PHASE_SHIFT = 8,
     MC_MOB_FLAG_CHARGING = 1u << 16, // Ghast or blaze preparing a fireball
-    MC_MOB_FLAG_BURNING = 1u << 17
+    MC_MOB_FLAG_BURNING = 1u << 17,
+    MC_MOB_FLAG_SWELLING = 1u << 18,
+    MC_MOB_FLAG_POWERED = 1u << 19,
+    MC_MOB_FLAG_IGNITED = 1u << 20,
+    MC_MOB_FLAG_DETONATE = 1u << 21,
+    MC_MOB_FLAG_PRIMED_NOW = 1u << 22
 };
 
 typedef struct mc_mob_attack_event {

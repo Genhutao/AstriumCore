@@ -44,6 +44,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../world/experience_orbs.h"
 #include "../world/projectiles.h"
 #include "../world/mob_worlds.h"
+#include "../world/creeper.h"
 #include "../world/end_battle.h"
 #include "../world/mob_types.h"
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
@@ -4156,6 +4157,25 @@ jboolean JNICALL mc_jni_worldIgnitePortal(JNIEnv* env, jclass, jint dim, jintArr
     MC_JNI_GUARD_END(env, "mc_jni_worldIgnitePortal", JNI_FALSE)
 }
 
+jintArray JNICALL mc_jni_creeperState(JNIEnv* env,jclass,jint dim,jint wire) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"creeperState") || dim<0 || dim>2 || wire<=0) return nullptr;
+    mc::mobs::creeper::Row state{};
+    if (!mc::mobs::creeper::read(dim,wire,state)) return nullptr;
+    const jint values[]={state[0],state[1],state[2],state[3],state[4],state[5],state[6],state[7]};
+    auto out=env->NewIntArray(8);
+    if (out) env->SetIntArrayRegion(out,0,8,values);
+    return out;
+    MC_JNI_GUARD_END(env,"mc_jni_creeperState",nullptr)
+}
+
+jboolean JNICALL mc_jni_creeperAction(JNIEnv* env,jclass,jint dim,jint wire,jint op,jint value,jint revision) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"creeperAction") || dim<0 || dim>2 || wire<=0) return JNI_FALSE;
+    return mc::net::creeper_action(dim,wire,op,value,revision) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env,"mc_jni_creeperAction",JNI_FALSE)
+}
+
 jdoubleArray JNICALL mc_jni_worldFireballs(JNIEnv* env, jclass, jint dim, jint wire) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env, "worldFireballs") || dim < 0 || dim > 2 || wire < 0) return nullptr;
@@ -5494,6 +5514,17 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_worldIgnitePortal)}
                     };
                     rc = env_->RegisterNatives(local,portal,2);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"creeperState","(II)[I")) {
+                    JNINativeMethod creepers[] = {
+                        {const_cast<char*>("creeperState"),const_cast<char*>("(II)[I"),
+                            to_jni_fn(&mc_jni_creeperState)},
+                        {const_cast<char*>("creeperAction"),const_cast<char*>("(IIIII)Z"),
+                            to_jni_fn(&mc_jni_creeperAction)}
+                    };
+                    rc=env_->RegisterNatives(local,creepers,2);
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

@@ -237,6 +237,13 @@ public final class CombatMob implements InvocationHandler {
             }
             case "getBreedCause" -> breedCause();
             case "isBreedItem" -> AnimalFoods.matches(type, args[0]);
+            case "getMaxFuseTicks", "getFuseTicks", "getExplosionRadius", "isPowered", "isIgnited",
+                    "getIgniter", "setMaxFuseTicks", "setFuseTicks", "setExplosionRadius", "setPowered",
+                    "setIgnited", "explode", "ignite" -> {
+                if (!(api instanceof org.bukkit.entity.Creeper creeper))
+                    throw new UnsupportedOperationException(type + "." + operation);
+                yield com.mcchajian.rt.bukkit.CreeperActions.invoke(creeper, operation, args);
+            }
             case "getExplosionPower" -> {
                 if (type != EntityType.GHAST) throw new UnsupportedOperationException(type + ".getExplosionPower");
                 yield 1;

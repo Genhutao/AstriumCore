@@ -90,6 +90,7 @@ struct Mob : mc::mobs::State {
     std::shared_ptr<mc::mobs::dragon::Pose> dragon_parts;
     std::shared_ptr<mc::mobs::ghast::Flight> flight;
     mc::mobs::blaze::Volley volley;
+    mc::mobs::creeper::Fuse fuse;
     bool charging() const noexcept { return volley.charging() || (flight && flight->charging()); }
     std::uint64_t feed_revision = 0;
     bool hurt_this_tick = false;
@@ -958,6 +959,11 @@ void activate_pending(MobWorld& world) {
                 summon_impl(world, record.name.c_str(), row.x, row.y, row.z, true, true) > 0) {
             Mob& mob = world.mobs[world.count - 1];
             static_cast<mc::mobs::State&>(mob) = row;
+            if (mob.fire_ticks>0) {
+                auto& time=mcchajian::bridge::hot::combat_state()->slots[mob.pool_slot].fire_until_tick;
+                time=mcchajian::bridge::hot::host_tick(nullptr)+static_cast<std::uint64_t>(mob.fire_ticks);
+                mob.fire_ticks=0;
+            }
             if (mob.origin == mc::mobs::Origin::end_battle) {
                 world.battle.wire = static_cast<int>(mob.wire_id);
                 world.battle.age = mob.age_ticks;
@@ -985,6 +991,15 @@ int save_world(const char* root, const MobWorld& world) {
         if (mob.pending_spawn) continue;
         if (!mob.active || !mob.def || !mob.def->name) return -1;
         records.push_back({mob.def->name, static_cast<std::int32_t>(mob.def->id), mob});
+        auto& state=records.back().state;
+        if (mob.fuse.force) state.explosive.elapsed=state.explosive.length;
+        if (mob.pool_slot>=0) {
+            const auto until=mcchajian::bridge::hot::combat_state()->slots[mob.pool_slot].fire_until_tick;
+            if (until) {
+                const auto now=mcchajian::bridge::hot::host_tick(nullptr);
+                if (until>now) state.fire_ticks=static_cast<int>((std::min<std::uint64_t>)(until-now,INT32_MAX));
+            }
+        }
     }
     auto path = mc::mobs::save_path(root, world.dimension);
     // Bottle collection can commit between the last simulation step and
@@ -2057,6 +2072,53 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
     for (int i = 0; i < world.count; ++i) append(world.mobs[i]);
 }
 
+namespace creeper {
+namespace {
+Mob* resolve(int dimension,int wire) {
+    if (wire<=0) return nullptr;
+    const auto found=locate(static_cast<std::uint32_t>(wire));
+    if (!found.world || found.world->dimension!=dimension) return nullptr;
+    auto& mob=found.world->mobs[found.index];
+    return mob.def && mob.def->id==type && mob.health>0 && loaded(*found.world,mob.x,mob.z) ? &mob : nullptr;
+}
+} // namespace
+
+bool read(int dimension,int wire,Row& row) {
+    const auto* mob=resolve(dimension,wire);
+    if (!mob) return false;
+    row=mob->fuse.snapshot(mob->explosive);
+    return true;
+}
+
+bool action(int dimension,int wire,int op,int value,int revision) {
+    auto* mob=resolve(dimension,wire);
+    return mob && mob->fuse.edit(mob->explosive,op,value,revision);
+}
+
+bool begin(int dimension,int wire,int revision) {
+    auto* mob=resolve(dimension,wire);
+    if (!mob || mob->pending_spawn || mob->fuse.committing || mob->fuse.revision!=revision ||
+        !mob->fuse.ready(mob->explosive)) return false;
+    mob->fuse.committing=true;
+    return true;
+}
+
+bool active(int dimension,int wire) {
+    const auto* mob=resolve(dimension,wire);
+    return mob && mob->fuse.committing;
+}
+
+void finish(int dimension,int wire,bool detonated) {
+    if (wire<=0) return;
+    const auto found=locate(static_cast<std::uint32_t>(wire));
+    if (!found.world || found.world->dimension!=dimension) return;
+    auto& mob=found.world->mobs[found.index];
+    if (!mob.fuse.committing) return;
+    if (detonated) remove_mob_at(*found.world,found.index);
+    else mob.fuse.reset(mob.explosive);
+}
+} // namespace creeper
+
 bool mark_glowing(const mc_mob_view& expected, int duration) {
     const auto found = locate(expected.wire_id);
     if (!found.world || duration <= 0) return false;
@@ -2117,6 +2179,13 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.hatched == 2) v.flags |= MC_MOB_FLAG_COLD_CHICKEN;
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
         if (m.charging()) v.flags |= MC_MOB_FLAG_CHARGING;
+        if (v.net_type==creeper::type) {
+            if (m.fuse.swelling) v.flags|=MC_MOB_FLAG_SWELLING;
+            if (m.fuse.swelling && m.explosive.elapsed==1) v.flags|=MC_MOB_FLAG_PRIMED_NOW;
+            if (m.explosive.powered) v.flags|=MC_MOB_FLAG_POWERED;
+            if (m.explosive.ignited) v.flags|=MC_MOB_FLAG_IGNITED;
+            if (m.fuse.ready(m.explosive)) v.flags|=MC_MOB_FLAG_DETONATE;
+        }
     }
     return n;
 }
@@ -2290,10 +2359,18 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 target_dz = dz;
             }
         }
+        const bool is_creeper=m.def && m.def->id==creeper::type;
+        if (is_creeper) {
+            const bool seen=target_id && target_distance_sq<=creeper::maintain_sq &&
+                ghast::sight(store,m,m.x+target_dx,target_y,m.z+target_dz,target_eye,
+                             mc::combat::mob_eye_height(*m.def));
+            m.fuse.advance(m.explosive,seen,target_distance_sq);
+        }
+        const bool swelling=is_creeper && (m.fuse.swelling || m.fuse.ready(m.explosive));
         const bool volley = is_blaze && target_id && target_distance_sq >= blaze::melee_sq;
         if (is_blaze && m.volley.advance(m.attack_cooldown,volley,target_id != m.target_player))
             world.attacks.push_back({m.wire_id,m.pool_slot,target_id,0.,m.x,m.y,m.z});
-        if (m.target_player != target_id || volley) m.route.cancel();
+        if (m.target_player != target_id || volley || swelling) m.route.cancel();
         if (m.flight) {
             // Cover unwinds the charge. A new target, death, a dimension
             // change or switching to creative/spectator cancels it outright.
@@ -2310,6 +2387,9 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (m.flight) {
             move_dx = target_id ? target_dx : m.vx;
             move_dz = target_id ? target_dz : m.vz;
+        } else if (swelling) {
+            move_dx = target_dx;
+            move_dz = target_dz;
         } else if (volley) {
             move_dx = target_dx;
             move_dz = target_dz;
@@ -2337,7 +2417,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             move_dz = heading.z;
             speed = heading.speed;
 
-            if (target_distance_sq <= kAttackReachSq && m.attack_cooldown <= 0 &&
+            if (!is_creeper && target_distance_sq <= kAttackReachSq && m.attack_cooldown <= 0 &&
                 mc::combat::melee_in_reach(store, m.x, m.y, m.z,
                     m.x + target_dx, target_y, m.z + target_dz, kAttackReachSq,
                     mc::combat::mob_eye_height(*m.def), target_eye)) {
@@ -2378,8 +2458,8 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (is_blaze && !m.on_ground && m.vy < 0.) m.vy *= .6;
         if (!m.flight && !motion::move(store, size, m, move_dx * speed, move_dz * speed) &&
                 m.on_ground) m.wander_ticks = 0;
-        if (!m.flight && !volley && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
-        if ((speed > 0.0 || m.flight || volley) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
+        if (!m.flight && !volley && !swelling && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
+        if ((speed > 0.0 || m.flight || volley || swelling) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
             m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);
         }
         if (m.y < -70.0) {
