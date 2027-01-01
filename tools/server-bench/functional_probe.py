@@ -175,20 +175,23 @@ class Bot(threading.Thread):
                 if not chunk:
                     break
                 buf += chunk
-                while buf:
+                # Received batches can contain hundreds of entity frames. Keep
+                # the unread suffix once per recv, not once per decoded packet.
+                consumed = 0
+                while consumed < len(buf):
                     try:
-                        size, off = read_vi(buf)
+                        size, off = read_vi(buf, consumed)
                     except EOFError:
                         break  # incomplete outer VarInt
                     if size <= 0 or size > 8 * 1024 * 1024:
                         raise ValueError('frame size')
                     if len(buf) < off + size:
                         break  # incomplete frame body
-                    raw = buf[off:off + size]
-                    buf = buf[off + size:]
-                    self.handle_frame(raw)
+                    consumed = off + size
+                    self.handle_frame(buf[off:consumed])
                     if self.stop_evt.is_set():
                         break
+                buf = buf[consumed:]
         except Exception as exc:  # noqa: BLE001 - reported through JSON
             self.error = repr(exc)
             self.ready.set()

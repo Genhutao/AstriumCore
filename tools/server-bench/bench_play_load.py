@@ -4,6 +4,7 @@ import hashlib
 import gzip
 import json
 import math
+import multiprocessing
 import os
 import re
 import statistics
@@ -11,6 +12,8 @@ import struct
 import subprocess
 import threading
 import time
+import traceback
+from multiprocessing.connection import wait
 
 import functional_probe as fp
 from host_readiness import wait_for_host
@@ -74,6 +77,7 @@ class Player(fp.Bot):
         self.started_at = 0
         self.initial_ms = self.join_ms = None
         self.down_bytes = self.play_packets = self.keepalives = self.batches = 0
+        self.relative_packets = 0
         self.has_tree = False
         self.received = set()
         self.loaded = set()
@@ -89,14 +93,26 @@ class Player(fp.Bot):
         super().run()
 
     def handle_frame(self, raw):
-        self.down_bytes += len(raw) + len(fp.vi(len(raw)))
+        size = len(raw)
+        self.down_bytes += size + (1 if size < 128 else len(fp.vi(size)))
+        # A normal movement burst dominates client CPU at high fanout.
+        # Count plain movement frames without building general probe traces.
+        # Compressed frames and all control messages use the shared decoder.
+        if self.state == 'play' and size < 32:
+            offset = int(self.threshold is not None)
+            if size > offset and (not offset or raw[0] == 0) and raw[offset] in (0x33, 0x34, 0x36, 0x51):
+                self.relative_packets += 1
+                self.play_packets += 1
+                return
         super().handle_frame(raw)
         self.trace.clear()
         if not self.packets:
             return
         pid, body, _ = self.packets.pop()
         self.play_packets += 1
-        if pid == 0x2C:
+        if pid in (0x33, 0x34, 0x36, 0x51):
+            self.relative_packets += 1
+        elif pid == 0x2C:
             coord = struct.unpack_from('>ii', body)
             if coord in self.loaded:
                 raise AssertionError(('duplicate chunk on straight path', self.name, coord))
@@ -207,36 +223,27 @@ def wait_online(port, expected):
         time.sleep(.1)
 
 
-def run(args, folder, result):
-    port = fp.free_port()
+def drive(conn, shard, port, folder, args):
+    """One independent interpreter per group. Only timing and counters cross the pipe."""
     reference = {} if args.verify_payloads else None
-    bots = [Player(port, i + 1, reference) for i in range(args.players)]
-    proc, log = launch(args, folder, port)
-    metrics = None
+    lo = shard * args.players // args.drivers
+    hi = (shard + 1) * args.players // args.drivers
+    bots = [Player(port, i + 1, reference) for i in range(lo, hi)]
     try:
-        wait_for_host(proc, log, args.startup_timeout)
-        ready = now()
-        metrics = metrics_for(proc.pid)
-        result['online'] = [wait_online(port, 0)]
-        before = metrics.sample()
-        joining = now()
-        for i, bot in enumerate(bots):
-            if i and args.join_gap_ms:
-                time.sleep(args.join_gap_ms / 1000)
+        conn.send(('ready', None))
+        joining = conn.recv()
+        for bot in bots:
+            due = joining + (bot.index - 1) * args.join_gap_ms / 1000
+            if due > now():
+                time.sleep(max(0, due - now()))
             bot.start()
         for bot in bots:
             while not bot.complete.wait(.05):
                 bot.check()
                 if now() - bot.started_at > 90 and bot.started_at:
                     raise TimeoutError((bot.name, bot.state, bot.pos, bot.chunks, bot.batches, bot.has_tree))
-        joined = now()
-        after_join = metrics.sample()
-        result['online'].append(wait_online(port, args.players))
         initial = [b.chunks for b in bots]
-        result['joins'] = dict(sync_ms=distribution(b.initial_ms for b in bots),
-                               ready_ms=distribution(b.join_ms for b in bots), initial_chunks=initial,
-                               host=sample_metrics(before, after_join, joined - joining))
-        print('joins', result['joins'], flush=True)
+        payload = None
         for b in bots:
             expected = footprint(*b.centers[-1], args.view)
             if b.received != expected or b.chunks != len(expected):
@@ -248,40 +255,37 @@ def run(args, folder, result):
                 for bot in bots:
                     for coord, body in bot.differences.items():
                         original = reference[coord]
-                        prefix = f'chunk-{coord[0]}-{coord[1]}'
+                        prefix = f'driver-{shard}-chunk-{coord[0]}-{coord[1]}'
                         (folder / (prefix + '-first.bin')).write_bytes(original)
                         (folder / (prefix + '-' + bot.name + '.bin')).write_bytes(body)
                         indices = [i for i, pair in enumerate(zip(original, body)) if pair[0] != pair[1]]
                         report.append((bot.name, coord, len(original), len(body), len(indices), indices[:6]))
                 raise AssertionError(('initial chunk content differs across clients', report[:8]))
-            result['joins']['payload_sha256'] = hashlib.sha256(b''.join(
+            payload = hashlib.sha256(b''.join(
                 value for _, value in sorted(bots[0].digests.items()))).hexdigest()
-        if len({b.entity_id for b in bots}) != len(bots) or any(b.entity_id is None for b in bots):
-            raise AssertionError('duplicate or missing player entity IDs')
-        time.sleep(1)
-        spawn = [b.pos for b in bots]
+        conn.send(('joined', dict(sync=[b.initial_ms for b in bots], ready=[b.join_ms for b in bots],
+                                  initial=initial, ids=[b.entity_id for b in bots], payload=payload)))
+        start = conn.recv()
+        paths = []
+        for bot in bots:
+            direction = (bot.index - 1) % 4 if args.route == 'spread' else 0
+            dx, dz = ((1, 0), (0, 1), (-1, 0), (0, -1))[direction]
+            paths.append((*bot.pos, dx, dz))
         origin = [len(b.centers) for b in bots]
-        targets = [None] * len(bots)
-        pre_move = metrics.sample()
-        start = now()
-        drift = []
+        drift, dispatch = [], []
         for tick in range(1, args.seconds * 20 + 1):
             due = start + tick / 20
             time.sleep(max(0, due - now()))
             drift.append((now() - due) * 1000)
-            for i, bot in enumerate(bots):
+            for bot, (x, y, z, dx, dz) in zip(bots, paths):
                 bot.check()
-                x, y, z = spawn[i]
-                axis = i % 4 if args.route == 'spread' else 0
-                dx, dz = ((1, 0), (0, 1), (-1, 0), (0, -1))[axis]
-                tx, tz = x + dx * tick * .24, z + dz * tick * .24
-                bot.move(tx, y, tz)
-                if tick == args.seconds * 20:
-                    targets[i] = (math.floor(tx / 16), math.floor(tz / 16))
-        end = now()
-        post_move = metrics.sample()
-        result['movement'] = dict(host=sample_metrics(pre_move, post_move, end - start),
-                                  driver_lag_ms=distribution(drift), moves_per_client=len(drift))
+                bot.move(x + dx * tick * .24, y, z + dz * tick * .24)
+            dispatch.append((now() - due) * 1000)
+        conn.send(('moved', now()))
+        distance = args.seconds * 20 * .24
+        targets = [(math.floor((x + dx * distance) / 16), math.floor((z + dz * distance) / 16))
+                   for x, _, z, dx, dz in paths]
+
         def caught_up(i, bot):
             if len(bot.centers) <= origin[i] or bot.chunks <= initial[i]:
                 return False
@@ -295,29 +299,179 @@ def run(args, folder, result):
         for bot in bots:
             bot.check()
         players = [dict(name=b.name, id=b.entity_id, compression=b.threshold, chunks=b.chunks,
-                        unique_chunks=len(b.received), batches=b.batches, keepalives=b.keepalives,
+                        relative_packets=b.relative_packets, unique_chunks=len(b.received),
+                        batches=b.batches, keepalives=b.keepalives,
                         forgotten=b.forgotten, loaded=len(b.loaded),
                         centers=b.centers, play_packets=b.play_packets, down_bytes=b.down_bytes)
                    for b in bots]
-        result['players'] = players
         for i, row in enumerate(players):
             if not caught_up(i, bots[i]):
                 raise AssertionError(('no streaming after movement', row))
             if row['compression'] != (None if args.compression < 0 else args.compression):
                 raise AssertionError(('compression negotiation', row['compression']))
-        result['movement']['new_chunks'] = sum(b.chunks - initial[i] for i, b in enumerate(bots))
-        result['wire_bytes'] = sum(b.down_bytes for b in bots)
+        conn.send(('verified', dict(players=players, drift=drift, dispatch=dispatch)))
+        if conn.recv() != 'drain':
+            return
+        # Load001 remains online until the parent has verified the global count.
+        for b in bots[int(shard == 0):]:
+            b.close()
+        conn.send(('drained', None))
+        if shard == 0 and conn.recv() == 'stop':
+            bots[0].command('/stop')
+            conn.send(('stopping', None))
+            conn.recv()  # keep the OP connected until the server exits
+    except (EOFError, BrokenPipeError):
+        return
+    except Exception:
+        conn.send(('failed', traceback.format_exc()))
+    finally:
+        for bot in bots:
+            if bot.ident is not None:
+                bot.close()
+        conn.close()
+
+
+class Drivers:
+    """Use one monotonic wall clock and bounded rendezvous even on Windows spawn."""
+    def __init__(self):
+        self.channels = []
+        self.processes = []
+
+    def start(self, args, folder, port):
+        context = multiprocessing.get_context('spawn')
+        for i in range(args.drivers):
+            parent, child = context.Pipe()
+            process = context.Process(target=drive, args=(child, i, port, folder, args))
+            process.start()
+            child.close()
+            self.channels.append(parent)
+            self.processes.append(process)
+        self.collect('ready', 45)
+
+    def broadcast(self, message):
+        for channel in self.channels:
+            channel.send(message)
+
+    def collect(self, phase, timeout, *, first_only=False):
+        channels = self.channels[:1] if first_only else self.channels
+        deadline = now() + timeout
+        pending = set(channels)
+        received = {}
+        while pending:
+            readable = wait(pending, timeout=max(0, deadline - now()))
+            if not readable:
+                raise TimeoutError((phase, [channels.index(c) for c in pending]))
+            for channel in readable:
+                try:
+                    kind, data = channel.recv()
+                except EOFError as exc:
+                    raise RuntimeError(('driver exited', channels.index(channel), phase)) from exc
+                if kind != phase:
+                    raise RuntimeError(('driver', channels.index(channel), phase, kind, data))
+                received[channel] = data
+                pending.remove(channel)
+        return [received[channel] for channel in channels]
+
+    def close(self):
+        for channel in self.channels:
+            channel.close()
+        deadline = now() + 3
+        for process in self.processes:
+            process.join(max(0, deadline - now()))
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+            process.close()
+
+
+def flatten(groups, key):
+    return [value for group in groups for value in group[key]]
+
+
+def worst_tick(groups, key, count):
+    # Every tick is counted once, at the slowest driver. An aggregate across
+    # clients would conceal missed ticks on a single overloaded interpreter.
+    if not groups or any(len(group[key]) != count for group in groups):
+        raise AssertionError(('incomplete driver sample', key, count))
+    return [max(samples) for samples in zip(*(group[key] for group in groups))]
+
+
+def movement_receipts(log, players, moves):
+    rows = [tuple(map(int, values)) for values in re.findall(
+        r'move packets=(\d+) accepted=(\d+) rejected=(\d+) cancelled=(\d+)', log)]
+    wrong = [row for row in rows if row != (moves, moves, 0, 0)]
+    if len(rows) != players or wrong:
+        raise AssertionError(('host movement totals', players, len(rows), moves, wrong[:6]))
+    return dict(clients=len(rows), accepted=sum(row[1] for row in rows))
+
+
+def run(args, folder, result):
+    port = fp.free_port()
+    drivers = Drivers()
+    proc, log = launch(args, folder, port)
+    metrics = None
+    try:
+        wait_for_host(proc, log, args.startup_timeout)
+        ready = now()
+        metrics = metrics_for(proc.pid)
+        result['online'] = [wait_online(port, 0)]
+        drivers.start(args, folder, port)
+        joining = now() + .1
+        drivers.broadcast(joining)
+        time.sleep(max(0, joining - now()))
+        before = metrics.sample()
+        groups = drivers.collect('joined', 110 + args.players * args.join_gap_ms / 1000)
+        joined = now()
+        after_join = metrics.sample()
+        result['online'].append(wait_online(port, args.players))
+        initial = flatten(groups, 'initial')
+        result['joins'] = dict(sync_ms=distribution(flatten(groups, 'sync')),
+                               ready_ms=distribution(flatten(groups, 'ready')), initial_chunks=initial,
+                               host=sample_metrics(before, after_join, joined - joining))
+        ids = flatten(groups, 'ids')
+        if len(ids) != args.players or len(set(ids)) != len(ids) or None in ids:
+            raise AssertionError('duplicate or missing player entity IDs')
+        if args.verify_payloads:
+            hashes = [group['payload'] for group in groups]
+            if None in hashes or len(set(hashes)) != 1:
+                raise AssertionError(('initial chunk content differs across drivers', hashes))
+            result['joins']['payload_sha256'] = hashes[0]
+        print('joins', result['joins'], flush=True)
+        time.sleep(.75)
+        start = now() + .25
+        drivers.broadcast(start)
+        time.sleep(max(0, start - now()))
+        pre_move = metrics.sample()
+        end = max(drivers.collect('moved', args.seconds + 60))
+        post_move = metrics.sample()
+        groups = drivers.collect('verified', 20)
+        players = flatten(groups, 'players')
+        if [row['id'] for row in players] != ids:
+            raise AssertionError('clients changed during movement')
+        result['players'] = players
+        drift = worst_tick(groups, 'drift', args.seconds * 20)
+        dispatch = worst_tick(groups, 'dispatch', args.seconds * 20)
+        misses = sum(x > 50 for x in dispatch)
+        result['movement'] = dict(host=sample_metrics(pre_move, post_move, end - start),
+                                  driver_lag_ms=distribution(drift), dispatch_ms=distribution(dispatch),
+                                  driver_deadline_misses=misses, moves_per_client=len(drift),
+                                  new_chunks=sum(row['chunks'] for row in players) - sum(initial))
+        result['wire_bytes'] = sum(row['down_bytes'] for row in players)
         print('movement', result['movement'], flush=True)
-        for bot in bots[1:]:
-            bot.close()
+        drivers.broadcast('drain')
+        drivers.collect('drained', 15)
         result['online'].append(wait_online(port, 1))
-        bots[0].command('/stop')
+        drivers.channels[0].send('stop')
+        drivers.collect('stopping', 15, first_only=True)
         result['exit'] = proc.wait(timeout=60)
+        drivers.channels[0].send('done')
         if result['exit'] != 0:
             raise RuntimeError(('host exit', result['exit']))
         result['ticks'] = ticks(folder / 'ticks.csv', start - ready, end - ready)
         print('ticks', result['ticks'], flush=True)
         text = log.read_text(encoding='utf8', errors='replace')
+        result['movement']['receipts'] = movement_receipts(text, args.players, len(drift))
+        result['movement']['relative_packets'] = sum(row['relative_packets'] for row in players)
         result['tick_wait'] = 'high-resolution' if 'tick wait=high-resolution' in text else 'standard'
         for key, pattern in [('join_work', 'chunk batch work:'),
                              ('join_compression', 'chunk batch compression:'),
@@ -333,12 +487,14 @@ def run(args, folder, result):
                     values[field] = sum(map(int, found))
             result[key] = values
             print(key, values, flush=True)
+        if misses:
+            print('WARNING: late driver dispatches', misses, 'of', len(dispatch), flush=True)
+            if args.strict_drivers:
+                raise AssertionError(('clients missed the 50 ms movement budget', misses))
     finally:
         if metrics:
             metrics.close()
-        for bot in bots:
-            if bot.ident is not None:
-                bot.close()
+        drivers.close()
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=15)
@@ -347,6 +503,10 @@ def run(args, folder, result):
 def main():
     parser = arguments(__doc__)
     parser.add_argument('--players', type=int, default=8)
+    parser.add_argument('--drivers', type=int, default=1,
+                        help='independent client processes, sharing a monotonic movement schedule')
+    parser.add_argument('--strict-drivers', action='store_true',
+                        help='fail if the final move of any tick is dispatched over 50 ms late')
     parser.add_argument('--seconds', type=int, default=15)
     parser.add_argument('--compression', type=int, default=256)
     parser.add_argument('--view', type=int, default=3)
@@ -359,9 +519,11 @@ def main():
     parser.add_argument('--verify-payloads', action='store_true',
                         help='disable random ticks in the staged copy and require identical initial chunks')
     args = parser.parse_args()
-    if not (1 <= args.players <= 128 and 5 <= args.seconds <= 600 and 2 <= args.view <= 12
+    if not (1 <= args.players <= 256 and 5 <= args.seconds <= 600 and 2 <= args.view <= 12
             and -1 <= args.compression <= 65535):
-        parser.error('players 1..128, seconds 5..600, view 2..12, compression -1..65535')
+        parser.error('players 1..256, seconds 5..600, view 2..12, compression -1..65535')
+    if not 1 <= args.drivers <= min(32, args.players):
+        parser.error('drivers 1..32 and no more than the player count')
     if args.join_gap_ms < 0 or (args.players - 1) * args.join_gap_ms > 60000:
         parser.error('join delays must be nonnegative and total at most 60 seconds')
     folder = stage(args, 'play-load', 'Load001')
@@ -369,6 +531,7 @@ def main():
     result = dict(protocol=fp.PROTOCOL, players_requested=args.players, seconds=args.seconds, route=args.route,
                   compression=args.compression, view=args.view, lite=args.lite, join_gap_ms=args.join_gap_ms,
                   chunk_cache_mib=args.chunk_cache_mib, light_cache_mib=args.light_cache_mib,
+                  drivers=args.drivers, strict_drivers=args.strict_drivers,
                   verify_payloads=args.verify_payloads,
                   host=hashlib.sha256(binary.read_bytes()).hexdigest())
     for library in ('mcchajian_bridge.dll', 'libmcchajian_bridge.so', 'libmcchajian_bridge.dylib'):
