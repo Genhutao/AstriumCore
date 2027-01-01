@@ -1,6 +1,5 @@
 package com.mcchajian.rt.inventory;
 
-import java.util.HashMap;
 import java.util.Objects;
 
 import org.bukkit.Material;
@@ -137,6 +136,7 @@ public final class InventoryBridge {
             }
             synchronized (previous) {
                 if (BY_ENTITY_ID.replace(key, previous, inventory)) {
+                    PlacementDebit.release(previous);
                     return;
                 }
             }
@@ -167,6 +167,7 @@ public final class InventoryBridge {
             }
             synchronized (inventory) {
                 if (BY_ENTITY_ID.remove(key, inventory)) {
+                    PlacementDebit.release(inventory);
                     if (registered == inventory) {
                         registered = null;
                     }
@@ -1363,7 +1364,7 @@ public final class InventoryBridge {
         return resolveHeldBlock(entityId, clickedFace, playerYaw, instabuild, tx, ty, tz, clickOffsetY, false, 0, 0, false, false);
     }
 
-    // Fields 0..49 retain the frozen placement layout. Only hosts that request this entry can see bit 50.
+    // Fields 0..49 retain the frozen placement layout. Checked hosts use bit 50 for a preview and 51 for a debit copy.
     private static final long CHECK_SUPPORT = 1L << 50;
 
     private static long prepareCheckedPlacement(int entityId, int clickedFace, float playerYaw,
@@ -1401,7 +1402,9 @@ public final class InventoryBridge {
         synchronized (inventory) {
             final int held = offhand ? InventoryLayout.SLOT_OFFHAND : inventory.getHeldItemSlot();
             final ItemStack stack = inventory.internalItem(held);
-            if (stack == null || stack.isEmpty()) {
+            if (inventoryOf(entityId) != inventory || stack == null || stack.getClass() != ItemStack.class
+                    || stack.isEmpty() || (!inventory.isContainerItemReliable(held)
+                    && inventory.handSlot(held) == null)) {
                 return 0L;
             }
             int state;
@@ -1457,14 +1460,21 @@ public final class InventoryBridge {
             // Event listeners need the original stack and a cancellable preview, including for
             // otherwise self-supporting profiles. HandlerList returns a cached volatile array.
             boolean preview = checkSupport && !stack.isModItem()
-                    && (offhand || combined || com.mcchajian.rt.bukkit.BlockPlacementSupport.requiresCheck(state)
+                    && (offhand || combined || (instabuild && stack.hasItemMeta())
+                    || com.mcchajian.rt.bukkit.BlockPlacementSupport.requiresCheck(state)
                     || resolved != 0 && (org.bukkit.event.player.PlayerInteractEvent.getHandlerList()
                             .getRegisteredListeners().length != 0 || org.bukkit.event.block.BlockPlaceEvent
                             .getHandlerList().getRegisteredListeners().length != 0));
+            long flags = preview ? CHECK_SUPPORT : 0L;
             final int left;
             if (instabuild || preview) {
                 left = stack.getAmount();
             } else {
+                if (checkSupport && (stack.isModItem() || stack.hasItemMeta()
+                        || stack.getType() != BlockRegistry.materialOfState(state))) {
+                    if (!PlacementDebit.stage(entityId, inventory, held, state, stack)) return 0L;
+                    flags |= PlacementDebit.FLAG;
+                }
                 final int consumed = inventory.consumeMainHand(1);
                 if (consumed < 0) {
                     return 0L;
@@ -1473,7 +1483,7 @@ public final class InventoryBridge {
             }
             final int packedRemaining = Math.min(left, PLACE_REMAINING_MASK);
             final int packedItemId = (itemId < 0) ? PLACE_ITEM_ID_UNKNOWN : itemId;
-            return (preview ? CHECK_SUPPORT : 0L) | ((long) state & 0xFFFFL)
+            return flags | ((long) state & 0xFFFFL)
                     | (((long) packedRemaining & PLACE_REMAINING_MASK) << PLACE_REMAINING_SHIFT)
                     | (((long) held & PLACE_SLOT_MASK) << PLACE_SLOT_SHIFT)
                     | (((long) packedItemId & PLACE_ITEM_ID_MASK) << PLACE_ITEM_ID_SHIFT);
@@ -1681,55 +1691,36 @@ public final class InventoryBridge {
 
     /** L-P2-04：退还该网络实体自己被扣的 1 个物品（1 = 已退还，0 = 无法退还）。 */
     public static int rollbackHeldBlock(final int entityId, final int slot, final int state) {
-        final PlayerInventoryImpl inventory = inventoryOf(entityId);
-        if (inventory == null || slot < 0 || slot >= InventoryLayout.SIZE) {
-            return 0;
-        }
-        final String modId = com.mcchajian.rt.mixin.RealShadowRuntime.runtimeBlockIdOfState(state);
-        if (modId != null) {
-            // 模组方块放置失败退还：按运行时 item id 重建模组物品栈（精确逆操作）。
-            final int runtimeId = ModItemRegistry.runtimeIdFor(modId);
-            if (runtimeId <= 0) {
-                return 0;
+        return finishPlacementDebit(entityId, slot, state, 0, true) > 0 ? 1 : 0;
+    }
+
+    static long takePlacementDebit(int entityId, long packed) {
+        return PlacementDebit.take(entityId, packed);
+    }
+
+    /** Detached event item. Simple placements use the packed type instead of a handle. */
+    public static ItemStack placementSource(int entityId, long handle) {
+        return PlacementDebit.source(entityId, handle);
+    }
+
+    /** 1 = selected slot or release, 2 = resync inventory, 3 = owned drop, -1 = retry, 0 = invalid. */
+    static int finishPlacementDebit(int entityId, int slot, int state, long handle, boolean refund) {
+        if (slot < 0 || slot >= InventoryLayout.SIZE || state <= 0 || state > 0xffff || handle < 0) return 0;
+        ItemStack plain = null;
+        if (refund && handle == 0) {
+            final String modId = com.mcchajian.rt.mixin.RealShadowRuntime.runtimeBlockIdOfState(state);
+            if (modId != null) {
+                final int runtimeId = ModItemRegistry.runtimeIdFor(modId);
+                if (runtimeId <= 0) return 0;
+                plain = ItemStack.modItem(modId, runtimeId, 1);
+            } else {
+                if (!BlockRegistry.hasTable()) return 0;
+                final Material material = itemMaterialOfState(state);
+                if (material == null || material == Material.AIR) return 0;
+                plain = new ItemStack(material, 1);
             }
-            synchronized (inventory) {
-                final ItemStack existing = inventory.internalItem(slot);
-                if (existing == null || existing.isEmpty()) {
-                    inventory.setInternalItem(slot, ItemStack.modItem(modId, runtimeId, 1));
-                    return 1;
-                }
-                if (existing.isModItem() && modId.equals(existing.getModItemId())) {
-                    existing.setAmount(existing.getAmount() + 1);
-                    return 1;
-                }
-                final HashMap<Integer, ItemStack> leftover =
-                        inventory.addItem(ItemStack.modItem(modId, runtimeId, 1));
-                return leftover.isEmpty() ? 1 : 0;
-            }
         }
-        if (!BlockRegistry.hasTable()) {
-            return 0;
-        }
-        final Material material = itemMaterialOfState(state);
-        if (material == null || material == Material.AIR) {
-            return 0;
-        }
-        synchronized (inventory) {
-            final ItemStack existing = inventory.internalItem(slot);
-            if (existing == null || existing.isEmpty()) {
-                inventory.setInternalItem(slot, new ItemStack(material, 1));
-                return 1;
-            }
-            if (existing.getType() == material) {
-                // 精确逆操作：退还 1 个（不做 maxStackSize 夹取，保证"扣 1 还 1"）。
-                existing.setAmount(existing.getAmount() + 1);
-                return 1;
-            }
-            // 槽里已换成别的物品（插件并发改动）：退到任意空槽/同种堆叠。
-            final HashMap<Integer, ItemStack> leftover =
-                    inventory.addItem(new ItemStack(material, 1));
-            return leftover.isEmpty() ? 1 : 0;
-        }
+        return PlacementDebit.finish(entityId, slot, state, handle, refund, plain);
     }
 
     /**

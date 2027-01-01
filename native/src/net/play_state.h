@@ -1891,6 +1891,7 @@ struct PlayStoreWriteResult {
     bool event_queued = false;   // true = 已向在线 bridge 推事件（插件会收到）
     std::uint32_t old_state = 0; // 写入前 state（事件 prevState 语义）
     std::string reason;          // ok==false 时的原因
+    std::uint64_t event_sequence = 0; // immutable 1-based ring position, never a wall-clock guess
 };
 
 // ---------------------------------------------------------------------------
@@ -1941,7 +1942,8 @@ PlayStoreWriteResult play_store_write_block(mc_chunk_store* store, int x, int y,
 // 不能让插件误收 BlockBreakEvent/BlockPlaceEvent），也不碰托管容器。调用方负责
 // broadcast_play_block_update。返回 true = 已写入（或已是目标态）。
 bool play_store_write_state_silent(mc_chunk_store* store, int x, int y, int z,
-                                   std::uint32_t expected_state, std::uint32_t state);
+                                   std::uint32_t expected_state, std::uint32_t state,
+                                   bool require_change = false);
 // 网络层唯一的 store 写锁（放块/破块/红石交互/回滚共用；store 的段指针缓存与
 // find_chunk 缓存不是多生产者安全的，两个写者并发会破坏它们）。暴露给 host 侧
 // 的 Java World.save() 落盘路径：写盘期间持同一把锁，避免与连接线程写者并发读写

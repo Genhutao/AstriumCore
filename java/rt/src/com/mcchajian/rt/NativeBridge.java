@@ -101,6 +101,11 @@ public final class NativeBridge {
     /** Restore an ordinary block only while the proposed state is still live. */
     public static native int storeRollback(int x, int y, int z, int expected, int prior);
 
+    /** The exact 1-based event ring sequence binds a listener result to one network action.
+     * Decision 0 reads its component debit handle (0 plain, -1 unknown, -2 creative).
+     * Decisions 1..4 settle the action at most once. */
+    public static native long blockEventReceipt(long sequence, int decision);
+
     /** Queue an authoritative block update for the next packet flush. */
     public static native void queueBlockUpdate(int x, int y, int z, int state);
 

@@ -3353,7 +3353,8 @@ jint JNICALL mc_jni_worldRollbackInDimension(JNIEnv* env, jclass, jint dim, jint
     auto* store = locate_store(world_data_for_java(env, "worldRollbackInDimension"), dim);
     const auto before = static_cast<std::uint32_t>(expected);
     const auto after = static_cast<std::uint32_t>(prior);
-    if (!store || !mc::net::play_store_write_state_silent(store, x, y, z, before, after)) return 0;
+    if (!store || !mc::net::play_store_write_state_silent(store, x, y, z, before, after, true)) return 0;
+    mc::net::legacy_block_rollback(dim,x,y,z,expected,prior);
     mc::net::play_light_mark_change_dim(dim, x, y, z, before, after);
     mc::net::play_broadcast_block_update(x, y, z, after, dim);
     return 1;
@@ -4152,6 +4153,13 @@ jbyteArray JNICALL mc_jni_mobHead(JNIEnv* env,jclass,jint dimension,jint wire,ji
     MC_JNI_GUARD_END(env,"mc_jni_mobHead",nullptr)
 }
 
+jlong JNICALL mc_jni_blockEventReceipt(JNIEnv* env,jclass,jlong sequence,jint decision) {
+    MC_JNI_GUARD_BEGIN
+    if (sequence<=0 || decision<0 || decision>4) return -1;
+    return mc::net::block_event_receipt(static_cast<std::uint64_t>(sequence),decision);
+    MC_JNI_GUARD_END(env,"mc_jni_blockEventReceipt",-1)
+}
+
 jint JNICALL mc_jni_playerPortalCooldown(JNIEnv* env,jclass,jint player,jint value) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env,"playerPortalCooldown")) return -1;
@@ -4505,6 +4513,8 @@ jint JNICALL mc_jni_storeRollback_host(JNIEnv* env, jclass cls, jint x, jint y, 
                                        jint expected, jint prior) {
     const jint restored = mc_jni_storeRollback(env, cls, x, y, z, expected, prior);
     if (restored != 0) {
+        mc::net::legacy_block_rollback(0,x,y,z,expected,prior);
+        mc::net::play_light_mark_change_dim(0,x,y,z,expected,prior);
         mc::net::play_broadcast_block_update(x, y, z, static_cast<std::uint32_t>(prior));
     }
     return restored;
@@ -5538,6 +5548,14 @@ bool JvmHost::bind_bridge(std::string& error) {
                     JNINativeMethod entry={const_cast<char*>("mobHead"),const_cast<char*>("(III[B)[B"),
                                            to_jni_fn(&mc_jni_mobHead)};
                     rc=env_->RegisterNatives(local,&entry,1);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"blockEventReceipt","(JI)J")) {
+                    JNINativeMethod receipt={const_cast<char*>("blockEventReceipt"),const_cast<char*>("(JI)J"),
+                                             to_jni_fn(&mc_jni_blockEventReceipt)};
+                    rc=env_->RegisterNatives(local,&receipt,1);
+                    if (rc==JNI_OK) mc::net::enable_block_receipts();
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

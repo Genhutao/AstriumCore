@@ -3185,7 +3185,7 @@ PlayStoreWriteResult play_store_write_block(mc_chunk_store* store, int x, int y,
     //     Java 侧据此派发真实 BlockPlaceEvent（含 Player/ItemStack/BlockFace 上下文）。
     //   · P0 坐标修复：a 是 u64，宽坐标 x:26|z:26|（y+64):9 —— 不再有 x&63/z&63 截断；
     //     旧 type=3/4（6 位坐标）保留为 legacy，append-only 不改变其语义。
-    //   · 插件取消仍由 A-7 回滚前值；客户端纠正在连接线程的 sweep 里完成。
+    //   · 取消时按预期状态回滚，宿主用发布序号匹配插件结果和物品结算。
     mc_bridge* bridge = mc_bridge_current();
     if (bridge != nullptr) {
         // 网络破块/放块是**真实玩家动作**：始终走宽坐标 type 5/6（a[61] 来源标记=1），
@@ -3248,8 +3248,17 @@ PlayStoreWriteResult play_store_write_block(mc_chunk_store* store, int x, int y,
         // old state and entity id. Legacy and primary records remain zero.
         const int dim = mc_store_dimension(store);
         if (dim == 1 || dim == 2) ev.reserved |= static_cast<std::uint64_t>(dim) << 48;
-        mc_bridge_push_event(bridge, &ev);
-        result.event_queued = true;
+        result.event_sequence = mc_bridge_push_tracked_event(bridge, &ev);
+        result.event_queued = result.event_sequence != 0;
+        if (!result.event_queued && ((place && place->entity_id > 0) || actor_entity_id > 0)) {
+            // The tick cannot give permission for a dropped record. Revert only our
+            // own write. A competing external edit owns the cell if the CAS fails.
+            if (mc::store_detail::compare_exchange(store, x,y,z,state,result.old_state)) {
+                result.reason = "network block event ring is full";
+                return result;
+            }
+            result.reason = "event admission lost a race with a subsequent block edit";
+        }
     }
     // P1-13：方块变更登记（连接线程，线程安全固定环）。tick 线程在
     // play_light_flush() 通知方块刻引擎，并按光照变化发 0x2F。
@@ -3260,14 +3269,15 @@ PlayStoreWriteResult play_store_write_block(mc_chunk_store* store, int x, int y,
 }
 
 bool play_store_write_state_silent(mc_chunk_store* store, int x, int y, int z,
-                                   std::uint32_t expected_state, std::uint32_t state) {
+                                   std::uint32_t expected_state, std::uint32_t state,
+                                   bool require_change) {
     if (store == nullptr || state > 0xFFFFU || expected_state > 0xFFFFU) {
         return false;
     }
     std::lock_guard<std::mutex> guard(play_store_write_mutex());
     const std::uint32_t current = mc_store_get(store, x, y, z);
     if (current != expected_state) {
-        return current == state;  // 已被其它写者改成目标态：视为成功；否则拒绝
+        return !require_change && current == state;
     }
     if (current == state) {
         return true;

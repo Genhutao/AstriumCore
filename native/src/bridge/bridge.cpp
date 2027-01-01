@@ -136,7 +136,8 @@ void add_dropped(mc_bridge* b, std::uint64_t n) noexcept {
         .fetch_add(n, std::memory_order_relaxed);
 }
 
-void push_events_impl(mc_bridge* b, const mc_event* evs, std::size_t n) noexcept {
+void push_events_impl(mc_bridge* b, const mc_event* evs, std::size_t n,
+                      std::uint64_t* sequence = nullptr) noexcept {
     if (b == nullptr || b->header == nullptr || evs == nullptr || n == 0 ||
         b->ev_capacity == 0 || b->events == nullptr || b->events_ready == nullptr) {
         return;
@@ -151,6 +152,7 @@ void push_events_impl(mc_bridge* b, const mc_event* evs, std::size_t n) noexcept
             add_dropped(b, static_cast<std::uint64_t>(n - done)); // 环满：剩余丢弃
             return;
         }
+        if (sequence && !done) *sequence = base + 1;
         for (std::uint64_t k = 0; k < granted; ++k) {
             const std::uint64_t seq = base + k;
             b->events[seq & mask] = evs[done + static_cast<std::size_t>(k)];
@@ -438,6 +440,12 @@ extern "C" void mc_bridge_begin_tick(mc_bridge* b, std::uint64_t tick_index) {
         ev.b    = world_hash_low64(b);
         push_events_impl(b, &ev, 1);
     }
+}
+
+extern "C" std::uint64_t mc_bridge_push_tracked_event(mc_bridge* b, const mc_event* ev) {
+    std::uint64_t sequence = 0;
+    push_events_impl(b, ev, 1, &sequence);
+    return sequence;
 }
 
 extern "C" void mc_bridge_push_event(mc_bridge* b, const mc_event* ev) {

@@ -1019,12 +1019,12 @@ public final class Bootstrap {
         placeBenchActive = true;
         try {
             for (int i = 0; i < warmup; i++) {
-                dispatchBukkitPlace(bukkitWorld, 0, 0, 0, 1, 0, 1, 1, 1, 0);
+                dispatchBukkitPlace(bukkitWorld, 0, 0, 0, 1, 0, 1, 1, 1, 0, null);
             }
             long t0 = System.nanoTime();
             for (int i = 0; i < ops; i++) {
                 final long s0 = System.nanoTime();
-                dispatchBukkitPlace(bukkitWorld, 0, 0, 0, 1, 0, 1, 1, 1, 0);
+                dispatchBukkitPlace(bukkitWorld, 0, 0, 0, 1, 0, 1, 1, 1, 0, null);
                 samples[i] = System.nanoTime() - s0;
             }
             final long dispatchTotal = System.nanoTime() - t0;
@@ -1320,6 +1320,9 @@ public final class Bootstrap {
     private static void drainEvents() {
         int n;
         while ((n = EventRing.drainRecords(EVENT_BUF, EVENT_BATCH)) > 0) {
+            // drainRecords is single-consumer. Capture the batch watermark before
+            // callbacks run. Event bytes and the frozen 32-byte ABI stay unchanged.
+            final long firstSequence = EventRing.consumed() - n + 1;
             for (int i = 0; i < n; i++) {
                 final int o = i * 4;
                 final long type = EVENT_BUF[o];
@@ -1375,8 +1378,7 @@ public final class Bootstrap {
                     // 再派发 BlockBreakEvent（真实 Bukkit 顺序：交互 → 破坏）。
                     // P0：**交互被取消 → 不进入破块路径**（Paper handleBlockBreakAction：
                     // isCancelled() → return：不破坏、不派发 BlockBreakEvent、不掉落）。
-                    // C++ 网络层已先写 air，故这里必须 A-7 回滚；sweep 观察到回滚后
-                    // 不发放掉落并向客户端补发纠正包。
+                    // 网络层已先写 air，回滚后按本条事件的序号禁止掉落。
                     // 事件生产者修复（append-only）：reserved 高 16..47 = 此次破块的玩家
                     // 网络实体 id（0 = 未知：legacy store 写入/覆盖层 commit 无连接上下文）。
                     final int actorEntityId = EventRing.blockBreakActorEntityId(reserved);
@@ -1386,23 +1388,27 @@ public final class Bootstrap {
                     final boolean networkOrigin = wide && EventRing.isNetworkOrigin(a);
                     final McWorld world = networkOrigin
                             ? BukkitBridge.world(EventRing.blockDimension(reserved)) : bukkitWorld;
-                    if (world == null) continue;
-                    // An authoritative container write has already committed its block entity.
-                    if (wide && !networkOrigin && (reserved & Long.MIN_VALUE) != 0L) {
-                        continue;
+                    if (wide && !networkOrigin && (reserved & Long.MIN_VALUE) != 0L) continue;
+                    final long sequence = firstSequence + i;
+                    final boolean tracked = networkOrigin && actorEntityId > 0;
+                    int decision = BLOCK_CONFLICT;
+                    try {
+                        if (world == null) continue;
+                        final int writtenState = (int) (b & 0xFFFFL);
+                        final int previous = (int) (reserved & 0xFFFFL);
+                        final MiningBreak mining = networkOrigin ? MiningBreak.claim(actorEntityId,
+                                world.dimensionId(), x, y, z, previous, false) : null;
+                        if (networkOrigin && dispatchInteractBreak(world, x, y, z, actorEntityId, previous)) {
+                            interactCancelledBreaks++;
+                            decision = rollbackBlockState(world, x, y, z, writtenState, previous);
+                            logInteractCancelled("break", x, y, z, previous);
+                            continue;
+                        }
+                        decision = dispatchBukkit2(world, x, y, z, writtenState, previous,
+                                networkOrigin, actorEntityId, mining);
+                    } finally {
+                        if (tracked) NativeBridge.blockEventReceipt(sequence, decision);
                     }
-                    final int writtenState = (int) (b & 0xFFFFL);
-                    final MiningBreak mining = networkOrigin ? MiningBreak.claim(actorEntityId,
-                            world.dimensionId(), x, y, z, (int) (reserved & 0xFFFFL), false) : null;
-                    if (networkOrigin && dispatchInteractBreak(world, x, y, z, actorEntityId,
-                            (int) (reserved & 0xFFFFL))) {
-                        interactCancelledBreaks++;
-                        rollbackBlockState(world, x, y, z, writtenState, (int) (reserved & 0xFFFFL));
-                        logInteractCancelled("break", x, y, z, (int) (reserved & 0xFFFFL));
-                        continue;
-                    }
-                    dispatchBukkit2(world, x, y, z, writtenState, (int) (reserved & 0xFFFFL),
-                            networkOrigin, actorEntityId, mining);
                 } else if (type == EventRing.EV_BLOCK_PLACE
                         || type == EventRing.EV_BLOCK_PLACE_WIDE) {
                     // P1-14 / P0：网络放块 → 真实 BlockPlaceEvent（b/reserved 字段布局不变）。
@@ -1430,21 +1436,30 @@ public final class Bootstrap {
                     // 再派发 BlockPlaceEvent（真实 Bukkit 顺序：交互 → 放置）。
                     // P0：交互被取消 → 不进入放块路径（Paper useItemOn：取消 → 不放置、
                     // 不扣物品）。C++ 已先写 store + 扣 1；这里 A-7 回滚，
-                    // 连接线程 place_refund 观察到回滚后向客户端纠正并退还物品。
+                    // 原生线程只根据该事件对应的成功回滚回执退还物品。
                     // P0：同上 —— interact 只对真实网络放块派发（a[61]=1）。
                     final boolean networkOrigin = wide && EventRing.isNetworkOrigin(a);
                     final McWorld world = networkOrigin
                             ? BukkitBridge.world(EventRing.blockDimension(reserved)) : bukkitWorld;
-                    if (world == null) continue;
-                    if (networkOrigin && dispatchInteractPlace(world, entityId, x, y, z,
-                            (itemId == 0xFFFF) ? -1 : itemId, face, null)) {
-                        interactCancelledPlaces++;
-                        rollbackBlockState(world, x, y, z, newState, oldState);
-                        logInteractCancelled("place", x, y, z, oldState);
-                        continue;
+                    final long sequence = firstSequence + i;
+                    final boolean tracked = networkOrigin && entityId > 0;
+                    int decision = BLOCK_CONFLICT;
+                    try {
+                        if (world == null) continue;
+                        final long handle = tracked ? NativeBridge.blockEventReceipt(sequence, 0) : 0;
+                        final int item = itemId == 0xFFFF ? -1 : itemId;
+                        final ItemStack original = placementStack(handle, entityId, item, newState, remaining);
+                        if (networkOrigin && dispatchInteractPlace(world, entityId, x, y, z, item, face, original)) {
+                            interactCancelledPlaces++;
+                            decision = rollbackBlockState(world, x, y, z, newState, oldState);
+                            logInteractCancelled("place", x, y, z, oldState);
+                            continue;
+                        }
+                        decision = dispatchBukkitPlace(world, x, y, z, newState, oldState, entityId,
+                                item, face, remaining, original);
+                    } finally {
+                        if (tracked) NativeBridge.blockEventReceipt(sequence, decision);
                     }
-                    dispatchBukkitPlace(world, x, y, z, newState, oldState, entityId,
-                            (itemId == 0xFFFF) ? -1 : itemId, face, remaining);
                 } else if (type == EventRing.EV_ENTITY_DAMAGE) {
                     // 事件生产者修复：真实客户端攻击实体（Use Entity 0x19 mouse=attack）。
                     // C++ 已在 tick 线程用 mc_combat_attack 结算（扣血/无敌帧/死亡/击退）；
@@ -1714,6 +1729,24 @@ public final class Bootstrap {
                                             : org.bukkit.inventory.EquipmentSlot.HAND;
     }
 
+    private static ItemStack placementStack(long handle, int entityId, int itemId, int state, int remaining) {
+        if (handle > 0) {
+            final var original = com.mcchajian.rt.inventory.InventoryBridge.placementSource(entityId, handle);
+            if (original != null) {
+                original.setAmount(remaining + 1);
+                return original;
+            }
+        }
+        final var held = com.mcchajian.rt.inventory.InventoryBridge.placementMaterial(itemId);
+        final var material = held != null ? held : BukkitBridge.materialOfState(state);
+        if (material == null || material == Material.AIR) return null;
+        // The producer knows whether it actually charged the slot. An older
+        // source can only report the game mode at dispatch.
+        final var player = handle == -1 ? com.mcchajian.rt.player.PlayerRegistry.get(entityId) : null;
+        final boolean creative = handle == -2 || player != null && player.getGameMode() == org.bukkit.GameMode.CREATIVE;
+        return new ItemStack(material, Math.max(1, remaining + (creative ? 0 : 1)));
+    }
+
     private static boolean dispatchInteractPlace(final McWorld world, final int entityId, final int x, final int y,
                                                  final int z, final int itemId, final int face,
                                                  final ItemStack original) {
@@ -1754,18 +1787,22 @@ public final class Bootstrap {
         return event.isCancelled() || event.useItemInHand() == org.bukkit.event.Event.Result.DENY;
     }
 
-    /**
-     * Restore an ordinary block only while the cancelled write remains visible.
-     */
-    private static void rollbackBlockState(final McWorld world, final int x, final int y, final int z,
-                                           final int expected, final int prior) {
+    // These results are per action. A later /setblock, explosion, fluid
+    // update or second interaction is never evidence of cancellation.
+    private static final int BLOCK_ACCEPTED = 1, BLOCK_NO_DROPS = 2,
+            BLOCK_RESTORED = 3, BLOCK_CONFLICT = 4;
+
+    private static int rollbackBlockState(final McWorld world, final int x, final int y, final int z,
+                                          final int expected, final int prior) {
+        final boolean restored;
         if (world.dimensionId() != 0) {
-            NativeBridge.worldRollbackInDimension(world.dimensionId(), x, y, z, expected, prior);
+            restored = NativeBridge.worldRollbackInDimension(world.dimensionId(), x, y, z, expected, prior) != 0;
         } else if (StoreView.isAttached()) {
-            NativeBridge.storeRollback(x, y, z, expected, prior);
-        } else if (WorldView.getState(x, y, z) == expected) {
-            WorldView.setState(x, y, z, prior);
+            restored = NativeBridge.storeRollback(x, y, z, expected, prior) != 0;
+        } else {
+            restored = WorldView.getState(x, y, z) == expected && WorldView.setState(x, y, z, prior);
         }
+        return restored ? BLOCK_RESTORED : BLOCK_CONFLICT;
     }
 
     /**
@@ -1781,7 +1818,7 @@ public final class Bootstrap {
                     && interactCancelLogs % PLACE_EVENT_LOG_STRIDE == 0L)) {
             System.out.printf("[interact] PlayerInteractEvent CANCELLED -> %s aborted "
                     + "(no Bukkit %sEvent): pos=(%d,%d,%d) rolledBackState=%d "
-                    + "(C++ sweep will send client correction)%n",
+                    + "(host will reconcile the event)%n",
                     kind, "break".equals(kind) ? "BlockBreak" : "BlockPlace",
                     x, y, z, state);
         }
@@ -1871,13 +1908,13 @@ public final class Bootstrap {
      * <p>计数：{@code dispatched} 会照常 +1（契约 §2「不发新的计数」指不新增计数行，
      * 但每次派发仍计入既有 {@code [bukkit.json] dispatched}），取消则同时计 {@code cancelled}。
      */
-    private static void dispatchBukkit2(final McWorld world, final int x, final int y, final int z,
+    private static int dispatchBukkit2(final McWorld world, final int x, final int y, final int z,
                                         final int writtenState, final int prevState, final boolean networkOrigin,
                                         final int actorEntityId, final MiningBreak mining) {
         final SimplePluginManager pm = bukkitPluginManager;
         if (pm == null) {
             if (mining != null) mining.commit();
-            return;
+            return BLOCK_ACCEPTED;
         }
         final BlockPreview preview = networkOrigin ? new BlockPreview(world, x, y, z, prevState) : null;
         final Block block = preview != null ? preview : world.getBlockAt(x, y, z);
@@ -1907,8 +1944,7 @@ public final class Bootstrap {
                 bukkitCancelled++;
             }
             // A-7：回滚必须经 C++（写段 + 刷槽、不发事件），不得 Java 直写权威段
-            rollbackBlockState(world, x, y, z, writtenState, prevState);
-            return;
+            return rollbackBlockState(world, x, y, z, writtenState, prevState);
         }
         if (mining != null) mining.commit();
         // Fabric：PlayerBlockBreakEvents.AFTER（破坏真的发生后才派发）。
@@ -1917,13 +1953,11 @@ public final class Bootstrap {
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventPlayer(eventPlayer),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(x, y, z),
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(prevState), null);
-        // P0：BlockBreakEvent#setDropItems(false) → 方块照破坏但不掉物品。
-        // 只有**网络破块**才有掉落确认路径（连接线程 sweep 的 break_drop 观察记录）；
-        // store 写入/覆盖层 commit 没有掉落路径，若也下发抑制会误伤同坐标后续网络破块，
-        // 故用事件 a[61] 的来源标记门控（abi.h MC_BLOCK_POS_FLAG_NETWORK）。
         if (networkOrigin && !event.isDropItems()) {
-            NativeBridge.cmdRingPublishDropGuard(world.dimensionId(), x, y, z);
+            if (actorEntityId <= 0) NativeBridge.cmdRingPublishDropGuard(world.dimensionId(), x, y, z);
+            return BLOCK_NO_DROPS;
         }
+        return BLOCK_ACCEPTED;
     }
 
     /**
@@ -2496,12 +2530,8 @@ public final class Bootstrap {
      *   <li>{@code itemInHand} 数量为位 35..46 的剩余量加上实际消耗，创造模式不额外加一。</li>
      * </ul>
      *
-     * <p><b>取消语义（P1-15）</b>：插件 {@code setCancelled(true)} →
-     * 1) 立即经 A-7 {@link NativeBridge#storeApplySilent} 把权威 store 回滚成 replacedState
-     *    （与破块路径同一原语，绝不 Java 直写权威段）；
-     * 2) 连接线程的 {@code place_refund} 观察记录会在 5 s 观察窗口内检测到回滚，向<b>所有
-     *    在线玩家</b>补发 Block Update(replacedState) 纠正客户端，并把已扣的 1 个物品退还
-     *    （C++ sweep；日志 `ROLLBACK CORRECTION` + `Place REFUND`）。
+     * <p>插件禁止放置时按状态做条件回滚。宿主按同一事件的环序号结算物品，
+     * 只有成功回滚才能退款。插件主动移除已允许的方块属于另一笔操作。
      *
      * <p>诚实边界：{@code entityId}/{@code itemId} 为 -1（未知）时不伪造 —— Player 取运行时
      * 玩家句柄（v1 单玩家模型），ItemStack 仅在注册表能解析出 Material 时构造，否则为 null。
@@ -2520,7 +2550,7 @@ public final class Bootstrap {
                                                           final int entityId, final int itemId,
                                                           final int face, final int remaining) {
         return buildBlockPlaceEvent(x, y, z, newState, oldState, entityId, itemId, face,
-                remaining, null, bukkitWorld);
+                remaining, null, bukkitWorld, false);
     }
 
     /** Paper's UseOn path exposes the proposed state during the listener, before the final CAS. */
@@ -2558,7 +2588,7 @@ public final class Bootstrap {
 
     private static McBlockPlaceEvent buildBlockPlaceEvent(final int x, final int y,
             final int z, final int newState, final int oldState, final int entityId,
-            final int itemId, final int face, final int remaining, final ItemStack preview, final McWorld world) {
+            final int itemId, final int face, final int remaining, final ItemStack original, final McWorld world, final boolean preview) {
         // 命中方块 = 放置位置 - 面法向（C++ 放块恒为 hit + normal，见 acceptor 说明）。
         int againstX = x;
         int againstY = y;
@@ -2586,7 +2616,7 @@ public final class Bootstrap {
                 // 未知面：不伪造方向，against 退回 placed 自身（日志字段 face=-1 可辨）。
                 break;
         }
-        final Block placed = preview != null
+        final Block placed = preview
                 ? new BlockPreview(world, x, y, z, newState)
                 : world.getBlockAt(x, y, z);
         final Block against = world.getBlockAt(againstX, againstY, againstZ);
@@ -2596,8 +2626,8 @@ public final class Bootstrap {
                 com.mcchajian.rt.player.PlayerRegistry.get(entityId);
         final Player player = (eventPlayer != null) ? eventPlayer : BukkitBridge.player();
         final ItemStack itemInHand;
-        if (preview != null) {
-            itemInHand = preview.clone();
+        if (original != null) {
+            itemInHand = original.clone();
         } else {
             final Material held = com.mcchajian.rt.inventory.InventoryBridge.placementMaterial(itemId);
             final Material material = held != null ? held : BukkitBridge.materialOfState(newState);
@@ -2615,17 +2645,17 @@ public final class Bootstrap {
                 entityId, itemId, face >= 8 ? face & 7 : face, newState, oldState, placementHand(face));
     }
 
-    private static void dispatchBukkitPlace(final McWorld world, final int x, final int y, final int z,
+    private static int dispatchBukkitPlace(final McWorld world, final int x, final int y, final int z,
                                             final int newState, final int oldState,
                                             final int entityId, final int itemId,
-                                            final int face, final int remaining) {
+                                            final int face, final int remaining, final ItemStack original) {
         final SimplePluginManager pm = bukkitPluginManager;
         if (pm == null) {
-            return;
+            return BLOCK_ACCEPTED;
         }
         final long t0 = System.nanoTime();
         final McBlockPlaceEvent event = buildBlockPlaceEvent(x, y, z, newState, oldState,
-                entityId, itemId, face, remaining, null, world);
+                entityId, itemId, face, remaining, original, world, false);
         // 一处派发 → 两个订阅者：同一次真实放置先 post 到 Forge 游戏总线
         // （BlockEvent.EntityPlaceEvent 可取消；无订阅者时零事件对象构造）。
         final Player forgePlacePlayer = event.getPlayer();
@@ -2636,7 +2666,7 @@ public final class Bootstrap {
         pm.call(event);
         final long dispatchNs = System.nanoTime() - t0;
         if (placeBenchActive) {
-            return;  // 微基准：只测"事件构造 + pm.call"，不做日志/计数/取消回滚
+            return BLOCK_ACCEPTED;  // 微基准：只测"事件构造 + pm.call"，不做日志/计数/取消回滚
         }
         placeDispatchSamples++;
         if (placeDispatchSamples <= PLACE_COLD_SAMPLES) {
@@ -2668,13 +2698,13 @@ public final class Bootstrap {
                             + eventItem.getAmount(),
                     who, event.isCancelled() ? 1 : 0, dispatchNs);
         }
-        if (event.isCancelled() || forgeCancelled) {
+        if (event.isCancelled() || !event.canBuild() || forgeCancelled) {
             placeCancelled++;
             if (event.isCancelled()) {
                 bukkitCancelled++;
             }
             final long r0 = System.nanoTime();
-            rollbackBlockState(world, x, y, z, newState, oldState);
+            final int result = rollbackBlockState(world, x, y, z, newState, oldState);
             final long rollbackNs = System.nanoTime() - r0;
             placeRollbackSamples++;
             if (placeRollbackFirstNs < 0L) {
@@ -2694,10 +2724,12 @@ public final class Bootstrap {
                         && placeEventLogs % PLACE_EVENT_LOG_STRIDE == 0L)) {
                 System.out.printf("[place] BlockPlaceEvent CANCELLED by plugin pos=(%d,%d,%d) "
                         + "-> A-7 rollback to replacedState=%d ns=%d "
-                        + "(client Block Update correction + item refund by C++ sweep)%n",
+                        + "(host will settle this receipt)%n",
                         x, y, z, oldState, rollbackNs);
             }
+            return result;
         }
+        return BLOCK_ACCEPTED;
     }
 
     // 0 denies, 1 removes with Bukkit drop suppression, 2 removes and drops contents.
@@ -2823,7 +2855,7 @@ public final class Bootstrap {
         final SimplePluginManager pm = bukkitPluginManager;
         if (pm == null) return true;
         final McBlockPlaceEvent single = buildBlockPlaceEvent(x, y, z, newState, oldState,
-                entityId, itemId, face, amount - 1, hand.before(), world);
+                entityId, itemId, face, amount - 1, hand.before(), world, true);
         final BlockPreview preview = (BlockPreview) single.getBlockPlaced();
         final org.bukkit.event.block.BlockPlaceEvent event = other == null ? single
                 : new org.bukkit.event.block.BlockMultiPlaceEvent(preview,

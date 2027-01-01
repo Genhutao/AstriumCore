@@ -1,0 +1,11 @@
+name: PlacementReceiptProbe
+version: "1.0"
+main: probe.PlacementReceiptProbe
+api-version: "1.21"
+commands:
+  receiptprobe:
+    description: Distinguish a placement veto from an accepted placement followed by a block update
+    permission: receiptprobe.admin
+permissions:
+  receiptprobe.admin:
+    default: op

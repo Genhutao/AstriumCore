@@ -160,12 +160,7 @@
 // ---------------------------------------------------------------------------
 //  P0：BlockBreakEvent#setDropItems(false) 的下行抑制登记表（全局作用域）
 //
-//  Java tick 线程派发完 BlockBreakEvent 后发现 isDropItems()==false，经 0-JNI 的
-//  "store 直写通知环"发一条 flags=kCmdRingFlagDropGuard 通知；store.cpp 的
-//  cmd_ring_drain 调 play_note_block_break_drop_suppressed 登记（本表）。
-//  连接线程的 sweep 在"确认掉落"（窗口结束、store 仍是 air）时先调
-//  play_break_drop_suppressed：命中 = 插件不要掉落 -> 不 spawn item entity；
-//  未命中 = 默认允许（真实 Bukkit 默认 true）。
+//  仅供未携带事件结果回执的旧 Java 运行时使用。当前网络操作使用事件序号。
 //  键 = 精确坐标；消费即失效；5 s TTL / 128 条上限，过期自动清理。
 // ---------------------------------------------------------------------------
 namespace {
@@ -1091,6 +1086,9 @@ struct PlaySlot : PlayOutbox {
     //   （Paper ServerPlayer.containerMenu.broadcastChanges() 语义）。
     // Serialize this player's menu state and snapshot publication across producers.
     std::mutex inventory_sync_mutex;
+    // A delayed mutation may settle while the connection holds its menu lock.
+    // Retry the view only. Never run the inventory transaction a second time.
+    std::atomic<bool> inventory_view_dirty{false};
     std::atomic<std::shared_ptr<const mc::net::PlayerGridView>> player_grid;
     mc::net::PlayInventoryItem inventory_baseline[mc::net::kPlayInventorySyncSlots];
     bool inventory_baseline_valid = false;
@@ -1422,6 +1420,8 @@ struct InventoryJni {
     jmethodID return_menu_cursor = nullptr;
     jmethodID smithing_trim = nullptr;
     jmethodID crafting_components = nullptr;
+    jmethodID take_placement_debit = nullptr;
+    jmethodID finish_placement_debit = nullptr;
     jmethodID prepare_checked_placement = nullptr;
     jmethodID preview_replacing_placement = nullptr;
     jmethodID prepare_resolved_placement = nullptr;
@@ -2189,6 +2189,10 @@ bool inventory_jni_ensure() {
             jni.commit_animal_food = consume_food;
         } else inventory_jni_note_exception(env, "RegisterNatives(applyAnimalFood)");
     }
+    jni.take_placement_debit = env->GetStaticMethodID(jni.cls, "takePlacementDebit", "(IJ)J");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jni.finish_placement_debit = env->GetStaticMethodID(jni.cls, "finishPlacementDebit", "(IIIJZ)I");
+    if (env->ExceptionCheck()) env->ExceptionClear();
     const jmethodID preview = env->GetStaticMethodID(jni.cls, "previewManagedPlacement", "(IIF)J");
     if (env->ExceptionCheck()) env->ExceptionClear();
     const jmethodID commit = env->GetStaticMethodID(jni.cls, "commitManagedPlacement", "(IJZJ)Z");
@@ -5843,7 +5847,7 @@ long long inventory_preview_offhand(std::uint32_t expected, int resolved, int fa
 
 long long inventory_place_held_block_at(int clicked_face, float player_yaw, bool instabuild,
                                         int tx, int ty, int tz, float click_offset_y,
-                                        std::uint32_t expected, int resolved, bool combined) {
+                                        std::uint32_t expected, int resolved, bool combined, jlong& debit) {
     InventoryJni& jni = inventory_jni();
     if (!inventory_jni_ensure() || jni.place_held_block_at == nullptr) {
         return 0LL;
@@ -5872,6 +5876,20 @@ long long inventory_place_held_block_at(int clicked_face, float player_yaw, bool
     if (env->ExceptionCheck() == JNI_TRUE) {
         inventory_jni_note_exception(env, "placeHeldBlock(at)");
         value = 0LL;
+    }
+    if (value & (1LL<<51)) {
+        // This staging slot belongs to the currently attached Java thread.
+        // Claim the original stack before detaching, even on ephemeral workers.
+        if (jni.take_placement_debit && jni.finish_placement_debit)
+            debit = env->CallStaticLongMethod(jni.cls, jni.take_placement_debit, t_inventory_entity_id, value);
+        if (env->ExceptionCheck()) {
+            inventory_jni_note_exception(env, "takePlacementDebit");
+            debit = 0;
+        }
+        if (debit<=0) {
+            log_net("play placement: missing item debit for entity=%d, world unchanged",t_inventory_entity_id);
+            value = 0;
+        }
     }
     inventory_detach(jni, attached);
     return static_cast<long long>(value);
@@ -5915,6 +5933,26 @@ int inventory_rollback_held_block(int slot, int state) {
     return static_cast<int>(inventory_call3(
         inventory_jni().rollback_held_block, t_inventory_entity_id, slot, state,
         "rollbackHeldBlock", 0));
+}
+
+int finish_placement_debit(int actor,int slot,int state,jlong handle,bool refund) {
+    if (!refund && !handle) return 1;
+    const InventoryEntityScope scope(actor);
+    InventoryJni& jni=inventory_jni();
+    if (!inventory_jni_ensure()) return 0;
+    if (!jni.finish_placement_debit)
+        return !handle && refund ? inventory_rollback_held_block(slot,state) : 0;
+    bool attached=false;
+    JNIEnv* env=inventory_attach(jni,attached);
+    if (!env) return -1;
+    int result=env->CallStaticIntMethod(jni.cls,jni.finish_placement_debit,actor,slot,state,handle,
+                                           refund ? JNI_TRUE : JNI_FALSE);
+    if (env->ExceptionCheck()) {
+        inventory_jni_note_exception(env,"finishPlacementDebit");
+        result=0;
+    }
+    inventory_detach(jni,attached);
+    return result;
 }
 
 std::string inventory_summary() {
@@ -6184,8 +6222,7 @@ bool inventory_send_held_slot_sync(const PlaySlotPtr& slot, std::uint64_t conn_i
  *
  * L-P2-04：**不能广播**。旧实现把"最近登记的背包"的槽内容发给所有连接 —— 多玩家时
  * B 的客户端会被告知它自己的某个槽变成了 A 的物品（客户端背包与服务端不一致）。
- * 变更发生在 sweep（任意连接线程）里，所以实体身份必须显式传进来（记录在
- * PendingBlockRollback.payload_entity_id），不能依赖 thread_local。
+ * 退款和拾取均在宿主线程结算，必须显式传入原玩家身份。
  *
  * @return 成功发送到的玩家数（0 = 该玩家已断开/该槽为空/桥未就绪）
  */
@@ -6310,12 +6347,6 @@ void play_inventory_broadcast_changes(std::uint64_t conn_index, const char* trig
         inventory_acknowledge(slot, items, revision);
     }
 }
-
-// （已删除）broadcast_inventory_sync(0x67 + 0x12 全服广播)：R1 审计确认 0 调用者，
-// 且语义与 L-P2-04 相反 —— 它把"最近登记"的整包背包发给**所有**连接，多玩家时
-// B 的客户端会看到 A 的背包。真实回退路径是 inventory_sync_slot_to_player(entity_id,
-// slot)：sweep 退款（rollbackHeldBlock）与破块入包都按 PendingBlockRollback.payload_entity_id
-// 路由（见 sweep_block_rollback_watches / handle_play_break 的调用点）。
 
 // ---------------------------------------------------------------------------
 //  世界时间 / 天气：状态机（mc_worldtime）→ POD 快照 → 广播
@@ -9688,7 +9719,7 @@ void itemdrop_net_tick() {
     publish_item_views(slots, store);
 }
 
-/** 连接线程（破块 sweep "确认未取消"分支）：把产物丢进 spawn 队列，tick 线程统一生成。 */
+/** 把确认掉落的产物放入生成队列。 */
 /** 连接线程通用入队（锁保护 + 背压；调用方已校验 item_id/count）。true = 已入队。 */
 bool enqueue_itemdrop_spawn(PendingItemDropSpawn pending) {
     // 背压：宿主 tick 线程每 tick 都会 drain 本队列（20 TPS），正常永远不满；若宿主
@@ -9709,7 +9740,7 @@ bool enqueue_itemdrop_spawn(PendingItemDropSpawn pending) {
     return true;
 }
 
-/** 连接线程（破块 sweep "确认未取消"分支）：把产物丢进 spawn 队列，tick 线程统一生成。 */
+/** 把确认掉落的产物放入生成队列。 */
 void queue_itemdrop_spawn(int block_x, int block_y, int block_z, int item_id, int count, int dimension) {
     if (item_id <= 0 || count <= 0) {
         return;  // 明确不生成（由调用方记录原因）
@@ -9763,34 +9794,6 @@ bool queue_itemdrop_spawn_for_player(double x, double y, double z, int item_id, 
 }
 
 // ---------------------------------------------------------------------------
-//  N5 修复（审计 [严重度: 高] #1）：插件取消破块/放块后的**客户端补偿**（方案 B）
-//
-//  现状：网络线程收到 STOP_DESTROY_BLOCK 后立即写 store(air) → 广播 Block Update(0)
-//  + 回 Block Changed Ack(0x04)；插件事件（EV_BLOCK2 → Bukkit BlockBreakEvent）要等
-//  Java tick 线程下一次 drainEvents 才派发。插件取消时既有 A-7 路径用
-//  mc_store_apply_silent 把 store **静默**回滚成 prevState —— 不发任何包，客户端
-//  （含操作者的本地预测）便长期停在"方块已消失"的错误状态（审计 #1 高危）。
-//
-//  修复（不改既有立即写/广播语义，只补纠正通道；方案 A 需要 tick 线程内写/广播的
-//  回调通道，见交付说明）：
-//    · 一次真正写 store 且已向桥推 EV_BLOCK2（= 可能被插件取消）之后，登记一条
-//      观察记录 {pos, 已写入 state, 写入前 state, deadline}；
-//    · 每个连接线程在自己的 ≤200 ms 读循环里 sweep 这张共享表（进程内互斥）：
-//        - store 仍 == 已写入 state → 插件未取消（或事件尚未派发），继续等；
-//        - store == 写入前 state → A-7 回滚已落地（插件取消）→ 立即向**所有在线
-//          玩家**（含操作者与其他玩家）广播 Block Update(0x08, state=写入前 state)，
-//          客户端恢复成服务端权威状态；
-//        - store 是第三个值（被后续写入覆盖）→ 静默作废（不发多余包）；
-//        - 超过观察窗口（无插件/无桥、事件被丢弃等）→ 静默作废：不取消时客户端
-//          只收到原来的那一个 Block Update(0)，零多余包。
-//  不新增线程、不新增 JNI 面：复用连接线程既有的 wait_readable(200) 循环。
-// ---------------------------------------------------------------------------
-constexpr auto kBlockRollbackWatchWindow = std::chrono::seconds(5);
-// 破块掉落确认窗口（审计 #4）：写入 air 后先等插件的 BlockBreakEvent 结果，
-// 窗口内 store 仍是 air 才发放掉落；A-7 回滚把 store 恢复成原 state = 插件取消 -> 不发放。
-// 窗口取值：Java tick 线程在下一 tick（默认 50ms）内就会派发事件，600ms 足够覆盖
-// 事件环 drain 延迟；无插件通道（bridge absent）时根本不登记观察、立即发放。
-constexpr auto kBlockDropConfirmWindow = std::chrono::milliseconds(600);
 // P1-14：放块耗时剖析的冷启动样本数（前 N 次含 JNI/JIT 预热，不计入热路径均值）。
 constexpr std::uint64_t kPlaceProfileWarmup = 10;
 // 创造模式 Set Creative Mode Slot(0x37)：耗时分段采样的冷启动样本数（同样单列）。
@@ -9798,83 +9801,12 @@ constexpr std::uint64_t kCreativeProfileWarmup = 10;
 // 创造槽明细日志上限（高频恶意客户端不刷日志；拒绝原因各自计数仍完整）。
 constexpr std::uint64_t kCreativeDetailLogLimit = 8;
 
-/** 观察记录种类（决定"确认/取消"时除了补发 Block Update 还要做什么）。 */
-enum class BlockWatchKind : int {
-    correction_only = 0,  // 仅取消时补发 Block Update（旧语义，保留给无附加动作的写入）
-    break_drop = 1,       // 破块：确认未被取消 -> 掉落入包；取消 -> 不发放
-    place_refund = 2,     // 放块：取消（A-7 回滚）-> 把已扣的 1 个物品退还
-};
-
 // task-193：容器（hopper/dispenser/brewing 等）破坏时内容物掉落项（原型物品；
 // 磁盘组件载荷不随破块掉落物往返，与 managed 破块路径同一边界）。
 struct PendingContainerDrop {
     std::int32_t item_id = 0;
     std::int32_t count = 0;
 };
-
-struct PendingBlockRollback {
-    int x = 0;
-    int y = 0;
-    int z = 0;
-    // B2：写入所属维度（sweep 可能在切换维度后由任意连接线程执行，必须按维度读回）。
-    int dimension = 0;
-    std::uint32_t written_state = 0;  // 网络层已写入并广播过的 state
-    std::uint32_t restore_state = 0;  // 插件取消后 A-7 回滚成的 state（写入前值）
-    std::chrono::steady_clock::time_point deadline{};
-    BlockWatchKind kind = BlockWatchKind::correction_only;
-    // L-P2-04：这笔写入所属的玩家（网络 entity_id）。sweep 在**任意连接线程**执行，
-    // 退款/掉落入包必须按这个身份路由背包，不能依赖"最近登记"或 sweep 线程的局部键。
-    int payload_entity_id = -1;
-    int payload_slot = -1;            // place_refund：被扣减的本地槽（0..40）
-    std::uint32_t payload_state = 0;  // place_refund：方块 default state（还原材料）
-    int drop_amount = 0;              // break_drop：待发放数量
-    // break_drop：容器内容物（破坏确认后生成 item entity；插件取消则不发放）。
-    std::vector<PendingContainerDrop> container_drops;
-};
-std::mutex g_block_rollback_mutex;
-std::vector<PendingBlockRollback> g_block_rollbacks;
-
-void remember_block_rollback_watch(int x, int y, int z, std::uint32_t written_state,
-                                   std::uint32_t restore_state,
-                                   BlockWatchKind kind = BlockWatchKind::correction_only,
-                                   int payload_entity_id = -1,
-                                   int payload_slot = -1,
-                                   std::uint32_t payload_state = 0U,
-                                   int drop_amount = 0,
-                                   std::vector<PendingContainerDrop> container_drops = {}) {
-    if (written_state == restore_state) {
-        return;  // 没有实际变化：既不会有插件事件，也不会有回滚
-    }
-    PendingBlockRollback entry;
-    entry.x = x;
-    entry.y = y;
-    entry.z = z;
-    {
-        const int d = mc_store_dimension(mc_store_current());
-        entry.dimension = d >= 0 && d <= 2 ? d : 0;
-    }
-    entry.written_state = written_state;
-    entry.restore_state = restore_state;
-    entry.kind = kind;
-    entry.payload_entity_id = payload_entity_id;
-    entry.payload_slot = payload_slot;
-    entry.payload_state = payload_state;
-    entry.drop_amount = drop_amount;
-    entry.container_drops = std::move(container_drops);
-    entry.deadline = std::chrono::steady_clock::now()
-                     + ((kind == BlockWatchKind::break_drop) ? kBlockDropConfirmWindow
-                                                             : kBlockRollbackWatchWindow);
-    std::lock_guard<std::mutex> guard(g_block_rollback_mutex);
-    // 同一坐标只保留最新一次写入的观察记录（旧记录的"已写入 state"已过时）。
-    g_block_rollbacks.erase(
-        std::remove_if(g_block_rollbacks.begin(), g_block_rollbacks.end(),
-                       [x, y, z, dim = entry.dimension](const PendingBlockRollback& item) {
-                           return item.x == x && item.y == y && item.z == z &&
-                                  item.dimension == dim;
-                       }),
-        g_block_rollbacks.end());
-    g_block_rollbacks.push_back(entry);
-}
 
 // 把容器内容物入队为掉落物实体（tick 线程统一 spawn + Add Entity 广播）。
 std::size_t queue_container_drops(int x, int y, int z,
@@ -9894,194 +9826,8 @@ std::size_t queue_container_drops(int x, int y, int z,
     return queued;
 }
 
-// 把"确实被插件取消（A-7 回滚已落地）"的写入补一条 Block Update 纠正包。
-// 返回本次补发的纠正包条数（0 = 没有取消，或决策尚未发生；均不发包）。
-std::size_t sweep_block_rollback_watches() {
-    std::vector<PendingBlockRollback> batch;
-    {
-        std::lock_guard<std::mutex> guard(g_block_rollback_mutex);
-        if (g_block_rollbacks.empty()) {
-            return 0;
-        }
-        batch.swap(g_block_rollbacks);
-    }
-    mc_chunk_store* store = mc_store_current();
-    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-    std::vector<PendingBlockRollback> keep;
-    std::size_t corrections = 0;
-    for (const PendingBlockRollback& entry : batch) {
-        if (store == nullptr) {
-            // store 已卸载：没有权威状态可读。掉落/退还都保守作废（不凭空给物品）。
-            if (entry.kind != BlockWatchKind::correction_only) {
-                log_net_hot("play watch %s pos=(%d,%d,%d): store detached -> drop/refund "
-                        "abandoned (no fabricated items)",
-                        entry.kind == BlockWatchKind::break_drop ? "break_drop"
-                                                                 : "place_refund",
-                        entry.x, entry.y, entry.z);
-            }
-            continue;
-        }
-        // B2：按写入维度读回权威 store（否则切换维度后同坐标读到 air 会误判为"已回滚"）。
-        auto* entry_store = entry.dimension == mc_store_dimension(store)
-            ? store : mc_store_dimension_store(entry.dimension);
-        if (!entry_store) continue;
-        const std::uint32_t current =
-            mc::net::play_store_read_block(entry_store, entry.x, entry.y, entry.z);
-        if (current == entry.written_state) {
-            if (now < entry.deadline) {
-                keep.push_back(entry);  // 窗口内：插件决策可能还没发生
-                continue;
-            }
-            if (entry.kind == BlockWatchKind::break_drop) {
-                // 审计 #4：确认窗口结束仍是"已写成 air" = 插件没有取消（或没有事件通道）。
-                // 此刻才发放掉落 —— 取消的破块永远不会走到这里（store 会被 A-7 回滚）。
-                //
-                // P1-10 接线后：产物**不再直接入包**，而是排队交给宿主 tick 线程生成
-                // 真实掉落物实体（itemdrop 侧车，单写者 = tick 线程），客户端收到
-                // Add Entity(0x01,type=71) + Set Entity Data(0x61) 后可看见/可拾取。
-                // P0：BlockBreakEvent#setDropItems(false) —— 方块照破坏但**不产生掉落物**
-                // （Paper ServerPlayerGameMode：dropItems=false 时不 spawn item entity）。
-                // Java 在事件派发后经通知环登记；这里消费登记项，命中则不 spawn。
-                if (!mc::net::g_do_tile_drops.load(std::memory_order_relaxed)) {
-                    // round 140：doTileDrops=false —— 仅抑制方块本体（及战利品表）掉落；
-                    // 方块照常破坏；容器内容物走下方独立 container_drops 路径仍会掉落
-                    // （vanilla：containers still drop their contents, but not themselves）。
-                    log_net_hot("play Block Break drop SUPPRESSED by doTileDrops=false: "
-                            "pos=(%d,%d,%d) state=%u (%s) -> NO block item entity spawned "
-                            "(block is still broken; container contents still drop)",
-                            entry.x, entry.y, entry.z, entry.restore_state,
-                            inventory_material_name(static_cast<int>(entry.restore_state))
-                                    .c_str());
-                } else if (mc::net::play_break_drop_suppressed(entry.x, entry.y, entry.z, entry.dimension)) {
-                    log_net_hot("play Block Break drop SUPPRESSED by "
-                            "BlockBreakEvent#setDropItems(false): pos=(%d,%d,%d) state=%u "
-                            "(%s) -> NO item entity spawned (plugin requested no drops; "
-                            "block is still broken)",
-                            entry.x, entry.y, entry.z, entry.restore_state,
-                            inventory_material_name(static_cast<int>(entry.restore_state))
-                                    .c_str());
-                    continue;
-                } else {
-                const int drop_state = static_cast<int>(entry.restore_state);
-                const std::string drop_name = inventory_material_name(drop_state);
-                // 第 31 轮：先走真实方块战利品表（数据包 + 模组 jar；/setblock destroy 同源）。
-                // pairs==0 = 表真实求值为无掉落；pairs<0 = 无表/含不支持字段 → 回退旧路径。
-                int tbl_ids[32];
-                int tbl_counts[32];
-                const int tbl_pairs =
-                    inventory_block_drop_stacks(drop_state, entry.payload_entity_id,
-                                                tbl_ids, tbl_counts, 32, entry.dimension,
-                                                entry.x, entry.y, entry.z);
-                if (tbl_pairs == 0) {
-                    log_net_hot("play Block Break drop: pos=(%d,%d,%d) state=%u (%s) -> "
-                            "block loot table evaluated to NO drops (explicit)",
-                            entry.x, entry.y, entry.z, entry.restore_state,
-                            drop_name.empty() ? "?" : drop_name.c_str());
-                } else if (tbl_pairs > 0) {
-                    int queued = 0;
-                    int total = 0;
-                    for (int pi = 0; pi < tbl_pairs; ++pi) {
-                        if (tbl_ids[pi] <= 0 || tbl_counts[pi] <= 0) {
-                            continue;
-                        }
-                        queue_itemdrop_spawn(entry.x, entry.y, entry.z, tbl_ids[pi],
-                                             tbl_counts[pi], entry.dimension);
-                        ++queued;
-                        total += tbl_counts[pi];
-                    }
-                    log_net_hot("play Block Break drop CONFIRMED from block loot table: "
-                            "pos=(%d,%d,%d) state=%u (%s) -> %d stack(s) / %d item(s) queued "
-                            "(itemdrop sidecar; tick 线程统一生成 + Add Entity 广播)",
-                            entry.x, entry.y, entry.z, entry.restore_state,
-                            drop_name.empty() ? "?" : drop_name.c_str(), queued, total);
-                } else {
-                const int item_id = inventory_network_item_id_of_state(drop_state);
-                if (item_id > 0) {
-                    queue_itemdrop_spawn(entry.x, entry.y, entry.z, item_id,
-                                         entry.drop_amount, entry.dimension);
-                    log_net_hot("play Block Break drop CONFIRMED (plugin event not cancelled "
-                            "within confirm window): pos=(%d,%d,%d) state=%u (%s) -> "
-                            "item entity SPAWN queued (itemId=%d count=%d; tick 线程统一 "
-                            "生成 + Add Entity 广播)",
-                            entry.x, entry.y, entry.z, entry.restore_state,
-                            drop_name.empty() ? "?" : drop_name.c_str(), item_id,
-                            entry.drop_amount);
-                } else {
-                    // 该 state 没有对应 item 形态（注册表/桥不可用）：不生成实体，
-                    // 明确记录（绝不伪造 item id / 不静默丢物品）。
-                    log_net_hot("play Block Break drop CONFIRMED: pos=(%d,%d,%d) state=%u "
-                            "(%s) -> NO item registry id (itemId=%d) => no item entity "
-                            "spawned (不伪造掉落物)",
-                            entry.x, entry.y, entry.z, entry.restore_state,
-                            drop_name.empty() ? "?" : drop_name.c_str(), item_id);
-                }
-                }
-                }
-                // task-193：容器内容物（hopper/dispenser/brewing 等）在破坏确认后同样
-                // 生成掉落物实体；已取消（A-7 回滚）走不到这里 → 不会复制内容物。
-                if (!entry.container_drops.empty()) {
-                    const std::size_t queued = queue_container_drops(
-                        entry.x, entry.y, entry.z, entry.container_drops, entry.dimension);
-                    log_net_hot("play Block Break container contents drop CONFIRMED: "
-                            "pos=(%d,%d,%d) stacks=%zu queued=%zu -> item entity SPAWN "
-                            "queued (itemdrop sidecar)",
-                            entry.x, entry.y, entry.z, entry.container_drops.size(),
-                            queued);
-                }
-            }
-            // 其它 kind：窗口结束仍是已写入 state = 未取消，不收任何补偿。
-            continue;
-        }
-        if (current != entry.restore_state) {
-            continue;  // 被后续写入覆盖：旧观察记录不再适用，不发多余包
-        }
-        // current == restore_state：A-7 回滚已落地 = 插件取消了这次写入。
-        const std::uint64_t recipients =
-            broadcast_play_block_update(entry.x, entry.y, entry.z, entry.restore_state,
-                                        entry.dimension);
-        ++corrections;
-        log_net_hot("play Block Update(0x%X) ROLLBACK CORRECTION pos=(%d,%d,%d) "
-                "restored_state=%u (plugin cancelled; A-7 rollback wrote %u over the "
-                "just-broadcast %u) -> %llu player(s)",
-                static_cast<unsigned>(mc::net::kPlayClientboundBlockUpdate), entry.x,
-                entry.y, entry.z, entry.restore_state, entry.restore_state,
-                entry.written_state, static_cast<unsigned long long>(recipients));
-        if (entry.kind == BlockWatchKind::break_drop) {
-            // 审计 #4：取消的破块不发放掉落（此前"先入包"会把方块变成可复制物品）。
-            log_net_hot("play Block Break drop CANCELLED: pos=(%d,%d,%d) state=%u "
-                    "(plugin cancelled BlockBreakEvent; A-7 rolled the block back -> "
-                    "NO drop granted, inventory unchanged)",
-                    entry.x, entry.y, entry.z, entry.restore_state);
-            continue;
-        }
-        if (entry.kind == BlockWatchKind::place_refund) {
-            // 审计 #3 对称路径：插件取消了这次"放置"（EV_BLOCK2 被取消 -> 方块回滚），
-            // 已扣的 1 个物品必须退还，否则"取消放块"等于凭空消耗。
-            //
-            // L-P2-04：sweep 可能在**另一条连接线程**里执行（谁先醒谁 sweep），所以
-            // 背包路由必须用记录里的 payload_entity_id（= 放块那个玩家），不能依赖
-            // 本线程的 thread_local，也不能广播给所有连接。
-            const InventoryEntityScope refund_scope(entry.payload_entity_id);
-            const int refunded = inventory_rollback_held_block(
-                entry.payload_slot, static_cast<int>(entry.payload_state));
-            log_net_hot("play Place REFUND: pos=(%d,%d,%d) state=%u slot=%d entity_id=%d "
-                    "refunded=%d (plugin cancelled -> block rolled back; item returned)",
-                    entry.x, entry.y, entry.z, entry.payload_state, entry.payload_slot,
-                    entry.payload_entity_id, refunded);
-            if (refunded > 0) {
-                // 性能：退还的是已知单槽 -> 只发 0x6A 给该玩家自己，不发整包/不广播。
-                (void)inventory_sync_slot_to_player(entry.payload_entity_id,
-                                                    entry.payload_slot,
-                                                    "place cancelled refund");
-            }
-        }
-    }
-    if (!keep.empty()) {
-        std::lock_guard<std::mutex> guard(g_block_rollback_mutex);
-        g_block_rollbacks.insert(g_block_rollbacks.end(), keep.begin(), keep.end());
-    }
-    return corrections;
-}
+void refresh_inventory_view(const PlaySlotPtr& owner,int local);
+#include "block_actions.inl"
 
 // 玩家发言（Player Chat 0x3F 版）：发给全部在线玩家（含发送者自己 = vanilla 回显）。
 std::uint64_t broadcast_play_player_chat(const std::uint8_t sender_uuid[16],
@@ -16576,6 +16322,35 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
 }
 
 #include "menu_bridge.inl"
+
+// Inspect the menu that is open *now*. A player can start a placement and
+// open a workbench while its listener is still running. Window zero would
+// clear the displayed cursor and leave the real window's lower slots stale.
+void refresh_inventory_view(const PlaySlotPtr& owner,int local) {
+    if (!owner || owner->closed) return;
+    menu_bridge::Access access;
+    if (!access.begin(owner->entity_id)) {
+        owner->inventory_view_dirty.store(true,std::memory_order_release);
+        return;
+    }
+    if (access.slot!=owner) return;
+    auto& runtime=*access.owner;
+    const InventoryEntityScope scope(owner->entity_id);
+    if (runtime.open_window_kind==kOpenWindowNone && local>=0) {
+        access.inventory.unlock(); // inventory_sync_slot_to_player takes this lock
+        (void)inventory_sync_slot_to_player(owner->entity_id,local,"place cancelled refund");
+        return;
+    }
+    StoredWindow view;
+    if (runtime.open_window_kind!=kOpenWindowNone &&
+        (!access.read_top(view) || !encode_stored_window(view))) {
+        // A normal poll will validate an invalidated block/menu and close it.
+        owner->inventory_view_dirty.store(true,std::memory_order_release);
+        return;
+    }
+    if (!menu_bridge::send(runtime,view))
+        owner->inventory_view_dirty.store(true,std::memory_order_release);
+}
 #include "menu_drag.inl"
 
 bool handle_play_window_click(std::uint64_t conn_index,
@@ -17364,8 +17139,7 @@ bool play_release_use_action_handled(std::uint64_t conn_index, PlayRuntime& runt
 //       由既有 A-7 静默回滚，见 play_state.h N5 注释）；
 //    4) Block Changed Ack(0x04) 给操作者（破坏动作进入本函数时即回）；Block
 //       Update(0x08) 广播给所有玩家。
-//    5) 审计 #1 修复：登记观察记录；tick 线程回滚落地后由 sweep 向所有在线玩家补发
-//       Block Update(旧 state)（见 remember_block_rollback_watch/sweep_block_rollback_watches）。
+//    5) 在主线程按事件序号确认取消、禁止掉落或正常掉落。
 //  返回值：false = 协议错误（截断/非法字段 → 断开）；校验失败只拒绝该包。
 // ---------------------------------------------------------------------------
 // Network threads only capture the observed target. Destination selection,
@@ -17680,8 +17454,13 @@ bool handle_play_player_action(std::uint64_t conn_index,
     // reserved 高位带上，Java 侧据此构造真实 BlockBreakEvent.getPlayer()（不再是 null）。
     const std::int32_t break_actor_entity_id =
         (runtime.slot != nullptr) ? runtime.slot->entity_id : -1;
-    const mc::net::PlayStoreWriteResult write = mc::net::play_store_write_block(
-        store, action.x, action.y, action.z, old_state, 0U, nullptr, break_actor_entity_id);
+    block_actions::Action receipt{};
+    receipt.x=action.x; receipt.y=action.y; receipt.z=action.z;
+    receipt.restore_state=old_state;
+    receipt.actor=break_actor_entity_id;
+    receipt.drop_amount=action_gamemode==0 && old_state!=0U ? 1 : 0;
+    receipt.container_drops=std::move(container_drops);
+    const auto write=block_actions::write(store,receipt,nullptr);
     if (!write.ok) {
         ++runtime.break_rejected;
         log_net("play conn=%llu Block Break(0x%X) pos=(%d,%d,%d) REJECTED: store write "
@@ -17724,35 +17503,14 @@ bool handle_play_player_action(std::uint64_t conn_index,
             write.event_queued
                 ? "EV_BLOCK2 queued for plugin dispatch (BlockBreakEvent on Java tick thread)"
                 : "bridge absent (no JVM/plugin dispatch): event NOT queued");
-    // 审计 #1 高危修复（方案 B）：这次写入已广播、且插件可能取消（EV_BLOCK2 已入环）。
-    // 登记观察记录；若 A-7 回滚把 store 恢复成 old_state，sweep 会向所有在线玩家补发
-    // Block Update(old_state)，让客户端（操作者预测 + 其他玩家）与权威状态一致。
-    //
-    // 审计 #4 高危修复：掉落**不在**这里入包 —— 先登记 break_drop 观察记录，等
-    // 确认窗口结束（store 仍是 air = 插件没有取消）后才由 sweep 发放；
-    // 若 A-7 回滚（插件取消）则只补发 Block Update、绝不发放掉落（否则 = 复制方块）。
-    //
-    // A2（P0）：vanilla `ServerPlayerGameMode.destroyBlock` 对 **creative** 只
-    // removeBlock、**不生成掉落物/不入背包**（Paper 实测 creative 破块 0 个
-    // spawn_entity）。因此只有 survival(0) 才登记掉落：creative/adventure/
-    // spectator 一律不发放（也不登记观察记录，sweep 不会多包）。创造 START 与
-    // 生存 STOP 共用本路径，故创意立即毁块天然无掉落。
-    // 注：有效模式已在上方"破坏动作"处取过一次（action_gamemode），这里直接复用。
+    // A successful publication may already have a Java decision. Only that
+    // exact decision can grant loot, including when the cell was refilled.
+    block_actions::published(write.event_sequence);
     if (old_state != 0U && action_gamemode == 0) {
-        if (write.event_queued) {
-            const int actor_entity_id = runtime.slot ? runtime.slot->entity_id : -1;
-            remember_block_rollback_watch(action.x, action.y, action.z, 0U, old_state,
-                                          BlockWatchKind::break_drop, actor_entity_id,
-                                          -1, 0U, 1, std::move(container_drops));
-            log_net_hot("play conn=%llu Block Break drop DEFERRED: state=%u (%s) -> wait for "
-                    "plugin event result (confirm_window=%lldms; cancelled -> no drop)",
-                    static_cast<unsigned long long>(conn_index), old_state,
-                    inventory_material_name(static_cast<int>(old_state)).c_str(),
-                    static_cast<long long>(kBlockDropConfirmWindow.count()));
-        } else {
+        if (!write.event_queued && write.reason.empty()) {
             // 没有事件通道（bridge absent / 无 JVM 插件派发）：不存在取消可能 -> 立即发放。
             // L-P2-04：只扣/只同步**操作者自己**的背包（连接线程上 thread_local 已是
-            // 本连接 entity_id；再用显式 scope 保证 sweep 线程模型变化时不串台）。
+            // 本连接 entity_id；再用显式 scope 防止误用其他玩家的背包）。
             const int actor_entity_id = runtime.slot ? runtime.slot->entity_id : -1;
             const InventoryEntityScope drop_scope(actor_entity_id);
             const long long drop_packed =
@@ -17777,8 +17535,8 @@ bool handle_play_player_action(std::uint64_t conn_index,
                                                     "block break drop (immediate)");
             }
             // task-193：无事件通道时容器内容物直接入队掉落物实体（无取消风险）。
-            if (!container_drops.empty()) {
-                (void)queue_container_drops(action.x, action.y, action.z, container_drops,
+            if (!receipt.container_drops.empty()) {
+                (void)queue_container_drops(action.x, action.y, action.z, receipt.container_drops,
                         runtime.slot ? runtime.slot->dimension.load(std::memory_order_acquire) : 0);
             }
         }
@@ -17805,10 +17563,7 @@ bool handle_play_player_action(std::uint64_t conn_index,
 //  item_id（用什么）、face（哪个面）、item_remaining（扣后剩余，用于还原事件
 //  ItemStack 数量）。Java tick 线程解析后派发**真实 Bukkit `BlockPlaceEvent`**
 //  （placed Block / replacedState / ItemStack itemInHand / Player / BlockFace），
-//  因此插件可以像原版一样拦截网络放块；取消 → Java 侧 A-7 storeApplySilent 把 world
-//  回滚成写前 state，连接线程的 sweep 观察记录（place_refund）随后：
-//    · 向所有在线玩家补发 Block Update(old_state)（客户端纠正，P1-15）；
-//    · 把已扣的 1 个物品退还原槽（place REFUND）。
+//  已取消并成功回滚的放置才可按事件序号退还原物品。
 //  破块仍走 EV_BLOCK2（type=3）→ BlockBreakEvent，语义不变。
 //
 //  测试注入：`MCCHAJIAN_TEST_PLACE_STORE_FAIL=1` 时，扣物品后强制 store 写失败，
@@ -18433,6 +18188,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
         }
     }
 
+    jlong debit = 0;
     const bool vertical = mc::net::vertical::index_of(held_state) != 0;
     if (vertical || mc::net::beds::is_bed(held_state)) {
         const auto pair = vertical ? mc::net::vertical::placement(store, px, py, pz, target_state, held_state)
@@ -18449,7 +18205,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
             const auto preview = offhand ? inventory_preview_offhand(held_state, static_cast<int>(held_state),
                                                                        -1, runtime.position.yaw)
                 : vertical ? inventory_place_held_block_at(use.face, runtime.position.yaw, instabuild,
-                    px, py, pz, use.cursor_y, held_state, static_cast<int>(held_state), true)
+                    px, py, pz, use.cursor_y, held_state, static_cast<int>(held_state), true,debit)
                 : inventory_call_face_yaw_long(inventory_jni().preview_managed_placement,
                     t_inventory_entity_id, -1, static_cast<jfloat>(runtime.position.yaw),
                     "previewManagedPlacement", 0LL);
@@ -18517,7 +18273,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
         : inventory_place_held_block_at(use.face, runtime.position.yaw, instabuild, px, py, pz, click_offset_y,
                                         held_state, resolved, replace_clicked || merged > 0 ||
                                         (inventory_jni().preview_replacing_placement &&
-                                         mc::net::vertical::plant(target_state)));
+                                         mc::net::vertical::plant(target_state)), debit);
     if (place_tx == 0LL) {
         ++runtime.place_rejected;
         if (held_state != 0) {
@@ -18582,15 +18338,22 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
                 "forcing store write failure after item consumption (verify refund)",
                 static_cast<unsigned long long>(conn_index));
     } else {
-        write = mc::net::play_store_write_block(
-            store, px, py, pz, target_state, static_cast<std::uint32_t>(place_state), &place_event);
+        block_actions::Action receipt{};
+        receipt.x=px; receipt.y=py; receipt.z=pz;
+        receipt.restore_state=target_state;
+        receipt.written_state=static_cast<std::uint32_t>(place_state);
+        receipt.actor=place_event.entity_id;
+        receipt.slot=instabuild ? -1 : consumed_slot;
+        receipt.debit=debit;
+        write=block_actions::write(store,receipt,&place_event);
     }
     const auto t_place_store = std::chrono::steady_clock::now();
     if (!write.ok) {
         // 审计 #3：写块失败 -> 把刚扣掉的 1 个还回去（不能"扣了物品不给方块"）。
         // A2（R4 真 bug 修复）：creative(instabuild) 没有扣物品 → 不退款（退款会凭空 +1）。
         const int refunded =
-            instabuild ? 0 : inventory_rollback_held_block(consumed_slot, place_state);
+            instabuild ? 0 : block_actions::refund(
+                {place_event.entity_id,consumed_slot,place_state,debit},false);
         ++runtime.place_rejected;
         log_net("play conn=%llu Use Item On(0x%X) place=(%d,%d,%d) REJECTED: store write "
                 "failed: %s [item refunded=%d slot=%d; rejected_total=%llu; store unchanged]",
@@ -18601,10 +18364,6 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
         if (runtime.slot) {
             correct_managed_placement(runtime.slot, {px, py, pz},
                 mc::net::play_store_read_block(store, px, py, pz), use.sequence);
-            if (refunded > 0) {
-                (void)inventory_send_held_slot_sync(runtime.slot, conn_index,
-                                                    "place store-failed refund");
-            }
         }
         return true;
     }
@@ -18612,7 +18371,8 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
         // 目标本来就是同 state（没有实际变化）：不消耗物品 -> 退还，只回 Ack 清预测。
         // A2：creative(instabuild) 本来就没扣 → refunded=0，不会凭空多物品。
         const int refunded =
-            instabuild ? 0 : inventory_rollback_held_block(consumed_slot, place_state);
+            instabuild ? 0 : block_actions::refund(
+                {place_event.entity_id,consumed_slot,place_state,debit},false);
         log_net_hot("play conn=%llu Use Item On(0x%X) place=(%d,%d,%d) NO-CHANGE (already "
                 "state=%u): item refunded=%d slot=%d",
                 static_cast<unsigned long long>(conn_index),
@@ -18622,10 +18382,6 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
             WriteBuffer ack;
             mc::net::append_play_block_changed_ack(ack, use.sequence);
             (void)play_slot_send_frame(runtime.slot, ack);
-            if (refunded > 0) {
-                (void)inventory_send_held_slot_sync(runtime.slot, conn_index,
-                                                    "place no-change refund");
-            }
         }
         return true;
     }
@@ -18654,28 +18410,9 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     if (runtime.slot && !instabuild) {
         (void)inventory_send_held_slot_sync(runtime.slot, conn_index, "place consume");
     }
-    // 审计 #1/#3 高危修复（方案 B + 退还）：放块现在经 **EV_BLOCK_PLACE(type=4)**
-    // 派发真实 BlockPlaceEvent（P1-14）；插件取消会 A-7 回滚到 old_state，此时除
-    // 补发 Block Update(old_state)（客户端纠正，P1-15）外，还要把已扣的 1 个物品
-    // 退还（sweep place_refund）。
-    if (write.event_queued) {
-        // L-P2-04：记录这笔扣减属于哪个玩家 —— sweep 可能在另一条连接线程执行，
-        // 退款与单槽同步都按 payload_entity_id 路由（不广播、不依赖 thread_local）。
-        const int actor_entity_id = runtime.slot ? runtime.slot->entity_id : -1;
-        if (instabuild) {
-            // A2：creative 没有扣减 → 只登记客户端纠正（插件取消时补发 Block Update
-            // 回滚），**不登记 place_refund**（否则 sweep 会凭空退还 1 个物品）。
-            remember_block_rollback_watch(
-                px, py, pz, static_cast<std::uint32_t>(place_state), old_state,
-                BlockWatchKind::correction_only, actor_entity_id, -1, 0U, 0);
-        } else {
-            remember_block_rollback_watch(px, py, pz,
-                                          static_cast<std::uint32_t>(place_state),
-                                          old_state, BlockWatchKind::place_refund,
-                                          actor_entity_id, consumed_slot,
-                                          static_cast<std::uint32_t>(place_state), 0);
-        }
-    }
+    block_actions::published(write.event_sequence);
+    if (!write.event_queued && debit)
+        (void)finish_placement_debit(place_event.entity_id,consumed_slot,place_state,debit,false);
     // P1-14：放块耗时分段采样（只统计真正写入成功的放块）。clock 调用本身 ~20 ns，
     // 相对一次放块（1 次 JNI + store 写 + 广播）可忽略；用于验收报告给出实测 ns/op。
     const auto t_place_end = std::chrono::steady_clock::now();
@@ -22879,6 +22616,16 @@ void fireball_snapshots(int dim, int wire, std::vector<double>& out) {
     }
 }
 
+void enable_block_receipts() { block_actions::enabled=true; }
+
+std::int64_t block_event_receipt(std::uint64_t sequence,int decision) {
+    return block_actions::receive(sequence,decision);
+}
+
+void legacy_block_rollback(int dim,int x,int y,int z,int expected,int prior) {
+    block_actions::legacy_rollback(dim,x,y,z,expected,prior);
+}
+
 int player_portal_cooldown(int player,int value) {
     if (player<=0 || value< -1) return -1;
     const auto slot=play_slot_by_entity(player);
@@ -23146,6 +22893,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
         }
         mc_redstone_set_entities(xs, ys, zs, n);
     }
+    block_actions::drain();
     play_furnace_tick();
     play_container_tick();
     // P0（受伤血量同步）：上一 tick 真实伤害（HIT/KILL）→ 受害者 Set Health(0x66) +
@@ -23683,11 +23431,9 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             close_reason = "play: asynchronous write failed or queue limit exceeded";
             break;
         }
-        // 审计 #1 高危修复（方案 B）：把"插件取消破块/放块"后的 A-7 回滚补偿成客户端
-        // 可见的 Block Update(原 state)。本循环每 ≤200 ms 走一次（wait_readable 超时
-        // 保证），观察表跨连接共享；无待观察记录时只是一次空表检查（锁内 empty 判断）。
         if (state == ConnectionState::play) {
-            (void) sweep_block_rollback_watches();
+            if (play_runtime.slot && play_runtime.slot->inventory_view_dirty.exchange(false,std::memory_order_acq_rel))
+                refresh_inventory_view(play_runtime.slot,-1);
             if (std::unique_lock menu_guard(play_runtime.menu_mutex, std::try_to_lock);
                 menu_guard.owns_lock() && (play_runtime.stored_window_kind != mc::containers::Kind::none ||
                 play_runtime.open_window_kind == kOpenWindowPlugin ||
@@ -24424,6 +24170,9 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
     }
     (void)clear_play_break_animation(play_runtime);
     discard_client_plugin_messages(play_runtime.slot);
+    if (play_runtime.registered && play_runtime.player_java_registered &&
+        running_.load(std::memory_order_acquire))
+        block_actions::before_disconnect(play_runtime.player_java_entity_id);
     // Settle the server-owned carried item before the final player inventory snapshot.
     bool snapshot_ok = true;
     {

@@ -257,6 +257,9 @@ void       mc_bridge_begin_tick(mc_bridge* b, std::uint64_t tick_index);
 
 // 事件推送（宿主线程）
 void       mc_bridge_push_event(mc_bridge* b, const mc_event* ev);
+// 1-based ring sequence, or zero if admission failed. The 32-byte record and
+// the existing publisher ABI do not change. Consumers match by watermark.
+std::uint64_t mc_bridge_push_tracked_event(mc_bridge* b, const mc_event* ev);
 
 // 命令消费（宿主线程，tick 末调用）；返回实际消费条数
 std::size_t mc_bridge_drain_commands(mc_bridge* b, mc_command* out, std::size_t max);
