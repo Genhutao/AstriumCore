@@ -26,7 +26,7 @@ class NativeProfiles(unittest.TestCase):
         # distinct metadata layouts captured on the 765 and 766 clients.
         ordinary = bytes.fromhex('00 00 02 06 14 05 ff')
         shifted = bytes.fromhex('00 00 02 06 15 05 ff')
-        expected = {763: ordinary, 764: ordinary, 765: ordinary, 766: shifted, 767: shifted,
+        expected = {762: ordinary, 763: ordinary, 764: ordinary, 765: ordinary, 766: shifted, 767: shifted,
                     768: shifted, 769: shifted, 770: shifted, 771: shifted,
                     772: shifted, 773: ordinary, 774: ordinary, 775: ordinary,
                     776: ordinary, 777: ordinary, 778: ordinary}
@@ -94,7 +94,7 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(predicted_stack((1161, 6), 769), b'\6' + encode_varint(1161) + b'\0\0')
         self.assertEqual(predicted_stack((1172, 6), 770), b'\1' + encode_varint(1172) + b'\6\0\0')
         self.assertEqual(predicted_stack((1103, 6), 765), b'\1' + encode_varint(1103) + b'\6\0')
-        for p in (763, 764, 765, 766, 767, 768, 769, 770, 778):
+        for p in (762, 763, 764, 765, 766, 767, 768, 769, 770, 778):
             self.assertEqual(predicted_stack(None, p), b'\0')
             self.assertEqual(click(p, 1, 42, 1, 2, carried=(1, 12), changed=[(36, None)]),
                              b'\0\1\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))

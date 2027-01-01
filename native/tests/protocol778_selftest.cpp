@@ -130,20 +130,86 @@ void check_path_batch(Client& client, const Tables& tables) {
     }
 }
 
+// The pre-1.20 single-sided tag, JSON component lists and plain text lists
+// must all preserve Java's surrogate pair representation in StringTag.
+void check_sign(Client& client, int p, int packet, int block_entity) {
+    const auto sign = [](int protocol, int entity, bool edit_front, std::string_view text) {
+        WriteBuffer b;
+        b.append_i64(0x04030201);
+        b.append_varint(entity);
+        b.append_u8(10);
+        if (protocol < 764) b.append_u16(0);
+        const auto string = [&](std::string_view s) {
+            b.append_u16(static_cast<std::uint16_t>(s.size()));
+            b.append(s.data(), s.size());
+        };
+        const auto tag = [&](std::uint8_t type, std::string_view key) { b.append_u8(type); string(key); };
+        for (const bool front : {true, false}) {
+            if (protocol >= 763) {
+                tag(10, front ? "front_text" : "back_text");
+                tag(1, "has_glowing_text"); b.append_u8(0);
+                tag(8, "color"); string("black");
+                tag(9, "messages"); b.append_u8(8); b.append_i32(4);
+            }
+            for (int line = 0; line < 4; ++line) {
+                if (protocol < 763) tag(8, "Text" + std::to_string(line + 1));
+                const std::string value = front == edit_front && line == 2 ? std::string(text) : "";
+                if (protocol < 765) string("{\"text\":\"" + value + "\"}");
+                else if (protocol < 770) string("\"" + value + "\"");
+                else string(value);
+            }
+            if (protocol < 763) {
+                tag(8, "Color"); string("black");
+                tag(1, "GlowingText"); b.append_u8(0);
+                break;
+            }
+            b.append_u8(0);
+            if (front) { tag(1, "is_waxed"); b.append_u8(0); }
+        }
+        b.append_u8(0);
+        return b.raw();
+    };
+    const std::string source = "中文\xed\xa0\xbc\xed\xbc\x8d\xc0\x80\"\\";
+    const std::string escaped = "中文\xed\xa0\xbc\xed\xbc\x8d\\u0000\\\"\\\\";
+    for (const bool front : {true, false}) {
+        const auto input = sign(774, 7, front, source);
+        if (p < 763 && !front) {
+            convert(client, 0x06, input, -1);
+        } else {
+            const auto expected = sign(p, block_entity, front, p < 770 ? escaped : source);
+            require(convert(client, 0x06, input, packet) == expected, "wrong sign text encoding");
+        }
+    }
+    if (p < 770) {
+        for (const auto* bad : {"\xed\xa0\xbc", "\xed\xbc\x8d", "\xc1\x80", "\xf0\x9f\x8c\x8d",
+                                "\xed\xa0\xbc" "x", "\xe2\x82"}) {
+            convert(client, 0x06, sign(774, 7, true, bad), -1);
+        }
+        convert(client, 0x06, sign(774, 7, true, std::string_view("A\0B", 3)), -1);
+        auto corrupt = sign(774, 7, true, "x");
+        corrupt.pop_back();
+        convert(client, 0x06, corrupt, -1);
+        corrupt.push_back(0);
+        corrupt[13] = 'x';
+        convert(client, 0x06, corrupt, -1);
+    }
+}
+
 void check_end(int p, const std::filesystem::path& directory) {
     std::string error;
     auto tables = Tables::open(p, directory, error);
     if (!tables) throw std::runtime_error(error);
     Client client(tables);
     const auto mapped = [&](int id) { return p == 773 ? id : tables->client(Registry::clientbound, id); };
+    check_sign(client, p, mapped(0x06), p == 773 ? 7 : tables->client(Registry::block_entity, 7));
     const auto join = [](Bytes a, const Bytes& b) {
         a.insert(a.end(), b.begin(), b.end());
         return a;
     };
     // Release registry IDs, independent of the tables under test.
-    constexpr int sounds[]{517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
-    constexpr int gates[]{603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
-    const int sound = sounds[p - 763] + 1;
+    constexpr int sounds[]{508,517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
+    constexpr int gates[]{600,603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
+    const int sound = sounds[p - 762] + 1;
     const int breath = p <= 765 ? 8 : p <= 772 ? 7 : p <= 775 ? 8 : 15;
     const int emitter = breath + 14;
     for (float power : {1.5f, 6.f}) {
@@ -282,7 +348,7 @@ void check_end(int p, const std::filesystem::path& directory) {
     require(convert(client, 6, join(join(location,{22}), gateway), mapped(6)) ==
             join(join(location, fields({p < 768 ? 21 : 22})), p <= 765 ? legacy : gateway), "gateway NBT");
     require(convert(client, 7, join(location, fields({1,0,665})), mapped(7)) ==
-            join(location, fields({1,0,gates[p-763]})), "gateway block event");
+            join(location, fields({1,0,gates[p-762]})), "gateway block event");
     if (p <= 765) {
         gateway[32] = 2;
         convert(client, 6, join(join(location,{22}), gateway), -1);
@@ -415,6 +481,7 @@ void charged_1204(Client& client, int protocol) {
                                 "010007436861726765640103000644616d6167650000000000");
     const auto charged = fields({1,1339,1,0,47,3,1,895,0,0,1,1292,1,0,22,1,895,1,0,22});
     if (protocol <= 764) { bow[5] = 0xf7; bow[6] = 8; }
+    if (protocol == 762) bow[5] = 0xf1;
     if (protocol < 764) bow.insert(bow.begin() + 9, 2, 0);
     require(convert(client, 0x5e, charged, protocol < 764 ? 0x14 : 0x15) == bow, "changed legacy crossbow compound");
     auto creative = Bytes{0,36};
@@ -569,14 +636,16 @@ void terrain(Client& client, const Tables& tables) {
 }
 
 void old_biomes(const Tables& tables) {
-    const auto regions = [](unsigned bits, int last) {
+    const auto regions = [&](unsigned bits, int last) {
         WriteBuffer data, section;
         section.append_u8(static_cast<std::uint8_t>(bits));
         if (bits == 6) section.append_varint(7); // 10 complete six-bit entries per long
         for (int i = 0; i < 64;) {
             std::uint64_t word = 0;
             for (unsigned j = 0; j < 64U / bits && i < 64; ++j, ++i) {
-                const auto value = static_cast<std::uint64_t>(i % 9 == 8 ? last : i % 9);
+                // 1.19.4 does not have cherry_grove, backend biome #5.
+                const int skipped = bits == 7 && tables.protocol() == 762 && i % 9 >= 5 ? 1 : 0;
+                const auto value = static_cast<std::uint64_t>(i % 9 == 8 ? last : i % 9 + skipped);
                 word |= value << (bits * j);
             }
             section.append_i64(std::bit_cast<std::int64_t>(word));
@@ -595,7 +664,8 @@ void old_biomes(const Tables& tables) {
     auto input = regions(7, 64);
     Reader reader(input.raw());
     WriteBuffer encoded;
-    require(tables.append_biomes(reader, encoded) && reader.empty() && encoded.raw() == regions(6, 63).raw(),
+    require(tables.append_biomes(reader, encoded) && reader.empty() &&
+            encoded.raw() == regions(6, tables.protocol() == 762 ? 62 : 63).raw(),
             "1.21.3 direct biome palette or counted array");
     input = regions(7, 39); // pale_garden has no 1.21.3 equivalent
     Reader missing(input.raw());
@@ -767,8 +837,9 @@ void json_1202(Client& client, const Tables& tables) {
 }
 
 void pre_config(Client& client, const Tables& tables) {
+    const bool earlier = tables.protocol() == 762;
     require(!tables.format().configuration() && tables.format().named_nbt() &&
-            tables.join_registry().size() == 39164, "1.20 registry layout");
+            tables.join_registry().size() == (earlier ? 32769U : 39164U), "embedded registry layout");
     WriteBuffer scratch;
     std::string why;
     for (int flag : {-1,0,1,2}) for (int size : {0,1,15,16,17}) {
@@ -786,15 +857,32 @@ void pre_config(Client& client, const Tables& tables) {
                     "changed name or UUID");
         }
     }
-    require(convert(client, 0x5e, fields({1,933,0,0}), 0x14) ==
-            decode_hex("ff00ffff019a06010a000003000644616d6167650000000000"), "1.20 default Damage");
-    inbound(client, 0x2b, decode_hex("0024019a06010a000003000644616d6167650000000700"),
-            0x37, fields({0,36,1,933,1,0,3,7}));
+    auto tool = decode_hex("ff00ffff019a06010a000003000644616d6167650000000000");
+    auto damaged = decode_hex("0024019a06010a000003000644616d6167650000000700");
+    if (earlier) tool[5] = damaged[3] = 0x96;
+    require(convert(client, 0x5e, fields({1,933,0,0}), 0x14) == tool, "pre-CONFIG default Damage");
+    inbound(client, 0x2b, damaged, 0x37, fields({0,36,1,933,1,0,3,7}));
     inbound(client, 0x2b, decode_hex("0024019a06010a03000644616d6167650000000700"), -1);
     inbound(client, 0x2b, decode_hex("0024019a06010a000003000644616d61676500000007010001780000"), -1);
-    require(convert(client, 0x5e, fields({1,1340,1,0,51,1,9,140}), 0x14) ==
-            decode_hex("ff00ffff01f808010a0000090007456666656374730a0000000101000845666665637449640a"
-                       "03000e4566666563744475726174696f6e0000008c0000"), "one-based stew effect");
+    auto stew = decode_hex("ff00ffff01f808010a0000090007456666656374730a0000000101000845666665637449640a"
+                           "03000e4566666563744475726174696f6e0000008c0000");
+    if (earlier) stew[5] = 0xf2;
+    require(convert(client, 0x5e, fields({1,1340,1,0,51,1,9,140}), 0x14) == stew, "one-based stew effect");
+    if (earlier) {
+        require(tables.backend(Registry::item, 28) < 0 && tables.backend(Registry::item, 1211) < 0 &&
+                tables.backend(Registry::block, 18) < 0 && tables.backend(Registry::entity, 10) < 0 &&
+                tables.backend(Registry::block_entity, 8) < 0 && tables.client(Registry::biome, 5) < 0 &&
+                tables.backend(Registry::menu, 20) < 0 && tables.backend(Registry::menu, 21) < 0,
+                "enabled a 1.19.4 experimental feature");
+        inbound(client, 0x2b, fields({0,36,1,28,1,0}), -1);
+        require(convert(client, 0x2f, Bytes(8,0), 0x27) == Bytes(9,0), "trustEdges flag missing");
+        require(convert(client, 0x52, Bytes(9,0), 0x43) == Bytes(10,0), "section update flag missing");
+        require(convert(client, 0x40, {17}, 0x36) == Bytes{17,255,255,255,255}, "legacy combat end");
+        require(convert(client, 0x3a, {0,0,0,0,0,0,0,0,1}, 0x31) == Bytes(8,0), "sign front");
+        convert(client, 0x3a, Bytes(9,0), -1);
+        inbound(client, 0x2e, Bytes(12,0), 0x3b, {0,0,0,0,0,0,0,0,1,0,0,0,0});
+        inbound(client, 0x2e, {0,0,0,0,0,0,0,0,0,0,0,2,65}, -1);
+    }
     auto spawn = entity_spawn(7, 155);
     spawn[spawn.size()-4] = 16;
     spawn[spawn.size()-3] = spawn[spawn.size()-2] = 32;
@@ -827,6 +915,7 @@ void pre_config(Client& client, const Tables& tables) {
     auto expected = original;
     expected.insert(expected.end(), {2,1,'a',1,'b'});
     expected.insert(expected.end(), groups.begin(), groups.end());
+    if (earlier) expected.pop_back(); // no per-definition telemetry on 1.19.4
     original.insert(original.end(), groups.begin(), groups.end());
     original.push_back(1);
     require(convert(client, 0x80, original, 0x69) == expected, "criteria projection");
@@ -842,19 +931,20 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     if (embedded) pre_config(client, tables);
     else if (json) json_1202(client, tables);
     else if (legacy) patch_1204(client, tables);
-    const int count_states = embedded ? 24135 : json ? 24276 : legacy ? 26644 : 26684;
+    const bool classic = tables.protocol() == 762;
+    const int count_states = classic ? 23725 : embedded ? 24135 : json ? 24276 : legacy ? 26644 : 26684;
     const int book = embedded ? 0x3d : legacy ? 0x3f : 0x41;
     const int meta = embedded ? 0x52 : json ? 0x54 : legacy ? 0x56 : 0x58;
     const int seen_recipe = embedded ? 0x22 : json ? 0x25 : legacy ? 0x26 : 0x29;
     if (experimental) patch_1206(client, tables);
-    const int mapped = legacy ? 1160 : experimental ? 1161 : 1276;
+    const int mapped = classic ? 1031 : legacy ? 1160 : experimental ? 1161 : 1276;
     int missing = 0;
     for (int i = 0; i < count_states; ++i) {
         const auto backend = tables.backend(Registry::state, i);
         if (backend < 0) ++missing;
         else require(tables.client(Registry::state, backend) == i, "state not reversible");
     }
-    require(missing == (json ? 0 : legacy ? 2368 : experimental ? 2408 : 0), "unexpected state exclusions");
+    require(missing == (classic ? 1927 : json ? 0 : legacy ? 2368 : experimental ? 2408 : 0), "unexpected state exclusions");
     require(tables.backend(Registry::state, count_states) < 0 && tables.client(Registry::state, 8051) < 0,
             "767 state bound");
     old_biomes(tables);
@@ -1172,7 +1262,7 @@ int main(int argc, char** argv) {
     try {
         if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--end") {
             const auto first = argc == 4 ? std::stoi(argv[3]) : 764;
-            require(first >= 763 && first <= 773, "unsupported first End profile");
+            require(first >= 762 && first <= 773, "unsupported first End profile");
             for (int p = first; p <= 778; ++p) {
                 if (p != 774) check_end(p, std::filesystem::path(argv[2]) / ("native" + std::to_string(p) + "-tables"));
             }
@@ -1184,7 +1274,7 @@ int main(int argc, char** argv) {
         }
         if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--profile") {
             const int protocol = std::stoi(argv[2]);
-            require(protocol >= 763 && protocol <= 772, "expected an early direct profile");
+            require(protocol >= 762 && protocol <= 772, "expected an early direct profile");
             earlier(protocol, argv[3], argc == 5 ? argv[4] : nullptr);
             return 0;
         }

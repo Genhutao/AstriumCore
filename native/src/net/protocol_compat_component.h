@@ -30,7 +30,7 @@ inline bool modified_unit(Reader& reader, unsigned& value) {
     return value >= 0x800;
 }
 
-inline bool quoted(Reader& source, std::string& json) {
+inline bool quoted(Reader& source, std::string& json, bool embedded_in_nbt = false) {
     std::uint16_t length{};
     const std::uint8_t* raw{};
     if (source.read_u16(length) != ok || source.read_bytes(length, raw) != ok) return false;
@@ -44,6 +44,12 @@ inline bool quoted(Reader& source, std::string& json) {
         if (c >= 0xd800 && c <= 0xdfff) {
             unsigned low{};
             if (c >= 0xdc00 || !modified_unit(text, low) || low < 0xdc00 || low > 0xdfff) return false;
+            if (embedded_in_nbt) {
+                // The JSON string will itself be stored as a StringTag.
+                // Its supplementary characters must retain both UTF-16 units.
+                json.append(reinterpret_cast<const char*>(begin), 6);
+                continue;
+            }
             const auto cp = 0x10000U + ((c - 0xd800U) << 10U) + low - 0xdc00U;
             json.push_back(static_cast<char>(0xf0U | (cp >> 18U)));
             for (unsigned shift : {12U, 6U, 0U})

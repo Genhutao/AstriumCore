@@ -494,14 +494,18 @@ def end_block(admin, pos, material):
     command(admin, f'/execute in the_end if block {x} {y} {z} {material}', 'Test passed')
 
 
-def network_tag(data, off):
+def network_tag(data, off, *, named=False):
+    if named:
+        check(data[off:off+3] == b'\x0a\0\0', 'expected empty compound name', data[off:off+8])
+        fields, consumed = _read_nbt(data[off:])
+        return fields, off + consumed
     check(data[off] == 10, 'expected anonymous compound', data[off:off+8])
     fields, consumed = _read_nbt(b'\x0a\0\0' + data[off+1:])
     return fields, off + consumed - 2
 
 
-def gateway_tag(raw, source, target, *, age=200, classic=False):
-    fields, end = network_tag(raw, 0)
+def gateway_tag(raw, source, target, *, age=200, classic=False, named=False):
+    fields, end = network_tag(raw, 0, named=named)
     expected = list(map(math.floor, target))
     check(end == len(raw) and fields.get('Age') == age and fields.get('ExactTeleport') == 1
           and b'\x04\0\x03Age' + struct.pack('>q', age) in raw and b'\x01\0\rExactTeleport\1' in raw,
@@ -511,7 +515,7 @@ def gateway_tag(raw, source, target, *, age=200, classic=False):
               'gateway block entity identity', source, fields)
     if classic:
         check('exit_portal' not in fields and fields.get('ExitPortal') == dict(zip('XYZ', expected))
-              and b'\x0a\0\x0aExitPortal' in raw, '1.20.2/4 gateway exit', source, fields, expected)
+              and b'\x0a\0\x0aExitPortal' in raw, 'legacy gateway exit', source, fields, expected)
     else:
         check('ExitPortal' not in fields and fields.get('exit_portal') == expected
               and b'\x0b\0\x0bexit_portal' + struct.pack('>iiii', 3, *expected) in raw,
@@ -522,7 +526,7 @@ def gateway_chunk(data, source, target, *, protocol=774, kind=22, age=200, prese
     cx, cz = struct.unpack_from('>ii', data)
     check((cx, cz) == (source[0] >> 4, source[2] >> 4), 'wrong gateway chunk', cx, cz, source)
     if protocol < 770:
-        _, off = network_tag(data, 8)
+        _, off = network_tag(data, 8, named=protocol < 764)
     else:
         heightmaps, off = fp.read_vi(data, 8)
         for _ in range(heightmaps):
@@ -538,12 +542,12 @@ def gateway_chunk(data, source, target, *, protocol=774, kind=22, age=200, prese
         entry_kind, off = fp.read_vi(data, off + 3)
         start = off
         if data[off]:
-            _, off = network_tag(data, off)
+            _, off = network_tag(data, off, named=protocol < 764)
         else:
             off += 1
         if info == source:
             check(entry_kind == kind, 'gateway registry ID', protocol, entry_kind, kind)
-            gateway_tag(data[start:off], source, target, age=age, classic=protocol < 766)
+            gateway_tag(data[start:off], source, target, age=age, classic=protocol < 766, named=protocol < 764)
             seen += 1
     check(seen == int(present), 'unexpected gateway count in chunk', protocol, source, count, seen, present)
 

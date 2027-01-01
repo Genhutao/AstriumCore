@@ -39,6 +39,7 @@ from worldgen_probe import leveldat_seed
 # Gateway block entity and block. Particles: breath, explosion, emitter.
 # Last: raw sound_event ID (the network holder adds one).
 IDS = {
+    762: (27, 26, 1, 22, 41, 57, 21, 600, 8, 23, 22, 508),
     763: (27, 26, 1, 22, 41, 57, 21, 603, 8, 23, 22, 517),
     764: (27, 26, 1, 22, 41, 57, 21, 603, 8, 23, 22, 517),
     765: (28, 27, 1, 23, 42, 58, 21, 603, 8, 23, 22, 546),
@@ -80,7 +81,8 @@ def respawn(data, protocol):
     if protocol < 764:
         check(data.read(1)[0] in (0, 1, 2, 3), 'invalid keep mask')
     check(data.read(1)[0] == 0, 'unexpected death position')
-    check(data.varint() >= 0, 'negative portal cooldown')
+    if protocol >= 763:
+        check(data.varint() >= 0, 'negative portal cooldown')
     if protocol >= 768:
         sea = (data.varint() ^ 0x80000000) - 0x80000000
         check(-64 <= sea < 320, 'bad sea level', sea)
@@ -442,6 +444,8 @@ class Observer:
             sx = section >> 42
             sy = ((section & 0xfffff) ^ 0x80000) - 0x80000
             sz = (((section >> 20) & 0x3fffff) ^ 0x200000) - 0x200000
+            if p < 763:
+                check(data.read(1)[0] == 0, 'suppressed edge relighting')
             amount = data.varint()
             check(0 <= amount <= 4096, 'section delta count', amount)
             for _ in range(amount):

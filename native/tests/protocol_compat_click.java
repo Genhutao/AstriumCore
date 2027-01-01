@@ -20,7 +20,7 @@ final class StockTerrain {
     }
 }
 
-// Shared by the pinned 764–778 stock replay drivers. An ItemStack or
+// Shared by the pinned 762–778 stock replay drivers. An ItemStack or
 // HashedStack is accepted here only in its plain, component-free form.
 // The two complete packets already passed decode -> encode -> decode using
 // the original release. Allow only reordering of changed-slot map entries.

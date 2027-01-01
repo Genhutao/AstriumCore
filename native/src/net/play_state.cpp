@@ -3806,8 +3806,9 @@ void nbt_entry_name(WriteBuffer& out, const char* name) noexcept {
 }
 
 void nbt_string_payload(WriteBuffer& out, const std::string& text) {
-    out.append_u16(static_cast<std::uint16_t>(text.size()));
-    out.append(text.data(), text.size());
+    // Sign Update carries validated UTF-8. StringTag.write uses Java
+    // writeUTF instead, so a supplementary character occupies six bytes.
+    append_java_modified_utf(out, text);
 }
 
 // 一个 compound 条目：TAG_String(0x08) + 名 + 值。

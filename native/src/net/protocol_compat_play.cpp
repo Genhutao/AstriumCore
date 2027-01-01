@@ -1,6 +1,7 @@
 #include "protocol_compat.h"
 #include "protocol_compat_765.h"
 #include "protocol_compat_component.h"
+#include "protocol_compat_sign.h"
 #include "lp_vec3.h"
 
 #include <algorithm>
@@ -204,10 +205,12 @@ class Payload {
         return false;
     }
 
-    bool block_entity() {
+    bool block_entity(bool update = false) {
         int kind{};
         if (!field(Registry::block_entity, 0, &kind) || in_.empty()) return false;
         if (!*in_.current()) return bytes(1);
+        if (update && kind == 7 && tables_.protocol() < 770)
+            return sign_acknowledgement(in_, out_, tables_.format());
         if (kind == 22 && tables_.protocol() <= 765) return classic_gateway();
         return nbt();
     }
@@ -805,7 +808,10 @@ class Payload {
                 if (!number(n, 8192)) return false;
                 for (int k = 0; k < n; ++k) if (!text()) return false;
             }
-            if (!boolean(flag)) return false;
+            // Advancement telemetry was introduced in 1.20. The earlier
+            // decoder starts the next definition immediately after groups.
+            if (in_.read_u8(flag) != ok || flag > 1) return false;
+            if (tables_.protocol() >= 763) out_.append_u8(flag);
             // 26.3 moved coordinates outside the optional display
             // and onto PositionedAdvancement, even for hidden recipe nodes.
             if (tables_.format().since_26_3()) out_.append_i64(coordinates);
@@ -913,7 +919,7 @@ class Payload {
             out_.append_string(death_level);
             out_.append_i64(death_point);
         }
-        out_.append_varint(cooldown);
+        if (tables_.format().portal_cooldown()) out_.append_varint(cooldown);
         return true;
     }
 
@@ -1063,6 +1069,9 @@ class Payload {
     }
 
     bool lighting() {
+        // 1.19.4 carries trustEdges on both bundled and standalone light.
+        // No verified neighbour guarantee is present in the 774 stream.
+        if (tables_.format().legacy_light_flags()) out_.append_u8(0);
         // 1.21.11 writes the BitSet as big-endian longs. 26.3+ uses
         // BitSet.toByteArray(), little-endian and trimmed at the high end.
         // Our dimensions have at most 24 sections plus two light edges.
@@ -1126,7 +1135,9 @@ class Payload {
 
     bool section_updates() {
         std::int32_t count{};
-        if (!bytes(8) || !number(count, 4096)) return false;
+        if (!bytes(8)) return false;
+        if (tables_.format().legacy_light_flags()) out_.append_u8(0); // do not suppress edge updates
+        if (!number(count, 4096)) return false;
         for (int i = 0; i < count; ++i) {
             std::int64_t packed{};
             if (in_.read_varlong(packed) != ok || packed < 0 || packed >= (29671LL << 12)) return false;
@@ -1512,6 +1523,12 @@ public:
                 case 0x26: return named_action(true);
                 case 0x2a: return classic_input();
                 case 0x2e: return named_action(false);
+                case 0x3b:  // A 1.19.4 sign has only its front face.
+                    if (tables_.protocol() >= 763) break;
+                    if (!bytes(8)) return false;
+                    out_.append_u8(1);
+                    for (int i = 0; i < 4; ++i) if (!text()) return false;
+                    return in_.empty();
                 case 0x3f: return classic_use_on();
                 default: break;
                 }
@@ -1573,7 +1590,18 @@ public:
             case 0x20: case 0x55: case 0x6e: case 0x70:
                 return chat_component() && in_.empty();
             case 0x39: return value() && field(Registry::menu) && chat_component() && in_.empty();
-            case 0x42: return value() && chat_component() && in_.empty();
+            case 0x3a: // Open Sign Editor. Do not turn a back-side edit into a front-side edit.
+                if (tables_.protocol() >= 763) break;
+                return bytes(8) && in_.read_u8(flag) == ok && flag == 1 && in_.empty();
+            case 0x40: // 1.19.4 additionally requires the last known attacker or -1.
+                if (tables_.protocol() >= 763) break;
+                if (!number(n) || !in_.empty()) return false;
+                out_.append_i32(-1);
+                return true;
+            case 0x42:
+                if (!value()) return false;
+                if (tables_.protocol() < 763) out_.append_i32(-1);
+                return chat_component() && in_.empty();
             case 0x77: return chat_component() && boolean(flag) && in_.empty();
             case 0x78: return chat_component() && chat_component() && in_.empty();
             // Unknown layouts with optional components cannot be passed
@@ -1585,7 +1613,7 @@ public:
         }
         if (full_tables_) {
             switch (id) {
-            case 0x06: return bytes(8) && block_entity() && in_.empty();
+            case 0x06: return bytes(8) && block_entity(true) && in_.empty();
             case 0x07: return bytes(10) && field(Registry::block) && in_.empty();
             case 0x08: return bytes(8) && field(Registry::state) && in_.empty();
             case 0x0d: return tables_.append_biomes(in_, out_);
@@ -1844,14 +1872,14 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             const bool waiting = frame.id == 0x26 && frame.length == sizeof(start) &&
                                  std::equal(start, start + sizeof(start), frame.payload);
             if (frame.id == 0x26 && !waiting && (frame.length != 5 || frame.payload[0] > 12)) {
-                why = "unsupported 764 game event";
+                why = "unsupported game event on protocol " + std::to_string(protocol());
                 return false;
             }
             if (waiting || frame.id == 0x7d || frame.id == 0x7e) {
                 if (!waiting && !(frame.id == 0x7d ?
                     frame.length == sizeof(normal) && std::equal(normal, normal + sizeof(normal), frame.payload) :
                     frame.length == 1 && frame.payload[0] == 0)) {
-                    why = "non-default tick state cannot be represented on protocol 764";
+                    why = "non-default tick state cannot be represented on protocol " + std::to_string(protocol());
                     return false;
                 }
                 if (offset != copied) outgoing_.append(data + copied, offset - copied);

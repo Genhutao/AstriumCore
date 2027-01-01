@@ -15,6 +15,8 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{762, 307788, "9f54ee30d3e8a892dfdb9de40fb6e4c1911746e437eabd9bbbfaf098cda66574", "ASTR762\x01",
+        {1228, 124, 1454, 0, 75, 33, 42, 39, 998, 23725, 40, 25, 13, 96, 0, 49, 63, 111, 51}},
     Profile{763, 344228, "965eb1fcb0d8284833559dc566c6f95ec8fac052a0f7ba637c4923dd09c70990", "ASTR763\x01",
         {1255, 124, 1474, 0, 75, 33, 44, 39, 1003, 24135, 41, 24, 13, 95, 0, 49, 64, 111, 51}},
     Profile{764, 343607, "4ee65735a609949cc848d7d399250e271d03648cfdbc9dd8477fc60f77e2931a", "ASTR764\x01",
@@ -181,11 +183,11 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(length) != ok || length < 1 || static_cast<std::size_t>(length) >= kMaxPacketLength ||
             input.read_bytes(static_cast<std::size_t>(length), start) != ok) return {};
         Reader recipe(start, static_cast<std::size_t>(length));
-        const int expected = version <= 765 ? 1174 : version == 766 ? 1175 : 1290;
+        const int expected = version == 762 ? 1089 : version <= 765 ? 1174 : version == 766 ? 1175 : 1290;
         if (recipe.read_varint(count) != ok || count != expected) return {};
         result->recipe_catalog_.assign(start, start + length);
         std::uint16_t pairs{};
-        if (input.read_u16(pairs) != ok || pairs != expected - 14) return {};
+        if (input.read_u16(pairs) != ok || pairs != (version == 762 ? 1031 : expected - 14)) return {};
         result->recipe_names_.resize(1459);
         result->recipe_displays_.reserve(pairs);
         for (unsigned i = 0; i < pairs; ++i) {

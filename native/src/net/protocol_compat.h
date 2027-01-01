@@ -24,6 +24,8 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
+    constexpr bool legacy_light_flags() const noexcept { return protocol < 763; }
+    constexpr bool portal_cooldown() const noexcept { return protocol >= 763; }
     constexpr bool configuration() const noexcept { return protocol >= 764; }
     constexpr bool named_nbt() const noexcept { return protocol < 764; }
     constexpr bool json_components() const noexcept { return protocol < 765; }
@@ -45,6 +47,7 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{762, "--compat-762", "1.19.4", "1.19.4", 6, 116, 0x24},
     Format{763, "--compat-763", "1.20.1", "1.20/1.20.1", 6, 145, 0x24},
     Format{764, "--compat-764", "1.20.2", "1.20.2", 6, 145, 0x25},
     Format{765, "--compat-765", "1.20.4", "1.20.3/1.20.4", 6, 145, 0x25},

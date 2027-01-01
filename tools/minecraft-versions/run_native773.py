@@ -28,7 +28,7 @@ from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapsh
 from run_release_play import ROOT, check_status, free_ports, host_evidence, stage, start_backend, stop_host, wait_log
 from viaproxy import LOOPBACK, MAX_FRAME, Payload, Wire, encode_string, encode_varint
 
-STARS = {763: 1064, 764: 1064, 765: 1103, 766: 1110, 767: 1110, 768: 1152, 769: 1161,
+STARS = {762: 1060, 763: 1064, 764: 1064, 765: 1103, 766: 1110, 767: 1110, 768: 1152, 769: 1161,
          770: 1172, 771: 1190, 772: 1190, 773: 1236, 774: 1240,
          775: 1241, 776: 1270, 777: 1391, 778: 1416}  # minecraft:nether_star
 STAR_NAME = b'minecraft:nether_star'
@@ -37,7 +37,7 @@ TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items()} |
 TARGET = {p: versions[-1] for p, versions in PATCHES.items()} | {p: v.version for p, v in PROFILES.items()}
 RELEASE_PROTOCOL = PER_VERSION | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
 EXTRA_RELEASES = {p: names[:-1] for p, names in PATCHES.items() if p != 773} | {775: ('26.1', '26.1.1')}
-NEIGHBOURS = {763: (762, 764, 773), 764: (763, 765, 773), 765: (764, 766, 773),
+NEIGHBOURS = {762: (761, 763, 773), 763: (762, 764, 773), 764: (763, 765, 773), 765: (764, 766, 773),
               766: (765, 767, 773), 767: (766, 768, 773),
               768: (767, 769, 773), 769: (768, 770, 773),
               770: (769, 771, 773), 771: (770, 772, 773),
@@ -111,7 +111,7 @@ def config_sections(binary, protocol=773):
     if protocol in PROFILES:
         data.read(PROFILES[protocol].states)  # Air/fluid flags, one per client block state.
     if protocol <= 765:
-        items = 1255 if protocol <= 764 else 1312
+        items = 1228 if protocol == 762 else 1255 if protocol <= 764 else 1312
         data.read(items)  # default Damage slots by client item ID
         for size in (items, 33, 39, 13 if protocol < 764 else 14):
             require(data.unpack('>H')[0] == size, f'wrong {protocol} resource table')
