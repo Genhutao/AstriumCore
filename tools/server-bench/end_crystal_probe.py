@@ -288,7 +288,18 @@ def placement(out, args):
     return results
 
 
-def crystal_api(admin, bot, n_heal, n_ritual, *, invulnerable=None):
+def crystal_api(admin, bot, n_heal, n_ritual, *, invulnerable=None, resumed=None):
+    def completed():
+        if resumed is None:
+            return 0
+        # The snapshot has one finished tower. Each subsequent rebuild must
+        # emit exactly one blast, in order, on the uninterrupted witness.
+        blasts = [pos for pos, radius, _, _ in explosions(bot, 0) if radius == 5.]
+        expected = [(x+.5, y, z+.5) for x, y, z in resumed[1:]]
+        check(blasts == expected[:len(blasts)], 'out-of-order tower blast', blasts)
+        return 1 + len(blasts)
+
+    before = completed()
     msg = command(admin, '/dragonprobe crystals', 'DRAGON ').decode('utf8', 'replace')
     data = dict(pair.split('=', 1) for pair in msg.split('DRAGON ', 1)[1].split(' end', 1)[0].split())
     check(data['errors'] == '-' and int(data['healing']) == n_heal and int(data['crystals']) == n_ritual,
@@ -301,11 +312,21 @@ def crystal_api(admin, bot, n_heal, n_ritual, *, invulnerable=None):
         base = int(x), int(y), int(z)
         beam = None if coords == ['-']*3 else tuple(map(int, coords))
         check(eid not in seen and live.get(eid) == base, 'Paper crystal location or ID', entry, live)
-        check(crystal_meta(bot, eid)[-1:] == [{8: beam, 9: bool(int(bottom))}], 'Paper beam/base', entry)
+        expected = {8: beam, 9: bool(int(bottom))}
+        if resumed is None:
+            check(crystal_meta(bot, eid)[-1:] == [expected], 'Paper beam/base', entry)
+        else:
+            # The next tick can retarget all four beams between the command
+            # reply and the other connection delivering the new metadata.
+            check(wait_until(lambda: expected in crystal_meta(bot, eid), 3), 'resumed beam/base', entry)
         seen.add(eid)
         if shield == '1':
             shields.add(base)
     check(len(seen) == n_heal + n_ritual, 'Paper crystal enumeration', data)
+    if resumed is not None:
+        count = len(shields)
+        check(count >= before and shields == set(resumed[:count]) and
+              wait_until(lambda: completed() >= count, 3), 'resumed tower shields', before, shields, completed())
     if invulnerable is not None:
         check(shields == set(invulnerable), 'regenerating invulnerable crystals', shields, invulnerable)
     return data
@@ -437,10 +458,13 @@ def kill(admin, players, root, events, *, second=False):
     return mark
 
 
-def rejoin(admin, join):
+def rejoin(admin, join, *, witness_first=False):
     fp.wait_initial_sync(admin)
     players = []
-    for name in battle.ENTRIES:
+    # The ritual clock restarts as soon as one player enters the End. The
+    # witness must be that player to record all nine remaining blasts.
+    names = list(battle.ENTRIES)
+    for name in reversed(names) if witness_first else names:
         bot = join(name)
         fp.wait_initial_sync(bot)
         game = check(bot.wait_packet(lambda p: p[0] == 0x30, 12, 0), 'End rejoin', name)
@@ -448,7 +472,7 @@ def rejoin(admin, join):
         command(admin, f'/execute in the_end if entity @a[name={name},gamemode=survival]', 'Test passed')
         command(admin, f'/effect give {name} resistance 220 4', 'Applied effect')
         players.append(bot)
-    return players
+    return players[::-1] if witness_first else players
 
 
 def finish_kill(admin, players, root, mark, events, *, second=False):
@@ -720,7 +744,7 @@ def resume_ritual(admin, players, seed, info, events):
     ritual = [check(find_crystal(witness, p), 'lost altar crystal', p) for p in RITUAL]
     if events:
         paper(admin, respawn='SUMMONING_PILLARS', healing=10-len(info['broken']), crystals=4, gateways=1)
-        crystal_api(admin, witness, 10-len(info['broken']), 4, invulnerable=bases[:1])
+        crystal_api(admin, witness, 10-len(info['broken']), 4, resumed=bases)
     x, y, z = bases[0]
     protected = check(find_crystal(witness, bases[0]), 'lost first tower')
     await_beam(witness, protected, BEAM)
@@ -765,7 +789,7 @@ def resume_ritual(admin, players, seed, info, events):
 
 def final_fight(out, args, seed, info):
     with server(out, args, 'resume-ritual', battle.ADMIN, MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
-        players = rejoin(admin, join)
+        players = rejoin(admin, join, witness_first=True)
         root = resume_ritual(admin, players, seed, info, args.events)
         mark = kill(admin, players, root, args.events, second=True)
         info['second_xp'] = finish_kill(admin, players, root, mark, args.events, second=True)

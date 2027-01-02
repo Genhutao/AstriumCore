@@ -411,6 +411,11 @@ def check_arrows(out, args):
         print('PASS PvP-disabled projectiles pass through players, a raised shield deflects and wears once')
         shot.read('clear')
         position(admin,victim, 3.5, 10.5)
+        # A live cow starts walking immediately. Keep its feet in the target
+        # square throughout the draw, with the arrow lane above the low walls.
+        pen = [(-1,-59,9), (1,-59,9), (0,-59,8), (0,-59,10), (0,-57,9)]
+        for x, y, z in pen:
+            expect(admin, f'/setblock {x} {y} {z} stone', 'Changed')
         line = expect(admin,'/summon cow 0.5 -59 9.5','Summoned new')
         import re
         cow = int(re.search(r'network entity id (\d+)',line)[1])
@@ -425,6 +430,8 @@ def check_arrows(out, args):
                    for pid, body, _ in victim.packets[before:]) == 1
         death = shot.read(live='false', last=f'entity/{cow}/COW')
         assert death['calls'].split('/')[7] == '1', death
+        for x, y, z in pen:
+            expect(admin, f'/setblock {x} {y} {z} air', 'Changed')
         print('PASS ranged hostile/animal damage pipeline, EntityDeathEvent, experience attribution and wire removal')
         shot.read('clear')
         blocker = join('ArrowObserver')
