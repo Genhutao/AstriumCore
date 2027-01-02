@@ -988,6 +988,14 @@ int env_switch() {
 
 bool env_enabled() { return env_switch() != 0; }
 
+int env_structure_protocol() noexcept {
+    const char* raw = std::getenv("MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL");
+    if (!raw || raw[0] != '7' || raw[1] < '0' || raw[1] > '9' ||
+        raw[2] < '0' || raw[2] > '9' || raw[3] != '\0') return 774;
+    const int protocol = 700 + (raw[1] - '0') * 10 + (raw[2] - '0');
+    return (protocol >= 755 && protocol <= 766) ? protocol : 774;
+}
+
 bool env_seed(std::int64_t* out) {
     if (out == nullptr) return false;
     const char* raw = std::getenv("MCCHAJIAN_WORLDGEN_SEED");
@@ -1140,17 +1148,27 @@ bool pond_at(std::uint64_t seed, int x, int z, int h, Biome b) {
     return unit01(hash3(seed, x, 8, z, 61)) < chance;
 }
 
+// Match the block-state registries used by the wire adapter. Only generation
+// and searches for *new* sites use this rule. Never replace blocks in a save.
+constexpr bool available_in_palette(Kind kind, int protocol) noexcept {
+    if (kind == Kind::Trial) return protocol >= 767; // vault, trial spawner, copper bulb
+    if (kind == Kind::Ancient || kind == Kind::Trail) return protocol >= 759; // sculk, packed mud
+    return true;
+}
+
 // Both callers use the same palette gates, including when a block is unavailable.
 struct SiteContext {
     std::uint64_t seed;
     int cx, cz;
     const BlockPalette& p;
+    int structure_protocol = 774;
 
     std::uint64_t roll(int layer, int salt) const {
         return hash3(seed, cx, layer, cz, salt);
     }
 
     bool supports(Kind kind) const {
+        if (!available_in_palette(kind, structure_protocol)) return false;
         switch (kind) {
             case Kind::Portal:
                 return p.netherrack != 0 && p.obsidian != 0 && p.gold_block != 0;
@@ -1281,7 +1299,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             ponds[lz][lx] = pond_at(s, wx, wz, h, biomes[lz][lx]);
         }
     }
-    const ChunkTerrain terrain{{s, cx, cz, p}, heights, biomes, ponds};
+    const ChunkTerrain terrain{{s, cx, cz, p, env_structure_protocol()}, heights, biomes, ponds};
     const auto surface = sites::surface(terrain);
     TerrainWriter writer(sink);
     const CaveField caves(s, base_x, base_z, 101);
@@ -4201,6 +4219,8 @@ bool locate_structure_impl(std::int64_t seed, int dimension, int kind, int origi
                            const StructureScope* scope) {
     const auto k = static_cast<Kind>(kind);
     if (dimension != sites::dimension(k)) return false;
+    const int protocol = dimension == 0 ? env_structure_protocol() : 774;
+    if (!available_in_palette(k, protocol)) return false;
     const auto s = static_cast<std::uint64_t>(seed);
     const auto& p = palette();
     if (!p.ok) return false;
@@ -4213,7 +4233,7 @@ bool locate_structure_impl(std::int64_t seed, int dimension, int kind, int origi
     if (k <= Kind::Portal || (k >= Kind::Mineshaft && k <= Kind::Ancient)) {
         best.chunks([&](int cx, int cz) {
             if (!in_scope(cx, cz)) return;
-            const SearchTerrain t{{s, cx, cz, p}};
+            const SearchTerrain t{{s, cx, cz, p, protocol}};
             const auto site = k <= Kind::Portal ? sites::surface(t, k) : sites::underground(t, k);
             if (site.kind != k) return;
             if (!scope) best.consider(cx * 16 + site.clx, cz * 16 + site.clz);
@@ -4228,7 +4248,7 @@ bool locate_structure_impl(std::int64_t seed, int dimension, int kind, int origi
         const int x = site.cx * 16 + (scope ? offset : site.lx);
         const int z = site.cz * 16 + (scope ? offset : site.lz);
         if (!best.in_range(x, z) || (scope && !scope->vacant(site.cx, site.cz))) return false;
-        const SearchTerrain t{{s, site.cx, site.cz, p}};
+        const SearchTerrain t{{s, site.cx, site.cz, p, protocol}};
         if (!t.supports(k) || !eligible(t)) return false;
         *out_x = x;
         *out_z = z;

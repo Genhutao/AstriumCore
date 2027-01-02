@@ -85,6 +85,10 @@ struct Config {
 // 返回值：-1 = 自动（默认），0 = 关闭，1 = 强制开启。
 int env_switch();
 bool env_enabled();                       // env_switch() != 0
+// MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL=755..766 opts new Overworld chunks
+// into a smaller structure palette. Unset or malformed keeps the 774 default.
+// Never inferred from connected players. Existing region data is unaffected.
+int env_structure_protocol() noexcept;
 bool env_seed(std::int64_t* out);         // MCCHAJIAN_WORLDGEN_SEED（十进制/0x 十六进制）
 bool is_overworld_region(const char* region_dir); // 排除 DIM-1 / DIM1
 // flat_world = (flat_preset.data_version != 0)。种子优先级：
