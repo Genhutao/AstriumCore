@@ -62,8 +62,8 @@ SURVIVAL_PACKETS = frozenset((0, 0x0a, 0x11, 0x12, 0x19, 0x1b, 0x1d, 0x1e, 0x1f,
 
 
 class Survivor(fp.Bot):
-    def __init__(self, port):
-        super().__init__(port, 1, PLAYER, [])
+    def __init__(self, port, name=PLAYER):
+        super().__init__(port, 1, name, [])
         self.sent = Counter()
 
     def send(self, pid, body=b''):
@@ -309,7 +309,7 @@ class Route:
         check(self.pos == (38.5, 67., -13.5), 'unexpected initial spawn', self.pos)
         check(self.pocket.slots == [EMPTY] * 46 and self.pocket.cursor == EMPTY, 'initial inventory',
               [(i, slot) for i, slot in enumerate(self.pocket.slots) if slot != EMPTY])
-        result(f'{PLAYER} spawned non-OP in survival with 46 empty slots at {self.pos}, seed {SEED}')
+        result(f'{bot.name} spawned non-OP in survival with 46 empty slots at {self.pos}, seed {SEED}')
 
     def block_state(self, xyz):
         x, y, z = xyz
@@ -918,10 +918,18 @@ class Route:
         for cell in [(-1, 40, -18), (-2, 40, -18), (-2, 40, -19), (-2, 40, -20)]:
             self.step(*cell)
         check(self.pocket.total('NETHERRACK') == 50, 'Nether building materials')
+        from survival_hunt import Encounter
+        watch = Encounter(self) if self.blaze else None
         for step in range(25):
+            if watch:
+                watch.defend_bridge()
             if step:
                 self.extend_edge()
+                if watch:
+                    watch.defend_bridge()
             self.place((-2, 40 + step, -19 + step), 'netherrack')
+            if watch:
+                watch.defend_bridge()
             self.step(-2, 41 + step, -19 + step)
             if (step + 1) % 5 == 0:
                 result(f'ascended {step + 1} built steps to {self.pos}')

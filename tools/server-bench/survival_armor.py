@@ -365,9 +365,22 @@ def shields(r):
         return Counter(meta.get(3, 0) for n, k, meta in r.pocket.slots[9:45]
                        if n == 1 and k == item('SHIELD'))
 
+    # A creeper can remove the original table while the iron cooks. The
+    # village oven trip already left a real second bench in that world.
+    # Keep all four remaining planks for the stronghold if we need it.
+    table = TABLE
+    if r.block(TABLE) != 'crafting_table':
+        from survival_stronghold import FARM, walk
+        from survival_supplies import clear_worksite
+        check(any(label == 'farm' for label, _ in r.stops), 'no previously built farm bench')
+        walk(r, FARM, patrol=bool(r.pocket.total('SHIELD')))
+        clear_worksite(r)
+        table = (FARM[0], FARM[1], FARM[2] + 1)
+        check(r.block(table) == 'crafting_table', 'neither workbench survived', table)
+        result('returned to the village workbench after losing the spawn bench')
     planks = r.pocket.total('OAK_PLANKS')
     worn = shield_wear()
-    bench = r.open(TABLE)
+    bench = r.open(table)
     for _ in range(6):
         bench.craft('SHIELD', 1, OAK_PLANKS=[1, 3, 4, 5, 6, 8], IRON_INGOT=[2])
     bench.close()

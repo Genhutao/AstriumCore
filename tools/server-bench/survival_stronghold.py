@@ -656,24 +656,44 @@ def foray(r, stage):
     from survival_hunt import fortress_path, hunt
     if r.dimension:
         first = len(r.bot.packets)
-        if health(r)[0] < 16:
+        rest = health(r)[0] < 16
+        if rest:
+            from survival_hunt import Encounter
+            from survival_wing import lane_targets
+            # The mob replay follows the inventory on login. Check both
+            # directions before walking back to the resting spot and eating.
+            time.sleep(.15)
+            fight = Encounter(r)
+            fight.scan()
+            patrols = lane_targets(r, fight.actors, math.floor(r.pos[0]))
+            sides = {1 if fight.actors[key]['x'] > r.pos[0] else -1 for _, key in patrols}
+            if patrols and (patrols[0][0] < 14. or len(sides) > 1):
+                print('GUARD delaying rest for a nearby bridge patrol', patrols[0], flush=True)
+                rest = False
+        if rest:
             # Returning blazes can see down the full width of the bridge.
             # Use two mined blocks as cover, then dismantle it from behind.
             approach = fortress_path(r)
-            for cell in reversed(approach[-6:-1]):
+            # A shot travelling from the stairs can reach the resting
+            # spot from the opposite side of the usual wall. Place cover
+            # facing that patrol without walking towards it first.
+            back = [] if sides else approach[-6:-1]
+            for cell in reversed(back):
                 r.step(*cell)
-            wall = approach[-5][0]
+            wall = math.floor(r.pos[0]) + next(iter(sides)) if sides else approach[-5][0]
             for y in (65, 66):
+                r.clear_fire(wall, y, 8)
                 r.place((wall, y, 8), 'cobblestone')
             # Do not wait for full health next to a live spawner. A blaze
             # can walk around the temporary cover to attack from the side.
             eat(r, target=16)
             r.select('STONE_PICKAXE')
             for y in (65, 66):
-                r.dig((wall, y, 8), 'cobblestone', 15, 4 if wall > 0 else 5)
+                r.dig((wall, y, 8), 'cobblestone', 15, 4 if wall > r.pos[0] else 5)
             result(f'rested behind a temporary stone wall, health and food {health(r)}')
-            for cell in approach[-5:]:
-                r.step(*cell)
+            if back:
+                for cell in approach[-5:]:
+                    r.step(*cell)
         hunt(r)
         r.cross_back((0, 40, -17), first, 0)
         return

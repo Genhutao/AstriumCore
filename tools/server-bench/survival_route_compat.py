@@ -58,7 +58,7 @@ def itinerary(stage, source):
         return 'EO'
     if stage in ('island', 'crystal', 'perch', 'dragon', 'egg'):
         return 'E'
-    check(stage in ('reserve', 'iron', 'armor', 'village', 'equipped', 'mine', 'supplies',
+    check(stage in ('coop', 'reserve', 'iron', 'armor', 'village', 'equipped', 'mine', 'supplies',
                     'stock', 'shields', 'cache', 'farm', 'harvest', 'shaft', 'room', 'frame'),
           'unknown survival leg', stage)
     return 'O'
@@ -185,7 +185,7 @@ class SessionEvidence:
         check(''.join(self.chunks) == terrain, 'actual chunk dimensions differ from report')
 
 
-def check_trace(root, evidence, *, profile=None, expected_frames=None, observer=None):
+def check_trace(root, evidence, *, profile=None, expected_frames=None, observer=None, identity=PLAYER):
     trace = root / TRACE
     protocol = evidence['protocol']
     check(755 <= protocol <= 778 and RELEASE_PROTOCOL.get(evidence['release']) == protocol
@@ -198,7 +198,8 @@ def check_trace(root, evidence, *, profile=None, expected_frames=None, observer=
     stage = evidence.get('stage', 'route')
     source = evidence.get('source_stage')
     route = itinerary(stage, source)
-    check(source or stage in ('route', 'reserve', 'eye'), 'non-initial stage without source')
+    check(identity == PLAYER or stage == 'coop', 'only the cooperative route has a second player')
+    check(source or stage in ('route', 'reserve', 'eye', 'coop'), 'non-initial stage without source')
     session = SessionEvidence(profile, fresh=source is None) if profile else None
     play_start = None
     identifiers = evidence.get('dimension_ids')
@@ -220,7 +221,7 @@ def check_trace(root, evidence, *, profile=None, expected_frames=None, observer=
         data.finish()
         direction, pid, length = struct.unpack('>cII', stream.read(9))
         check(direction == b'S' and pid == 0 and 0 < length < 512
-              and stream.read(length) == login_start(protocol, PLAYER), 'unexpected survival identity')
+              and stream.read(length) == login_start(protocol, identity), 'unexpected survival identity')
         sent = []
         frame_count = 2
         total = 0
@@ -268,7 +269,7 @@ def check_trace(root, evidence, *, profile=None, expected_frames=None, observer=
         # A reported preplay_sent count alone must not hide an extra command.
         with gzip.open(trace, 'rb') as stream:
             wire = ReplayWire(stream)
-            login(wire, port, profile, PLAYER)
+            login(wire, port, profile, identity)
             if protocol >= 764:
                 configure(wire, profile)
             check(wire.receive()[0] == identifiers[0], 'unexpected first PLAY packet')
@@ -647,7 +648,7 @@ class Client(Survivor):
             data.update(stage=self.stage, source_stage=self.source_stage)
         if self.protocol < 767:
             data['structure_protocol'] = self.protocol
-        check_trace(self.path.parent, data, profile=self.profile)
+        check_trace(self.path.parent, data, profile=self.profile, identity=self.name)
         result(f"{self.profile.release} full wire capture, {len(self.terrain)} chunks, "
                f"{sum(self.outbound.values())} PLAY actions and replies")
         return data

@@ -89,16 +89,15 @@ class Encounter:
                     for uid, a in self.actors.items() if a['type'] == kind and uid not in skip),
                    default=(math.inf, None))
 
-    def incoming(self, radius=15., *, kind=52):
-        """Ignore an outgoing or already missed fireball when aiming a shield."""
+    def shots(self, radius, kind):
+        """Yield every approaching shot, excluding paths already missing the player."""
         x, y, z = self.r.pos
-        nearest = (radius, None)
         for uid, ball in self.actors.items():
             if ball['type'] != kind or 'velocity' not in ball:
                 continue
             delta = ball['x'] - x, ball['y'] + (.5 if kind == 52 else .15625) - y - 1.62, ball['z'] - z
             dist = math.hypot(*delta)
-            if dist >= nearest[0]:
+            if dist >= radius:
                 continue
             vel = ball['velocity']
             towards = -sum(a * b for a, b in zip(delta, vel))
@@ -106,8 +105,44 @@ class Encounter:
                 continue
             # Fast-moving balls sometimes pass overhead on a descent.
             if dist**2 - towards**2 / sum(v*v for v in vel) <= (4. if kind == 52 else 2.)**2:
-                nearest = dist, uid
-        return nearest
+                yield dist, uid
+
+    def incoming(self, radius=15., *, kind=52):
+        return min(self.shots(radius, kind), default=(radius, None))
+
+    def strike_fireball(self, wire, distance, guard=None):
+        """Try one real attack. Only the server can decide the deflection."""
+        ball = self.actors.get(wire)
+        if not ball or ball['type'] != 52 or ball.get('attempted'):
+            return
+        x, y, z = self.r.pos
+        dx, dy, dz = ball['x'] - x, ball['y'] + .5 - y - 1.62, ball['z'] - z
+        # Reach is measured to the closest point on the 1x1x1 fireball,
+        # not its centre. A fast shot can cross 1.5 blocks in a single tick.
+        gap = math.hypot(*(max(0., abs(v) - .5) for v in (dx, dy, dz)))
+        if gap > 3.:
+            return
+        if guard:
+            # Release and attack in this input tick. Waiting an extra tick
+            # here made the player take the projectile after lowering guard.
+            guard.release(wait=False)
+        yaw = math.degrees(math.atan2(-dx, dz))
+        pitch = math.degrees(math.atan2(-dy, math.hypot(dx, dz)))
+        ball['attempted'] = True
+        self.bot.send(0x1f, struct.pack('>ffB', yaw, pitch, 1))
+        self.bot.send(0x19, fp.vi(wire) + fp.vi(1) + b'\0')
+        self.last_hit = time.monotonic()
+        print('FIREBALL attempted return', wire, 'distance', round(distance, 2), flush=True)
+
+    def defend_bridge(self):
+        """Wait on the supported step while a large fireball approaches the staircase."""
+        while True:
+            self.scan()
+            distance, wire = self.incoming(42.)
+            if wire is None:
+                return
+            self.strike_fireball(wire, distance)
+            time.sleep(.015)
 
     def blaze_threat(self, *, eating=False):
         """Identify an incoming small fireball or a blaze about to start its volley."""
@@ -401,21 +436,8 @@ def pearls(route, amount=1):
                 encounter.scan()
                 continue
             guard.raise_shield()
-            ball = encounter.actors.get(wire)
-            if ball and distance < 3. and encounter.nearest(41)[0] > 5.:
-                # No melee attacker nearby. Swing at the incoming ball while
-                # in reach. The server decides line of sight and reflection.
-                x, y, z = route.pos
-                dx, dy, dz = ball['x'] - x, ball['y'] + .5 - y - 1.62, ball['z'] - z
-                yaw = math.degrees(math.atan2(-dx, dz))
-                pitch = math.degrees(math.atan2(-dy, math.hypot(dx, dz)))
-                if not ball.get('attempted'):
-                    ball['attempted'] = True
-                    guard.release()
-                    route.bot.send(0x1f, struct.pack('>ffB', yaw, pitch, 1))
-                    route.bot.send(0x19, fp.vi(wire) + fp.vi(1) + b'\0')
-                    encounter.last_hit = time.monotonic()
-                    print('FIREBALL attempted return', wire, 'distance', round(distance, 2), flush=True)
+            if encounter.nearest(41)[0] > 5.:
+                encounter.strike_fireball(wire, distance, guard)
             time.sleep(.02)
             encounter.scan()
 

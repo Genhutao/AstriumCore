@@ -115,8 +115,10 @@ class Guard:
             if mob['type'] in (52, 118) and 'velocity' in mob:
                 kind = mob['type']
                 if kind not in incoming:
-                    incoming[kind] = self.encounter.incoming(20., kind=kind)[1]
-                if uid != incoming[kind]:
+                    # A second shot can arrive in the same tick from a
+                    # different angle. Aim between both while they fit.
+                    incoming[kind] = {key for _, key in self.encounter.shots(20., kind)}
+                if uid not in incoming[kind]:
                     continue
             if mob['type'] == 6 and time.monotonic() - mob['moving'] > .22:
                 continue  # embedded arrow
@@ -176,11 +178,12 @@ class Guard:
                 require(self.r.bot.wait_packet(lambda p: p[0] == 4 and fp.read_vi(p[1])[0] == seq,
                                                3, mark), 'shield not acknowledged', seq)
 
-    def release(self):
+    def release(self, *, wait=True):
         if self.active:
             self.r.bot.player_action(5, 0, 0, 0, 0, self.r.next_seq())
             self.active = False
-            time.sleep(.05)
+            if wait:
+                time.sleep(.05)
 
     def clear(self, x, y, z):
         """Free the active hand to extinguish a fire before entering its cell."""
@@ -334,7 +337,10 @@ def lane_targets(r, actors, start):
     """Prefer a real wandering blaze on the bridge to a crowded spawner room."""
     choices = []
     for uid, mob in actors.items():
-        if mob['type'] != 14 or not (7. <= mob['z'] < 10. and 64.8 <= mob['y'] < 67.):
+        # Each blaze is 0.6 blocks wide. It can walk off a rail with its
+        # centre at z=6.925 and still overlap the bridge, in melee range
+        # of a player backing down the centre line to make camp.
+        if mob['type'] != 14 or not (6.7 < mob['z'] < 10.3 and 64.8 <= mob['y'] < 67.):
             continue
         x = math.floor(mob['x'])
         if abs(x - start) > 42 or abs(x) > 94 or x * start < 0:
@@ -436,7 +442,7 @@ def raid(r, encounter, path):
     shield = Guard(r, encounter)
     rods = r.pocket.total('BLAZE_ROD')
     kills = r.blaze_kills
-    if kills and lane_hunt(r, encounter, shield, path, rods):
+    if lane_hunt(r, encounter, shield, path, rods):
         return shield
     # Resident blazes can reach the foot of the ramp while the old save is
     # loading. Raise the shield below the doorway before taking the first step.

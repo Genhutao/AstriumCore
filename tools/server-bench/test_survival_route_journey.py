@@ -176,6 +176,76 @@ class JourneyPackets(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'dragon hits'):
                 proof.finish(data, {})
 
+    def test_ghast_approaching_the_tenth_step_gets_one_reachable_attack(self):
+        # Recorded approach on a 774 staircase. No long-range swings or
+        # duplicated attacks if the same pose spans several polling intervals.
+        fight = Encounter.__new__(Encounter)
+        fight.r = SimpleNamespace(pos=(-1.5, 50., -9.5))
+        sent = []
+        fight.bot = SimpleNamespace(send=lambda pid, body: sent.append((pid, body)))
+        samples = iter([(-30.7, 50.45, -2.18), (-5.29, 51.02, -9.),
+                        (-3.85, 51.05, -9.39), (-3.85, 51.05, -9.39)])
+        ball = dict(type=52, velocity=(1.45, .03, -.39))
+        fight.actors = {129: ball}
+        def scan():
+            frame = next(samples, None)
+            if not frame:
+                fight.actors.clear()
+                return
+            self.assertFalse(sent and frame[0] < -4.)
+            ball.update(zip(('x', 'y', 'z'), frame))
+        fight.scan = scan
+        with patch('survival_hunt.time.sleep'):
+            fight.defend_bridge()
+        self.assertEqual([p for p, _ in sent], [0x1f, 0x19])
+        self.assertEqual(sent[-1][1], vi(129) + b'\1\0')
+        fight.actors = {130: dict(ball, type=118, attempted=False)}
+        fight.strike_fireball(130, 1.)
+        self.assertEqual(len(sent), 2)
+
+    def test_ghast_attack_uses_hitbox_reach_and_releases_in_the_same_tick(self):
+        fight = Encounter.__new__(Encounter)
+        sent = []
+        fight.r = SimpleNamespace(pos=(.5, 65., .5), next_seq=lambda: 9)
+        fight.r.bot = fight.bot = SimpleNamespace(
+            player_action=lambda *args: sent.append(('release', args)),
+            send=lambda pid, body: sent.append((pid, body)))
+        guard = Guard.__new__(Guard)
+        guard.active, guard.r = True, fight.r
+        ball = dict(type=52, x=4.001, y=66.12, z=.5)
+        fight.actors = {62: ball}
+        with patch('survival_wing.time.sleep', side_effect=AssertionError('late swing')):
+            fight.strike_fireball(62, 3.501, guard)
+            self.assertTrue(guard.active)
+            self.assertFalse(sent)
+            ball['x'] = 3.99
+            fight.strike_fireball(62, 3.49, guard)
+            fight.strike_fireball(62, 3.49, guard)
+        self.assertFalse(guard.active)
+        self.assertEqual([event for event, _ in sent], ['release', 0x1f, 0x19])
+        self.assertEqual(sent[0][1], (5, 0, 0, 0, 0, 9))
+
+    def test_guard_covers_two_blaze_balls_in_the_same_tick(self):
+        # 774 foray hit with projectiles at bearings -177 and +87.
+        # Facing the nearest alone exposed the player to the second one.
+        import math
+        fire = Encounter.__new__(Encounter)
+        sent = []
+        fire.r = SimpleNamespace(pos=(49.5, 67., 30.5), on_ground=True,
+                                 bot=SimpleNamespace(send=lambda *packet: sent.append(packet)))
+        fire.scan = lambda: None
+        fire.actors = {}
+        for uid, degrees, distance in ((46, -177, 1.), (45, 87, 1.2), (50, 78, 2.2)):
+            x, z = -math.sin(math.radians(degrees)), math.cos(math.radians(degrees))
+            fire.actors[uid] = dict(x=49.5 + x*distance, z=30.5 + z*distance, y=68.5,
+                                    type=118, velocity=(-x, 0., -z))
+        guard = SimpleNamespace(r=fire.r, encounter=fire, species=14, target=None,
+                                active=True, yaw=-177., other_threats=())
+        Guard.face(guard, 49.5, 30.5)
+        self.assertEqual([packet for packet, body in sent], [0x1f])
+        for angle in (-177, 87, 78):
+            self.assertLess(abs(math.remainder(guard.yaw - angle, 360.)), 55.)
+
     def test_blaze_volleys_during_ender_pearl_hunt(self):
         fight = Encounter.__new__(Encounter)
         fight.r = SimpleNamespace(pos=(-19.5, 38., -18.5))
@@ -484,6 +554,9 @@ class JourneyDecisions(unittest.TestCase):
         hero = SimpleNamespace(pos=(48.5, 65., 8.5))
         actors = {1: mob(49.5, z=11), 2: mob(48.5, y=68), 3: mob(55.5), 4: mob(39.5), 5: mob(95.)}
         self.assertEqual(lane_targets(hero, actors, 48), [(7., 3), (9., 4)])
+        actors.update({6: mob(43.28, z=6.925), 7: mob(43.28, z=10.075),
+                       8: mob(47.5, z=6.7), 9: mob(47.5, z=10.3)})
+        self.assertEqual({uid for _, uid in lane_targets(hero, actors, 48)}, {3, 4, 6, 7})
 
     def test_only_an_actual_pickup_confirms_a_lane_hunt(self):
         r = SimpleNamespace(pos=(48.5, 65., 8.5), blaze_kills=1, sword_hits=4,
