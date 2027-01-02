@@ -1630,7 +1630,9 @@ def check_mob_api(admin, victim):
     print('PASS global UUID lookup selects one world, viewer changes never leak mobs across all three worlds')
 
     start = len(admin.packets)
-    expect(admin, '/tp ' + ADMIN + ' 128.5 -59 0.5', 'Teleported')
+    # Leave the two-chunk client view but stay inside the 128-block
+    # despawn radius. The same live UUID must be replayed on the way back.
+    expect(admin, '/tp ' + ADMIN + ' 96.5 -59 0.5', 'Teleported')
     removed(admin, start, zombie[0])
     inspect(zombie)
     start = len(admin.packets)
