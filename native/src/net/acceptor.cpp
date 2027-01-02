@@ -16667,8 +16667,11 @@ bool handle_play_window_click(std::uint64_t conn_index,
     // packet shape alone determines whether the transaction committed.
     if (runtime.slot->codec && runtime.slot->codec->compatibility &&
         runtime.slot->codec->compatibility->classic_world()) {
+        // A valid number-key swap of identical stacks commits without a
+        // dirty slot. It still advances the action counter. Empty throws
+        // and other uncommitted predictions must not report a successful drop.
         runtime.classic_player_click_committed = committed &&
-            (prepared.transaction.change_count != 0 ||
+            (click.mode == 2 || prepared.transaction.change_count != 0 ||
              prepared.transaction.cursor.before != prepared.transaction.cursor.after);
     }
     if (per_slot_ok) {
