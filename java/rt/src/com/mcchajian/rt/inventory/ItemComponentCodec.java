@@ -70,7 +70,11 @@ public final class ItemComponentCodec {
     /** 空补丁的真实字节（{@code DataComponentPatch.EMPTY} 的编码）。 */
     public static final byte[] EMPTY_PATCH = {0, 0};
 
-    private static final GsonComponentSerializer GSON = GsonComponentSerializer.gson();
+    // Plain stacks, damage and enchantments do not need the text serializer.
+    // In particular a player's first pickup should not resolve Gson services.
+    private static final class RichText {
+        static final GsonComponentSerializer GSON = GsonComponentSerializer.gson();
+    }
 
     // ==================================================================
     //  组件值编码（全部与真实 streamCodec 逐字节一致）
@@ -112,7 +116,7 @@ public final class ItemComponentCodec {
                 return out.toByteArray();
             }
         }
-        return Nbt.toBytes(Nbt.fromJson(GSON.serializeToTree(component)));
+        return Nbt.toBytes(Nbt.fromJson(RichText.GSON.serializeToTree(component)));
     }
 
     /** 是否含 UTF-16 surrogate（{@code DataOutput.writeUTF} 的 modified-UTF8 与 NBT UTF-8 会分叉）。 */
@@ -489,7 +493,7 @@ public final class ItemComponentCodec {
             // 兼容旧补丁（历史版本把纯文本写成裸 StringTag）：按字面文本还原。
             return Component.text(((Nbt.StringTag) tag).value());
         }
-        return GSON.deserialize(Nbt.toJson(tag).toString());
+        return RichText.GSON.deserialize(Nbt.toJson(tag).toString());
     }
 
     private static Enchantment enchantmentByNetworkId(final int networkId) {
@@ -589,7 +593,7 @@ public final class ItemComponentCodec {
     }
 
     private static Nbt.Tag componentTag(final Component component) {
-        return Nbt.fromJson(GSON.serializeToTree(component));
+        return Nbt.fromJson(RichText.GSON.serializeToTree(component));
     }
 
     /** 最小 SNBT 输出（字符串转义、compound/list/数组）。 */

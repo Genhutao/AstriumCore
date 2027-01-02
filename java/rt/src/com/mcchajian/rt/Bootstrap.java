@@ -238,6 +238,10 @@ public final class Bootstrap {
                     try {
                         Class.forName("org.bukkit.Material", true,
                                 Bootstrap.class.getClassLoader());
+                        // Both generated item tables depend only on the initialized
+                        // enum. Decode them here, before the first block loot tick.
+                        com.mcchajian.rt.inventory.ItemComponentDefaults.indexOf(Material.AIR);
+                        com.mcchajian.rt.inventory.ItemRegistryIds.idOf(Material.AIR);
                     } catch (Throwable ignored) {
                         // 预热失败不致命：真正首次使用时 JVM 会再次初始化并如实报错
                     }
