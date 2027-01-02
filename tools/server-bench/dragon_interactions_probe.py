@@ -282,6 +282,7 @@ def breath(admin, actor, witness):
     check(slots[45][:2] == (1, BOTTLE) and sum(n for n, key, _ in slots.values() if key == BREATH) == 7,
           'client charge on repeated use', slots)
     check(sound_ids(actor, drain) == [BREATH_SOUND] * 7, 'repeated breath sounds', sound_ids(actor, drain))
+    check(not active(), 'overlapping dragon breath clouds before water fallback', active())
     final_mark = len(actor.packets)
     use(actor, 1, 78, pitch=90.)
     command(actor, '/list', ADMIN)

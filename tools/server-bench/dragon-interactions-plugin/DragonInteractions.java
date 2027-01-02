@@ -12,6 +12,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockFromToEvent;
+import org.bukkit.event.entity.EnderDragonChangePhaseEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -26,6 +27,18 @@ public final class DragonInteractions extends JavaPlugin implements Listener {
     private int clicks, moves, vetoes, breaths;
     private String mode = "idle", action = "-", hand = "-", to = "-", errors = "-";
     private boolean egg;
+    private boolean launched;
+
+    // The bottle sequence exhausts one real cloud. A manual phase request
+    // shortly before the natural attack must not supply a second cloud.
+    @EventHandler public void phase(EnderDragonChangePhaseEvent event) {
+        if (event.getNewPhase() == EnderDragon.Phase.BREATH_ATTACK) {
+            if (launched) event.setCancelled(true);
+            else launched = true;
+        } else if (launched && event.getNewPhase() == EnderDragon.Phase.STRAFING) {
+            event.setCancelled(true);
+        }
+    }
     private Block from;
 
     @Override public void onEnable() {
@@ -142,6 +155,7 @@ public final class DragonInteractions extends JavaPlugin implements Listener {
             case "restore" -> player.getWorld().getWorldBorder().reset();
             case "cloud" -> {
                 var dragon = player.getWorld().getEnderDragonBattle().getEnderDragon();
+                if (launched) break; // the first cloud may still be crossing the network
                 if (dragon.getPhase() == EnderDragon.Phase.BREATH_ATTACK) dragon.setPhase(EnderDragon.Phase.HOVER);
                 dragon.setPhase(EnderDragon.Phase.BREATH_ATTACK);
                 check(dragon.getPhase() == EnderDragon.Phase.BREATH_ATTACK, "dragon_phase");
