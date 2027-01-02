@@ -223,6 +223,7 @@ public final class ContainerStackCodec {
                 || !Objects.equals(meta.boxLock, restored.boxLock)
                 || !Objects.equals(meta.potionContents, restored.potionContents)
                 || !Objects.equals(meta.stewEffects, restored.stewEffects)
+                || !Objects.equals(meta.book, restored.book)
                 || !Objects.equals(meta.rocket, restored.rocket)
                 || !Objects.equals(meta.trim, restored.trim)
                 || meta.unbreakable != restored.unbreakable
@@ -303,6 +304,7 @@ public final class ContainerStackCodec {
             if (meta.potionContents != null) {
                 components.put("minecraft:potion_contents", meta.potionContents.disk());
             }
+            if (meta.book != null) meta.book.put(components);
             if (meta.rocket != null) components.put("minecraft:fireworks", meta.rocket.disk());
             if (meta.stewEffects != null) {
                 components.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
@@ -463,6 +465,11 @@ public final class ContainerStackCodec {
                         case CONTAINER -> wire = containerContents(nbt, value).wire();
                         case BLOCK_ENTITY_DATA, LOCK -> wire = ShulkerData.fromDisk(type, nbt.networkTag(value)).wire();
                         case POTION_CONTENTS -> wire = potionContents(value).wire();
+                        case WRITABLE_BOOK_CONTENT, WRITTEN_BOOK_CONTENT -> {
+                            if (added.containsKey(WRITABLE_BOOK_CONTENT) || added.containsKey(WRITTEN_BOOK_CONTENT))
+                                throw invalid("conflicting book contents");
+                            wire = BookContents.fromDisk(type, nbt.networkTag(value)).wire();
+                        }
                         case FIREWORKS -> wire = rocketFlight(value).wire();
                         case SUSPICIOUS_STEW_EFFECTS -> wire = stewEffects(value).wire();
                         case TRIM -> wire = trimValue(value).wire();

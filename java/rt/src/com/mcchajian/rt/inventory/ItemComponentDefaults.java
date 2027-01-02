@@ -214,6 +214,8 @@ public final class ItemComponentDefaults {
         if (typeId == ItemComponentCodec.CHARGED_PROJECTILES) return ChargedShots.EMPTY;
         if (typeId == ItemComponentCodec.CONTAINER) return ContainerContents.EMPTY;
         if (typeId == ItemComponentCodec.POTION_CONTENTS) return BasePotionContents.EMPTY;
+        if (typeId == ItemComponentCodec.WRITABLE_BOOK_CONTENT) return BookContents.EMPTY_DRAFT;
+        if (typeId == ItemComponentCodec.WRITTEN_BOOK_CONTENT) return BookContents.EMPTY_SIGNED;
         if (typeId == ItemComponentCodec.FIREWORKS) return RocketFlight.DEFAULT;
         if (typeId == ItemComponentCodec.SUSPICIOUS_STEW_EFFECTS) return StewEffects.EMPTY;
         final int kind = BLOB[entry + 1] & 0xFF;
@@ -281,6 +283,8 @@ public final class ItemComponentDefaults {
         final int entry = findEntry(itemIndex, typeId);
         return entry >= 0 && (typeId == ItemComponentCodec.CONTAINER
                 || typeId == ItemComponentCodec.CHARGED_PROJECTILES || typeId == ItemComponentCodec.POTION_CONTENTS
+                || typeId == ItemComponentCodec.WRITABLE_BOOK_CONTENT
+                || typeId == ItemComponentCodec.WRITTEN_BOOK_CONTENT
                 || typeId == ItemComponentCodec.FIREWORKS
                 || typeId == ItemComponentCodec.SUSPICIOUS_STEW_EFFECTS || (BLOB[entry + 1] & 0xFF) != KIND_NONE);
     }

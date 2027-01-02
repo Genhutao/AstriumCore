@@ -68,6 +68,8 @@ public final class ItemComponentCodec {
     static final int LOCK = 76;
     static final int POTION_CONTENTS = 49;
     static final int SUSPICIOUS_STEW_EFFECTS = 51;
+    static final int WRITABLE_BOOK_CONTENT = 52;
+    static final int WRITTEN_BOOK_CONTENT = 53;
     static final int TRIM = 54;
     static final int FIREWORKS = 67;
 
@@ -239,6 +241,7 @@ public final class ItemComponentCodec {
         if (meta.boxLock != null) ++count;
         if (meta.potionContents != null) ++count;
         if (meta.stewEffects != null) ++count;
+        if (meta.book != null) ++count;
         if (meta.rocket != null) ++count;
         if (meta.trim != null) ++count;
         writeVarInt(out, count);
@@ -313,6 +316,10 @@ public final class ItemComponentCodec {
         if (meta.stewEffects != null) {
             writeVarInt(out, SUSPICIOUS_STEW_EFFECTS);
             append(out, meta.stewEffects.wire());
+        }
+        if (meta.book != null) {
+            writeVarInt(out, meta.book instanceof BookContents.Draft ? WRITABLE_BOOK_CONTENT : WRITTEN_BOOK_CONTENT);
+            append(out, meta.book.wire());
         }
         if (meta.trim != null) {
             writeVarInt(out, TRIM);
@@ -395,6 +402,11 @@ public final class ItemComponentCodec {
                 switch (id) {
                     case SUSPICIOUS_STEW_EFFECTS:
                         meta.stewEffects = StewEffects.read(in);
+                        break;
+                    case WRITABLE_BOOK_CONTENT:
+                    case WRITTEN_BOOK_CONTENT:
+                        if (meta.book != null) throw new java.io.IOException("Conflicting book contents");
+                        meta.book = BookContents.read(id, in);
                         break;
                     case FIREWORKS:
                         meta.rocket = RocketFlight.read(in);
@@ -493,7 +505,7 @@ public final class ItemComponentCodec {
                                         + "custom_data/max_stack_size/damage/unbreakable/"
                                         + "custom_name/item_name/lore/enchantments/"
                                         + "custom_model_data/repair_cost/"
-                                        + "enchantment_glint_override/intangible_projectile/glider/stored_enchantments/charged_projectiles/potion_contents/suspicious_stew_effects/trim/fireworks/container）");
+                                        + "enchantment_glint_override/intangible_projectile/glider/stored_enchantments/charged_projectiles/potion_contents/suspicious_stew_effects/books/trim/fireworks/container）");
                 }
                 if (fields != null && (id < 0 || id >= fields.length || fields[id] == null ||
                         before - in.available() != fields[id].length)) {
@@ -644,6 +656,7 @@ public final class ItemComponentCodec {
         if (meta.intangibleProjectile) root.put("minecraft:intangible_projectile", new Nbt.CompoundTag());
         if (meta.chargedShots != null) root.put("minecraft:charged_projectiles", meta.chargedShots.disk());
         if (meta.potionContents != null) root.put("minecraft:potion_contents", meta.potionContents.disk());
+        if (meta.book != null) meta.book.put(root);
         if (meta.rocket != null) root.put("minecraft:fireworks", meta.rocket.disk());
         if (meta.stewEffects != null) root.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
         if (meta.trim != null) root.put("minecraft:trim", meta.trim.disk());
@@ -653,7 +666,7 @@ public final class ItemComponentCodec {
         return toSnbt(root);
     }
 
-    private static Nbt.Tag componentTag(final Component component) {
+    static Nbt.Tag componentTag(final Component component) {
         return Nbt.fromJson(RichText.GSON.serializeToTree(component));
     }
 

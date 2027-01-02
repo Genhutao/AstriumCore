@@ -568,6 +568,12 @@ public final class Nbt {
         return new BoundedReader(maxBytes, maxDepth, maxTags, maxTags).read(bytes, named);
     }
 
+    // A component embedded in a byte-array stream is followed by other fields.
+    static Tag readLimitedTag(DataInputStream in, int depth, int tags) throws IOException {
+        if (in instanceof BoundedInput) return readTag(in);
+        return readPayload(in, in.readByte(), new ReadBudget(depth, tags), 1);
+    }
+
     /** Single-owner read session for related resources that share an aggregate tag budget. */
     public static final class BoundedReader {
         private final int maxBytes;

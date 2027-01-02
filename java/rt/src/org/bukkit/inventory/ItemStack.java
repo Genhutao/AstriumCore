@@ -727,6 +727,10 @@ public class ItemStack implements Cloneable,
         }
         if (data.get("glider") instanceof Boolean value) m.runtimeSetDataComponent(34, value);
         if (Boolean.TRUE.equals(data.get("intangible-projectile"))) m.runtimeSetDataComponent(22, Boolean.TRUE);
+        if (data.get("book-content") instanceof byte[] content) {
+            int id = type == Material.WRITTEN_BOOK ? 53 : 52;
+            m.runtimeSetDataComponent(id, com.mcchajian.rt.inventory.BookContents.fromDisk(id, content));
+        }
         if (data.containsKey("block-entity-data") || data.containsKey("block-lock"))
             m.restoreSerializedBoxData((byte[]) data.get("block-entity-data"), (byte[]) data.get("block-lock"));
         if (data.get("container") instanceof java.util.List<?> contents)
@@ -1061,6 +1065,8 @@ public class ItemStack implements Cloneable,
             case 47:
             case 49:
             case 51:
+            case 52:
+            case 53:
             case 67:
             case 73:
                 return;
@@ -1073,7 +1079,7 @@ public class ItemStack implements Cloneable,
     }
 
     /** {@link ItemMetaImpl} 补丁实际存储的组件 id（真实 774 patch 编码支持集）。 */
-    private static final int[] PATCH_TYPE_IDS = {0, 1, 3, 4, 6, 9, 11, 13, 17, 19, 21, 22, 34, 41, 47, 49, 51, 67, 73};
+    private static final int[] PATCH_TYPE_IDS = {0, 1, 3, 4, 6, 9, 11, 13, 17, 19, 21, 22, 34, 41, 47, 49, 51, 52, 53, 67, 73};
 
     /** 真实线缆 id；非本运行时类型对象返回 -1。 */
     private static int componentId(final DataComponentType type) {
