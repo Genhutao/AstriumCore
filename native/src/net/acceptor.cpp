@@ -16328,10 +16328,14 @@ bool handle_play_window_click(std::uint64_t conn_index,
     }
     const auto permission = click.mode != 5 ? before_menu_click(runtime.slot->entity_id, click)
         : click.state_id < 0 ? -1 : before_menu_drag(runtime, click, drag_cursor);
-    // PlayerMenus.ALREADY_SYNCED means the primary thread has committed
-    // a write-through drop and sent a full window. A second correction
-    // would invalidate the state id the client just received.
-    if (permission == -2) return true;
+    // PlayerMenus.ALREADY_SYNCED means the primary thread committed a
+    // purchase or drop and published the authoritative window. Count that
+    // change here on the connection thread for 1.16 transaction receipts.
+    // Another correction would invalidate the state the client just saw.
+    if (permission == -2) {
+        ++runtime.window_click_set_slots;
+        return true;
+    }
     if (permission < 0) click.state_id = -1; // same correction as a stale prediction
     else click.expected_inventory_revision = permission;
     // Creative authority comes exclusively from server state, including after

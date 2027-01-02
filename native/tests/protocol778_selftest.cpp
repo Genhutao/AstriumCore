@@ -350,6 +350,144 @@ void check_effects(Client& client, int p, int update, int remove, int block) {
 
 void check_villager(Client& client, int protocol, int metadata);
 
+void check_merchant(std::shared_ptr<const Tables> tables) {
+    Client client(tables);
+    const auto p = tables->protocol();
+    const auto id = [&](Registry key, int index) {
+        const int value = p == 773 && (key == Registry::clientbound || key == Registry::serverbound)
+            ? index : tables->client(key, index);
+        require(value >= 0, "missing merchant table entry");
+        return value;
+    };
+    const auto cb = id(Registry::clientbound, 0x32);
+    const auto sb = id(Registry::serverbound, 0x32);
+    inbound(client, sb, fields({129}), 0x32, fields({129}));
+    const auto encoded = [&](int item, int count, bool cost, int key = 0, int enchant = 0) {
+        const int wire = id(Registry::item, item);
+        if (p >= 766) {
+            auto bytes = cost ? fields({wire, count, key ? 1 : 0}) : fields({count, wire, key ? 1 : 0, 0});
+            if (key) {
+                bytes = join(bytes, fields({id(Registry::component, key), 1, id(Registry::enchantment, enchant), 1}));
+                if (p < 770) bytes.push_back(1);
+            }
+            return bytes;
+        }
+        auto bytes = fields({1, wire, count, key ? 10 : 0});
+        if (!key) return bytes;
+        if (p < 764) bytes.insert(bytes.end(), {0, 0});
+        const auto text = [&](std::string_view value) {
+            bytes.insert(bytes.end(), {0, static_cast<std::uint8_t>(value.size())});
+            bytes.insert(bytes.end(), value.begin(), value.end());
+        };
+        bytes.push_back(9);
+        text(key == 41 ? "StoredEnchantments" : "Enchantments");
+        bytes.insert(bytes.end(), {10,0,0,0,1, 2,0,3,'l','v','l',0,1, 8,0,2,'i','d'});
+        text(key == 41 ? "minecraft:mending" : "minecraft:sharpness");
+        bytes.push_back(0);
+        if (key == 13) {
+            bytes.push_back(3);
+            text("Damage");
+            bytes.insert(bytes.end(), {0,0,0,0});
+        }
+        bytes.push_back(0);
+        return bytes;
+    };
+    const auto book = encoded(1244, 1, false, 41, 23);
+    const auto sword = encoded(936, 1, true, 13, 33);
+    const Bytes terms = decode_hex("00000000000000001000000003fffffffe3f00000000000007");
+    auto input = fields({899,8,0, 1,1244,1,0,41,1,23,1, 1,1029,1,0});
+    auto target = join(encoded(899, 8, true), book);
+    if (p < 759 || p >= 766) target.push_back(1);
+    target = join(target, encoded(1029, 1, true));
+    input = join(join(input, terms), fields({936,1,1,13,1,33,1, 2,898,0,0, 0}));
+    target = join(join(join(target, terms), sword), encoded(898, 2, false));
+    target.push_back(0);
+    input = join(input, terms);
+    target = join(target, terms);
+    const Bytes tail{1,3,1,1};
+    const auto request = join(join({5,2}, input), tail);
+    require(convert(client, 0x32, request, cb) == join(join({5,2}, target), tail),
+            "merchant item predicate, discount or stock layout");
+    for (std::size_t n = 0; n < request.size(); ++n)
+        convert(client, 0x32, Bytes(request.data(), request.data() + n), -1);
+    convert(client, 0x32, join(request, {0}), -1);
+    convert(client, 0x32, fields({5,256}), -1);
+    for (auto bad : {fields({5,1,0,8,0}), fields({5,1,899,0,0}), fields({5,1,899,1,0,0}),
+                     fields({5,1,899,1,105}), fields({5,1,899,1,2,3,1,3,2})})
+        convert(client, 0x32, join(join(bad, input), tail), -1);
+    auto invalid = request;
+    invalid.back() = 2;
+    convert(client, 0x32, invalid, -1);
+    invalid = request;
+    invalid[invalid.size() - 12] = 0x7f;
+    invalid[invalid.size() - 11] = 0x80;
+    convert(client, 0x32, invalid, -1);
+    // Check the count transition above 127 independently of the shape of a row.
+    Bytes bulk = fields({5,130});
+    Bytes wanted = p < 759 ? Bytes{5,130} : bulk;
+    for (int i = 0; i < 65; ++i) {
+        bulk.insert(bulk.end(), input.begin(), input.end());
+        wanted.insert(wanted.end(), target.begin(), target.end());
+    }
+    require(convert(client, 0x32, join(bulk, tail), cb) == join(wanted, tail), "merchant list count");
+    if (p >= 770) return;
+    const auto click = id(Registry::serverbound, 0x11);
+    const auto creative = id(Registry::serverbound, 0x37);
+    const auto prefix = p == 754 ? Bytes{5,0,2,0,0,1,1}
+                      : p == 755 ? Bytes{5,0,2,0,1,0} : Bytes{5,8,0,2,0,1,0};
+    const auto expected = fields({5, p <= 755 ? -1 : 8, 0,2,0,1,0,0});
+    const auto valid = [&](const Bytes& data) { inbound(client, click, join(prefix, data), 0x11, expected); };
+    const auto reject = [&](const Bytes& data) {
+        const auto raw = join(prefix, data);
+        PacketView packet{click, raw.data(), raw.size()};
+        std::string why;
+        require(!client.incoming(packet, why) && !why.empty(), "accepted a malformed click prediction");
+    };
+    valid(book);
+    valid(encoded(936, 1, false, 13, 33));
+    reject(join(book, {0}));
+    if (p >= 766) {
+        const auto tome = id(Registry::item, 1244);
+        const auto stored = id(Registry::component, 41);
+        const auto damage = id(Registry::component, 3);
+        const auto repair = id(Registry::enchantment, 23);
+        const auto tool = id(Registry::item, 936);
+        const auto base = fields({1,tome,1,0,stored});
+        for (int level : {0,256,-1}) reject(join(base, fields({1,repair,level,1})));
+        reject(join(base, fields({2,repair,1,repair,1,1})));
+        reject(join(base, fields({1,repair,1,2})));
+        reject(join(base, fields({1,999,1,1})));
+        reject(join(base, fields({44})));
+        reject(fields({1,tome,1,0,damage,5}));
+        reject(fields({1,tool,2,0,damage,5,damage,6}));
+        reject(fields({1,tool,1,0,damage,-1}));
+        reject(fields({1,tool,1,1,damage,17,stored}));
+        reject(fields({1,tool,1,0,stored,1,repair,1,1}));
+        valid(fields({1,tool,1,0,damage,17}));
+        return;
+    }
+    // These precise NBT shapes may only occur in ignored predictions.
+    inbound(client, creative, join({0,36}, book), -1);
+    inbound(client, creative, join({0,36}, encoded(936, 1, false, 13, 33)), -1);
+    const auto start = fields({1,id(Registry::item, 1244),1}).size() + (p < 764 ? 3 : 1);
+    const auto list = start + 21;
+    const auto entry = list + 5;
+    for (auto [offset, bad] : std::array<std::pair<std::size_t, int>, 9>{{
+            {start,8}, {start + 1,1}, {list,8}, {list + 4,44}, {entry,3},
+            {entry + 6,1}, {entry + 7,0}, {entry + 13,1}, {entry + 15,'x'}}}) {
+        auto body = book;
+        body.at(offset) = static_cast<std::uint8_t>(bad);
+        reject(body);
+    }
+    auto duplicate = book;
+    duplicate[list + 4] = 2;
+    duplicate.insert(duplicate.end() - 1, book.begin() + entry, book.end() - 1);
+    reject(duplicate);
+    duplicate = book;
+    duplicate.insert(duplicate.end() - 1, book.begin() + start, book.end() - 1);
+    reject(duplicate);
+}
+
 void check_end(int p, const std::filesystem::path& directory) {
     std::string error;
     auto tables = Tables::open(p, directory, error);
@@ -360,6 +498,7 @@ void check_end(int p, const std::filesystem::path& directory) {
     if (p < 774) check_effects(client, p, mapped(0x82), mapped(0x4c), mapped(8));
     check_bobber(client, *tables, mapped(1), mapped(0x61));
     check_villager(client, p, mapped(0x61));
+    check_merchant(tables);
     check_sign(client, p, mapped(0x06), p <= 756 ? 9 : p == 773 ? 7 : tables->client(Registry::block_entity, 7));
     if (p == 778) {
         const auto commands = [](bool modern, const std::string& registry) {
@@ -1417,6 +1556,7 @@ void check_classic(const std::filesystem::path& directory) {
     if (!tables) throw std::runtime_error(error);
     Client client(tables);
     check_villager(client, 754, 0x44);
+    check_merchant(tables);
     const auto publish = [&](int window, int revision) {
         require(convert(client, 0x14, join(fields({window,revision}), {0,9,0}), 0x15) ==
                 join(fields({window}), {0,9,0}), "1.16 slot snapshot");

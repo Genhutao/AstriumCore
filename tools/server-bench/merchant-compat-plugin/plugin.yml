@@ -1,0 +1,11 @@
+name: MerchantCompatProbe
+version: '1.0'
+api-version: '1.21.11'
+main: probe.MerchantCompatProbe
+commands:
+  pricelist:
+    description: Inspect the cross-version test merchant
+    permission: merchantcompatprobe.admin
+permissions:
+  merchantcompatprobe.admin:
+    default: op

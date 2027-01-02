@@ -40,6 +40,69 @@ inline void list(WriteBuffer& out, std::string_view key, int count) {
     out.append_i32(count);
 }
 
+// A click prediction never grants an item. Validate only the bounded vanilla
+// fields displayed by the server, without accepting a generic NBT tree.
+inline bool prediction_name(Reader& in, std::string_view& value) {
+    std::uint16_t length{};
+    const std::uint8_t* data{};
+    if (in.read_u16(length) != ok || !length || length > 64 || in.read_bytes(length, data) != ok)
+        return false;
+    value = std::string_view(reinterpret_cast<const char*>(data), length);
+    return true;
+}
+
+inline bool predicted_enchantments(const Tables& tables, Reader& in) {
+    std::uint8_t kind{};
+    std::int32_t count{};
+    if (in.read_u8(kind) != ok || kind != 10 ||
+        in.read_i32(count) != ok || count <= 0 || count > 43) return false;
+    std::bitset<43> seen;
+    for (int i = 0; i < count; ++i) {
+        bool has_id = false, has_level = false;
+        for (int j = 0; j < 2; ++j) {
+            std::string_view key;
+            if (in.read_u8(kind) != ok || !prediction_name(in, key)) return false;
+            if (kind == 2 && key == "lvl" && !has_level) {
+                std::uint16_t level{};
+                if (in.read_u16(level) != ok || !level || level > 255) return false;
+                has_level = true;
+            } else if (kind == 8 && key == "id" && !has_id) {
+                std::string_view name;
+                if (!prediction_name(in, name)) return false;
+                unsigned id = 0;
+                while (id < seen.size() && tables.legacy_key(Registry::enchantment, id) != name) ++id;
+                if (id == seen.size() || seen[id]) return false;
+                seen.set(id);
+                has_id = true;
+            } else return false;
+        }
+        if (in.read_u8(kind) != ok || kind) return false;
+    }
+    return true;
+}
+
+inline bool prediction_tag(const Tables& tables, Reader& in, int item, int backend, bool& patched) {
+    bool enchanted = false, damaged = false;
+    for (;;) {
+        std::uint8_t kind{};
+        std::string_view key;
+        if (in.read_u8(kind) != ok) return false;
+        if (!kind) return enchanted || damaged;
+        if (!prediction_name(in, key)) return false;
+        if (kind == 3 && key == "Damage" && !damaged && tables.damageable(item)) {
+            std::int32_t amount{};
+            if (in.read_i32(amount) != ok || amount < 0) return false;
+            damaged = true;
+            patched |= amount != 0;
+        } else if (kind == 9 && !enchanted &&
+                   ((key == "StoredEnchantments" && backend == 1244) ||
+                    (key == "Enchantments" && tables.damageable(item)))) {
+            if (!predicted_enchantments(tables, in)) return false;
+            enchanted = patched = true;
+        } else return false;
+    }
+}
+
 inline bool read_item(const Tables& tables, Reader& in, WriteBuffer& out, bool prediction) {
     std::uint8_t present{}, count{}, tag{};
     if (in.read_u8(present) != ok || present > 1) return false;
@@ -53,15 +116,25 @@ inline bool read_item(const Tables& tables, Reader& in, WriteBuffer& out, bool p
     const int backend = tables.backend(Registry::item, item);
     if (backend <= 0) return false;
     if (tag != 0) {
-        // Only a canonical Damage tag has a known, lossless mapping on
-        // writes. In particular, never ignore extra or duplicate fields.
-        constexpr std::uint8_t key[] = {3, 0, 6, 'D', 'a', 'm', 'a', 'g', 'e'};
-        const std::uint8_t* bytes{};
         std::uint16_t root{};
-        if (tables.format().named_nbt() && (in.read_u16(root) != ok || root)) return false;
-        if (tag != 10 || !tables.damageable(item) || in.read_bytes(sizeof(key), bytes) != ok ||
-            std::memcmp(bytes, key, sizeof(key)) != 0 || in.read_i32(damage) != ok || damage < 0 ||
-            in.read_u8(tag) != ok || tag != 0 || (prediction && damage != 0)) return false;
+        if (tag != 10 || (tables.format().named_nbt() && (in.read_u16(root) != ok || root))) return false;
+        if (prediction) {
+            bool patched = false;
+            if (count != 1 || !prediction_tag(tables, in, item, backend, patched)) return false;
+            if (patched) {
+                // No compatible component hashes. Let the authoritative
+                // menu supply the stack instead of fabricating a hash.
+                out.append_u8(0);
+                return true;
+            }
+        } else {
+            // Creative writes still require exactly one canonical Damage field.
+            constexpr std::uint8_t key[] = {3, 0, 6, 'D', 'a', 'm', 'a', 'g', 'e'};
+            const std::uint8_t* bytes{};
+            if (!tables.damageable(item) || in.read_bytes(sizeof(key), bytes) != ok ||
+                std::memcmp(bytes, key, sizeof(key)) != 0 || in.read_i32(damage) != ok || damage < 0 ||
+                in.read_u8(tag) != ok || tag != 0) return false;
+        }
     }
     out.append_varint(prediction ? 1 : count);
     out.append_varint(backend);
@@ -145,13 +218,19 @@ inline bool charges(const Tables& tables, Reader& in, WriteBuffer& out) {
     return true;
 }
 
-inline bool write_item(const Tables& tables, Reader& in, WriteBuffer& out) {
+enum class ItemForm { stack, trade_result, trade_cost };
+
+inline bool write_item(const Tables& tables, Reader& in, WriteBuffer& out, ItemForm form = ItemForm::stack) {
     std::int32_t count{}, id{}, added{}, removed{};
+    // Merchant costs have an item before the count and an exact component
+    // predicate (additions only). Results use a non-empty ordinary stack.
+    const bool cost = form == ItemForm::trade_cost;
+    if (cost && in.read_varint(id) != ok) return false;
     if (in.read_varint(count) != ok || count < 0 || count > 127) return false;
     out.append_u8(count != 0 ? 1 : 0);
-    if (!count) return true;
-    if (in.read_varint(id) != ok || id <= 0 || in.read_varint(added) != ok || added < 0 ||
-        added > 104 || in.read_varint(removed) != ok || removed != 0) return false;
+    if (!count) return form == ItemForm::stack;
+    if ((!cost && in.read_varint(id) != ok) || id <= 0 || in.read_varint(added) != ok || added < 0 ||
+        added > 104 || (!cost && (in.read_varint(removed) != ok || removed != 0))) return false;
     const int item = tables.client(Registry::item, id);
     if (item <= 0) return false;
     out.append_varint(item);

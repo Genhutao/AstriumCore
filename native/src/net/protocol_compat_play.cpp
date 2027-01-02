@@ -401,7 +401,7 @@ class Payload {
         }
     }
 
-    bool stack(unsigned depth = 0, bool display_template = false) {
+    bool stack(unsigned depth = 0, bool display_template = false, bool required = false) {
         if (!tables_.format().item_components() && !in_book_entry_) {
             return to_backend_ ? nbt765::read_item(tables_, in_, out_, false)
                                : nbt765::write_item(tables_, in_, out_);
@@ -413,7 +413,7 @@ class Payload {
         // count, item, patch and permits a zero count for empty slots.
         const bool as_template = modern_ && display_template;
         if (!as_template) out_.append_varint(count);
-        if (!count) return !as_template;
+        if (!count) return !as_template && !required;
         int id{};
         if (!field(Registry::item, 0, &id) || !id) return false;
         if (as_template) out_.append_varint(count);
@@ -428,21 +428,110 @@ class Payload {
         return true;
     }
 
+    bool trade_item(bool cost) {
+        if (!tables_.format().item_components()) {
+            using Form = nbt765::ItemForm;
+            return nbt765::write_item(tables_, in_, out_, cost ? Form::trade_cost : Form::trade_result);
+        }
+        if (!cost) return stack(0, false, true);
+        // The exact ItemCost predicate has no removals. Apply the same
+        // registry and component translation as the eventual inventory item.
+        int id{};
+        std::int32_t count{}, added{};
+        if (!field(Registry::item, 0, &id) || !id || !number(count, 127) || !count ||
+            !number(added, 104)) return false;
+        std::bitset<104> seen;
+        for (int i = 0; i < added; ++i) {
+            int type{};
+            if (!field(Registry::component, 0, &type) || type < 0 || type >= 104 ||
+                seen[static_cast<unsigned>(type)] || !component(type, 0)) return false;
+            seen.set(static_cast<unsigned>(type));
+        }
+        return true;
+    }
+
+    bool merchant_offers() {
+        std::int32_t menu{}, size{}, detail{};
+        // MerchantOffers uses a VarInt window id even on 1.16. Through 1.18.2
+        // the list size is an unsigned byte and cost B has a separate flag.
+        if (!number(menu, 127) || menu == 0 || in_.read_varint(size) != ok ||
+            size < 0 || size > 255) return false;
+        const auto format = tables_.format();
+        if (format.pre_1_19()) out_.append_u8(static_cast<std::uint8_t>(size));
+        else out_.append_varint(size);
+        std::uint8_t flag{};
+        for (int i = 0; i < size; ++i) {
+            if (!trade_item(true) || !trade_item(false) ||
+                in_.read_u8(flag) != ok || flag > 1) return false;
+            if (format.pre_1_19() || format.item_components() || !flag) out_.append_u8(flag);
+            if (flag && !trade_item(true)) return false;
+            // Preserve stock, XP, the signed special price and demand exactly.
+            std::int32_t multiplier{};
+            if (!boolean(flag) || !bytes(16) || in_.read_i32(multiplier) != ok ||
+                !std::isfinite(std::bit_cast<float>(multiplier))) return false;
+            out_.append_i32(multiplier);
+            if (!bytes(4)) return false;
+        }
+        return number(detail) && number(detail) && boolean(flag) && boolean(flag) && in_.empty();
+    }
+
+    // 1.20.5 through 1.21.4 predict actual stacks instead of component
+    // hashes. Only the inventory code may choose the result of the click.
+    bool predicted_stack() {
+        std::int32_t count{}, source{}, added{}, removed{};
+        if (in_.read_varint(count) != ok || count < 0 || count > 127) return false;
+        if (!count) {
+            out_.append_u8(0);
+            return true;
+        }
+        if (in_.read_varint(source) != ok || source <= 0 ||
+            in_.read_varint(added) != ok || added < 0 || added > 2 ||
+            in_.read_varint(removed) != ok || removed != 0) return false;
+        const int item = tables_.backend(Registry::item, source);
+        if (item <= 0) return false;
+        if (!added) {
+            out_.append_u8(1);
+            out_.append_varint(item);
+            out_.append_varint(count);
+            out_.append_varint(0);
+            out_.append_varint(0);
+            return true;
+        }
+        if (count != 1) return false;
+        const bool durable = furnace_item_in_tag("enchantable/durability", furnace_item_name_by_id(item)) != 0;
+        bool damaged = false, enchanted = false;
+        for (int i = 0; i < added; ++i) {
+            std::int32_t type{}, n{};
+            if (in_.read_varint(type) != ok || type < 0 || in_.read_varint(n) != ok || n < 0)
+                return false;
+            const int key = tables_.backend(Registry::component, type);
+            if (key == 3 && durable && !damaged) {
+                damaged = true;
+                continue;
+            }
+            if (enchanted || n == 0 || n > 43 ||
+                !((key == 13 && durable) || (key == 41 && item == 1244))) return false;
+            std::bitset<43> seen;
+            for (int j = 0; j < n; ++j) {
+                std::int32_t id{}, level{};
+                if (in_.read_varint(id) != ok || id < 0 || in_.read_varint(level) != ok ||
+                    level <= 0 || level > 255) return false;
+                const int mapped = tables_.backend(Registry::enchantment, id);
+                if (mapped < 0 || mapped >= 43 || seen[static_cast<unsigned>(mapped)]) return false;
+                seen.set(static_cast<unsigned>(mapped));
+            }
+            if (!tooltip()) return false;
+            enchanted = true;
+        }
+        // A validated, populated prediction has no equivalent patch hash.
+        // Report it as absent. Never forward its values into a write path.
+        out_.append_u8(0);
+        return true;
+    }
+
     bool hashed() {
         if (!tables_.format().item_components()) return nbt765::read_item(tables_, in_, out_, true);
-        if (!tables_.format().hashed_clicks()) {
-            // Pre-1.21.5 predictions are complete optional ItemStacks. The
-            // empty component patch has an exact representation on both
-            // wires. Never invent hashes for an unverified populated patch.
-            std::int32_t count{}, added{}, removed{};
-            if (in_.read_varint(count) != ok || count < 0 || count > 127) return false;
-            out_.append_u8(count ? 1 : 0);
-            if (!count) return true;
-            int item{};
-            if (!field(Registry::item, 0, &item) || !item) return false;
-            out_.append_varint(count);
-            return number(added, 0) && number(removed, 0);
-        }
+        if (!tables_.format().hashed_clicks()) return predicted_stack();
         std::uint8_t present{};
         if (!boolean(present)) return false;
         if (!present) return true;
@@ -1879,7 +1968,7 @@ public:
         std::int32_t mode{};
         WriteBuffer predicted;
         if (!window() || !bytes(3) || in_.read_u16(action) != ok || !number(mode, 6) ||
-            !nbt765::read_item(tables_, in_, predicted, false) || !in_.empty()) return false;
+            !nbt765::read_item(tables_, in_, predicted, true) || !in_.empty()) return false;
         // 1.16 carries one predicted return value, not the later changed
         // slots and carried stack. Never import a prediction as inventory.
         out_.append_varint(0);
@@ -2178,6 +2267,7 @@ public:
                 }
                 if (id == 0x19) return interact();
             }
+            if (id == 0x32) return value() && in_.empty(); // invalid indices are resynced by the server
             if (id == 0x37) return bytes(2) && stack() && in_.empty();
             if (id == 0x11) return click() && in_.empty();
             if (tables_.protocol() < 770 && (id == 0x08 || id == 0x07)) {
@@ -2343,6 +2433,7 @@ public:
             return true;
         case 0x24: return explosion();
         case 0x2e: return level_particles();
+        case 0x32: return merchant_offers();
         case 0x3d: return value() && recipe_display() && in_.empty();
         case 0x48: return book() && in_.empty();
         case 0x4c: case 0x82:
@@ -2365,7 +2456,7 @@ public:
         case 0x83: return recipes() && in_.empty();
         // These payloads can embed items, sounds or changed registry
         // types. A typed codec is required before exposing them to 773.
-        case 0x28: case 0x32: case 0x84: return false;
+        case 0x28: case 0x84: return false;
         default:
             // The pinned packet tables have matching IDs. All 29,671
             // state IDs and all biome and block-entity IDs are identical.

@@ -20,10 +20,10 @@ final class StockTerrain {
     }
 }
 
-// Shared by the pinned 761–778 stock replay drivers. An ItemStack or
-// HashedStack is accepted here only in its plain, component-free form.
-// The two complete packets already passed decode -> encode -> decode using
-// the original release. Allow only reordering of changed-slot map entries.
+// Shared by the pinned 755–778 stock replay drivers. The complete packets
+// already passed decode -> encode -> decode using the original release.
+// Locate the boundaries of the exact fixture stacks and compare each as raw
+// bytes. Only the order of entries in the changed-slot map may differ.
 final class StockClick {
     private record Snapshot(String header, java.util.Map<Integer, String> changed, String cursor) {}
 
@@ -44,6 +44,60 @@ final class StockClick {
         throw new AssertionError("unterminated click VarInt");
     }
 
+    private static String tagName(ByteBuf data) {
+        int length = data.readUnsignedShort();
+        if (length == 0 || length > 64) throw new AssertionError("bad prediction tag length");
+        byte[] raw = new byte[length];
+        data.readBytes(raw);
+        return new String(raw, java.nio.charset.StandardCharsets.US_ASCII);
+    }
+
+    private static void oldStack(ByteBuf data, int protocol) {
+        if (data.readByte() <= 0) throw new AssertionError("bad prediction count");
+        int type = data.readUnsignedByte();
+        if (type == 0) return;
+        if (type != 10 || (protocol < 764 && data.readUnsignedShort() != 0))
+            throw new AssertionError("bad prediction compound");
+        boolean damage = false, enchanted = false;
+        while ((type = data.readUnsignedByte()) != 0) {
+            String key = tagName(data);
+            if (type == 3 && !damage && key.equals("Damage") && data.readInt() >= 0) {
+                damage = true;
+                continue;
+            }
+            boolean stored = key.equals("StoredEnchantments");
+            if (type != 9 || enchanted || !(stored || key.equals("Enchantments")) ||
+                data.readByte() != 10 || data.readInt() != 1 || data.readByte() != 2 ||
+                !tagName(data).equals("lvl") || data.readShort() != (stored ? 1 : 2) ||
+                data.readByte() != 8 || !tagName(data).equals("id") ||
+                !tagName(data).equals(stored ? "minecraft:mending" : "minecraft:sharpness") ||
+                data.readByte() != 0) throw new AssertionError("unexpected prediction NBT");
+            enchanted = true;
+        }
+        if (!damage && !enchanted) throw new AssertionError("empty prediction compound");
+    }
+
+    private static void oldComponents(ByteBuf data, int protocol) {
+        int count = number(data);
+        if (count > 2 || number(data) != 0) throw new AssertionError("unsupported prediction patch");
+        boolean damage = false, enchanted = false;
+        for (int i = 0; i < count; ++i) {
+            int key = number(data);
+            if (key == 3 && !damage) {
+                number(data);
+                damage = true;
+                continue;
+            }
+            boolean stored = key == (protocol < 768 ? 23 : 33);
+            int mending = protocol == 766 ? 40 : 22;
+            int sharpness = protocol == 766 ? 13 : 32;
+            if (enchanted || !(stored || key == (protocol < 768 ? 9 : 10)) || number(data) != 1 ||
+                number(data) != (stored ? mending : sharpness) || number(data) != (stored ? 1 : 2) ||
+                data.readByte() != 1) throw new AssertionError("unexpected prediction enchantment");
+            enchanted = true;
+        }
+    }
+
     private static String stack(ByteBuf data, int protocol) {
         int start = data.readerIndex();
         int prefix = number(data);
@@ -51,13 +105,12 @@ final class StockClick {
             if (prefix > 127 || ((protocol < 766 || protocol >= 770) && prefix != 1) || number(data) <= 0)
                 throw new AssertionError("invalid prediction stack");
             if (protocol < 766) {
-                if (data.readByte() <= 0 || data.readByte() != 0)
-                    throw new AssertionError("unsupported NBT prediction");
+                oldStack(data, protocol);
+            } else if (protocol < 770) {
+                oldComponents(data, protocol);
             } else {
-                if (protocol >= 770) {
-                    int count = number(data);
-                    if (count <= 0 || count > 127) throw new AssertionError("invalid predicted count");
-                }
+                int count = number(data);
+                if (count <= 0 || count > 127) throw new AssertionError("invalid predicted count");
                 if (number(data) != 0 || number(data) != 0)
                     throw new AssertionError("unsupported component prediction");
             }
