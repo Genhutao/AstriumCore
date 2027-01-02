@@ -17,6 +17,8 @@ import org.bukkit.event.block.BlockExpEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemBreakEvent;
 import org.bukkit.event.player.PlayerItemDamageEvent;
+import org.bukkit.event.player.PlayerItemHeldEvent;
+import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.persistence.PersistentDataType;
@@ -64,6 +66,14 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
         if (mode.equals("clickswap")) swap(e.getPlayer());
     }
 
+    @EventHandler public void held(PlayerItemHeldEvent event) {
+        if (RUNNER.equals(event.getPlayer().getName()) && mode.startsWith("rapid")) order += "H";
+    }
+
+    @EventHandler public void swapped(PlayerSwapHandItemsEvent event) {
+        if (RUNNER.equals(event.getPlayer().getName()) && mode.startsWith("rapid")) order += "S";
+    }
+
     @EventHandler public void mine(BlockBreakEvent e) {
         if (!RUNNER.equals(e.getPlayer().getName())) return;
         breaks++;
@@ -75,7 +85,7 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
             if (mode.equals("xpsuppress")) e.setDropItems(false);
             if (mode.equals("xpcancel")) e.setCancelled(true);
         }
-        if (mode.equals("cancel")) e.setCancelled(true);
+        if (mode.equals("cancel") || mode.equals("rapid-veto")) e.setCancelled(true);
         if (mode.equals("suppress")) e.setDropItems(false);
         if (mode.equals("swap")) swap(e.getPlayer());
         if (mode.equals("slot")) {
@@ -137,7 +147,7 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
         if (initial > 0) ((Damageable) meta).setDamage(initial);
         if (mode.equals("unbreakable")) meta.setUnbreakable(true);
         if (mode.equals("unbreaking")) meta.addEnchant(Enchantment.UNBREAKING, 1, true);
-        if (mode.equals("silk")) meta.addEnchant(Enchantment.SILK_TOUCH, 1, true);
+        if (mode.equals("silk") || mode.equals("rapid-silk")) meta.addEnchant(Enchantment.SILK_TOUCH, 1, true);
         check(stack.setItemMeta(meta) && "dig".equals(mark(stack)), "metadata");
         var inv = player.getInventory();
         inv.clear();
@@ -165,6 +175,7 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
                     " wear=" + wear + " broken=" + broken + " block=" + block + " requested=" + requested +
                     " amount=" + amount + " order=" + (order.isEmpty() ? "-" : order) +
                     " slot=" + inv.getHeldItemSlot() + " damage=" + damage(first) + " spare=" + damage(second) +
+                    " offdamage=" + damage(inv.getItemInOffHand()) + " offmark=" + mark(inv.getItemInOffHand()) +
                     " xp=" + originalXp + " xpEvents=" + xpEvents + " locked=" + locked +
                     " paid=" + awarded + " total=" + player.getTotalExperience() +
                     " mark=" + mark(first) + " errors=" + errors + " end");

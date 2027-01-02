@@ -30,6 +30,7 @@ struct Action {
     int drop_amount{};
     std::vector<PendingContainerDrop> container_drops;
     bool published{};
+    bool hand_waiting{};
     Result result=Result::waiting;
     bool legacy{};
     int break_action = -1; // START/STOP to echo, separate from legacy event delivery
@@ -44,7 +45,7 @@ struct Refund {
 };
 
 std::mutex mutex;
-std::condition_variable settled,cell_available;
+std::condition_variable settled,cell_available,break_decided;
 std::atomic<bool> enabled{false};
 std::map<std::uint64_t,Action> pending;
 std::map<std::array<int,4>,std::uint64_t> cells;
@@ -123,7 +124,49 @@ std::int64_t receive(std::uint64_t sequence, int code) {
     if (!code) return action.slot<0 ? -2 : action.debit;
     if (code<1 || code>4) return -1;
     action.result=static_cast<Result>(code);
+    if (action.hand_waiting) break_decided.notify_all();
     return 1;
+}
+
+// Hand callbacks run at the start of a host tick, before the event ring.
+// Preserve the order of a completed dig and a subsequent inventory mutation
+// even when both packets arrive before that tick. Only the connection waits,
+// never with an inventory, menu, store or publication lock held.
+bool await_break(std::uint64_t& latest) {
+    if (!latest) return true;
+    const auto sequence=latest;
+    std::unique_lock guard(mutex);
+    const auto decided=[&] {
+        auto it=pending.find(sequence);
+        if (it==pending.end() || it->second.legacy || it->second.result!=Result::waiting)
+            return true;
+        it->second.hand_waiting=true;
+        return false;
+    };
+    if (!decided() && !break_decided.wait_for(guard,std::chrono::seconds(5),decided)) return false;
+    latest=0;
+    return true;
+}
+
+bool needs_mining_order(int id) {
+    using namespace mc::net;
+    switch (id) {
+        case kPlayServerboundSetCarriedItem:
+        case kPlayServerboundPickItemFromBlock:
+        case kPlayServerboundPickItemFromEntity:
+        case kPlayServerboundChangeGameMode:
+        case kPlayServerboundSetCreativeModeSlot:
+        case kPlayServerboundWindowClick:
+        case kPlayServerboundContainerButtonClick:
+        case kPlayServerboundSelectTrade:
+        case kPlayServerboundContainerClose:
+        case kPlayServerboundUseItem:
+        case kPlayServerboundUseItemOn:
+        case kPlayServerboundUseEntity:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // Compatibility with an older runtime which only calls the rollback JNI.

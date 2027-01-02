@@ -12601,6 +12601,7 @@ struct PlayRuntime {
     std::uint64_t drop_rejected = 0;           // 丢弃/换手被拒（空手/无桥/组件超长/无损限制）
     std::uint64_t stab_packets = 0;            // STAB(7) 穿刺攻击包数（接受、不断连）
     std::uint64_t break_packets = 0;           // 破块完成路径包数（creative START / STOP）
+    std::uint64_t latest_mining_event = 0; // Connection-local event-ring position.
     std::uint64_t break_rejected = 0;          // 破块被拒（距离/区块/写失败）数
     std::uint64_t breaks_applied = 0;          // 破块实际生效数
     std::uint64_t use_item_on_packets = 0;     // Serverbound Use Item On 总数
@@ -17202,6 +17203,11 @@ bool handle_play_player_action(std::uint64_t conn_index,
         const bool is_swap =
             action_ordinal == static_cast<std::int32_t>(
                                   mc::net::PlayPlayerActionType::swap_item_with_offhand);
+        if ((is_drop_all || is_drop_item || is_swap || is_release) &&
+            !block_actions::await_break(runtime.latest_mining_event)) {
+            why = "mining decision timed out before hand action";
+            return false;
+        }
         if (is_drop_all || is_drop_item) {
             const auto drop_action = is_drop_all ? HandAction::drop_all : HandAction::drop_one;
             (void)play_hand_action(conn_index, static_cast<int>(drop_action), runtime);
@@ -17501,6 +17507,10 @@ bool handle_play_player_action(std::uint64_t conn_index,
                 : "bridge absent (no JVM/plugin dispatch): event NOT queued");
     // A successful publication may already have a Java decision. Only that
     // exact decision can grant loot, including when the cell was refilled.
+    // Network-originated events drain in sequence order. Waiting for the
+    // newest break covers all earlier digs without serializing a mining burst.
+    if (write.event_queued && action_gamemode == 0)
+        runtime.latest_mining_event = write.event_sequence;
     block_actions::published(write.event_sequence);
     if (old_state != 0U && action_gamemode == 0) {
         if (!write.event_queued && write.reason.empty()) {
@@ -19324,6 +19334,11 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
     // 这里捕获 → 明确日志 + 协议错误（调用方 serve_client 关该连接，其他连接不受影响）。
     // 性能：零成本异常模型 —— 不抛异常时 try/catch 不产生任何指令（仅异常表/展开信息）。
     try {
+    if (runtime.latest_mining_event && block_actions::needs_mining_order(packet.id) &&
+        !block_actions::await_break(runtime.latest_mining_event)) {
+        why = "mining decision timed out before inventory action";
+        return false;
+    }
     adopt_player_motion(runtime);
     // 只对移动包注入：客户端还能正常完成 LOGIN/CONFIG/PLAY 首屏（Accept Teleportation /
     // Client Information / Player Loaded 等都不是移动包），随后第一个移动包触发异常。

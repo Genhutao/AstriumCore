@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 import time
 
@@ -48,7 +49,7 @@ def run(args):
             check(pair[0][:2] == (1, fp.item_id(tool)) and pair[0][2].get(3, 0) == initial and
                   pair[1][:2] == (7, fp.item_id('CARROT')), 'wrong initial contents', pair, tool)
 
-        def dig(block, duration, *, cancelled=False, creative=False):
+        def dig(block, duration, *, cancelled=False, creative=False, follow=None):
             nonlocal sequence
             command(admin, f'/setblock {XYZ} {block}', 'Changed the block')
             start = len(miner.packets)
@@ -58,6 +59,14 @@ def run(args):
                 time.sleep(duration)
                 sequence += 1
                 miner.player_action(2, *POINT, 1, sequence)
+            # Send the follow-up immediately, without waiting for a server tick,
+            # an acknowledgement, or an inventory refresh.
+            if follow == 'hotbar':
+                miner.send(0x34, struct.pack('>h', 1))
+            elif follow == 'swap':
+                miner.player_action(6, 0, 0, 0, 0, 0)
+            if follow:
+                command(miner, '/list', RUNNER)
             check(miner.wait_packet(lambda packet: packet[0] == 4 and fp.read_vi(packet[1])[0] == sequence,
                                     12, start), 'no dig acknowledgement', sequence, miner.error)
             if not cancelled:
@@ -121,6 +130,29 @@ def run(args):
             command(admin, f'/setblock {XYZ} air', 'Changed the block')
             print('PASS', name, row, flush=True)
 
+        def immediate(mode, block, tool, delay, initial, order, damage, follow='hotbar'):
+            equip(mode, tool, initial)
+            start = dig(block, delay, cancelled=mode == 'rapid-veto', follow=follow)
+            swap = follow == 'swap'
+            row = paper(admin, order=order, clicks=1, breaks=1, broken=int('B' in order),
+                        wear=int('W' in order), slot=int(not swap), spare=initial,
+                        damage=0 if swap else damage, offdamage=damage if swap else 0,
+                        offmark='dig' if swap else '-', mark='-' if swap or damage < 0 else 'dig')
+            if not swap and 'W' in order:
+                pair = hands(miner, start)
+                check(pair and (pair[0][0] == 0 if damage < 0 else pair[0][2].get(3, 0) == damage),
+                      'old hotbar slot not corrected', mode, pair)
+            if mode == 'rapid-silk':
+                check(wait_until(lambda: any(d.get('item_id') == fp.item_id('STONE') for d in
+                      _collect_drops(miner, start, POINT[0], POINT[2])[1]), 4),
+                      'lost final silk touch drop', mode)
+            report[mode] = row
+            print('PASS', mode, order, flush=True)
+
+        immediate('rapid-pick', 'stone', 'IRON_PICKAXE', .65, 7, 'IMWH', 8)
+        immediate('rapid-swap', 'dirt', 'DIAMOND_SHOVEL', .26, 3, 'IMWS', 4, 'swap')
+        immediate('rapid-silk', 'stone', 'IRON_PICKAXE', .65, 249, 'IMWBH', -1)
+        immediate('rapid-veto', 'dirt', 'DIAMOND_SHOVEL', .26, 4, 'IMH', 4)
         rejected('stop-only', [2])
         rejected('early-stop', [0, 2])
         rejected('aborted', [0, 1, 2])
