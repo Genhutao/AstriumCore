@@ -2227,7 +2227,7 @@ bool inventory_jni_ensure() {
             {const_cast<char*>("commitContainerClick"), const_cast<char*>("(J)Z"),
              reinterpret_cast<void*>(&commit_inventory_click)},
         };
-        if (env->RegisterNatives(jni.cls, callbacks, 2) != JNI_OK) {
+        if (env->RegisterNatives(jni.cls, callbacks, static_cast<jint>(std::size(callbacks))) != JNI_OK) {
             inventory_jni_note_exception(env, "RegisterNatives(containerClick)");
             jni.container_click = nullptr;
         } else if (env->GetStaticMethodID(jni.cls, "readContainerTopPayload", "(JIII)[B")) {

@@ -5869,7 +5869,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                         {const_cast<char*>("fishHookXp"),const_cast<char*>("(II)Z"),
                             to_jni_fn(&mc_jni_fishHookXp)}
                     };
-                    rc=env_->RegisterNatives(local,entries,3);
+                    rc=env_->RegisterNatives(local, entries, static_cast<jint>(std::size(entries)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
@@ -5885,7 +5885,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                         {const_cast<char*>("endDragonBattle"),const_cast<char*>("()[J"),to_jni_fn(&mc_jni_endDragonBattle)},
                         {const_cast<char*>("endDragonParts"),const_cast<char*>("(II)[D"),to_jni_fn(&mc_jni_endDragonParts)}
                     };
-                    rc = env_->RegisterNatives(local,dragon,2);
+                    rc = env_->RegisterNatives(local, dragon, static_cast<jint>(std::size(dragon)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
@@ -5896,7 +5896,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                         {const_cast<char*>("worldIgnitePortal"),const_cast<char*>("(I[I)Z"),
                             to_jni_fn(&mc_jni_worldIgnitePortal)}
                     };
-                    rc = env_->RegisterNatives(local,portal,2);
+                    rc = env_->RegisterNatives(local, portal, static_cast<jint>(std::size(portal)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
@@ -5965,7 +5965,15 @@ bool JvmHost::bind_bridge(std::string& error) {
                         {const_cast<char*>("creeperAction"),const_cast<char*>("(IIIII)Z"),
                             to_jni_fn(&mc_jni_creeperAction)}
                     };
-                    rc=env_->RegisterNatives(local,creepers,2);
+                    rc=env_->RegisterNatives(local, creepers, static_cast<jint>(std::size(creepers)));
+                } else env_->ExceptionClear();
+            }
+            // Older bridge classes already expose fireball tracking but not shulker bullets.
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldShulkerFlight","(I)[D")) {
+                    JNINativeMethod flight = {const_cast<char*>("worldShulkerFlight"),
+                        const_cast<char*>("(I)[D"), to_jni_fn(&mc_jni_worldShulkerFlight)};
+                    rc = env_->RegisterNatives(local, &flight, 1);
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
@@ -5975,12 +5983,10 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_worldFireballs)},
                         {const_cast<char*>("worldFireballAction"),const_cast<char*>("(II[D)Z"),
                             to_jni_fn(&mc_jni_worldFireballAction)},
-                        {const_cast<char*>("worldShulkerFlight"),const_cast<char*>("(I)[D"),
-                            to_jni_fn(&mc_jni_worldShulkerFlight)},
                         {const_cast<char*>("worldFireballTrackers"),const_cast<char*>("(II)[I"),
                             to_jni_fn(&mc_jni_crystalRead<mc::net::fireball_trackers>)}
                     };
-                    rc = env_->RegisterNatives(local,fireballs,3);
+                    rc = env_->RegisterNatives(local, fireballs, static_cast<jint>(std::size(fireballs)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
@@ -5993,7 +5999,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                         {const_cast<char*>("worldWriteBeacon"),const_cast<char*>("(IIIIJ[B[B)Z"),
                             to_jni_fn(&mc_jni_worldWriteBeacon)}
                     };
-                    rc = env_->RegisterNatives(local,beacon,3);
+                    rc = env_->RegisterNatives(local, beacon, static_cast<jint>(std::size(beacon)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
@@ -6004,7 +6010,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                         {const_cast<char*>("worldWriteEndGateway"),const_cast<char*>("(IIII[B[B)Z"),
                             to_jni_fn(&mc_jni_worldWriteEndGateway)}
                     };
-                    rc = env_->RegisterNatives(local,gateway,2);
+                    rc = env_->RegisterNatives(local, gateway, static_cast<jint>(std::size(gateway)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
@@ -6015,7 +6021,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                         {const_cast<char*>("worldWriteSpawner"),const_cast<char*>("(IIII[B[B)Z"),
                             to_jni_fn(&mc_jni_worldWriteSpawner)}
                     };
-                    rc = env_->RegisterNatives(local,spawner,2);
+                    rc = env_->RegisterNatives(local, spawner, static_cast<jint>(std::size(spawner)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
@@ -6136,7 +6142,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("publishPlayerBed"), const_cast<char*>("(IJZ)Z"),
                     to_jni_fn(&mc_jni_publishPlayerBed)}
             };
-            rc = env_->RegisterNatives(local, bed, 2);
+            rc = env_->RegisterNatives(local, bed, static_cast<jint>(std::size(bed)));
         } else {
             env_->ExceptionClear();
         }
@@ -6157,7 +6163,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("dimensionTeleportRelative"), const_cast<char*>("(IIDDDFFI)Z"),
                  to_jni_fn(&mc_jni_dimensionTeleportRelative)},
             };
-            rc = env_->RegisterNatives(local, relative, 1);
+            rc = env_->RegisterNatives(local, relative, static_cast<jint>(std::size(relative)));
         } else {
             jthrowable pending = env_->ExceptionOccurred();
             env_->ExceptionClear();
@@ -6178,7 +6184,7 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("worldSpawn"), const_cast<char*>("()[D"), to_jni_fn(&mc_jni_worldSpawn)},
                 {const_cast<char*>("worldSetSpawn"), const_cast<char*>("(IIIFF)Z"), to_jni_fn(&mc_jni_worldSetSpawn)},
             };
-            rc = env_->RegisterNatives(local, spawn_methods, 2);
+            rc = env_->RegisterNatives(local, spawn_methods, static_cast<jint>(std::size(spawn_methods)));
         } else {
             jthrowable pending = env_->ExceptionOccurred();
             env_->ExceptionClear();
@@ -6199,7 +6205,7 @@ bool JvmHost::bind_bridge(std::string& error) {
             JNINativeMethod tag_methods[] = {
                 {const_cast<char*>("worldFillBiomeTags"), const_cast<char*>("(IIIIII[I[I)I"), to_jni_fn(&mc_jni_worldFillBiomeTags)},
             };
-            rc = env_->RegisterNatives(local, tag_methods, 1);
+            rc = env_->RegisterNatives(local, tag_methods, static_cast<jint>(std::size(tag_methods)));
         } else {
             jthrowable pending = env_->ExceptionOccurred();
             env_->ExceptionClear();
@@ -6538,7 +6544,7 @@ bool JvmHost::bind_shadow(bool shadow_requested, std::string& error) {
                      "[host] shadow classes absent, ShadowMemory natives not bound\n");
         return true;
     }
-    JNINativeMethod methods[7] = {
+    JNINativeMethod methods[] = {
         {const_cast<char*>("nAlloc"), const_cast<char*>("(I)J"), to_jni_fn(&mc_jni_shadowAlloc)},
         {const_cast<char*>("nFree"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_shadowFree)},
         {const_cast<char*>("nPoolUsed"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolUsed)},
@@ -6547,7 +6553,7 @@ bool JvmHost::bind_shadow(bool shadow_requested, std::string& error) {
         {const_cast<char*>("nPoolFrees"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolFrees)},
         {const_cast<char*>("nJniCalls"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowJniCalls)},
     };
-    const jint rc = env_->RegisterNatives(local, methods, 7);
+    const jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(std::size(methods)));
     env_->DeleteLocalRef(local);
     if (rc != JNI_OK) {
         error = "RegisterNatives(ShadowMemory) returned " +
