@@ -553,7 +553,8 @@ def fight(admin, players, initial, events, breath=False):
     bar = bars(first)[0]
     for bot in players:
         identity, progress, removed = bars(bot)
-        check(metadata(bot, eid) == ([initial], [6]) and identity == bar and not removed and
+        hp, phases = metadata(bot, eid)
+        check(hp == [initial] and phases in ([6], [6, 7]) and identity == bar and not removed and
               len(progress) == 1 and math.isclose(progress[0], initial / 200, abs_tol=1e-6),
               'initial phase/health/progress', bot.name, metadata(bot, eid), bars(bot))
     quiet(admin)
@@ -561,7 +562,16 @@ def fight(admin, players, initial, events, breath=False):
     if events:
         row = paper_active(admin, 'rewrite' if initial == 200 else 'veto', eid, initial,
                            int(initial == 200), 0)
-        check(row['phase'] == 'SEARCH_FOR_BREATH_ATTACK_TARGET', 'Paper perch phase', row)
+        # The command can cross the transition from searching to roaring.
+        # In that case require the exact event and both observers' metadata.
+        search, roar = 'SEARCH_FOR_BREATH_ATTACK_TARGET', 'ROAR_BEFORE_ATTACK'
+        if row['phase'] == roar:
+            check(row['from'] == search and row['to'] == roar and row['changes'] == '1'
+                  and row['phaseVetoes'] == '0', 'Paper perch transition', row)
+            check(wait_until(lambda: all(metadata(b, eid)[1][:2] == [6, 7] for b in players), 3),
+                  'perch transition was not delivered', [metadata(b, eid) for b in players])
+        else:
+            check(row['phase'] == search, 'Paper perch phase', row)
     # At yaw 0 the head is 6.5 blocks north of the root. Neither this
     # out-of-reach head swing nor a body swing in the overworld can hit.
     attack(first, eid + 1)
