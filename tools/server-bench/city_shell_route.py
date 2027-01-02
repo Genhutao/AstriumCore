@@ -196,7 +196,9 @@ def combat_result(initial, data, stats):
 
 def forge(r, egg, trail, before):
     for cell in reversed(trail[:-1]):
-        step(r, cell)
+        # Look away from the natural endermen below the high bridge.
+        r.bot.send(0x1f, struct.pack('>ffB', 0., -72., 1))
+        r.step(*cell)
     check(r.pos == (1.5,65.,-2.5) and r.block((0,68,0)) in AIR, 'original exit podium')
     r.end_xp = before['XpLevel'], before['XpTotal']
     mark = len(r.bot.packets)
