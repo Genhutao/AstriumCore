@@ -47,7 +47,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <unordered_map>
+#include <mutex>
 #include <vector>
 
 #include "anvil.h"
@@ -769,10 +769,68 @@ std::uint64_t chunk_side_key(int cx, int cz) noexcept {
            static_cast<std::uint32_t>(cz);
 }
 
-struct ChunkSideEntry {
-    std::weak_ptr<const std::vector<std::uint8_t>> region;
-    ChunkSideData data;
+// Account for retained capacity, including the sparse unknown-biome mask.
+// Returning false leaves oversized records usable just for the current packet.
+bool charge_side_vectors(const ChunkSideData& data, std::size_t& left) noexcept {
+    if (data.unknown_biomes.capacity() > left / sizeof(std::uint64_t)) return false;
+    left -= data.unknown_biomes.capacity() * sizeof(std::uint64_t);
+    if (data.block_entities.capacity() > left / sizeof(BlockEntityWire)) return false;
+    left -= data.block_entities.capacity() * sizeof(BlockEntityWire);
+    for (const auto& entity : data.block_entities) {
+        if (entity.nbt.capacity() > left) return false;
+        left -= entity.nbt.capacity();
+    }
+    return true;
+}
+
+using RegionImage = std::vector<std::uint8_t>;
+using SideSnapshot = std::shared_ptr<const ChunkSideData>;
+
+// Only decoded biomes and block entities from the immutable region image
+// are shared. A new file revision has a different image, and a weak owner
+// lets Anvil reclaim those bytes independently. Each encoder pins its own
+// snapshot while applying live overlays, even across concurrent evictions.
+class RegionSides {
+    struct Entry {
+        std::weak_ptr<const RegionImage> image;
+        SideSnapshot side;
+        std::uint64_t key{};
+    };
+    static constexpr std::size_t kWays = 8;
+    static constexpr std::size_t kSlotBytes = 4096;
+    static_assert(sizeof(Entry) + sizeof(ChunkSideData) < kSlotBytes);
+    std::mutex mutex_;
+    std::array<Entry, kWays> entries_;
+    std::size_t cursor_{};
+
+public:
+    SideSnapshot read(const std::shared_ptr<const RegionImage>& image, int cx, int cz) {
+        const auto key = chunk_side_key(cx, cz);
+        std::lock_guard lock(mutex_);
+        for (const auto& entry : entries_)
+            if (entry.key == key && entry.image.lock() == image) return entry.side;
+        // Decode once for simultaneous requests for this coordinate. No file
+        // reads, connection locks or dynamic world updates occur in this scope.
+        auto side = std::make_shared<ChunkSideData>();
+        auto* root = mc::anvil::parse_chunk_nbt(*image, cx, cz);
+        load_chunk_side(root, cx, cz, *side);
+        std::size_t left = kSlotBytes - sizeof(Entry) - sizeof(ChunkSideData);
+        if (charge_side_vectors(*side, left)) {
+            entries_[cursor_] = {image, side, key};
+            cursor_ = (cursor_ + 1) % kWays;
+        }
+        return side;
+    }
 };
+
+RegionSides& region_sides(int cx, int cz) {
+    // 256 independent sets x 8 snapshots. The 8 MiB data budget is shared
+    // by all encoders instead of up to 2048 chunk entries per connection.
+    static std::array<RegionSides, 256> sets;
+    const auto mixed = static_cast<std::uint32_t>(cx) * 0x9e3779b1u ^
+                       static_cast<std::uint32_t>(cz) * 0x85ebca77u;
+    return sets[mixed >> 24];
+}
 
 struct OversizedChunkSideEntry {
     std::uint64_t key;
@@ -826,12 +884,7 @@ public:
         static_assert(kBudget > sizeof(OversizedSideCache) + sizeof(OversizedChunkSideEntry));
         constexpr auto limit = kBudget - sizeof(OversizedSideCache);
         auto left = limit - sizeof(OversizedChunkSideEntry);
-        if (data.block_entities.capacity() > left / sizeof(BlockEntityWire)) return &data;
-        left -= data.block_entities.capacity() * sizeof(BlockEntityWire);
-        for (const auto& entity : data.block_entities) {
-            if (entity.nbt.capacity() > left) return &data;
-            left -= entity.nbt.capacity();
-        }
+        if (!charge_side_vectors(data, left)) return &data;
         const auto bytes = limit - left;
         while (size_ == kSlots || retained_ > limit - bytes) erase(size_ - 1);
         auto entry = std::make_unique<OversizedChunkSideEntry>(
@@ -856,7 +909,6 @@ private:
 
 struct ChunkSideCache {
     std::string source_dir;
-    std::unordered_map<std::uint64_t, ChunkSideEntry> entries;
     OversizedSideCache oversized;
 };
 
@@ -865,14 +917,13 @@ ChunkSideCache& chunk_side_cache() noexcept {
     return cache;
 }
 
-// Parsed side data belongs to the saved region image. A weak reference lets the
-// process cache evict the raw bytes even while connection threads keep parsed data.
-const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSideData& scratch) {
+// Oversized records keep their separately budgeted per-thread version cache.
+const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSideData& scratch,
+                                SideSnapshot& pin) {
     ChunkSideCache& cache = chunk_side_cache();
     const char* dir = mc_store_source_dir(s);
     if (dir == nullptr) dir = "";
     if (cache.source_dir != dir) {
-        cache.entries.clear();
         cache.oversized.clear();
         cache.source_dir = dir;
     }
@@ -895,9 +946,7 @@ const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSi
         if (source.unchanged) return cache.oversized.touch(slot);
         cache.oversized.erase(slot);
     }
-    const auto it = cache.entries.find(key);
     if (source.oversized && source.error == nullptr) {
-        if (it != cache.entries.end()) cache.entries.erase(it);
         auto* root = mc::anvil::parse_chunk_record(source.record.data(), source.record.size());
         const bool parsed = root != nullptr;
         // Cache insertion moves the entire fixed-size biome array, including
@@ -909,21 +958,13 @@ const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSi
     }
     const auto& region = source.region;
     if (!region || region->empty()) {
-        if (it != cache.entries.end()) cache.entries.erase(it);
         warn_once(g_warn_region,
                   "side data: region file not readable; biomes fall back to plains(40), "
                   "block entities to 0");
         return nullptr;
     }
-    if (it != cache.entries.end() && it->second.region.lock() == region) {
-        return &it->second.data;
-    }
-    if (it == cache.entries.end() && cache.entries.size() >= 2048u) {
-        cache.entries.clear(); // 每线程最多缓存 2048 个区块的侧数据。
-    }
-    ChunkSideEntry entry{region, {}};
-    load_chunk_side(mc::anvil::parse_chunk_nbt(*region, cx, cz), cx, cz, entry.data);
-    return &cache.entries.insert_or_assign(key, std::move(entry)).first->second.data;
+    pin = region_sides(cx, cz).read(region, cx, cz);
+    return pin.get();
 }
 
 // ------------------------------------------------------- P0：生成区块群系钩子
@@ -1573,7 +1614,8 @@ std::uint32_t mc::biomeoverrides::read_base(const mc_chunk_store* store, int cx,
     }
     if (source != 1) return 0;
     ChunkSideData scratch;
-    const auto* side = chunk_side(store, cx, cz, scratch);
+    SideSnapshot pin;
+    const auto* side = chunk_side(store, cx, cz, scratch, pin);
     if (!side) return 0;
     for (int si = 0; si < kSections; ++si) {
         if (side->biome_sections & (1u << si)) {
@@ -1738,17 +1780,18 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         prof_t0 = now_ns();
     }
     ChunkSideData side_scratch;
+    SideSnapshot side_pin;
     const ChunkSideData* side = nullptr;
     if (!all_air_chunk) {
         // 生成区块优先取 worldgen 群系（无 region NBT）；存档区块仍走既有侧数据读取。
         if (fill_worldgen_side(s, cx, cz, side_scratch)) {
             side = &side_scratch;
         } else {
-            side = chunk_side(s, cx, cz, side_scratch);
+            side = chunk_side(s, cx, cz, side_scratch, side_pin);
         }
     }
     // Cache the immutable region image. Overlay only touched sections, leaving
-    // the parsed block entities and other chunks in the thread-local cache.
+    // the immutable parsed block entities and other chunks untouched.
     static_assert(sizeof(side_scratch.biomes) == mc::biomeoverrides::kCellsPerChunk);
     std::uint8_t overrides[mc::biomeoverrides::kCellsPerChunk];
     const auto overlay = mc::biomeoverrides::apply_chunk(s, cx, cz, overrides,

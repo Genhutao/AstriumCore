@@ -287,6 +287,8 @@ else
       --dll "$BRIDGE_ABS" --world-dir "$WORLD" --out "$OUT"
     run_logged rel-potion-storage 180 python -B -X utf8 tools/server-bench/potion_storage_checks.py \
       --library "$BRIDGE_ABS"
+    run_logged rel-region-side-parallel 180 python -B -X utf8 native/tests/region_side_parallel_test.py \
+      --dll "$BRIDGE_ABS" --out "$OUT"
     run_logged rel-light-parity 240 python -B -X utf8 native/tests/light_flat_parity.py \
       "$BRIDGE_ABS" --runs 20 --out "$OUT/light-flat.json"
     run_logged rel-chunk-metadata 240 python -B -X utf8 tools/server-bench/chunk_metadata_probe.py \
@@ -300,6 +302,7 @@ else
   else
     skip rel-itemdrop-physics "bridge or fixture world missing"
     skip rel-potion-storage "bridge or fixture world missing"
+    skip rel-region-side-parallel "bridge or fixture world missing"
     skip rel-light-parity "bridge or fixture world missing"
     skip rel-chunk-metadata "bridge or fixture world missing"
     skip rel-container-command "bridge or fixture world missing"
