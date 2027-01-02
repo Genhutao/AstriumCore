@@ -591,6 +591,41 @@ def generated_chunk_list():
     return view + far
 
 
+VILLAGE_CRAFTS = frozenset((
+    'blast_furnace', 'smoker', 'cartography_table', 'brewing_stand', 'barrel',
+    'fletching_table', 'cauldron', 'lectern', 'stonecutter', 'loom', 'smithing_table', 'grindstone',
+))
+FURNITURE = VILLAGE_CRAFTS | {'composter', 'red_bed'}
+
+
+def village_side(b, store, x, y, z, side):
+    """Verify one complete bed and workstation relative to the interior torch."""
+    for dz, part in ((-1, 'head'), (0, 'foot')):
+        state = b.get(store, x + side, y, z + dz)
+        if not b.is_block(state, 'red_bed'):
+            return False
+        props = b.state_string(state).partition('[')[2].rstrip(']').split(',')
+        if set(props) != {'facing=north', 'occupied=false', 'part=' + part}:
+            return False
+    job = b.block_name(b.get(store, x + side, y, z + 1))
+    return job == 'composter' if side < 0 else job in VILLAGE_CRAFTS
+
+
+def village_furniture(b, store, x, y, z, name):
+    # The surface probe samples h+1 at different heights, not a single
+    # floor. Do not allow an isolated workstation or an orphan bed half.
+    if name not in FURNITURE:
+        return False
+    for dz in ((-1, 0) if name == 'red_bed' else (1,)):
+        for side in (-1, 1):
+            tx, tz = x - side, z - dz
+            if (b.is_block(b.get(store, tx, y, tz), 'torch') and
+                    b.is_block(b.get(store, tx, y - 1, tz), 'oak_planks') and
+                    village_side(b, store, tx, y, tz, side)):
+                return True
+    return False
+
+
 def check_generated_terrain(b, store, seed, chunks, checks):
     """Per-column surface/sea/bedrock/biome checks on generated chunks."""
     bad = []
@@ -867,8 +902,10 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'brown_terracotta', 'light_blue_terracotta',
                                 'sand', 'mossy_stone_bricks', 'cracked_stone_bricks',
                                 'chiseled_sandstone', 'cut_sandstone', 'ladder')
-                    if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
-                        bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
+                    above = b.block_name(b.get(store, wx, h + 1, wz))
+                    if above not in above_ok and not (village_here and
+                            village_furniture(b, store, wx, h + 1, wz, above)):
+                        bad.append(f'land-above({wx},{h + 1},{wz})={above}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
                     for y in (-60, -59, -58, -57):
                         if b.block_name(b.get(store, wx, y, wz)) == 'air':
@@ -3150,14 +3187,17 @@ def main():
                             if b.block_name(b.get(store, twx + cdx, by + 5,
                                                  twz + cdz)) != 'oak_planks':
                                 okv = False
-                    # 室内空气（by+1..+3 的 3x3，除中心火把）。
+                    # Beds and workstations fill both side aisles on the first
+                    # layer. The doorway, walkway and headroom must remain clear.
+                    for side in (-1, 1):
+                        if not village_side(b, store, twx, ty, twz, side):
+                            okv = False
                     for idz in (-1, 0, 1):
                         for idx in (-1, 0, 1):
                             for dy in (1, 2, 3):
-                                if idx == 0 and idz == 0 and dy == 1:
+                                if dy == 1 and (idx != 0 or idz == 0):
                                     continue
-                                if b.block_name(b.get(store, twx + idx, by + dy,
-                                                     twz + idz)) != 'air':
+                                if not b.is_block(b.get(store, twx + idx, by + dy, twz + idz), 'air'):
                                     okv = False
                     # 门前砾石路 3x2（clx-1..+1, clz-3..-4, by）。
                     for pdz in (-3, -4):
