@@ -20,6 +20,7 @@
 //    5) 探针：mc_redstone_probe_run（场景状态 + 性能，改过的格子恢复原状）。
 // ============================================================================
 #include "redstone.h"
+#include "redstone_contacts.h"
 #include "item_stack_limits.h"
 
 #include <array>
@@ -32,6 +33,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include <algorithm>
 
@@ -267,10 +269,7 @@ constexpr uint32_t kButtonSlots = kMaxButtons * 2;
 static_assert(kMaxButtons <= UINT8_MAX && (kButtonSlots & (kButtonSlots - 1)) == 0);
 constexpr uint32_t kMaxSources = 64;
 constexpr uint32_t kMaxPlates = 32;
-constexpr uint32_t kMaxPlateTrack = 64;
-constexpr int32_t kMaxEntities = 256;
 constexpr uint32_t kMaxTorchToggles = 256;
-constexpr uint32_t kMaxTripwireTrack = 64;
 constexpr uint32_t kMaxAnim = 128;
 
 // 四种氧化程度，含涂蜡对应物。只存注册表布局，开关记忆来自方块自身的 powered。
@@ -344,12 +343,10 @@ struct TorchToggle {
 TorchToggle g_toggles[kMaxTorchToggles];
 uint32_t g_toggle_cursor = 0;
 
-struct PlateTrack {
-    int32_t x = 0, y = 0, z = 0;
-    bool used = false;
+struct PressedPlate {
+    int x, y, z;
 };
-PlateTrack g_plate_track[kMaxPlateTrack];
-PlateTrack g_tw_track[kMaxTripwireTrack];
+std::vector<PressedPlate> g_pressed_plates;
 
 // moving_piston 动画：坐标 → 2 tick 后的终态（tick 线程）。
 struct AnimEntry {
@@ -360,12 +357,8 @@ struct AnimEntry {
 };
 AnimEntry g_anim[kMaxAnim];
 
-struct EntityPos {
-    double x = 0.0, y = 0.0, z = 0.0;
-};
 std::mutex g_entity_mu;
-EntityPos g_entities[kMaxEntities];
-int g_entity_count = 0;
+mc::redstone::Contacts g_contacts;
 
 // ---------------------------------------------------------------------------
 // 小工具：安全读（越界坐标按 air，与 store 的契约同口径）
@@ -560,41 +553,17 @@ bool torch_toggled_too_frequently(int x, int y, int z) {
 // 压力板实体判定（任务约定）：同格水平距块心 < 0.7、脚 y ∈ [块 y, 块 y+0.5)。
 // 注：原版 TOUCH_AABB = 14/16 宽 × 4/16 高（按实体包围盒相交）；玩家半宽 0.3
 // 使中心可偏离块心约 0.74，故 0.7 是对玩家行为合理的近似。
-int entities_count_in_cell(int bx, int by, int bz) {
-    std::lock_guard<std::mutex> guard(g_entity_mu);
-    int count = 0;
-    for (int i = 0; i < g_entity_count; ++i) {
-        const EntityPos& e = g_entities[i];
-        if (e.x > bx + 0.5 - 0.7 && e.x < bx + 0.5 + 0.7 &&
-            e.z > bz + 0.5 - 0.7 && e.z < bz + 0.5 + 0.7 &&
-            e.y >= by - 0.01 && e.y < by + 0.5) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-int plate_desired_signal(const PlateDesc& d, int x, int y, int z) {
-    const int n = entities_count_in_cell(x, y, z);
+int plate_signal_for_count(const PlateDesc& d, int n) {
     if (n <= 0) return 0;
     if (!d.weighted) return 15;
     const int m = n < static_cast<int>(d.max_weight) ? n : static_cast<int>(d.max_weight);
     return (m * 15 + static_cast<int>(d.max_weight) - 1) / static_cast<int>(d.max_weight);
 }
 
-void plate_track_add(int x, int y, int z) {
-    for (uint32_t i = 0; i < kMaxPlateTrack; ++i) {
-        if (g_plate_track[i].used && g_plate_track[i].x == x && g_plate_track[i].y == y &&
-            g_plate_track[i].z == z) {
-            return;
-        }
-    }
-    for (uint32_t i = 0; i < kMaxPlateTrack; ++i) {
-        if (!g_plate_track[i].used) {
-            g_plate_track[i] = PlateTrack{x, y, z, true};
-            return;
-        }
-    }
+int plate_desired_signal(const PlateDesc& d, int x, int y, int z) {
+    std::lock_guard<std::mutex> guard(g_entity_mu);
+    const auto* c = g_contacts.find(x, y, z);
+    return plate_signal_for_count(d, c ? c->plates : 0);
 }
 
 // ---- round3：绊线/绊线钩/移动活塞 基础谓词与状态读写 ----
@@ -675,33 +644,10 @@ uint32_t moving_piston_state(int facing, bool sticky) {
 // 实体是否在绊线碰撞形状内（近似的 AABB 相交，玩家/生物脚坐标）：
 //   attached: shape y∈[1/16, 2.5/16]（取 top=0.16）；未 attached: y∈[0, 8/16]（top=0.5）；
 //   水平：线宽满格，实体半宽 0.3 → 中心 x∈(bx-0.3, bx+1.3) 即与方块相交。
-int tripwire_entity_count(int bx, int by, int bz, bool attached) {
+bool tripwire_touched(int x, int y, int z, bool attached) {
     std::lock_guard<std::mutex> guard(g_entity_mu);
-    const double top = attached ? 0.16 : 0.5;
-    int c = 0;
-    for (int i = 0; i < g_entity_count; ++i) {
-        const EntityPos& e = g_entities[i];
-        if (e.x > bx - 0.3 && e.x < bx + 1.3 && e.z > bz - 0.3 && e.z < bz + 1.3 &&
-            e.y >= by - 0.01 && e.y < by + top) {
-            ++c;
-        }
-    }
-    return c;
-}
-
-void tripwire_track_add(int x, int y, int z) {
-    for (uint32_t i = 0; i < kMaxTripwireTrack; ++i) {
-        if (g_tw_track[i].used && g_tw_track[i].x == x && g_tw_track[i].y == y &&
-            g_tw_track[i].z == z) {
-            return;
-        }
-    }
-    for (uint32_t i = 0; i < kMaxTripwireTrack; ++i) {
-        if (!g_tw_track[i].used) {
-            g_tw_track[i] = PlateTrack{x, y, z, true};
-            return;
-        }
-    }
+    const auto* c = g_contacts.find(x, y, z);
+    return c && (!attached || c->low);
 }
 
 const FaceDesc* button_of(uint32_t s) {
@@ -1562,78 +1508,12 @@ void anim_forget(int x, int y, int z) {
     }
 }
 
-// 中继器延迟刻的 TickPriority 次序（vanilla DiodeBlock.checkTickOnNeighbor）：
-//   shouldPrioritize（前方是朝侧向的二极管）→ EXTREMELY_HIGH；正在关断 → VERY_HIGH；
-//   其余 → HIGH。引擎延迟堆只按 (due, seq) 排序，不携带优先级；这里记录本模块排出的
-//   中继器延迟刻 due，供 handle_repeater_rule 在"同 tick 的锁定侧中继器（EXTREMELY_HIGH）
-//   必须先于主中继器（HIGH）执行"这一唯一会影响结果的情形下让主中继器自排队到本 tick
-//   末尾（新 seq 最大 → 锁定侧先跑）。这与 oracle RP_LOCK 场景一致
-//   （build/redstone-oracle/scenario-components.txt：main 最终 locked=true, powered=false）。
-constexpr uint32_t kMaxSchedNotes = 256u;
-struct SchedNote {
-    int32_t x = 0, y = 0, z = 0;
-    int64_t due = 0;
-    uint32_t kind = 0;
-    uint8_t used = 0;
-    uint8_t pad[3] = {0, 0, 0};
-};
-SchedNote g_sched_notes[kMaxSchedNotes];
-
-void sched_note(int x, int y, int z, uint32_t kind, int64_t due) {
-    for (uint32_t i = 0; i < kMaxSchedNotes; ++i) {
-        SchedNote& n = g_sched_notes[i];
-        if (n.used && n.kind == kind && n.x == x && n.y == y && n.z == z) {
-            n.due = due;
-            return;
-        }
-    }
-    for (uint32_t i = 0; i < kMaxSchedNotes; ++i) {
-        SchedNote& n = g_sched_notes[i];
-        if (!n.used) {
-            n.used = 1;
-            n.x = x;
-            n.y = y;
-            n.z = z;
-            n.kind = kind;
-            n.due = due;
-            return;
-        }
-    }
-}
-void sched_note_clear(int x, int y, int z, uint32_t kind) {
-    for (uint32_t i = 0; i < kMaxSchedNotes; ++i) {
-        SchedNote& n = g_sched_notes[i];
-        if (n.used && n.kind == kind && n.x == x && n.y == y && n.z == z) {
-            n.used = 0;
-            return;
-        }
-    }
-}
-int64_t sched_note_due(int x, int y, int z, uint32_t kind) {
-    for (uint32_t i = 0; i < kMaxSchedNotes; ++i) {
-        const SchedNote& n = g_sched_notes[i];
-        if (n.used && n.kind == kind && n.x == x && n.y == y && n.z == z) return n.due;
-    }
-    return std::numeric_limits<int64_t>::min();
-}
-void sched_notes_reset() {
-    for (uint32_t i = 0; i < kMaxSchedNotes; ++i) g_sched_notes[i].used = 0;
-}
-
-// 排本模块的延迟刻并登记 (x,y,z,kind,due)。所有红石延迟刻必须走这里，这样
-// effective_kind 才能区分"真正的到点延迟刻"与"引擎传播给邻居的 kind"。
 bool redstone_schedule(int x, int y, int z, int64_t due, uint32_t kind) {
-    if (mc_world_updates_schedule_at(x, y, z, due, kind) != 0) return false;
-    sched_note(x, y, z, kind, due);
-    return true;
+    return mc_world_updates_schedule_at(x, y, z, due, kind) == 0;
 }
 
-// 引擎的 process_one 会把当前条目的 kind 传播给它写入后登记的 6 邻居
-// （`enqueue_neighbors(x,y,z, old, new, kind)`）。对规则而言，非 0 kind 只在
-// "本坐标确实有一条已到期的延迟刻"时才是事件；否则它只是邻居传播，应按
-// neighborChanged（kind=0）处理。否则观察者 tick 写回后会把 kind=5 传给电线，
-// 电线再传回观察者，观察者把邻居更新误当 tick 而反复翻转（探针曾观测到 8 连翻）。
-// 判定：sched_note 里有 (x,y,z,kind) 且 due <= now → 认领并清除；否则按 0 处理。
+// 引擎写回会把 kind 传给 6 邻居。实际的延迟刻只从堆派发，FIFO 中一律按邻居
+// 传播处理；不能靠额外的定长备忘表猜测，超出容量后会丢掉绊线等的复核刻。
 constexpr uint32_t kind_bit(uint32_t k) { return 1u << k; }
 constexpr uint32_t kLampKinds = kind_bit(MC_REDSTONE_KIND_LAMP_OFF_CHECK) |
                                 kind_bit(MC_REDSTONE_KIND_LAMP_ON_CHECK);
@@ -1648,18 +1528,9 @@ constexpr uint32_t kComponentKinds = kind_bit(MC_REDSTONE_KIND_BUTTON_RELEASE) |
                                      kind_bit(MC_REDSTONE_KIND_PLATE_TICK) |
                                      kind_bit(MC_REDSTONE_KIND_TORCH_RECOVER) |
                                      kind_bit(MC_REDSTONE_KIND_TRIPWIRE_TICK);
-uint32_t effective_kind(int x, int y, int z, uint32_t kind, int64_t now, uint32_t allowed) {
+uint32_t effective_kind(uint32_t kind, uint32_t allowed) {
     if (kind == 0u || kind > MC_REDSTONE_KIND_PISTON_ANIM_FINAL) return 0u;
-    if ((allowed & kind_bit(kind)) == 0u) return 0u;  // 不属于本规则的延迟刻 → 邻居传播
-    for (uint32_t i = 0; i < kMaxSchedNotes; ++i) {
-        SchedNote& n = g_sched_notes[i];
-        if (n.used && n.kind == kind && n.x == x && n.y == y && n.z == z) {
-            if (n.due > now) return 0u;  // 尚未到期：是邻居传播（真实 tick 在堆里排队）
-            n.used = 0;
-            return kind;
-        }
-    }
-    return 0u;
+    return (allowed & kind_bit(kind)) && mc::world::dispatching_scheduled_tick() ? kind : 0u;
 }
 
 // DiodeBlock.shouldPrioritize（RepeaterBlock 继承）：前方（opposite(facing)）是二极管且
@@ -2510,7 +2381,6 @@ uint32_t rule_wire(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_t 
     if (g_plan_count != 0u) {
         uint32_t planned = 0;
         if (plan_take(x, y, z, &planned)) {
-            sched_note_clear(x, y, z, MC_REDSTONE_KIND_PISTON_WRITE);
             if (is_hook(planned)) ++g.stats.hook_writes;
             else if (is_tripwire(planned)) ++g.stats.tripwire_writes;
             return planned;
@@ -2520,7 +2390,6 @@ uint32_t rule_wire(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_t 
     if (kind == MC_REDSTONE_KIND_PISTON_ANIM_FINAL) {
         uint32_t fin = 0u;
         if (anim_take(x, y, z, current_tick64(), &fin)) {
-            sched_note_clear(x, y, z, MC_REDSTONE_KIND_PISTON_ANIM_FINAL);
             ++g.stats.piston_anim_finalize;
             return fin;
         }
@@ -2553,7 +2422,7 @@ uint32_t rule_lamp(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_t 
     (void)cause_old;
     (void)cause_new;
     const int64_t now = current_tick64();
-    kind = effective_kind(x, y, z, kind, now, kLampKinds);
+    kind = effective_kind(kind, kLampKinds);
     if (cur_state == 0u) return cur_state;
     const uint32_t block = block_of(cur_state);
     if (block != g.lamp.block) {
@@ -2654,7 +2523,7 @@ uint32_t handle_repeater_rule(mc_chunk_store* store, int x, int y, int z, uint32
     const bool locked = repeater_locked(store, x, y, z, cur_state);
 
     if (kind == MC_REDSTONE_KIND_REPEATER_TICK) {
-        // TickPriority 次序补偿（见 sched_note 注释）：本中继器是 HIGH（未供电、非
+        // TickPriority 次序补偿：本中继器是 HIGH（未供电、非
         // EXTREMELY_HIGH），而锁定侧的中继器是 EXTREMELY_HIGH 且其延迟刻在本 tick
         // 到期（尚未执行）→ 把自己重排到本 tick 末尾，让锁定侧先跑（与 vanilla
         // EXTREMELY_HIGH < HIGH 的顺序一致；否则 RP_LOCK 会先通电再被锁）。
@@ -2670,10 +2539,8 @@ uint32_t handle_repeater_rule(mc_chunk_store* store, int x, int y, int z, uint32
                 if (repeater_locked(store, lx, ly, lz, ls)) continue;
                 if (!repeater_should_turn_on(store, lx, ly, lz, ls)) continue;
                 if (!repeater_should_prioritize(store, lx, ly, lz, ls)) continue;
-                const int64_t ldue = sched_note_due(lx, ly, lz,
-                                                    MC_REDSTONE_KIND_REPEATER_TICK);
-                if (ldue == std::numeric_limits<int64_t>::min() || ldue > now) continue;
-                defer = true;
+                defer = mc::world::has_scheduled_tick_due(
+                    lx, ly, lz, MC_REDSTONE_KIND_REPEATER_TICK, now);
             }
             if (defer) {
                 // 新 seq 最大 → 同一 due 下排在锁定侧之后；不会丢 tick（最多延后 1 tick，
@@ -2961,7 +2828,7 @@ uint32_t handle_tripwire_rule(mc_chunk_store* store, int x, int y, int z, uint32
     // TRIPWIRE_TICK：先重算四侧；实体检测；更新 powered；updateSource 同步钩/线 attached。
     uint32_t base = tripwire_sides_state(store, x, y, z, cur_state);
     const bool attached = tripwire_attached(cur_state) || tripwire_attached(base);
-    const bool inside = tripwire_entity_count(x, y, z, attached) > 0;
+    const bool inside = tripwire_touched(x, y, z, attached);
     const bool powered = tripwire_powered(cur_state);
     if (inside != powered) {
         base = tw_bool(g.tripwire.layout, g.tripwire.i_powered, base, inside);
@@ -3043,7 +2910,7 @@ uint32_t rule_button(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_
     const int64_t now = current_tick64();
     // 只有真正到期的本模块延迟刻才算事件；引擎传播给邻居的非 0 kind 按邻居更新处理
     // （见 effective_kind 注释）。
-    kind = effective_kind(x, y, z, kind, now, kComponentKinds);
+    kind = effective_kind(kind, kComponentKinds);
 
     if (is_tripwire(cur_state)) return handle_tripwire_rule(store, x, y, z, cur_state, kind, now);
     if (is_hook(cur_state)) return handle_tripwire_hook_rule(store, x, y, z, cur_state, kind, now);
@@ -3763,13 +3630,17 @@ void on_world_change_impl(int x, int y, int z, uint32_t old_state, uint32_t new_
         (void)redstone_schedule(x, y, z, now + (rem == 0 ? 20 : 20 - rem),
                                 MC_REDSTONE_KIND_DAYLIGHT_TICK);
     }
-    // 压力板登记（实体踩踏在 tick_pump 里按实体表重算）。
-    if (plate_of(new_state) != nullptr) plate_track_add(x, y, z);
+    // 外部写入已按下的板也要复核，普通踩踏由 tick_pump 发现。
+    if (const auto* plate = plate_of(new_state);
+        plate && plate_signal_value(*plate, new_state) > 0 &&
+        plate_signal_value(*plate, new_state) != plate_desired_signal(*plate, x, y, z) &&
+        mc_world_updates_ready() && !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_PLATE_TICK)) {
+        (void)redstone_schedule(x, y, z, current_tick64(), MC_REDSTONE_KIND_PLATE_TICK);
+    }
     // ---- round3：绊线/绊线钩 放置与破坏重算（onPlace / affectNeighborsAfterRemoval）----
     {
         const int64_t now = current_tick64();
         if (is_tripwire(new_state) && !is_tripwire(old_state)) {
-            tripwire_track_add(x, y, z);
             if (mc_world_updates_ready() != 0 &&
                 !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
                 (void)redstone_schedule(x, y, z, now, MC_REDSTONE_KIND_TRIPWIRE_TICK);
@@ -3925,7 +3796,6 @@ int mc_redstone_install(struct mc_chunk_store* store) {
     g = World{};
     g.store = store;
     g.meta_ok = meta_validate();
-    sched_notes_reset();
     if (!init_wire("redstone_wire")) return -1;
     if (!init_simple("redstone_lamp", &g.lamp)) return -1;
     if (!init_simple("redstone_torch", &g.torch)) return -1;
@@ -3947,7 +3817,11 @@ int mc_redstone_install(struct mc_chunk_store* store) {
     if (!init_tripwire("tripwire", &g.tripwire)) return -1;
     if (!init_hook("tripwire_hook", &g.hook)) return -1;
     if (!init_moving_piston("moving_piston", &g.moving)) return -1;
-    for (uint32_t i = 0; i < kMaxTripwireTrack; ++i) g_tw_track[i] = PlateTrack{};
+    {
+        std::lock_guard<std::mutex> guard(g_entity_mu);
+        g_contacts.clear();
+        g_pressed_plates.clear();
+    }
     for (uint32_t i = 0; i < kMaxAnim; ++i) g_anim[i] = AnimEntry{};
     collect_plates();
     g.moving_piston_block = g.moving.block;
@@ -4008,16 +3882,8 @@ void mc_redstone_set_day_time(int64_t day_time) {
 }
 
 void mc_redstone_set_entities(const double* xs, const double* ys, const double* zs, int count) {
-    if (count < 0) count = 0;
-    if (count > kMaxEntities) count = kMaxEntities;
     std::lock_guard<std::mutex> guard(g_entity_mu);
-    if (count > 0 && (xs == nullptr || ys == nullptr || zs == nullptr)) count = 0;
-    g_entity_count = count;
-    for (int i = 0; i < count; ++i) {
-        g_entities[i].x = xs[i];
-        g_entities[i].y = ys[i];
-        g_entities[i].z = zs[i];
-    }
+    g_contacts.reset(xs, ys, zs, count);
 }
 
 int mc_redstone_interact(struct mc_chunk_store* store, int x, int y, int z, uint32_t* out_new) {
@@ -4115,99 +3981,35 @@ void mc_redstone_tick_pump(uint64_t tick_index) {
     g.pump_tick = base;
     // 容器点击 commit（连接线程登记）→ 相邻比较器排刻（due = base+2）。
     container_ring_drain(base);
-    // ---- round2：压力板实体踩踏（tick 线程；实体快照 → 候选格 → 受跟踪板）----
+    // 当前触点只扫描一次。保留上次压下的板，直到离开后成功排入释放刻。
+    // 绊线由 checkPressed 自行排 10 tick 复核；无人的机关不占常驻跟踪槽。
     {
-        EntityPos snap[kMaxEntities];
-        int n = 0;
-        {
-            std::lock_guard<std::mutex> guard(g_entity_mu);
-            n = g_entity_count;
-            for (int i = 0; i < n; ++i) snap[i] = g_entities[i];
-        }
-        auto count_local = [&snap, n](int bx, int by, int bz) {
-            int c = 0;
-            for (int i = 0; i < n; ++i) {
-                const EntityPos& e = snap[i];
-                if (e.x > bx + 0.5 - 0.7 && e.x < bx + 0.5 + 0.7 &&
-                    e.z > bz + 0.5 - 0.7 && e.z < bz + 0.5 + 0.7 &&
-                    e.y >= by - 0.01 && e.y < by + 0.5) {
-                    ++c;
-                }
-            }
-            return c;
+        std::lock_guard<std::mutex> guard(g_entity_mu);
+        auto queue_plate = [base](int x, int y, int z) {
+            return mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_PLATE_TICK) ||
+                   redstone_schedule(x, y, z, base, MC_REDSTONE_KIND_PLATE_TICK);
         };
-        // 实体脚下候选格（floor(x), floor(y+0.01), floor(z)）发现未登记的板。
-        for (int i = 0; i < n; ++i) {
-            const int bx = static_cast<int>(std::floor(snap[i].x));
-            const int by = static_cast<int>(std::floor(snap[i].y + 0.01));
-            const int bz = static_cast<int>(std::floor(snap[i].z));
-            if (plate_of(get_state(g.store, bx, by, bz)) != nullptr) plate_track_add(bx, by, bz);
+        size_t retry = 0;
+        for (const auto& pos : g_pressed_plates) {
+            const auto* cell = g_contacts.find(pos.x, pos.y, pos.z);
+            if (cell && cell->plates) continue;
+            const auto cur = get_state(g.store, pos.x, pos.y, pos.z);
+            const auto* plate = plate_of(cur);
+            if (plate && plate_signal_value(*plate, cur) && !queue_plate(pos.x, pos.y, pos.z))
+                g_pressed_plates[retry++] = pos;
         }
-        // 受跟踪板：按实体数重算信号，有变化则在**本 tick** 排 PLATE_TICK（引擎写回+广播）。
-        for (uint32_t i = 0; i < kMaxPlateTrack; ++i) {
-            const PlateTrack& t = g_plate_track[i];
-            if (!t.used) continue;
-            const uint32_t cur = get_state(g.store, t.x, t.y, t.z);
-            const PlateDesc* plate = plate_of(cur);
-            if (plate == nullptr) {
-                g_plate_track[i].used = false;
-                continue;
-            }
-            int desired = 0;
-            const int cnt = count_local(t.x, t.y, t.z);
-            if (cnt > 0) {
-                if (!plate->weighted) {
-                    desired = 15;
-                } else {
-                    const int m = cnt < static_cast<int>(plate->max_weight)
-                                      ? cnt
-                                      : static_cast<int>(plate->max_weight);
-                    desired = (m * 15 + static_cast<int>(plate->max_weight) - 1) /
-                              static_cast<int>(plate->max_weight);
-                }
-            }
-            if (desired == plate_signal_value(*plate, cur)) continue;
-            if (mc::world::has_scheduled_tick(t.x, t.y, t.z, MC_REDSTONE_KIND_PLATE_TICK)) continue;
-            (void)redstone_schedule(t.x, t.y, t.z, base, MC_REDSTONE_KIND_PLATE_TICK);
-        }
-    }
-    // ---- round3：绊线实体触发（实体进入 → 本 tick 排 TRIPWIRE_TICK；离开由 10 tick 复核刻释放）----
-    {
-        EntityPos snap[kMaxEntities];
-        int n = 0;
-        {
-            std::lock_guard<std::mutex> guard(g_entity_mu);
-            n = g_entity_count;
-            for (int i = 0; i < n; ++i) snap[i] = g_entities[i];
-        }
-        // 实体所在格发现未登记的绊线（与压力板同：floor(x), floor(y+0.01), floor(z)）。
-        for (int i = 0; i < n; ++i) {
-            const int bx = static_cast<int>(std::floor(snap[i].x));
-            const int by = static_cast<int>(std::floor(snap[i].y + 0.01));
-            const int bz = static_cast<int>(std::floor(snap[i].z));
-            if (is_tripwire(get_state(g.store, bx, by, bz))) tripwire_track_add(bx, by, bz);
-        }
-        for (uint32_t i = 0; i < kMaxTripwireTrack; ++i) {
-            const PlateTrack& t = g_tw_track[i];
-            if (!t.used) continue;
-            const uint32_t cur = get_state(g.store, t.x, t.y, t.z);
-            if (!is_tripwire(cur)) {
-                g_tw_track[i].used = false;
-                continue;
-            }
-            if (tripwire_powered(cur)) {
-                // 已通电：保持 10 tick 复核刻（原版 checkPressed 每 10 tick 复核一次）。
-                if (!mc::world::has_scheduled_tick(t.x, t.y, t.z,
-                                                   MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
-                    (void)redstone_schedule(t.x, t.y, t.z, base + 10,
-                                            MC_REDSTONE_KIND_TRIPWIRE_TICK);
-                }
-                continue;
-            }
-            if (tripwire_entity_count(t.x, t.y, t.z, tripwire_attached(cur)) > 0 &&
-                !mc::world::has_scheduled_tick(t.x, t.y, t.z,
-                                               MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
-                (void)redstone_schedule(t.x, t.y, t.z, base, MC_REDSTONE_KIND_TRIPWIRE_TICK);
+        g_pressed_plates.resize(retry);
+        for (const auto& c : g_contacts.cells()) {
+            const auto cur = get_state(g.store, c.x, c.y, c.z);
+            if (const auto* plate = plate_of(cur)) {
+                if (!c.plates) continue;
+                g_pressed_plates.push_back({c.x, c.y, c.z});
+                if (plate_signal_for_count(*plate, c.plates) != plate_signal_value(*plate, cur))
+                    (void)queue_plate(c.x, c.y, c.z);
+            } else if (is_tripwire(cur) && (c.low || !tripwire_attached(cur) || tripwire_powered(cur)) &&
+                       !mc::world::has_scheduled_tick(c.x, c.y, c.z, MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+                const auto due = tripwire_powered(cur) ? base + 10 : base;
+                (void)redstone_schedule(c.x, c.y, c.z, due, MC_REDSTONE_KIND_TRIPWIRE_TICK);
             }
         }
     }

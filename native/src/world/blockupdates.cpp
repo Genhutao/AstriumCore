@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #include "store.h"                  // 规则钩子的世界读取（与 iface 同一个 store）
 #include "mcchajian/registry/api.h" // 方块注册表（torch 识别 / SOLID 支撑判定）
@@ -59,6 +60,7 @@ struct SchedEntry {
     int32_t y;
     int32_t z;
     uint32_t kind;
+    uint32_t prev, next;  // 同桶链：槽号 + 1，0 为空
 };
 
 // 递归保护：每个 tick 里每个坐标已处理次数。epoch 变化即视为空槽，免清零。
@@ -92,7 +94,11 @@ struct EngineState {
     uint32_t set_tomb;
 
     // 延迟刻最小堆
-    SchedEntry* heap;
+    // 记录地址固定，堆只交换槽号。未使用的堆尾正好是空闲槽栈。
+    SchedEntry* scheduled;
+    uint32_t* heap;
+    uint32_t* schedule_heads;
+    bool dispatching_scheduled;
     uint32_t heap_len;
     uint32_t heap_cap;
 
@@ -309,7 +315,13 @@ int enqueue_neighbors(int32_t x, int32_t y, int32_t z, uint32_t cause_old,
 // ---------------------------------------------------------------------------
 // 延迟刻最小堆
 // ---------------------------------------------------------------------------
-bool sched_less(const SchedEntry& a, const SchedEntry& b) {
+uint32_t sched_bucket(int32_t x, int32_t y, int32_t z, uint32_t kind) {
+    return mix32(hash_coord(x, y, z), kind) & g.mask;
+}
+
+bool sched_less(uint32_t ai, uint32_t bi) {
+    const SchedEntry& a = g.scheduled[ai];
+    const SchedEntry& b = g.scheduled[bi];
     if (a.due != b.due) return a.due < b.due;
     return a.seq < b.seq;
 }
@@ -318,9 +330,7 @@ void sched_sift_up(uint32_t i) {
     while (i > 0u) {
         const uint32_t parent = (i - 1u) / 2u;
         if (!sched_less(g.heap[i], g.heap[parent])) break;
-        const SchedEntry tmp = g.heap[i];
-        g.heap[i] = g.heap[parent];
-        g.heap[parent] = tmp;
+        std::swap(g.heap[i], g.heap[parent]);
         i = parent;
     }
 }
@@ -333,16 +343,20 @@ void sched_sift_down(uint32_t i) {
         if (left < g.heap_len && sched_less(g.heap[left], g.heap[best])) best = left;
         if (right < g.heap_len && sched_less(g.heap[right], g.heap[best])) best = right;
         if (best == i) break;
-        const SchedEntry tmp = g.heap[i];
-        g.heap[i] = g.heap[best];
-        g.heap[best] = tmp;
+        std::swap(g.heap[i], g.heap[best]);
         i = best;
     }
 }
 
 bool sched_push(int64_t due, int32_t x, int32_t y, int32_t z, uint32_t kind) {
     if (g.heap_len >= g.heap_cap) return false;
-    SchedEntry& e = g.heap[g.heap_len];
+    const uint32_t slot = g.heap[g.heap_len];
+    SchedEntry& e = g.scheduled[slot];
+    auto& head = g.schedule_heads[sched_bucket(x, y, z, kind)];
+    e.prev = 0u;
+    e.next = head;
+    if (head) g.scheduled[head - 1u].prev = slot + 1u;
+    head = slot + 1u;
     e.due = due;
     e.seq = g.seq;
     e.x = x;
@@ -356,10 +370,14 @@ bool sched_push(int64_t due, int32_t x, int32_t y, int32_t z, uint32_t kind) {
 }
 
 SchedEntry sched_pop() {
-    SchedEntry top = g.heap[0];
+    const uint32_t slot = g.heap[0];
+    const SchedEntry top = g.scheduled[slot];
+    if (top.prev) g.scheduled[top.prev - 1u].next = top.next;
+    else g.schedule_heads[sched_bucket(top.x, top.y, top.z, top.kind)] = top.next;
+    if (top.next) g.scheduled[top.next - 1u].prev = top.prev;
     --g.heap_len;
+    std::swap(g.heap[0], g.heap[g.heap_len]);
     if (g.heap_len > 0u) {
-        g.heap[0] = g.heap[g.heap_len];
         sched_sift_down(0u);
     }
     return top;
@@ -526,7 +544,9 @@ void process_one(int32_t x, int32_t y, int32_t z, uint32_t cause_old,
 void release_all() {
     std::free(g.queue);
     std::free(g.set);
+    std::free(g.scheduled);
     std::free(g.heap);
+    std::free(g.schedule_heads);
     std::free(g.visits);
     g = EngineState{};  // 值初始化 = 全 0 / null / false
 }
@@ -546,12 +566,23 @@ bool mc::world::can_skip_wire_replay() noexcept {
 }
 
 bool mc::world::has_scheduled_tick(int x, int y, int z, std::uint32_t kind) noexcept {
-    if (!g.ready) return false;
-    for (uint32_t i = 0; i < g.heap_len; ++i) {
-        const SchedEntry& entry = g.heap[i];
-        if (entry.kind == kind && entry.x == x && entry.y == y && entry.z == z) return true;
+    return has_scheduled_tick_due(x, y, z, kind, std::numeric_limits<int64_t>::max());
+}
+
+bool mc::world::has_scheduled_tick_due(int x, int y, int z, std::uint32_t kind,
+                                       std::int64_t now) noexcept {
+    if (!g.ready || g.heap_len == 0u) return false;
+    auto link = g.schedule_heads[sched_bucket(x, y, z, kind)];
+    while (link != 0u) {
+        const SchedEntry& e = g.scheduled[link - 1u];
+        if (e.kind == kind && e.x == x && e.y == y && e.z == z && e.due <= now) return true;
+        link = e.next;
     }
     return false;
+}
+
+bool mc::world::dispatching_scheduled_tick() noexcept {
+    return g.dispatching_scheduled;
 }
 
 extern "C" {
@@ -567,12 +598,15 @@ int mc_world_updates_init(uint32_t capacity) {
         std::calloc(static_cast<size_t>(capacity), sizeof(PendingEntry)));
     g.set = static_cast<SetSlot*>(
         std::calloc(static_cast<size_t>(set_size), sizeof(SetSlot)));
-    g.heap = static_cast<SchedEntry*>(
+    g.heap = static_cast<uint32_t*>(std::calloc(capacity, sizeof(uint32_t)));
+    g.schedule_heads = static_cast<uint32_t*>(std::calloc(capacity, sizeof(uint32_t)));
+    g.scheduled = static_cast<SchedEntry*>(
         std::calloc(static_cast<size_t>(capacity), sizeof(SchedEntry)));
     g.visits = static_cast<VisitSlot*>(
         std::calloc(static_cast<size_t>(kInitialVisitSlots), sizeof(VisitSlot)));
 
-    if (g.queue == nullptr || g.set == nullptr || g.heap == nullptr || g.visits == nullptr) {
+    if (g.queue == nullptr || g.set == nullptr || g.heap == nullptr || g.visits == nullptr ||
+        g.scheduled == nullptr || g.schedule_heads == nullptr) {
         release_all();
         return -1;
     }
@@ -582,6 +616,7 @@ int mc_world_updates_init(uint32_t capacity) {
     g.set_size = set_size;
     g.set_mask = set_size - 1u;
     g.heap_cap = capacity;
+    for (uint32_t i = 0; i < capacity; ++i) g.heap[i] = i;
     g.visit_size = kInitialVisitSlots;
     g.visit_mask = kInitialVisitSlots - 1u;
     g.visit_gen = 1u;  // 槽位 calloc 后 epoch==0，一定 != 1
@@ -644,14 +679,18 @@ uint32_t mc_world_updates_tick(uint64_t tick_index, const mc_world_iface* iface,
     const int64_t ti = clamp_tick(tick_index);
 
     // 1) 到期的延迟刻（按 due、登记序号）。
-    while (g.ready && g.heap_len > 0u && g.heap[0].due <= ti) {
+    g.dispatching_scheduled = true;
+    while (g.ready && g.heap_len > 0u && g.scheduled[g.heap[0]].due <= ti) {
         const SchedEntry e = sched_pop();
         process_one(e.x, e.y, e.z, 0u, 0u, e.kind, *iface, obs, obs_ctx, applied, aborted);
         if (aborted) {
+            g.dispatching_scheduled = false;
             g.in_tick = false;
             return applied;
         }
     }
+
+    g.dispatching_scheduled = false;
 
     // 2) 待更新队列（FIFO；处理期间新登记的条目在同一 tick 继续处理）。
     while (g.ready && g.head != g.tail) {
@@ -663,6 +702,7 @@ uint32_t mc_world_updates_tick(uint64_t tick_index, const mc_world_iface* iface,
         process_one(e.x, e.y, e.z, e.cause_old, e.cause_new, e.kind, *iface, obs,
                     obs_ctx, applied, aborted);
         if (aborted) {
+            g.dispatching_scheduled = false;
             g.in_tick = false;
             return applied;
         }

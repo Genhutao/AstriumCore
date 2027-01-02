@@ -185,7 +185,8 @@ void mc_redstone_queue_container_change(int x, int y, int z);
 //      已取模）传进来；阳光传感器按 20 tick 节拍用该值更新 power。默认 0。
 //    mc_redstone_set_entities：每 tick 把在线玩家（或实体）坐标数组传入；
 //      压力板在 mc_redstone_tick_pump / 规则里按"同格水平距块心 <0.7、
-//      脚 y ∈ [块 y, 块 y+0.5)"计实体数并更新 pressed/power。最多 256 个。
+//      脚 y ∈ [块 y-0.01, 块 y+0.5)"计实体数并更新 pressed/power。
+//      绊线按是否连接判定高度。最多 MC_LAYOUT_ENTITY_POOL_CAPACITY 个。
 //      非线程安全：仅允许 tick 线程在 mc_redstone_tick_pump 之前调用
 //      （内部有 mutex，但请勿跨线程依赖顺序）。传 count=0 清空。
 // ---------------------------------------------------------------------------

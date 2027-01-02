@@ -196,6 +196,8 @@ if [ "$REL_ONLY" -eq 0 ]; then
   if [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged cprobe-redstone-r2 120 python -B -X utf8 tools/server-bench/redstone_round2_probe.py \
       --dll "$BRIDGE_ABS" --region "$WORLD/region"
+    run_logged cprobe-redstone-contacts 120 python -B -X utf8 tools/server-bench/redstone_contacts_probe.py \
+      --dll "$BRIDGE_ABS" --region "$WORLD/region"
     if [ -d "$ROOT/build/analog8/trapped/region" ]; then
       run_logged cprobe-redstone-r3 120 python -B -X utf8 tools/server-bench/redstone_round3_probe.py \
         --dll "$BRIDGE_ABS" --region "$WORLD/region" \
@@ -208,6 +210,7 @@ if [ "$REL_ONLY" -eq 0 ]; then
       tools/server-bench/redstone_round3_probe.py --dll "$BRIDGE_ABS" --region "$WORLD/region"
   else
     skip cprobe-redstone-r2 "bridge/fixture region missing"
+    skip cprobe-redstone-contacts "bridge/fixture region missing"
     skip cprobe-redstone-r3 "bridge/fixture region missing"
     skip cprobe-redstone-animoff "bridge/fixture region missing"
   fi

@@ -227,3 +227,15 @@ add_custom_target(check_itemdrop_payload
     COMMAND itemdrop_payload_selftest
     DEPENDS itemdrop_payload_selftest
     VERBATIM)
+
+# The same regression also runs via scripts/test-wire-replay.ps1.
+add_executable(wire_replay_test EXCLUDE_FROM_ALL tests/wire_replay_test.cpp)
+target_include_directories(wire_replay_test PRIVATE src/world src/bridge)
+target_link_libraries(wire_replay_test PRIVATE mcchajian_bridge)
+if(MSVC)
+    target_compile_options(wire_replay_test PRIVATE /W4 /WX)
+endif()
+add_custom_target(check_wire_replay
+    COMMAND wire_replay_test
+    DEPENDS wire_replay_test
+    VERBATIM)

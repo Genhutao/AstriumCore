@@ -23052,7 +23052,8 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     {
         mc_redstone_set_day_time(mc_worldtime_day_time(world_time));
         const std::vector<PlaySlotPtr> rs_slots = play_slots_snapshot_all();
-        double xs[256], ys[256], zs[256];
+        thread_local std::array<std::array<double, MC_LAYOUT_ENTITY_POOL_CAPACITY>, 3> feet;
+        auto& [xs, ys, zs] = feet;
         int n = 0;
         thread_local std::array<std::vector<mc::chunkdata::PlayerPoint>, 3> players;
         for (auto& group : players) group.clear();
@@ -23065,7 +23066,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
             if (dim < 0 || dim >= static_cast<int>(players.size())) continue;
             const PlayPosition pos = play_slot_position(slot);
             players[dim].push_back({pos.x, pos.z});
-            if (dim != 0 || n >= 256) continue;
+            if (dim != 0 || n >= static_cast<int>(xs.size())) continue;
             xs[n] = pos.x;
             ys[n] = pos.y;
             zs[n] = pos.z;
@@ -23081,7 +23082,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
             mc::chunkdata::advance(store, players[dim], simulation, tick%20==0 ? &beacons : nullptr);
             if (!beacons.empty()) beacon_tick::update(store,dim,beacons,tick%80==0);
         }
-        mc_redstone_set_entities(xs, ys, zs, n);
+        mc_redstone_set_entities(xs.data(), ys.data(), zs.data(), n);
     }
     const auto chunks_us = split();
     block_actions::drain();
