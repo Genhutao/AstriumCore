@@ -68,16 +68,42 @@ def record_hash(record):
     return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def runtime_hashes(args):
+    """Compare the host, native bridge and two Java classpaths by content, not path."""
+    def digest(path):
+        if path.is_dir():
+            entries = hashes(path)
+            check(entries, 'empty runtime classpath', path)
+            return record_hash(entries)
+        with path.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+    return {'host': digest(args.host), 'bridge': digest(args.host.with_name('mcchajian_bridge.dll')),
+            'classes': digest(args.classes), 'demo': digest(args.demo)}
+
+
+def runtime_key(data):
+    value = data.get('runtime')
+    if value is None:
+        return None
+    check(isinstance(value, dict) and set(value) == {'host', 'bridge', 'classes', 'demo'}
+          and all(isinstance(h, str) and len(h) == 64 and not set(h).difference('0123456789abcdef')
+                  for h in value.values()), 'invalid runtime hashes', value)
+    return record_hash(value)
+
+
 class Attempt:
     """One CLI invocation. Never append to an earlier or a resumed world."""
-    def __init__(self, args):
+    def __init__(self, args, *, runtime=None):
         self.run = {'id': uuid.uuid4().hex, 'origin': 'resume' if args.resume else 'fresh', 'leg': 0}
+        self.runtime = runtime
         self.path = args.out.resolve() / ('survival-attempt-' + self.run['id'] + '.jsonl')
         self.started = time.monotonic()
         self.leg = {}
         with self.path.open('x', encoding='utf8') as stream:
             stream.write(json.dumps(dict(self.run, event='start', source=args.resume.name if args.resume else None,
                                          journey=args.journey, via_crystal=args.via_crystal,
+                                          runtime=self.runtime, input_first=getattr(args, 'input_first', False),
                                          take_egg=getattr(args, 'take_egg', False),
                                          armor=getattr(args, 'armor', False))) + '\n')
         print('Attempt log', self.path, flush=True)
@@ -96,13 +122,17 @@ class Attempt:
                     eyes=before.get('items', {}).get('ENDER_EYE', 0), pos=before.get('saved_pos'))
 
     def write(self, out, summary):
+        if self.runtime is not None:
+            summary['runtime'] = dict(self.runtime)
+        else:
+            summary.pop('runtime', None)
         summary['attempt'] = dict(self.run)
         (out / 'results.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf8')
         self.report('saved', digest=record_hash(summary), health=summary['health'], food=summary['food'],
                     eyes=summary['items'].get('ENDER_EYE', 0), pos=summary['saved_pos'])
 
 
-def check_history(root, current):
+def check_history(root, current, *, runtimes=None):
     """Check every retained leg, including pre-numbered legacy histories."""
     past = [json.loads(path.read_text(encoding='utf8')) for path in (root / 'history').glob('*.json')]
     past.sort(key=lambda row: row['elapsed_seconds'])
@@ -113,6 +143,9 @@ def check_history(root, current):
     blazes = endermen = eyes = 0
     previous, runs = None, set()
     for row in (*past, current):
+        runtime = runtime_key(row)
+        if runtimes is not None:
+            runtimes[runtime] += 1
         attempt = row.get('attempt')
         if attempt is not None:
             uid = attempt['id']
@@ -121,6 +154,7 @@ def check_history(root, current):
                   attempt['previous'] == (record_hash(previous) if previous else None),
                   'invalid attempt or previous record', attempt)
             if prior and prior['id'] == uid:
+                check(runtime == runtime_key(previous), 'runtime changed within the same invocation', uid)
                 check(attempt['origin'] == prior['origin'] and attempt['leg'] == prior['leg'] + 1,
                       'changed attempt start or skipped leg', attempt)
             else:
@@ -223,7 +257,11 @@ def verify(root, *, quiet=False):
     data = json.loads((root / 'results.json').read_text(encoding='utf8'))
     recorded = json.loads((root / 'sha256.json').read_text(encoding='utf8'))
     check(recorded and recorded == hashes(root / 'world'), 'save hash mismatch', root)
-    legs = check_history(root, data)
+    if 'wire' in data:
+        from survival_route_compat import check_trace
+        check_trace(root, data['wire'])
+    runtimes = Counter()
+    legs = check_history(root, data, runtimes=runtimes)
     if 'cache' in data:
         from survival_cache import read_disk
         read_disk(root, data['cache'])
@@ -257,6 +295,9 @@ def verify(root, *, quiet=False):
     if quiet:
         return data
     result(f'checked {legs} successful legs, {len(recorded)} hashed files and {len(seen)} inventory slots')
+    missing = runtimes.pop(None, 0)
+    print('RUNTIME', {key[:16]: count for key, count in runtimes.items()},
+          'legacy stages without runtime hashes', missing, flush=True)
     if (run := data.get('attempt')) is None:
         result('legacy save, earlier invocations and retries are not recorded')
     elif run['origin'] == 'fresh':
@@ -271,6 +312,7 @@ def verify_attempt(path):
     events = [json.loads(line) for line in path.read_text(encoding='utf8').splitlines()]
     check(events and events[0]['event'] == 'start' and events[0]['leg'] == 0, 'missing attempt start')
     first = events[0]
+    runtime = runtime_key(first)
     origin = 'resume' if first['source'] is not None else 'fresh'
     check(first['origin'] == origin and uuid.UUID(first['id']).hex == first['id'], 'invalid start', first)
 
@@ -308,6 +350,7 @@ def verify_attempt(path):
             check(folder.parent == path.parent.resolve() and folder.name == event['directory'],
                   'expected a sibling run directory', leg)
             data = verify(folder, quiet=True)
+            check(runtime_key(data) == runtime, 'journal runtime differs from leg', leg)
             check(data['attempt'] == {k: event[k] for k in ('id', 'origin', 'leg', 'previous')}
                   and event['digest'] == record_hash(data) and recorded(event) == state(data),
                   'journal differs from saved record', leg)
@@ -329,6 +372,8 @@ def verify_attempt(path):
                     check(data['items'].get('DRAGON_EGG') == 1, 'missing requested dragon egg')
                 if first.get('armor'):
                     check(any(tag == 'armor' for tag, _ in data['travel']), 'missing requested iron armor')
+                if first.get('via_crystal'):
+                    check(any(tag == 'crystal' for tag, _ in data['travel']), 'missing requested End crystal')
             else:
                 check(event.get('reason'), 'failure without a reason')
             status = kind
@@ -366,6 +411,7 @@ class Checkpoint:
     def __init__(self, root):
         self.root = root.resolve()
         self.data = data = json.loads((self.root / 'results.json').read_text(encoding='utf8'))
+        check('wire' not in data, 'cross-version trials are independent and cannot seed a 774 journey')
         check_history(self.root, data)
         if 'cache' in data:
             from survival_cache import read_disk
@@ -631,6 +677,8 @@ def prepare(r):
     r.pocket.refresh()
     sticks = r.pocket.total('STICK')
     bread = r.pocket.total('BREAD')
+    baked_early = (r.pocket.total('WHEAT') == 0 and any(place == 'cache' for place, _ in r.stops)
+                   and r.harvest['WHEAT'] == 6 and bread + r.eaten['BREAD'] == 2)
     r.pocket.craft('CRAFTING_TABLE', 1, OAK_PLANKS=[1, 2, 3, 4])
     r.pocket.close()
     x, y, z = map(math.floor, r.pos)
@@ -651,17 +699,19 @@ def prepare(r):
         result(f'chose a clear table location at {table}, original position contains {r.block(TABLE)}')
     r.place(table, 'crafting_table')
     bench = r.open(table)
-    bench.craft('BREAD', 1, WHEAT=[1, 2, 3])
+    if not baked_early:
+        bench.craft('BREAD', 1, WHEAT=[1, 2, 3])
     bench.craft('STONE_PICKAXE', 1, BLACKSTONE=[1, 2, 3], STICK=[5, 8])
     bench.close()
     r.pocket.refresh()
-    check(r.pocket.total('BREAD') == bread + 1 and r.pocket.total('STONE_PICKAXE') == 2
+    check(r.pocket.total('BREAD') == bread + int(not baked_early) and r.pocket.total('STONE_PICKAXE') == 2
           and r.pocket.total('BLACKSTONE') == 2 and r.pocket.total('STICK') == sticks - 2,
           'blackstone pick and bread inventory', r.pocket.slots)
     eat(r)
     settle(r)
     r.stops.append(('shaft', r.pos))
-    result('crafted bread and a second stone pickaxe with Nether blackstone')
+    result(('accounted for the earlier loaf and crafted' if baked_early else 'crafted bread and')
+           + ' a second stone pickaxe with Nether blackstone')
 
 
 def drop_to(r, y, *, limit=4):
@@ -936,7 +986,7 @@ def bundle(out):
             rel = path.relative_to(out)
             if path.is_file() and (rel.parts[0] in ('world', 'history') or
                                    rel.as_posix() in ('results.json', 'sha256.json', 'host.log',
-                                                      'server.properties')):
+                                                      'server.properties', 'survival-trace.bin.gz')):
                 z.write(path, rel.as_posix())
     with zipfile.ZipFile(archive) as z:
         check(z.testzip() is None, 'corrupt checkpoint archive')
@@ -959,6 +1009,8 @@ def next_stage(checkpoint, via_crystal=False, take_egg=False, armor=False):
     check(not armor or 'armor' in visited, 'choose --armor at the reserve before entering the Nether')
     if stage == 'island' and not via_crystal:
         return 'perch', None
+    if stage in ('perch', 'dragon', 'egg') and via_crystal:
+        check('crystal' in visited, 'choose --via-crystal before leaving the island stage')
     if stage == 'dragon' and not take_egg:
         return 'home', None
     if stage in IN_END:
@@ -966,9 +1018,10 @@ def next_stage(checkpoint, via_crystal=False, take_egg=False, armor=False):
     eyes = items['ENDER_EYE']
     if stage == 'wing':
         return 'foray', None
-    if ('cache' not in visited and 'farm' in visited and stage in ('gather', 'foray', 'shields')
-            and (eyes >= 10 or sum(0 <= row['Slot'] < 36 for row in
-                                   getattr(checkpoint, 'player', {}).get('Inventory', ())) >= 29)):
+    occupied = sum(0 <= row['Slot'] < 36 for row in
+                   getattr(checkpoint, 'player', {}).get('Inventory', ()))
+    if ('cache' not in visited and 'farm' in visited and stage in ('farm', 'harvest', 'gather', 'foray', 'shields')
+            and (eyes >= 10 or occupied >= 29)):
         return 'cache', None
     if stage in ('shaft', 'room') or eyes >= 10:
         check(eyes >= 10, 'shaft or room checkpoint lacks enough eyes for the End', eyes)
@@ -986,6 +1039,10 @@ def next_stage(checkpoint, via_crystal=False, take_egg=False, armor=False):
         durability = sum(336 - row.get('components', {}).get('minecraft:damage', 0)
                          for row in checkpoint.data['gear'] if row['id'] == 'minecraft:shield')
         if durability < (10 - eyes) * 150:
+            # The mine can add several stacks of cobble before the six new
+            # shields. Leave space for an empty hand and the chest itself.
+            if occupied >= 25 and 'cache' not in visited:
+                return 'cache', None
             return 'stock', None
     powder = items.get('BLAZE_POWDER', 0) + 2 * items.get('BLAZE_ROD', 0)
     batch = min(2, 10 - eyes)
@@ -1045,6 +1102,9 @@ def continue_route(args, registry, parent, *, checkpoint=None):
     started = time.monotonic()
     with world(args, out, checkpoint.root) as bot:
         r = Route(bot, registry, blaze=args.stage == 'eye', pearls=args.stage == 'eye', resume=checkpoint)
+        if checkpoint.stage == 'cache':
+            from survival_cache import reopen
+            reopen(r, checkpoint.data['cache'])
         if args.stage == 'iron':
             from survival_armor import extract
             extract(r)
@@ -1060,9 +1120,6 @@ def continue_route(args, registry, parent, *, checkpoint=None):
         if args.stage == 'cache':
             from survival_cache import deposit
             deposit(r)
-        elif checkpoint.stage == 'cache':
-            from survival_cache import reopen
-            reopen(r, checkpoint.data['cache'])
         if args.stage == 'eye':
             r.gravel()
             r.portal()

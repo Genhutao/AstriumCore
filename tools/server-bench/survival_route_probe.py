@@ -121,10 +121,15 @@ def world(args, out, resume=None):
            '--plugins', str(out / 'plugins'), '--server-properties', str(config)]
     if resume is None:
         cmd.extend(['--world-time', '6000'])
+    compatibility = getattr(args, 'compatibility', None)
+    if compatibility is not None and compatibility.protocol != 774:
+        cmd.extend([f'--compat-{compatibility.protocol}', str(compatibility.folder)])
+        if compatibility.protocol < 767:
+            env['MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL'] = str(compatibility.protocol)
     log = out / 'host.log'
     with log.open('wb') as stream:
         proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=stream, stderr=subprocess.STDOUT)
-        bot = Survivor(port)
+        bot = Survivor(port) if compatibility is None else compatibility.create(port, out)
         try:
             wait_for_host(proc, log, args.startup_timeout)
             yield login(bot)
@@ -264,6 +269,7 @@ class Route:
         self.pos = bot.pos
         self.on_ground = True
         self.seq = 0
+        self.life_offset = 0
         self.hot = 0
         self.dimension = 0
         self.stops = []
@@ -282,7 +288,8 @@ class Route:
         self.pocket = Menu(bot)
         check(bot.wait_packet(lambda p: p[:2] == (0x22, struct.pack('>iB', bot.entity_id, 24)), 15),
               'server did not confirm permission level zero')
-        check(fp.join_game_mode(bot) == 0, 'unexpected game mode', fp.join_game_mode(bot))
+        mode = bot.initial_mode if hasattr(bot, 'initial_mode') else fp.join_game_mode(bot)
+        check(mode == 0, 'unexpected game mode', mode)
         if resume is not None:
             self.pocket.refresh()
             resume.restore(self)
@@ -313,7 +320,8 @@ class Route:
                     struct.unpack_from('>ii', p[1]) == column, 15, end)
                 self.chunks[column] = check(frame, 'missing chunk', column)[1]
             if isinstance(self.chunks[column], bytes):
-                self.chunks[column] = terrain.parse_chunk_payload(
+                decode = getattr(self.bot, 'decode_chunk', terrain.parse_chunk_payload)
+                self.chunks[column] = decode(
                     self.chunks[column], section_count=16 if self.dimension else 24,
                     known_entities=None if self.dimension else {OVEN: 0, FARM_OVEN: 0, CACHE: 1})
             section = (y + (0 if self.dimension else 64)) >> 4
@@ -337,6 +345,7 @@ class Route:
                                        math.degrees(math.atan2(-y, math.hypot(x, z))), 1))
 
     def update(self, start, pos, allowed):
+        self.check_alive()
         def matches(p):
             check(p[0] != 0x42, 'player died while interacting with a block', pos)
             state = decode_block_updates([p], 0).get(pos)
@@ -347,7 +356,16 @@ class Route:
               decode_block_updates(self.bot.packets, start).get(pos))
         check(self.block(pos) in allowed, 'rollback', pos, self.block(pos))
 
+    def check_alive(self):
+        # Death may arrive between the preceding action and this one's
+        # start offset. Never misreport that as a rejected break or pickup.
+        stop = len(self.bot.packets)
+        check(not any(pid == 0x42 for pid, _, _ in self.bot.packets[self.life_offset:stop]),
+              'death before interaction', self.pos)
+        self.life_offset = stop
+
     def dig(self, pos, kind, ticks, face=1):
+        self.check_alive()
         check(self.block(pos) == kind, 'terrain mismatch', pos, kind, self.block(pos))
         self.aim(pos, face)
         start = len(self.bot.packets)
@@ -360,6 +378,7 @@ class Route:
     def wait_for(self, key, count, timeout=6):
         until = time.monotonic() + timeout
         while time.monotonic() < until:
+            self.check_alive()
             self.pocket.refresh()
             if self.pocket.total(key) == count:
                 return
@@ -698,6 +717,8 @@ class Route:
                        outgoing_play={hex(pid): n for pid, n in sorted(self.bot.sent.items())})
         if reserve:
             summary['stage'] = 'reserve'
+        if hasattr(self.bot, 'evidence'):
+            summary['wire'] = self.bot.evidence()
         attempt.write(out, summary)
         result('wire inventory, tool wear, survival mode, dimension and position match disconnect save')
 
@@ -757,10 +778,13 @@ class Route:
         check(reset[0] != 0x42, 'death while entering portal', target, self.pos)
         boundary = self.bot.packets.index(reset, travel) + 1
         respawn = reset[1]
-        _, off = fp.read_vi(respawn)
-        size, off = fp.read_vi(respawn, off)
-        check(respawn[off:off+size].decode('utf8') == target and respawn[off+size+8] == 0,
-              'destination and survival mode', respawn)
+        if hasattr(self.bot, 'read_respawn'):
+            destination, mode = self.bot.read_respawn(respawn)
+        else:
+            _, off = fp.read_vi(respawn)
+            size, off = fp.read_vi(respawn, off)
+            destination, mode = respawn[off:off+size].decode('utf8'), respawn[off+size+8]
+        check(destination == target and mode == 0, 'destination and survival mode', respawn)
         sync = check(self.bot.wait_packet(lambda p: p[0] == 0x46, 15, boundary), 'missing arrival')[1]
         _, off = fp.read_vi(sync)
         self.pos = struct.unpack_from('>ddd', sync, off)
@@ -1069,8 +1093,8 @@ def main():
         parser.error('--stage reserve starts in a fresh world')
     if args.stage in ('iron', 'armor') and not args.resume:
         parser.error('iron and armor require --resume from the preceding supplies stage')
-    if args.stage in ('stock', 'shields') and not args.resume:
-        parser.error('stock and shields require an existing post-farm checkpoint')
+    if args.stage in ('stock', 'shields', 'cache') and not args.resume:
+        parser.error('stock, shields and cache require an existing post-farm checkpoint')
     if args.stage == 'eye' and not args.resume:
         parser.error('--stage eye continues a reserve checkpoint. Use --eye to start fresh.')
     if args.stage == 'end' and not args.resume:
@@ -1081,11 +1105,18 @@ def main():
         parser.error('--resume requires --stage or --journey')
     if args.resume and args.out.resolve().is_relative_to((args.resume / 'world').resolve()):
         parser.error('--out must be outside the original world')
+    launch(args)
+
+
+def launch(args):
     args.out.mkdir(parents=True, exist_ok=True)
-    from survival_stronghold import Attempt
-    args.attempt = Attempt(args)
+    from survival_stronghold import Attempt, runtime_hashes, runtime_key
+    runtime = runtime_hashes(args)
+    args.attempt = Attempt(args, runtime=runtime)
+    print('RUNTIME', runtime_key({'runtime': runtime}), flush=True)
     try:
         run(args)
+        check(runtime_hashes(args) == runtime, 'runtime inputs changed during the attempt')
     except BaseException as error:
         args.attempt.report('failed', reason=type(error).__name__, detail=str(error)[:2000])
         raise

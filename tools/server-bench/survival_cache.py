@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 
 from biome_storage_probe import read_generated_chunk
-from survival_route_probe import CACHE, EMPTY, TABLE, check, item, result
+from survival_route_probe import CACHE, EMPTY, TABLE, Menu, check, item, result
 
 
 # These are never required as ingredients while exploring the stronghold or the End.
@@ -48,6 +48,11 @@ def check_deposit(previous, current):
     check(current['mined'].get('oak_log', 0) == previous['mined'].get('oak_log', 0) + 6
           and current['items']['OAK_PLANKS'] == previous['items'].get('OAK_PLANKS', 0) + 16
           and not current['items'].get('CHEST'), 'incorrect chest recipe or unplaced chest')
+    def loaves(row):
+        return row['items'].get('BREAD', 0) + row.get('eaten', {}).get('BREAD', 0)
+    used = previous['items'].get('WHEAT', 0) - current['items'].get('WHEAT', 0)
+    check(used in (0, 3) and 3 * (loaves(current) - loaves(previous)) == used,
+          'unaccounted wheat or bread during deposit')
 
 
 def read_disk(root, expected):
@@ -82,6 +87,22 @@ def deposit(r):
 
     def move(cell):
         walk(r, cell, patrol=bool(r.pocket.total('SHIELD')))
+
+    # A resumed pre-cache world can already contain ten unstackable shields.
+    # Use a stick to open the bench and merge a new loaf into the food stack.
+    if EMPTY not in r.pocket.slots[9:45]:
+        move((39, 67, -14))
+        r.pocket.refresh()
+        bread = r.pocket.total('BREAD')
+        check(0 < bread < 64 and r.pocket.total('WHEAT') == 3 and r.block(TABLE) == 'crafting_table',
+              'full inventory and no room to combine wheat', bread, r.pocket.slots)
+        r.select('STICK')
+        bench = Menu(r.bot, r.interact(TABLE), 12)
+        bench.craft('BREAD', 1, WHEAT=[1, 2, 3])
+        bench.close()
+        r.wait_for('BREAD', bread + 1)
+        check(not r.pocket.total('WHEAT') and EMPTY in r.pocket.slots[9:45], 'bread did not free a slot')
+        result('freed a slot without discarding supplies by baking the remaining wheat')
 
     # A separate oak, untouched by the branch for shield supplies.
     move((43, 70, -22))

@@ -21,10 +21,11 @@ from survival_cache import check_deposit, manifest
 from survival_hunt import Encounter, fortress_path, next_on_trail, path_to
 from survival_route_probe import EMPTY, PLAYER, SEED, SPAWN, Route
 from survival_stronghold import (NATURAL_EYES, Attempt, check_history, descend, drop_to, eat,
-                                 inventory_index, next_stage, received_cobble, required_frames, verify_attempt)
+                                 inventory_index, next_stage, received_cobble, required_frames,
+                                 runtime_hashes, runtime_key, verify_attempt)
 from survival_supplies import defend_path, repair_footing
 from survival_trophy import excavation
-from survival_wing import Guard, avoid_flank
+from survival_wing import Guard, avoid_flank, exit_path, short_opening
 
 
 class RouteTest(unittest.TestCase):
@@ -35,9 +36,20 @@ class RouteTest(unittest.TestCase):
                                      error=None, pos=None)
         self.r.pos = (.5, 67., .5)
         self.r.on_ground = True
+        self.r.life_offset = 0
         self.r.chunks = {(0, 0): None}
         self.r.sword_hits = self.r.hot = self.r.entity_start = self.r.dimension = 0
         self.r.pocket = SimpleNamespace(refresh=lambda: None, slots={36: (1, 73, {3: 1})})
+
+    def test_death_between_interactions_is_not_a_missing_block_or_drop(self):
+        self.r.bot.packets.extend([(0x23, b'', 0), (0x66, b'', 0)])
+        self.r.check_alive()
+        self.assertEqual(self.r.life_offset, 2)
+        self.r.bot.packets.append((0x42, b'', 0))
+        with self.assertRaisesRegex(AssertionError, 'death before interaction'):
+            self.r.dig((0, 66, 0), 'stone', 12)
+        with self.assertRaisesRegex(AssertionError, 'death before interaction'):
+            self.r.wait_for('COBBLESTONE', 1)
 
     def test_approach_preserves_actual_wing(self):
         for previous, wing in ((None, -48), (-47.5, 48), (48.5, -48)):
@@ -160,6 +172,22 @@ class RouteTest(unittest.TestCase):
         checkpoint.stage = 'cache'
         self.assertEqual(next_stage(checkpoint), ('shaft', None))
 
+    def test_bank_early_before_second_iron_mine_and_six_new_shields(self):
+        data = dict(travel=[('supplies', ()), ('farm', ())],
+                    items=dict(ENDER_EYE=3, BLAZE_POWDER=1, CARROT=6),
+                    gear=[{'id': 'minecraft:shield', 'components': {'minecraft:damage': n}}
+                          for n in (176, 218, 6, 158)])
+        inventory = [{'Slot': i} for i in range(29)] + [{'Slot': 102}, {'Slot': 101}]
+        cp = SimpleNamespace(stage='farm', data=data, player={'Inventory': inventory})
+        self.assertEqual(next_stage(cp), ('cache', None))
+        del inventory[25:29]
+        self.assertEqual(next_stage(cp), ('cache', None))
+        cp.stage = 'cache'
+        data['travel'].append(('cache', ()))
+        self.assertEqual(next_stage(cp), ('stock', None))
+        cp.stage = 'stock'
+        self.assertEqual(next_stage(cp), ('shields', None))
+
     def test_storage_matches_each_slot_and_worn_tool(self):
         banks = [dict(Slot=2, id='minecraft:wooden_pickaxe', count=1, components={'minecraft:damage': 14}),
                  dict(Slot=1, id='minecraft:gold_nugget', count=5),
@@ -171,6 +199,13 @@ class RouteTest(unittest.TestCase):
                       damage=dict(WOODEN_PICKAXE=14))
         after = dict(cache=entries, items=dict(OAK_PLANKS=22), mined=dict(oak_log=22))
         check_deposit(before, after)
+        full = dict(before, items=dict(before['items'], WHEAT=3, BREAD=1))
+        baked = dict(after, items=dict(after['items'], BREAD=2))
+        check_deposit(full, baked)
+        check_deposit(full, dict(after, items=dict(after['items'], BREAD=1), eaten=dict(BREAD=1)))
+        for bad in (dict(BREAD=1), dict(BREAD=3), dict(WHEAT=1, BREAD=2)):
+            with self.assertRaises(AssertionError):
+                check_deposit(full, dict(after, items=dict(after['items'], **bad)))
         for bad in (dict(Slot=2), dict(Slot=27), dict(count=0), dict(count=65),
                     dict(components={'minecraft:damage': 14}), dict(id='minecraft:nether_star')):
             with self.assertRaises(AssertionError):
@@ -181,6 +216,46 @@ class RouteTest(unittest.TestCase):
                     dict(mined=dict(oak_log=21)), dict(items=dict(OAK_PLANKS=23))):
             with self.assertRaises(AssertionError):
                 check_deposit(before, dict(after, **bad))
+
+    def test_older_stack_readers_keep_damage_and_refuse_unmapped_tags(self):
+        from survival_route_compat import Adapter, Payload
+        reader = Adapter.__new__(Adapter)
+        reader.reverse = dict(item={17: 845}, data_component_type={8: 3})
+        canonical = b'\x01' + vi(845) + b'\x01\x00\x03' + vi(37)
+        for version in range(755, 779):
+            reader.protocol = version
+            if version < 766:
+                prefix = b'\1\x11\1\x0a' + (b'\0\0' if version < 764 else b'') + b'\3\0\6'
+                valid = prefix + b'Damage' + struct.pack('>iB', 37, 0)
+                extra = valid[:-1] + b'\3\0\6Damage' + struct.pack('>iB', 2, 0)
+            else:
+                valid = b'\1\x11\1\0\x08' + vi(37)
+                extra = b'\1\x11\2\0\x08' + vi(37) + b'\x08' + vi(2)
+            data = Payload(valid)
+            self.assertEqual(reader.stack(data), canonical)
+            data.finish()
+            with self.assertRaises(AssertionError):
+                reader.stack(Payload(extra))
+
+    def test_teleport_reply_and_respawn_after_the_format_changes(self):
+        from survival_route_compat import Client
+        for version in (759, 761, 765, 766, 770, 774, 776, 777, 778):
+            sent = []
+            profile = SimpleNamespace(sb={'ACCEPT_TELEPORTATION': 0})
+            adapter = SimpleNamespace(protocol=version, profile=profile, decode_chunk=None,
+                                      serverbound={0: 'ACCEPT_TELEPORTATION'})
+            client = Client(adapter, 1, Path('.'))
+            client.applied_pose = (2.25, 68., -99., 90., -11.)
+            client.wire = SimpleNamespace(send=lambda key, body: sent.append((key, body)))
+            client.send_raw(b'\0' + vi(182))
+            expected = struct.pack('>dddff', *client.applied_pose) if version >= 777 else b''
+            self.assertEqual(sent, [(0, vi(182) + expected)])
+            target = b'minecraft:the_nether'
+            dimension = vi(len(target)) + target
+            world = (dimension if version < 766 else b'\3') + dimension
+            data = world + (b'\0' * 8 if version < 778 else b'')
+            for mode in (0, 1, 3):
+                self.assertEqual(client.read_respawn(data + bytes([mode])), (target.decode(), mode))
 
     def test_trophy_uses_a_clear_shaft_and_keeps_off_the_exit(self):
         self.r.dimension = 2
@@ -254,6 +329,40 @@ class RouteTest(unittest.TestCase):
             self.assertTrue(all(not flag for _, flag in pos[:-1]))
             self.assertTrue(all(a[0][1] > b[0][1] for a, b in zip(pos[5:], pos[6:])))
             self.assertAlmostEqual(max(p[1] for p, _ in pos), 68.252203, places=5)
+
+    def test_staggered_blaze_volleys_leave_short_grounded_windows(self):
+        fight = Encounter(self.r)
+        x, y, z = self.r.pos
+        fight.actors = {20: dict(type=14, x=x + 2, y=y, z=z, charged=3.)}
+        self.assertFalse(short_opening(fight, 6.))
+        self.assertTrue(short_opening(fight, 7.))
+        ball = fight.actors[31] = dict(type=118, x=x + 2, y=y + 1, z=z)
+        self.assertFalse(short_opening(fight, 7.))
+        ball['velocity'] = (-.28, 0., 0.)
+        self.assertFalse(short_opening(fight, 7.))
+        ball['velocity'] = (.28, 0., 0.)
+        self.assertTrue(short_opening(fight, 7.))
+
+    def test_fortress_exit_avoids_a_burning_aisle_and_melee(self):
+        self.r.pos = (.5, 67., 3.5)
+        self.r.chunks = {(0, 0): None}
+        tiles = {(x, 66, z): 'nether_bricks' for x in range(8) for z in range(7)}
+        self.r.block = lambda cell: tiles.get(cell, 'air')
+        target = (7, 67, 3)
+        fast = exit_path(self.r, {}, target)
+        self.assertEqual(len(fast), 7)
+        self.assertEqual(fast[-1], target)
+        tiles[3, 67, 3] = 'fire'
+        tiles[3, 67, 2] = 'spawner'
+        tiles[3, 66, 4] = 'soul_sand'
+        safer = exit_path(self.r, {1: dict(type=14, x=3.5, y=67., z=3.5)}, target)
+        self.assertEqual(safer[-1], target)
+        for x, y, z in safer:
+            self.assertEqual(tiles[x, y - 1, z], 'nether_bricks')
+            self.assertGreaterEqual(math.hypot(x - 3, z - 3), 2)
+        for z in range(7):
+            tiles[4, 68, z] = 'nether_bricks'
+        self.assertIsNone(exit_path(self.r, {}, target))
 
     def test_incoming_fireballs(self):
         packets = self.r.bot.packets
@@ -455,11 +564,37 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(self.r.shield_uses, [(300, None)])
         self.assertEqual(self.sent, [])
 
+    def test_runtime_digest_changes_with_content_and_relative_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def fixture(parent):
+                classes, demo = parent / 'rt', parent / 'demo'
+                classes.mkdir(parents=True)
+                demo.mkdir()
+                exe = parent / 'host.exe'
+                exe.write_bytes(b'host')
+                (parent / 'mcchajian_bridge.dll').write_bytes(b'bridge')
+                (classes / 'block.bin').write_bytes(b'registry')
+                (demo / 'Demo.class').write_bytes(b'fixture')
+                return SimpleNamespace(host=exe, classes=classes, demo=demo)
+
+            a, b = (fixture(Path(tmp) / x) for x in ('a', 'b'))
+            original = runtime_hashes(a)
+            self.assertEqual(runtime_hashes(b), original)
+            self.assertIsNone(runtime_key({}))
+            self.assertEqual(len(runtime_key(dict(runtime=original))), 64)
+            b.host.write_bytes(b'host2')
+            self.assertNotEqual(runtime_hashes(b)['host'], original['host'])
+            (b.classes / 'block.bin').rename(b.classes / 'renamed.bin')
+            self.assertNotEqual(runtime_hashes(b)['classes'], original['classes'])
+            with self.assertRaises(AssertionError):
+                runtime_key(dict(runtime=dict(original, demo='not-a-hash')))
+
     def test_attempts_do_not_relabel_restarts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             args = SimpleNamespace(out=root, resume=None, journey=True, via_crystal=True)
-            run = Attempt(args)
+            runtime = {group: 'a' * 64 for group in ('host', 'bridge', 'classes', 'demo')}
+            run = Attempt(args, runtime=runtime)
             row = dict(account=PLAYER, permission_level=0, seed=SEED, difficulty=2, spawn=SPAWN,
                        travel=[], saved_pos=SPAWN, items={}, mined={}, health=20, food=20,
                        blaze_kills=0, enderman_kills=0, elapsed_seconds=1., outgoing_play={'0x1d': 1})
@@ -474,16 +609,19 @@ class RouteTest(unittest.TestCase):
             run.write(root, other)
             run.report('complete')
             self.assertEqual(check_history(root, other), 2)
+            with self.assertRaisesRegex(AssertionError, 'runtime changed'):
+                check_history(root, dict(other, runtime=dict(runtime, classes='b' * 64)))
             for key, value in (('leg', 3), ('previous', None), ('id', '0'*32), ('origin', 'resume')):
                 with self.assertRaises(AssertionError):
                     check_history(root, dict(other, attempt=dict(other['attempt'], **{key: value})))
             args.resume = past
-            continuation = Attempt(args)
+            continuation = Attempt(args, runtime=dict(runtime, host='b' * 64))
             continuation.begin(root, 'eye', checkpoint)
             continuation.write(root, other)
             continuation.report('failed', reason='test')
             self.assertEqual(check_history(root, other), 2)
             self.assertEqual(other['attempt']['origin'], 'resume')
+            self.assertNotEqual(runtime_key(row), runtime_key(other))
             self.assertNotEqual(run.path, continuation.path)
             for attempt, end in ((run, 'complete'), (continuation, 'failed')):
                 lines = attempt.path.read_text(encoding='utf8').splitlines()
@@ -514,6 +652,9 @@ class RouteTest(unittest.TestCase):
                 return verify_attempt(log.path)
 
             start, begin, saved, complete = events
+            runtime = {name: '1' * 64 for name in ('host', 'bridge', 'classes', 'demo')}
+            with self.assertRaisesRegex(AssertionError, 'journal runtime differs'):
+                replay(dict(start, runtime=runtime), begin, saved, complete)
             failed = dict(complete, event='failed', reason='AssertionError', detail='defeated')
             self.assertEqual(replay(start, begin, failed), 3)
             for bad in ((start, begin, complete), (start, begin, saved, failed, complete),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import struct
 import time
@@ -246,6 +247,63 @@ def avoid_flank(r, actors):
     return min(moves)[-1] if moves else None
 
 
+def short_opening(encounter, now):
+    """Grounded swings only. Avoid the next shield warmup overlapping an incoming shot."""
+    if encounter.incoming(6., kind=118)[1] is not None:
+        return False
+    for actor in encounter.actors.values():
+        if actor['type'] == 118 and 'velocity' not in actor:
+            return False
+        if actor['type'] == 14 and 'charged' in actor:
+            age = now - actor['charged']
+            if 2.55 <= age < 3.65 and math.dist(encounter.r.pos, (
+                    actor['x'], actor['y'], actor['z'])) < 7:
+                return False
+    return True
+
+
+def exit_path(r, actors, entrance):
+    """Walk back through the aisle, avoiding fire, crops and hostile groups."""
+    start = (math.floor(r.pos[0]), math.ceil(r.pos[1]), math.floor(r.pos[2]))
+    hazards = [(actor['x'], actor['z']) for actor in actors.values()
+               if actor['type'] == 14 and abs(actor['y'] - start[1]) < 2.]
+    costs, parents, queue = {start: 0}, {start: None}, [(0, start)]
+    cells = ('air', 'cave_air', 'void_air', 'fire', 'soul_fire', 'nether_wart')
+    while queue and len(parents) <= 1024:
+        cost, cell = heapq.heappop(queue)
+        if cost != costs[cell]:
+            continue
+        if cell == entrance:
+            steps = []
+            while cell != start:
+                steps.append(cell)
+                cell = parents[cell]
+            return steps[::-1]
+        x, y, z = cell
+        for xx, zz in ((x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)):
+            if (xx >> 4, zz >> 4) not in r.chunks:
+                continue
+            nxt = (xx, y, zz)
+            floor = r.block((xx, y - 1, zz))
+            if floor not in ('nether_bricks', 'soul_sand'):
+                continue
+            feet, head = r.block(nxt), r.block((xx, y + 1, zz))
+            if feet not in cells or head not in cells:
+                continue
+            score = cost + 1 + 5 * (floor == 'soul_sand')
+            if feet in ('fire', 'soul_fire') or head in ('fire', 'soul_fire'):
+                score += 9
+            # Crossing the five-by-five space next to a waiting melee
+            # attacker is slower and riskier than going around its flank.
+            for ex, ez in hazards:
+                distance = math.hypot(ex - xx - .5, ez - zz - .5)
+                score += 9 if distance < 2 else 2 if distance < 3 else 0
+            if score < costs.get(nxt, math.inf):
+                costs[nxt], parents[nxt] = score, cell
+                heapq.heappush(queue, (score, nxt))
+    return None
+
+
 def raid(r, encounter, path):
     from survival_route_probe import EMPTY
     shield = Guard(r, encounter)
@@ -319,6 +377,7 @@ def raid(r, encounter, path):
     blocked_before = shield.wear
     missed_drops = set()
     last_dodge = 0.
+    engaged_since = time.monotonic()
     while True:
         encounter.scan()
         maintain_guard()
@@ -346,6 +405,7 @@ def raid(r, encounter, path):
             print('GUARD', r.pos, 'wear', shield.damage(), 'target', uid,
                   distance(uid) if uid else '-', flush=True)
             last = uid
+            engaged_since = time.monotonic()
         if dist <= 3.0 and not (loot_range < 5 and r.blaze_kills > kills):
             shield.raise_shield()
             if encounter.actors[uid].get('hurt_until', 0) > time.monotonic():
@@ -360,12 +420,17 @@ def raid(r, encounter, path):
             # Cover all three shots before lowering the shield. A half-second
             # gap still overlaps the final projectile of a six-tick volley.
             now = time.monotonic()
-            if encounter.last_hit + .65 > now or imminent(now, 1.85):
+            # With several staggered shooters there may never be a full
+            # one-second gap. Once committed, take a short grounded swing
+            # between actual incoming shots rather than waiting indefinitely.
+            quick = imminent(now, 1.85)
+            if encounter.last_hit + .65 > now or quick and (
+                    now - max(engaged_since, encounter.last_hit) < 3. or not short_opening(encounter, now)):
                 time.sleep(.05)
                 continue
             blocked_before = shield.damage()
             contact_start = 0
-            if encounter.swing(uid, 1.55, jump_guard=shield):
+            if encounter.swing(uid, 1.55, jump_guard=shield, allow_jump=not quick):
                 r.blaze_kills += 1
                 pursued = None
                 print('BLAZE', uid, 'killed at', r.pos, 'hits', r.sword_hits, flush=True)
@@ -399,14 +464,11 @@ def raid(r, encounter, path):
                 print('GUARD waiting', r.pos, 'wear', shield.damage(), 'distance', dist, loot_range,
                       'drop', distance(loot) if loot else None, flush=True)
             time.sleep(.1)
-    # After a chase, do not retrace loops through the spawner while carrying
-    # the rod. Recheck walkable blocks and both layers of clearance, retaining
-    # the original route if the new path would cross the slow wart beds.
+    # After a chase, route around the live spawner room instead of retracing
+    # loops through it. Keep the observed approach if no level exit remains.
     if len(path) > start:
-        x, y, z = path[start - 1]
-        direct = path_to(r, (x + .5, y, z + .5), .01, garden=True)
-        if direct is not None and len(direct) < len(path) - start and all(
-                r.block((x, h - 1, z)) == 'nether_bricks' for x, h, z in direct):
+        direct = exit_path(r, encounter.actors, path[start - 1])
+        if direct is not None:
             path[start:] = [*reversed(direct[:-1]), path[-1]] if direct else []
             print('GUARD direct exit from wing', r.pos, 'steps', len(direct), flush=True)
     # Keep blocking until we are well around the corner. Removing the shield

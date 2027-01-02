@@ -81,6 +81,10 @@ def extract(r, *, stock=False):
     r.wait_for('STONE_PICKAXE', 2)
     r.wait_for('COBBLESTONE', stone - 3)
     r.wait_for('STICK', sticks - 2)
+    if stock:
+        # Crafting takes long enough for a pursuer to reach the bench even
+        # when it was safe to open. Clear the stairs before entering them.
+        clear_worksite(r, minimum=3.)
     r.select('STONE_PICKAXE', wear=r.stone_wear)
     r.descend()
     mined = Counter()
@@ -100,14 +104,29 @@ def extract(r, *, stock=False):
             r.select('STONE_PICKAXE', wear=0)
             result('broke the original stone pick and selected the crafted replacement')
 
-    for x, y, z in expedition(stock):
+    plug = (40, 61, -20)
+    dirt = r.pocket.total('DIRT')
+    for step, (x, y, z) in enumerate(expedition(stock)):
         a, b, c = map(math.floor, r.pos)
         face = FACES[x - a, z - c]
+        returning = stock and (x, y, z) == plug and step > 1
+        if returning:
+            r.select()
+            r.dig(plug, 'dirt', 15, face)
         if y > b:
             dig((a, b + 2, c), 0)
         for h in range(max(b, y) + 1, y - 1, -1):
             dig((x, h, z), face if h >= b else 1)
         r.step(x, y, z)
+        if stock and step == 1:
+            check(r.block((40, 63, -20)) not in AIR and dirt > 0, 'mine entrance cannot be sealed')
+            r.place(plug, 'dirt')
+            r.select('STONE_PICKAXE', wear=r.stone_wear)
+            result('sealed the two-high mine entrance with one block of carried dirt')
+        elif returning:
+            r.wait_for('DIRT', dirt)
+            r.select('STONE_PICKAXE', wear=r.stone_wear)
+            result('reopened the mine and recovered the original dirt block')
         if (x, y, z) in CEILING:
             dig((x, y + 2, z), 0)
         if (x, y, z) in (EAST[-1], GALLERY[-1], LOWER[-1], WEST[-1]):
@@ -143,7 +162,22 @@ def restock(r):
             r.dig((x, h, z), 'oak_log', 60, 0)
         logs += height
         r.wait_for('OAK_LOG', logs)
+    from survival_hunt import Encounter
+    from survival_supplies import clear_worksite
+    # An approaching creeper can demolish both the oven and the first
+    # staircase. Meet hostiles in the clearing before walking to the bench.
+    clearing = (44, 67, -18)
+    if (r.block((44, 66, -18)) in ('grass_block', 'dirt')
+            and r.block(clearing) in AIR + ('short_grass',) and r.block((44, 68, -18)) in AIR):
+        move(clearing)
+        fight = Encounter(r)
+        fight.scan()
+        if any(fight.nearest(kind)[0] <= 18. for kind in (32, 115, 124, 150)):
+            result('defending the clearing away from the furnace and mine')
+            clear_worksite(r, minimum=9.)
+            eat(r, target=16)
     move((39, 67, -14))
+    clear_worksite(r, minimum=2.5)
     planks = r.pocket.total('OAK_PLANKS')
     for _ in range(logs):
         r.pocket.craft('OAK_PLANKS', 4, OAK_LOG=[1])

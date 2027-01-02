@@ -151,13 +151,13 @@ class Encounter:
             time.sleep(.04)
         return True
 
-    def swing(self, uid, aim, *, jump_guard=None):
+    def swing(self, uid, aim, *, jump_guard=None, allow_jump=True):
         mob = self.actors[uid]
         if mob.get('hurt_until', 0.) > time.monotonic():
             return False
         x, y, z = self.r.pos
         jump = False
-        if jump_guard and mob['y'] >= y - .25:
+        if jump_guard and allow_jump and mob['y'] >= y - .25:
             from survival_route_probe import AIR
             cell = math.floor(x), math.floor(y), math.floor(z)
             jump = all(self.r.block((cell[0], h, cell[2])) in AIR
