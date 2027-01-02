@@ -350,7 +350,108 @@ void check_effects(Client& client, int p, int update, int remove, int block) {
 
 void check_villager(Client& client, int protocol, int metadata);
 
+void check_shulker(const std::shared_ptr<const Tables>& tables) {
+    Client output(tables);
+    const int p = tables->protocol();
+    const auto packet = [&](Registry direction, int id) { return p == 773 ? id : tables->client(direction, id); };
+    const int set = packet(Registry::clientbound, 0x14);
+    const int creative = packet(Registry::serverbound, 0x37);
+    const int click = packet(Registry::serverbound, 0x11);
+    const Bytes header{5, 8, 0, 2};
+    const auto wire_header = p < 756 ? Bytes{5,0,2} : header;
+    const auto make_packet = [&](const Bytes& stack) {
+        auto encoded = convert(output, 0x14, join(header, stack), set);
+        require(encoded.size() > wire_header.size() &&
+                std::equal(wire_header.begin(), wire_header.end(), encoded.begin()), "wrong box SetSlot header");
+        return Bytes(encoded.begin() + static_cast<std::ptrdiff_t>(wire_header.size()), encoded.end());
+    };
+    // A sparse red box with ordinary stacks at both boundaries, enchanted
+    // equipment, a stored enchantment, splash healing and a loaded crossbow.
+    const auto prefix = fields({1,596,1,0,73});
+    auto stack = join(prefix, fields({27, 3,898,0,0, 0, 1,936,2,0,3,17,13,1,33,2,
+        1,1244,1,0,41,1,23,1, 1,1291,1,0,49,1,24,0,0,0,
+        1,1339,1,0,47,1,1,895,0,0}));
+    stack.insert(stack.end(), 20, 0);
+    stack = join(stack, fields({1,1,0,0}));
+    const auto wire = make_packet(stack);
+    for (std::size_t i = 0; i < stack.size(); ++i)
+        convert(output, 0x14, join(header, Bytes(stack.begin(), stack.begin() + static_cast<std::ptrdiff_t>(i))), -1);
+    const auto reject_stack = [&](const Bytes& invalid) { convert(output, 0x14, join(header, invalid), -1); };
+    auto too_many = join(prefix, {28});
+    too_many.insert(too_many.end(), 28, 0);
+    reject_stack(too_many);
+    reject_stack(join(prefix, fields({1,1,581,0,0})));
+    reject_stack(join(prefix, fields({1,100,898,0,0})));
+    reject_stack(join(prefix, fields({1,1,1,1,0,73,0})));
+    reject_stack(join(prefix, fields({1,1,99999,0,0})));
+    reject_stack(fields({2,596,1,0,73,0}));
+    auto legacy_prediction = [&](const Bytes& item, bool expected) {
+        const auto head = classic_protocol(p) ? Bytes{5,0,2,0,0,1,1} :
+            p == 755 ? Bytes{5,0,2,0,1,0} : Bytes{5,8,0,2,0,1,0};
+        const auto raw = join(head, item);
+        Client reader(tables);
+        inbound(reader, click, raw, expected ? 0x11 : -1, fields({5,p < 756 ? -1 : 8,0,2,0,1,0,0}));
+    };
+    if (p < 770) legacy_prediction(wire, true);
+    if (p >= 766) {
+        const int box = tables->client(Registry::item, 596), key = tables->client(Registry::component, 73);
+        const auto wrong = p >= 775 ? fields({1,box,1,0,key,1,1,box,1,0,0})
+                                    : fields({1,box,1,0,key,1,1,box,0,0});
+        const auto overflow = join(fields({1,box,1,0,key,28}), Bytes(28,0));
+        Client writer(tables);
+        inbound(writer, creative, join({0,36}, wire), 0x37, join({0,36}, stack));
+        if (p >= 775) {
+            const int diamond = tables->client(Registry::item, 898);
+            const auto short_box = fields({1,box,1,0,key,2,0,1,diamond,3,0,0});
+            require(make_packet(fields({1,596,1,0,73,2,0,3,898,0,0})) == short_box, "invalid optional template");
+            inbound(writer, creative, fields({0,36,1,box,1,0,key,1,2,diamond,1,0,0}), -1);
+            inbound(writer, creative, fields({0,36,1,box,1,0,key,1,1,0,1,0,0}), -1);
+            inbound(writer, creative, fields({0,36,1,box,1,0,key,1,1,diamond,0,0,0}), -1);
+        }
+        for (const auto& bad : {wrong, overflow}) {
+            inbound(writer, creative, join({0,36}, bad), -1);
+            if (p < 770) legacy_prediction(bad, false);
+        }
+        return;
+    }
+    // NBT from a client is never accepted as creative shulker contents.
+    Client writer(tables);
+    inbound(writer, creative, join({0,36}, wire), -1);
+    const auto offset = [&](std::string_view text) {
+        auto it = std::search(wire.begin(), wire.end(), text.begin(), text.end());
+        require(it != wire.end(), "missing shulker item field");
+        return static_cast<std::size_t>(it - wire.begin());
+    };
+    const auto list = offset("Items") + 5;
+    require(wire[list] == 10 && wire[list+4] == 6, "empty slots were not omitted");
+    require(offset("minecraft:healing") && offset("minecraft:arrow") && offset("minecraft:diamond_sword") &&
+            offset("minecraft:sharpness") && offset("minecraft:mending"), "legacy nested item translation");
+    if (p >= 757) require(offset("minecraft:shulker_box") > list, "missing BlockEntityTag type");
+    const auto first_slot = offset("Slot") + 4;
+    constexpr std::string_view slot_key = "Slot";
+    const auto second = std::search(wire.begin() + static_cast<std::ptrdiff_t>(first_slot), wire.end(),
+                                    slot_key.begin(), slot_key.end());
+    require(second != wire.end() && second[4] == 2 && wire[first_slot] == 0, "wrong sparse slots");
+    const auto change = [&](std::size_t index, std::uint8_t value) {
+        auto corrupt = wire;
+        corrupt.at(index) = value;
+        legacy_prediction(corrupt, false);
+    };
+    change(list, 8);
+    change(list + 4, 28);
+    change(first_slot, 27);
+    change(static_cast<std::size_t>(second - wire.begin()) + 4, 0);
+    change(offset("Count") + 5, 0);
+    change(offset("minecraft:healing") + 10, 'z');
+    change(offset("ChargedProjectiles") + 18 + 4, 2);
+    change(offset("Damage") + 6, 0xff);
+    reject_stack(join(prefix, fields({1,1,1121,1,0,49,1,42,0,0,0})));
+    reject_stack(join(prefix, fields({1,1,1121,1,0,49,1,24,0,1,0})));
+    reject_stack(fields({1,1,1,0,73,0}));
+}
+
 void check_merchant(std::shared_ptr<const Tables> tables) {
+    check_shulker(tables);
     Client client(tables);
     const auto p = tables->protocol();
     const auto id = [&](Registry key, int index) {
@@ -920,8 +1021,11 @@ void charged(int protocol, const char* directory) {
     for (const auto& shot : items) {
         if (shot.protocol != protocol) continue;
         const auto server = fields({1,1339,1,0,47,3,1,895,0,0,1,1292,1,0,22,10,0,1,895,1,0,22,10,0});
-        const auto wire = fields({1,shot.crossbow,1,0,shot.charged,3,1,shot.arrow,0,0,
-                                  1,shot.spectral,1,0,shot.intangible,10,0,1,shot.arrow,1,0,shot.intangible,10,0});
+        const auto wire = protocol >= 775
+            ? fields({1,shot.crossbow,1,0,shot.charged,3,shot.arrow,1,0,0,
+                      shot.spectral,1,1,0,shot.intangible,10,0,shot.arrow,1,1,0,shot.intangible,10,0})
+            : fields({1,shot.crossbow,1,0,shot.charged,3,1,shot.arrow,0,0,
+                      1,shot.spectral,1,0,shot.intangible,10,0,1,shot.arrow,1,0,shot.intangible,10,0});
         const int cursor = protocol == 773 ? 94 : tables->client(Registry::clientbound, protocol < 768 ? 0x14 : 94);
         const int creative = protocol == 773 ? 55 : tables->client(Registry::serverbound, 55);
         auto expected_cursor = wire;
@@ -931,10 +1035,14 @@ void charged(int protocol, const char* directory) {
         input.insert(input.begin(), {0,36});
         expected.insert(expected.begin(), {0,36});
         inbound(client, creative, input, 55, expected);
-        inbound(client, creative, fields({0,36,1,shot.crossbow,1,0,shot.charged,1,
-                                        1,shot.arrow,2,0,shot.intangible,10,0,shot.intangible,10,0}), -1);
-        inbound(client, creative, fields({0,36,1,shot.crossbow,1,0,shot.charged,1,
-                                        1,shot.arrow,1,0,shot.intangible}), -1);
+        const auto one = fields({0,36,1,shot.crossbow,1,0,shot.charged,1,
+                                 protocol >= 775 ? shot.arrow : 1,protocol >= 775 ? 1 : shot.arrow});
+        inbound(client, creative, join(one, fields({2,0,shot.intangible,10,0,shot.intangible,10,0})), -1);
+        inbound(client, creative, join(one, fields({1,0,shot.intangible})), -1);
+        if (protocol >= 775) {
+            inbound(client, creative, fields({0,36,1,shot.crossbow,1,0,shot.charged,1,1,shot.arrow,0,0}), -1);
+            inbound(client, creative, fields({0,36,1,shot.crossbow,1,0,shot.charged,1,shot.arrow,0,0,0}), -1);
+        }
         convert(client, 94, fields({1,1339,1,0,47,1,1,895,1,0,22,0}), -1);
         std::cout << protocol << " multishot nested mapping + marker bounds ok\n";
         return;

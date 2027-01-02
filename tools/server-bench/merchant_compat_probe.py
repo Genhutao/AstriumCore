@@ -243,11 +243,14 @@ class Trader:
         return row
 
     def process(self):
-        p = self.p
         kind, data = self.wire.receive()
         name = self.kind[kind]
         self.counts[name] += 1
         self.last.append(name)
+        self.on_packet(name, data)
+
+    def on_packet(self, name, data):
+        p = self.p
         if name == 'DISCONNECT':
             raise ValueError(bytes(data.data)[:180])
         if name == 'LOGIN':
@@ -479,15 +482,15 @@ def saved_inventory(root, row):
     return saved
 
 
-def compile_plugin(args):
-    source = HERE / 'merchant-compat-plugin'
+def compile_plugin(args, folder='merchant-compat-plugin', name='MerchantCompatProbe'):
+    source = HERE / folder
     classes = args.out / 'probe'
     classes.mkdir()
     compiler = args.java.with_name('javac' + args.java.suffix)
     subprocess.run([str(compiler), '--release', '21', '-proc:none', '-encoding', 'UTF-8',
                     '-cp', args.deps_cp.read_text('utf-8-sig').strip(), '-d', str(classes),
-                    str(source / 'MerchantCompatProbe.java')], check=True, env=environment(args.java))
-    plugin = args.out / 'MerchantCompatProbe.jar'
+                    str(source / (name + '.java'))], check=True, env=environment(args.java))
+    plugin = args.out / (name + '.jar')
     with zipfile.ZipFile(plugin, 'x') as jar:
         jar.write(source / 'plugin.yml', 'plugin.yml')
         for path in classes.rglob('*.class'):

@@ -468,8 +468,11 @@ class Client:
                 outer = b'\1' + fp.vi(bow) + b'\1\x0a'
             else:
                 # Match the three nested item IDs and the two unit markers together.
-                paid = simple_stack(p,item,1)
-                virtual = fp.vi(1) + fp.vi(item) + b'\1\0' + fp.vi(free)
+                # 26.x ChargedProjectiles contains ItemStackTemplate entries,
+                # so the nested item ID precedes its count even on 1-count arrows.
+                entry = fp.vi(item) + fp.vi(1) if p >= 775 else fp.vi(1) + fp.vi(item)
+                paid = entry + b'\0\0'
+                virtual = entry + b'\1\0' + fp.vi(free)
                 # Codec.unit without a stream codec uses an empty compound.
                 # Historical recordings predate both this fix and cooldowns.
                 if admin or 'cooldown' in self.reference:

@@ -323,7 +323,7 @@ class Payload {
         return true;
     }
 
-    bool component(int backend_id, unsigned depth) {
+    bool component(int backend_id, unsigned depth, int item) {
         std::int32_t n{};
         std::uint8_t present{};
         switch (backend_id) {
@@ -356,13 +356,20 @@ class Payload {
             for (int i = 0; i < n; ++i) if (!field(Registry::component)) return false;
             return true;
         case 21: return boolean(present);
-        case 25: return stack(depth + 1);
+        case 25: return stack(depth + 1, true);
         case 42: return bytes(4) && tooltip();
         case 43: case 50: return bytes(4);
-        case 47: case 48: case 73:
+        case 47: case 48:
             if (!number(n, 256)) return false;
-            for (int i = 0; i < n; ++i) if (!stack(depth + 1)) return false;
+            for (int i = 0; i < n; ++i) if (!stack(depth + 1, true)) return false;
             return true;
+        case 73: {
+            // The generic component allows 256 entries, but a shulker has
+            // only 27 slots. The backend prohibits containers in containers.
+            if (depth || !number(n, nbt765::shulker(item) ? nbt765::box_slots : 256)) return false;
+            for (int i = 0; i < n; ++i) if (!stack(depth + 1, false, false, true)) return false;
+            return true;
+        }
         case 49:  // Ordinary potion with no custom effects
             if (!boolean(present) || (present && !value()) ||
                 !boolean(present) || (present && !bytes(4)) || !number(n, 0)) return false;
@@ -401,29 +408,51 @@ class Payload {
         }
     }
 
-    bool stack(unsigned depth = 0, bool display_template = false, bool required = false) {
+    bool stack(unsigned depth = 0, bool template_entry = false, bool required = false,
+               bool contained = false) {
         if (!tables_.format().item_components() && !in_book_entry_) {
             return to_backend_ ? nbt765::read_item(tables_, in_, out_, false)
                                : nbt765::write_item(tables_, in_, out_);
         }
+        if (depth > 8) return false;
+        // 26.x uses ItemStackTemplate (item, count, patch) in displays,
+        // charged projectiles, bundles and use remainders. Container slots
+        // wrap that template in a presence byte. Outer inventory stacks
+        // still use the ordinary count-first codec with zero for empty slots.
+        const bool as_template = modern_ && (template_entry || contained);
         std::int32_t count{}, added{}, removed{};
-        if (depth > 8 || in_.read_varint(count) != ok || count < 0 || count > 127) return false;
-        // ItemStackTemplate was introduced in the display codecs. Its
-        // order is item, count, patch. A normal inventory stack retains
-        // count, item, patch and permits a zero count for empty slots.
-        const bool as_template = modern_ && display_template;
-        if (!as_template) out_.append_varint(count);
-        if (!count) return !as_template && !required;
         int id{};
-        if (!field(Registry::item, 0, &id) || !id) return false;
-        if (as_template) out_.append_varint(count);
+        if (as_template && to_backend_) {
+            if (contained) {
+                std::uint8_t present{};
+                if (in_.read_u8(present) != ok || present > 1) return false;
+                if (!present) {
+                    out_.append_varint(0);
+                    return true;
+                }
+            }
+            std::int32_t wire_id{};
+            if (in_.read_varint(wire_id) != ok || wire_id <= 0 ||
+                (id = tables_.backend(Registry::item, wire_id)) <= 0 ||
+                !number(count, 127) || !count) return false;
+            out_.append_varint(id);
+        } else {
+            if (in_.read_varint(count) != ok || count < 0 || count > 127) return false;
+            if (!as_template) out_.append_varint(count);
+            else if (contained) out_.append_u8(count != 0 ? 1 : 0);
+            if (!count) return !required && (!as_template || contained);
+            if (!field(Registry::item, 0, &id) || !id) return false;
+            if (as_template) out_.append_varint(count);
+        }
+        if (contained && (count > 99 || nbt765::shulker(id))) return false;
         if (!number(added, 104) || !number(removed, 104 - added)) return false;
         std::bitset<104> seen;
         for (int i = 0; i < added + removed; ++i) {
             int type{};
             if (!field(Registry::component, 0, &type) || seen[static_cast<unsigned>(type)]) return false;
             seen.set(static_cast<unsigned>(type));
-            if (i < added && !component(type, depth)) return false;
+            if (i < added && type == 73 && nbt765::shulker(id) && count != 1) return false;
+            if (i < added && !component(type, depth, id)) return false;
         }
         return true;
     }
@@ -444,7 +473,7 @@ class Payload {
         for (int i = 0; i < added; ++i) {
             int type{};
             if (!field(Registry::component, 0, &type) || type < 0 || type >= 104 ||
-                seen[static_cast<unsigned>(type)] || !component(type, 0)) return false;
+                seen[static_cast<unsigned>(type)] || !component(type, 0, id)) return false;
             seen.set(static_cast<unsigned>(type));
         }
         return true;
@@ -475,21 +504,37 @@ class Payload {
         return number(detail) && number(detail) && boolean(flag) && boolean(flag) && in_.empty();
     }
 
+    bool predicted_shots(std::int32_t size) {
+        if (size != 0 && size != 1 && size != 3) return false;
+        for (int i = 0; i < size; ++i) {
+            std::int32_t count{}, id{}, added{}, removed{}, marker{};
+            if (in_.read_varint(count) != ok || count != 1 || in_.read_varint(id) != ok ||
+                in_.read_varint(added) != ok || added < 0 || added > 1 ||
+                in_.read_varint(removed) != ok || removed) return false;
+            const auto arrow = tables_.backend(Registry::item, id);
+            if (arrow != 895 && arrow != 1292) return false;
+            if (added && (in_.read_varint(marker) != ok || tables_.backend(Registry::component, marker) != 22 ||
+                in_.remaining() < 2 || in_.current()[0] != 10 || in_.current()[1] || !in_.advance(2))) return false;
+        }
+        return true;
+    }
+
     // 1.20.5 through 1.21.4 predict actual stacks instead of component
     // hashes. Only the inventory code may choose the result of the click.
-    bool predicted_stack() {
+    bool predicted_stack(bool contained = false) {
         std::int32_t count{}, source{}, added{}, removed{};
-        if (in_.read_varint(count) != ok || count < 0 || count > 127) return false;
+        if (in_.read_varint(count) != ok || count < 0 || count > (contained ? 99 : 127)) return false;
         if (!count) {
-            out_.append_u8(0);
+            if (!contained) out_.append_u8(0);
             return true;
         }
         if (in_.read_varint(source) != ok || source <= 0 ||
-            in_.read_varint(added) != ok || added < 0 || added > 2 ||
+            in_.read_varint(added) != ok || added < 0 || added > 5 ||
             in_.read_varint(removed) != ok || removed != 0) return false;
         const int item = tables_.backend(Registry::item, source);
-        if (item <= 0) return false;
+        if (item <= 0 || (contained && nbt765::shulker(item))) return false;
         if (!added) {
+            if (contained) return true;
             out_.append_u8(1);
             out_.append_varint(item);
             out_.append_varint(count);
@@ -497,35 +542,53 @@ class Payload {
             out_.append_varint(0);
             return true;
         }
-        if (count != 1) return false;
+        if (count != 1 && item != 1293) return false;
         const bool durable = furnace_item_in_tag("enchantable/durability", furnace_item_name_by_id(item)) != 0;
-        bool damaged = false, enchanted = false;
+        std::bitset<104> seen;
         for (int i = 0; i < added; ++i) {
             std::int32_t type{}, n{};
-            if (in_.read_varint(type) != ok || type < 0 || in_.read_varint(n) != ok || n < 0)
-                return false;
+            if (in_.read_varint(type) != ok || type < 0) return false;
             const int key = tables_.backend(Registry::component, type);
-            if (key == 3 && durable && !damaged) {
-                damaged = true;
+            if (key < 0 || key >= 104 || seen[static_cast<unsigned>(key)]) return false;
+            seen.set(static_cast<unsigned>(key));
+            if (key == 4 && durable) {
+                if (!tooltip()) return false;
                 continue;
             }
-            if (enchanted || n == 0 || n > 43 ||
-                !((key == 13 && durable) || (key == 41 && item == 1244))) return false;
-            std::bitset<43> seen;
+            if (key == 49 && nbt765::potion(item)) {
+                std::uint8_t present{};
+                if (in_.read_u8(present) != ok || present > 1 ||
+                    (present && (in_.read_varint(n) != ok || n < 0 || n >= 46)) ||
+                    in_.read_u8(present) != ok || present || in_.read_varint(n) != ok || n ||
+                    (tables_.protocol() >= 768 && (in_.read_u8(present) != ok || present))) return false;
+                continue;
+            }
+            if (in_.read_varint(n) != ok || n < 0) return false;
+            if ((key == 3 || key == 19) && durable) continue;
+            if (key == 47 && item == 1339) {
+                if (!predicted_shots(n)) return false;
+                continue;
+            }
+            if (key == 73 && !contained && nbt765::shulker(item)) {
+                if (n > nbt765::box_slots || added != 1) return false;
+                for (int j = 0; j < n; ++j) if (!predicted_stack(true)) return false;
+                continue;
+            }
+            if (n == 0 || n > 43 || !((key == 13 && durable) || (key == 41 && item == 1244))) return false;
+            std::bitset<43> enchants;
             for (int j = 0; j < n; ++j) {
                 std::int32_t id{}, level{};
                 if (in_.read_varint(id) != ok || id < 0 || in_.read_varint(level) != ok ||
                     level <= 0 || level > 255) return false;
                 const int mapped = tables_.backend(Registry::enchantment, id);
-                if (mapped < 0 || mapped >= 43 || seen[static_cast<unsigned>(mapped)]) return false;
-                seen.set(static_cast<unsigned>(mapped));
+                if (mapped < 0 || mapped >= 43 || enchants[static_cast<unsigned>(mapped)]) return false;
+                enchants.set(static_cast<unsigned>(mapped));
             }
             if (!tooltip()) return false;
-            enchanted = true;
         }
         // A validated, populated prediction has no equivalent patch hash.
         // Report it as absent. Never forward its values into a write path.
-        out_.append_u8(0);
+        if (!contained) out_.append_u8(0);
         return true;
     }
 

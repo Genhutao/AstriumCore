@@ -12653,6 +12653,7 @@ struct PlayRuntime {
     std::uint64_t use_item_rejected = 0;       // 明确拒绝（无物品行为数据/空手）
     bool use_item_notice_sent = false;         // 已给该连接发过一次"不支持"提示
     std::uint64_t window_click_packets = 0;    // 0x11 总数
+    std::optional<bool> classic_player_click_committed;
     std::uint64_t window_click_set_slots = 0;  // 逐槽回滚 0x14 累计条数（fix-ui-packets）
     std::uint64_t window_click_resyncs = 0;    // 回容器权威内容（明确拒绝 + 回滚）数
     std::uint64_t window_click_rejected = 0;   // 未知窗口等无法回包的拒绝数
@@ -16604,6 +16605,15 @@ bool handle_play_window_click(std::uint64_t conn_index,
     } else if (!per_slot_ok || set_slot_count != 0) {
         runtime.window_state_id = state_id;
     }
+    // The 1.16 player menu can publish a full snapshot on a successful
+    // pickup or send individual corrections on a failed prediction. Neither
+    // packet shape alone determines whether the transaction committed.
+    if (runtime.slot->codec && runtime.slot->codec->compatibility &&
+        runtime.slot->codec->compatibility->classic_world()) {
+        runtime.classic_player_click_committed = committed &&
+            (prepared.transaction.change_count != 0 ||
+             prepared.transaction.cursor.before != prepared.transaction.cursor.after);
+    }
     if (per_slot_ok) {
         runtime.window_click_set_slots += static_cast<std::uint64_t>(set_slot_count);
         if (runtime.window_click_set_slots <= 8ULL ||
@@ -16635,7 +16645,9 @@ bool handle_play_window_click(std::uint64_t conn_index,
                         static_cast<unsigned>(mc::net::kPlayServerboundWindowClick),
                         click.window_id, click.state_id, click.slot, click.button, click.mode,
                         click.changed_slots, committed ? "accepted" : "rejected",
-                        stale ? "stale-state" : "prediction-slot-outside-window",
+                        stale ? "stale-state" : refresh_grid ? "grid-or-cursor-changed" :
+                            !committed && click.expected_inventory_revision ? "inventory-revision" :
+                            "prediction-slot-outside-window",
                         static_cast<unsigned>(mc::net::kPlayClientboundContainerSetContent),
                         click.window_id, state_id, static_cast<int>(slot_count),
                         static_cast<unsigned long long>(runtime.window_click_resyncs));
@@ -23942,6 +23954,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     play_runtime.position.yaw, play_runtime.position.pitch);
                 const bool classic = adapter && adapter->classic_world();
                 if (ok && classic && packet.id == mc::net::kPlayServerboundWindowClick) {
+                    play_runtime.classic_player_click_committed.reset();
                     const auto before = play_runtime.window_click_set_slots;
                     const auto rejected = play_runtime.window_click_rejected;
                     ok = handle_play_packet(index, packet, out, play_runtime, why);
@@ -23950,8 +23963,9 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                         // The authoritative menu and cursor arrive on the same queue.
                         WriteBuffer receipt;
                         adapter->confirm_classic_click(receipt,
-                            play_runtime.window_click_set_slots != before &&
-                            play_runtime.window_click_rejected == rejected);
+                            play_runtime.classic_player_click_committed.value_or(
+                                play_runtime.window_click_set_slots != before &&
+                                play_runtime.window_click_rejected == rejected));
                         if (receipt.empty() || !play_slot_send_frame(play_runtime.slot, receipt)) {
                             ok = false;
                             why = "failed to acknowledge 1.16 container transaction";

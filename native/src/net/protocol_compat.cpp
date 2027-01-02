@@ -175,6 +175,14 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
             table.names.resize(entries);
             for (auto& resource : table.names)
                 if (input.read_string(resource, 192) != ok || !resource.starts_with("minecraft:")) return {};
+            if (key == Registry::item) {
+                // Legacy BlockEntityTag.Items identifies each stack by its client
+                // name. Index the pinned table once, including historical renames.
+                auto& order = result->legacy_item_order_;
+                order.reserve(entries);
+                for (int i = 1; i < entries; ++i) if (table.backend[i] > 0) order.push_back(i);
+                std::sort(order.begin(), order.end(), [&](int a, int b) { return table.names[a] < table.names[b]; });
+            }
         }
     }
     if (format->pre_1_19()) {
@@ -284,6 +292,14 @@ std::string_view Tables::legacy_key(Registry key, std::int32_t backend_id) const
     if (id == static_cast<std::size_t>(-1)) return {};
     const auto& names = tables_[static_cast<unsigned>(key)].names;
     return id < names.size() ? std::string_view(names[id]) : std::string_view{};
+}
+
+int Tables::legacy_item(std::string_view name) const noexcept {
+    const auto& names = tables_[static_cast<unsigned>(Registry::item)].names;
+    const auto& order = legacy_item_order_;
+    const auto found = std::lower_bound(order.begin(), order.end(), name,
+        [&](int id, std::string_view key) { return names[id] < key; });
+    return found != order.end() && names[*found] == name ? *found : -1;
 }
 
 void Tables::append_known_packs(WriteBuffer& frames) const {

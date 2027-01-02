@@ -1,0 +1,11 @@
+name: BoxCompatProbe
+version: '1.0'
+api-version: '1.21.11'
+main: probe.BoxCompatProbe
+commands:
+  boxprobe:
+    description: Check the two cross-version shulker boxes
+    permission: boxcompatprobe.admin
+permissions:
+  boxcompatprobe.admin:
+    default: op

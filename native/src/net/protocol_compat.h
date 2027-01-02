@@ -137,6 +137,7 @@ public:
     bool append_chunk_sections(Reader& input, WriteBuffer& output, unsigned* section_count = nullptr) const;
     bool append_biomes(Reader& input, WriteBuffer& output) const;
     std::string_view legacy_key(Registry key, std::int32_t backend_id) const noexcept;
+    int legacy_item(std::string_view name) const noexcept;
     bool damageable(std::int32_t old_id) const noexcept {
         const auto index = static_cast<std::size_t>(old_id);
         return index < damageable_.size() && damageable_[index] != 0;
@@ -155,6 +156,7 @@ private:
     std::vector<std::uint8_t> full_, matching_, tags_, flags_, damageable_;
     std::array<std::vector<std::uint8_t>, 3> holders_;
     std::vector<std::uint8_t> living_;
+    std::vector<int> legacy_item_order_;
     std::vector<std::uint8_t> recipe_catalog_;
     std::vector<std::string> recipe_names_;
     std::unordered_map<std::string, int> recipe_displays_;
