@@ -262,7 +262,12 @@ def replay_source(source, protocol):
         'gx.aR).d().size() == 61': 'gx.aO).d().size() == 81',
         'gx.Q': 'gx.P',
         'login.h().a(registries.d(gx.P).a(login.i().a()))':
-            'login.i().a(registries.d(gx.P).a(login.j().a())) && login.i().k() == -64 && login.i().l() == 384',
+            # A reconnect may join the Nether or End directly. Preserve
+            # the exact inline/registry type match and check both height
+            # bounds against the dimension of its first recorded chunk.
+            'login.i().a(registries.d(gx.P).a(login.j().a())) && '
+            'login.i().k() == (StockTerrain.height(chunks) == 24 ? -64 : 0) && '
+            'login.i().l() == 16 * StockTerrain.height(chunks)',
         '1.18 command': '1.17 command',
     }
     if protocol == 755:
