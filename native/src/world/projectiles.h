@@ -137,6 +137,7 @@ int save(const char* world_dir);
 bool throwable_sweep(Arrow& a, const mc_chunk_store* store, Impact& hit, bool water);
 bool sweep(const Arrow& a, const mc_chunk_store* store, Impact& hit);
 double contact(const Arrow& a, double x, double y, double z, double width, double height);
+double contact(const Arrow& a, double x, double y, double z, double width, double height, double depth);
 void fly(Arrow& a, bool in_water);
 void stick(Arrow& a, const Impact& hit);
 void unstick(Arrow& a);

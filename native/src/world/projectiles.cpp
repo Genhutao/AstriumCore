@@ -463,6 +463,10 @@ bool sweep(const Arrow& a, const mc_chunk_store* store, Impact& hit) {
 }
 
 double contact(const Arrow& a, double x, double y, double z, double width, double height) {
+    return contact(a,x,y,z,width,height,width);
+}
+
+double contact(const Arrow& a, double x, double y, double z, double width, double height, double depth) {
     double enter = 0, exit = 1;
     const auto axis = [&](double origin, double speed, double lo, double hi) {
         if (std::abs(speed) < 1e-12) return origin >= lo && origin <= hi;
@@ -473,7 +477,8 @@ double contact(const Arrow& a, double x, double y, double z, double width, doubl
         return enter <= exit;
     };
     const double r = width * .5 + .3;
-    return axis(a.x,a.vx,x-r,x+r) && axis(a.z,a.vz,z-r,z+r) &&
+    const double dz=depth*.5+.3;
+    return axis(a.x,a.vx,x-r,x+r) && axis(a.z,a.vz,z-dz,z+dz) &&
            axis(a.y,a.vy,y-.3,y+height+.3) ? enter : 1;
 }
 

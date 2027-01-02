@@ -31,7 +31,7 @@
 #include "gameplay_rules.h"
 #include "store.h"
 
-struct mc_chunk_store { bool loaded = true, wall = false, floor = false, hole = false; };
+struct mc_chunk_store { bool loaded = true, wall = false, floor = false, hole = false, damaged = false; };
 
 namespace {
 using namespace mc::mobs;
@@ -560,6 +560,8 @@ extern "C" const std::uint16_t* mc_store_section_ptr(const mc_chunk_store* s,int
 extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s,int x,int y,int z) {
     if (s && s->floor && y==63 && std::abs(x)<=4 && std::abs(z)<=4)
         return (s->hole && !x && !z) ? 0u : 1u;
+    if (s==&worlds[2] && mob_fixture::end_city && x==120 &&
+        ((y==64 && z==109) || (y==66 && z==110 && !s->damaged))) return 2;
     if (s==&worlds[2] && mob_fixture::end_city)
         for (auto p : mc::mobs::shulker::sites)
             if (x==p.x && z==p.z && y==p.y-1) return 2;

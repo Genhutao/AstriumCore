@@ -1932,7 +1932,9 @@ bool needs_tick(int dimension) {
     if (!valid_dimension(dimension)) return false;
     const auto& world = worlds[dimension];
     return world.count != 0 || !world.pending.empty() || !world.attacks.empty() ||
-        g_natural_spawning || (dimension == 1 && mc::chunkdata::has_spawners(world.store));
+        g_natural_spawning || (dimension == 1 && mc::chunkdata::has_spawners(world.store)) ||
+        (dimension==2 && world.arena.ship_frame.stage==end::ShipFrame::Unknown &&
+         loaded(world,end::ShipFrame::x,end::ShipFrame::z));
 }
 
 std::vector<std::int32_t> fallback_drops(const char* name) {
@@ -2587,8 +2589,10 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
 
     if (!peaceful && dimension == 1) tick_spawners(world,players,player_count,gate);
     if (dimension == 0 && g_natural_spawning) residents::discover(world,players,player_count,tick_index,gate);
-    if (dimension == 2 && g_natural_spawning && !peaceful)
-        city_residents::discover(world,players,player_count,tick_index,gate);
+    if (dimension==2 && players && player_count>0) {
+        city_residents::discover_frame(world,tick_index);
+        if (g_natural_spawning && !peaceful) city_residents::discover(world,players,player_count,tick_index,gate);
+    }
     // 1) 自然刷怪（受上限约束；默认 20 tick 一次；fast 模式每 tick）。
     const bool surface=dimension==0 && !g_spawn_fast && sky.light;
     if (g_natural_spawning && players && player_count > 0 && world.count < kTotalCap &&

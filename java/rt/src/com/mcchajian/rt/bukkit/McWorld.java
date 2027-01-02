@@ -1218,6 +1218,8 @@ public final class McWorld implements org.bukkit.World {
         if (orb != null) return orb;
         int crystalId = com.mcchajian.rt.entity.WireEntityUuid.END_CRYSTAL.decode(id);
         if (crystalId > 0) return CrystalView.byId(this, crystalId);
+        int frameId = com.mcchajian.rt.entity.WireEntityUuid.ITEM_FRAME.decode(id);
+        if (frameId > 0) return ShipFrameView.byId(this, frameId);
         int fireballId = com.mcchajian.rt.entity.WireEntityUuid.FIREBALL.decode(id);
         if (fireballId > 0) return FireballView.byId(this, fireballId);
         int hookId = com.mcchajian.rt.entity.WireEntityUuid.FISHING_BOBBER.decode(id);

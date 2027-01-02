@@ -894,6 +894,8 @@ public final class NativeBridge {
     /** Each row: entity ID, base block XYZ, flags, beam XYZ, spawn origin. ID 0 selects all. */
     public static native int[] crystalSnapshots(int dimension, int entityId);
     public static native int[] crystalTrackers(int dimension, int entityId);
+    /** One loaded End-ship frame: wire, anchor x/y/z, item id and rotation. */
+    public static native int[] shipFrameSnapshot(int dimension, int entityId);
     /** One row per fireball: id, dimension, owner, player flag, xyz, velocity, power, age, fire, type (52/118). */
     public static native double[] worldFireballs(int dimension, int entityId);
     /** Operations remove, velocity xyz, power + incendiary flag, and owner ID + player flag. */

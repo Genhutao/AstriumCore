@@ -7713,6 +7713,7 @@ void explode(int dim, int wire, int kind, int actor, bool player, mc::fireballs:
              double radius, bool fire);
 }
 namespace end_world {
+bool rotate_ship_frame(const PlaySlotPtr& attacker,int target,int hand);
 bool attack_crystal(const PlaySlotPtr& attacker, int target, const projectiles::Arrow* projectile);
 }
 
@@ -8057,6 +8058,7 @@ void combat_net_tick() {
             continue;
         }
         if (request.hand >= 0) {
+            if (end_world::rotate_ship_frame(attacker,target_id,request.hand)) continue;
             interact_mob(attacker, attacker_slot, target_id, request.hand);
             continue;
         }
@@ -9956,6 +9958,7 @@ struct ClientStateJni {
     jmethodID dragon_phase = nullptr;
     jmethodID dragon_heal = nullptr;
     jmethodID crystal_hit = nullptr;
+    jmethodID ship_frame = nullptr;
     jmethodID beacon_tick = nullptr;
     jmethodID end_gateway = nullptr;
     jmethodID player_portal = nullptr, portal_create = nullptr, portal_exit = nullptr;
@@ -10410,6 +10413,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.dragon_phase = optional("networkDragonPhase","(III)I");
     jni.dragon_heal = optional("networkDragonHeal","(IID)D");
     jni.crystal_hit = optional("networkCrystalHit","(IIIID)J");
+    jni.ship_frame = optional("networkShipFrame","(IIIII)Z");
     jni.fireball_launch = optional("networkFireballLaunch","(II)Z");
     jni.fireball_hit = optional("networkFireballHit","(IIIIIII)Z");
     jni.fireball_prime = optional("networkFireballPrime","(II)J");
@@ -22781,6 +22785,16 @@ void crystal_tracking_players(int dim, int wire, std::vector<std::int32_t>& out)
     out.clear();
     for (const auto& peer : play_slots_snapshot_all())
         if (end_world::known(peer,dim,wire)) out.push_back(peer->entity_id);
+}
+
+void ship_frame_snapshot(int dim,int wire,std::vector<std::int32_t>& out) {
+    out.clear();
+    if (dim!=2 || !mc::mobs::end::writable(dim)) return;
+    const auto& item=mc::mobs::end::arena().ship_frame;
+    if (item.wire<=0 || (wire && wire!=item.wire) || !item.visible()) return;
+    auto* store=mc_store_dimension_store(dim);
+    if (!store || !mc_store_chunk_is_loaded(store,item.x>>4,item.z>>4)) return;
+    out.insert(out.end(),{item.wire,item.x,item.y,item.z,item.stage==item.Mounted ? item.elytra : 0,item.rotation});
 }
 
 void crystal_snapshots(int dim, int wire, std::vector<std::int32_t>& out) {

@@ -1,0 +1,11 @@
+name: CityShipProbe
+version: "1.0"
+main: probe.CityShipProbe
+api-version: "1.21"
+commands:
+  shipprobe:
+    description: Check the generated frame without awarding any items
+    permission: shipprobe.admin
+permissions:
+  shipprobe.admin:
+    default: op

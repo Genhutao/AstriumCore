@@ -6046,6 +6046,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"shipFrameSnapshot","(II)[I")) {
+                    JNINativeMethod frame = {const_cast<char*>("shipFrameSnapshot"),
+                            const_cast<char*>("(II)[I"),to_jni_fn(&mc_jni_crystalRead<mc::net::ship_frame_snapshot>)};
+                    rc = env_->RegisterNatives(local,&frame,1);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
                 if (env_->GetStaticMethodID(local,"mobBreedCause","(II)[J")) {
                     JNINativeMethod cause = {const_cast<char*>("mobBreedCause"),
                             const_cast<char*>("(II)[J"),to_jni_fn(&mc_jni_mobBreedCause)};

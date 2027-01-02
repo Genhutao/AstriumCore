@@ -267,7 +267,8 @@ def route(args):
     combat_result(first, state, stats)
     save = hashes(combat / 'world')
     raw = (combat / 'world/DIM1/mobs.dat').read_bytes()
-    check(raw.startswith(b'MCMOB17') and int.from_bytes(raw[-6:-4], 'little') == 0x3ff and
+    check((raw.startswith(b'MCMOB17\n') or (raw.startswith(b'MCMOB18\n') and raw[-7] == 1)) and
+          int.from_bytes(raw[-6:-4], 'little') == 0x3ff and
           zlib.crc32(raw[:-4]) == int.from_bytes(raw[-4:], 'little'), 'untracked residents')
     evidence = dict(stage='tower', source=record_hash(city), runtime=runtime,
                     upgraded=city['runtime'] != runtime, save=record_hash(save), stats=stats,

@@ -52,20 +52,40 @@ bool occupied(const MobWorld& world, Site p, const mc_mob_player* players, int c
     return false;
 }
 
+bool ready(MobWorld& world, std::uint64_t tick) {
+    auto& scan=world.city;
+    if (scan.identified) return true;
+    if (tick<scan.retry || !loaded(world,104.,104.)) return false;
+    if (!identify(world,scan)) {
+        scan.retry=tick+200;
+        return false;
+    }
+    scan.identified=true;
+    return true;
+}
+
+// A hanging entity is part of the structure even when natural monsters are
+// disabled. Never award an elytra for a player-built cabin or alter a changed
+// room in an old save. A processed site is final, including a skipped one.
+void discover_frame(MobWorld& world, std::uint64_t tick) {
+    using Frame=mc::mobs::end::ShipFrame;
+    auto& display=world.arena.ship_frame;
+    if (display.stage!=Frame::Unknown || !world.writable || !loaded(world,Frame::x,Frame::z) ||
+        !ready(world,tick) || !(world.city.eligible & ship)) return;
+    const auto purpur=[&](int y,int z) {
+        const auto* name=mc_reg_block_name(mc_reg_block_of_state_exact(mc_store_get(world.store,Frame::x,y,z)));
+        return name && (std::string_view(name)=="purpur_block" || std::string_view(name)=="minecraft:purpur_block");
+    };
+    display.stage=purpur(Frame::y,Frame::z+1) && purpur(Frame::y-2,Frame::z) &&
+        !mc_store_get(world.store,Frame::x,Frame::y,Frame::z) ? Frame::Mounted : Frame::Gone;
+}
+
 void discover(MobWorld& world, const mc_mob_player* players, int count, std::uint64_t tick, mc::mobs::SpawnGate gate) {
     auto& mask=world.arena.city_sites;
     auto& scan=world.city;
     if (!world.writable || mask==all_sites || count<=0 || !players || tick<scan.retry ||
         world.count>=kTotalCap) return;
-    if (!scan.identified) {
-        if (!loaded(world,104.,104.)) return;
-        if (!identify(world,scan)) {
-            scan.retry=tick+200;
-            return;
-        }
-        scan.identified=true;
-    }
-    if (!(scan.eligible & ~mask)) return;
+    if (!ready(world,tick) || !(scan.eligible & ~mask)) return;
     scan.retry=tick+20;
     for (std::size_t i=0; i<sites.size() && world.count<kTotalCap; ++i) {
         const auto bit=static_cast<std::uint16_t>(1u<<i);

@@ -182,7 +182,94 @@ void attachment() {
     worlds[0].floor=worlds[0].hole=false;
 }
 
+void frame(const std::filesystem::path& dir) {
+    using Frame=end::ShipFrame;
+    Frame f;
+    Frame::Plan next;
+    CHECK(!f.plan(Frame::Pop,true,next) && !f.visible());
+    for (int n=0;n<256;++n) {
+        const bool valid=n==2 || n==3 || ((n&3)==1 && n<32);
+        const auto code=static_cast<std::uint8_t>(n);
+        CHECK(!Frame::unpack(code,1,f) && !Frame::unpack(code,0,f));
+        CHECK(Frame::unpack(code,2,f)==valid);
+        if (valid) CHECK(f.pack()==n && f.visible()==(n!=3) && !f.wire);
+    }
+    f.stage=Frame::Mounted;
+    f.rotation=0;
+    f.wire=918;
+    for (int i=1;i<=11;++i) {
+        CHECK(f.plan(Frame::Rotate,true,next) && !next.count);
+        f.commit(next);
+        CHECK(f.rotation==(i&7) && f.wire==918);
+    }
+    CHECK(!f.plan(Frame::Break,true,next));
+    CHECK(f.plan(Frame::Physics,true,next) && next.count==2 &&
+          next.drops[0]==1224 && next.drops[1]==862 && next.next==Frame::Gone);
+    CHECK(f.plan(Frame::Physics,false,next) && !next.count);
+    CHECK(f.plan(Frame::Pop,false,next) && !next.count);
+    CHECK(f.stage==Frame::Mounted && f.rotation==3 && f.wire==918); // veto, retry, no allocation
+
+    end::Arena arena;
+    arena.ship_frame=f;
+    const auto file=dir/"frame.dat";
+    villager::Settlements settlements;
+    end::Arena restored;
+    std::vector<Record> rows;
+    bool down=false;
+    for (int i=0;i<3;++i) {
+        arena.ship_frame=f;
+        CHECK(!save_records(file,0,rows,false,&arena,&settlements));
+        CHECK(save_records(file,2,rows,false,&arena,&settlements));
+        CHECK(load_records(file,2,rows,&down,&restored,&settlements) && rows.empty());
+        CHECK(!restored.city_sites && !restored.ship_frame.wire &&
+              restored.ship_frame.pack()==f.pack());
+        if (i==0) {
+            CHECK(f.plan(Frame::Pop,true,next) && next.count==1 && next.drops[0]==862);
+            f.commit(next);
+            CHECK(f.visible() && !f.rotation && f.wire==918);
+            CHECK(!f.plan(Frame::Rotate,true,next) && !f.plan(Frame::Pop,true,next));
+        } else if (i==1) {
+            CHECK(f.plan(Frame::Break,true,next) && next.count==1 && next.drops[0]==1224);
+            f.commit(next);
+            CHECK(!f.visible() && !f.wire);
+        }
+    }
+    CHECK(!f.plan(Frame::Physics,true,next));
+    std::ifstream stream(file,std::ios::binary);
+    const std::vector<char> data{std::istreambuf_iterator<char>(stream),{}};
+    stream.close();
+    CHECK(data.size()>14 && std::string_view(data.data(),8)=="MCMOB18\n");
+    for (auto bad : {0,4,6,7,33,255}) {
+        auto copy=data;
+        copy[copy.size()-7]=static_cast<char>(bad);
+        const auto crc=static_cast<std::uint32_t>(mz_crc32(MZ_CRC32_INIT,
+            reinterpret_cast<const unsigned char*>(copy.data()),copy.size()-4));
+        std::memcpy(copy.data()+copy.size()-4,&crc,4);
+        std::ofstream out(file,std::ios::binary|std::ios::trunc);
+        out.write(copy.data(),static_cast<std::streamsize>(copy.size()));
+        out.close();
+        CHECK(!load_records(file,2,rows,&down,&restored,&settlements));
+        CHECK(rows.empty() && restored.ship_frame.stage==Frame::Gone);
+    }
+    for (bool damaged : {true,false}) {
+        reset();
+        mc_mobs_set_natural_spawning(0);
+        structure(true,true);
+        worlds[2].damaged=damaged;
+        mc_mob_player viewer{1,120.5,65.,108.5};
+        TargetState aim{1.62,true};
+        tick(2,1,&worlds[2],&viewer,1,6000,&aim,spawn,true);
+        const auto expected=damaged ? Frame::Gone : Frame::Mounted;
+        CHECK(!end::arena(2).city_sites && end::arena(2).ship_frame.stage==expected);
+        worlds[2].damaged=false;
+        tick(2,201,&worlds[2],&viewer,1,6000,&aim,spawn,true);
+        CHECK(!end::arena(2).city_sites && end::arena(2).ship_frame.stage==expected);
+    }
+    std::puts("PASS MCMOB18 ship frame, single-use drops, corrupt records and old cabin protection");
+}
+
 void run(const char* dir) {
+    frame(dir);
     flight();
     attachment();
     storage(dir);
@@ -196,7 +283,7 @@ void run(const char* dir) {
         return snapshot(2,views.data(),static_cast<int>(views.size()));
     };
     structure(false,true);
-    CHECK(step(1)==0 && requests==0);
+    CHECK(step(1)==0 && requests==0 && end::arena(2).ship_frame.stage==end::ShipFrame::Unknown);
     structure(true,false);
     worlds[2].loaded=false;
     CHECK(step(202)==0 && requests==0);
@@ -204,7 +291,7 @@ void run(const char* dir) {
     const auto tower_count=step(203);
     if (tower_count!=7 || requests!=8)
         std::printf("tower_count=%d requests=%d\n",tower_count,requests);
-    CHECK(tower_count==7 && requests==8);
+    CHECK(tower_count==7 && requests==8 && end::arena(2).ship_frame.stage==end::ShipFrame::Unknown);
     reset();
     requests=0;
     mc_mobs_set_natural_spawning(1);
@@ -238,7 +325,7 @@ void run(const char* dir) {
     reset();
     mc_mobs_set_natural_spawning(1);
     CHECK(mc_mobs_load(dir)==9);
-    CHECK(step(101)==9 && requests==10);
+    CHECK(step(101)==9 && requests==10 && end::arena(2).ship_frame.stage==end::ShipFrame::Mounted);
     CHECK(step(121)==9 && requests==10); // cancelled resident not retried
     mob_fixture::end_city.reset();
     std::puts("PASS End-city shulkers, seeker steering, MCMOB17 corruption and restart");

@@ -45,6 +45,7 @@ constexpr char kWither[] = "MCMOB16\n";
 // V17 appends a non-empty bit mask of occupied or exhausted city sites to
 // the V16 payload. Persist deaths and plugin vetoes in the same transaction.
 constexpr char kEndCity[] = "MCMOB17\n";
+constexpr char kShip[] = "MCMOB18\n";
 constexpr char kVillagers[] = "MCMOB15\n";
 constexpr char kPotions[] = "MCMOB12\n";
 constexpr char kHead[] = "MCMOB11\n";
@@ -294,13 +295,14 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
         char magic[kMagicBytes];
         if (!input.read(magic,kMagicBytes) ||
             (std::memcmp(magic,kVillagers,kMagicBytes) && std::memcmp(magic,kWither,kMagicBytes) &&
-             std::memcmp(magic,kEndCity,kMagicBytes))) return false;
+             std::memcmp(magic,kEndCity,kMagicBytes) && std::memcmp(magic,kShip,kMagicBytes))) return false;
         input.seekg(0);
     }
     Bytes bytes(static_cast<std::size_t>(size));
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool city = !std::memcmp(bytes.data(), kEndCity, kMagicBytes);
+    const bool ship = !std::memcmp(bytes.data(), kShip, kMagicBytes);
+    const bool city = ship || !std::memcmp(bytes.data(), kEndCity, kMagicBytes);
     const bool bosses = city || !std::memcmp(bytes.data(), kWither, kMagicBytes);
     const bool village = bosses || !std::memcmp(bytes.data(), kVillagers, kMagicBytes);
     const bool trial = village || !std::memcmp(bytes.data(), kTrial, kMagicBytes);
@@ -363,11 +365,16 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     end::Arena staged_arena;
     if (extended && !decode_arena(reader, staged_arena)) return false;
     std::uint16_t city_sites{};
+    end::ShipFrame frame;
+    if (ship) {
+        std::uint8_t flags{};
+        if (!reader.next(flags) || !end::ShipFrame::unpack(flags,dimension,frame)) return false;
+    }
     if (city) {
         const auto live = std::count_if(staged.begin(), staged.end(), [](const Record& row) {
             return row.state.origin == Origin::end_city;
         });
-        if (!arena || !reader.next(city_sites) || !city_sites ||
+        if (!arena || !reader.next(city_sites) || (!ship && !city_sites) ||
             !shulker::ledger_ok(city_sites, dimension, static_cast<unsigned>(live))) return false;
     }
     if (reader.remaining) return false;
@@ -387,7 +394,10 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
             arena->previous = killed != 0;
         }
     }
-    if (arena) arena->city_sites = city_sites;
+    if (arena) {
+        arena->city_sites = city_sites;
+        arena->ship_frame = frame;
+    }
     if (defeated) *defeated = killed != 0;
     if (settlements) *settlements = std::move(houses);
     records.swap(staged);
@@ -406,14 +416,16 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
         if (bound > 1 || !arena->valid(dimension, defeated, bound != 0)) return false;
     } else if (battle && (dimension != 2 || bound != (defeated ? 0 : 1))) return false;
     const auto city_sites = arena ? arena->city_sites : std::uint16_t{};
+    if (arena && !arena->ship_frame.valid(dimension)) return false;
+    const auto ship = arena ? arena->ship_frame.pack() : std::uint8_t{};
     const auto inhabitants = std::count_if(records.begin(),records.end(),[](const Record& row) {
         return row.state.origin == Origin::end_city;
     });
     if (!shulker::ledger_ok(city_sites,dimension,static_cast<unsigned>(inhabitants))) return false;
-    if (!city_sites && !battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
+    if (!ship && !city_sites && !battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool bosses=city_sites || std::any_of(records.begin(), records.end(), [](const Record& row) {
+    const bool bosses=ship || city_sites || std::any_of(records.begin(), records.end(), [](const Record& row) {
         return row.state.boss && (row.state.origin==Origin::build_wither ||
                row.state.boss->meta.ticks || row.state.boss->portal);
     });
@@ -449,7 +461,7 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = city_sites ? kEndCity : bosses ? kWither : village ? kVillagers : trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = ship ? kShip : city_sites ? kEndCity : bosses ? kWither : village ? kVillagers : trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
     if (combat) append(bytes,static_cast<std::uint8_t>(extended ? 7 : battle ? 6 : 5));
@@ -519,7 +531,8 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     }
     if (village) write_houses(bytes,*settlements);
     if (extended) encode_arena(bytes,*arena);
-    if (city_sites) append(bytes,city_sites);
+    if (ship) append(bytes,ship);
+    if (ship || city_sites) append(bytes,city_sites);
     append(bytes, static_cast<std::uint32_t>(mz_crc32(MZ_CRC32_INIT, bytes.data(), bytes.size())));
     std::filesystem::create_directories(path.parent_path());
     auto tmp = path;

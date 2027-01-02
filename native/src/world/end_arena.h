@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include "ship_frame.h"
 
 // Dimension-local state. The host thread owns all mutations. The disk
 // representation is explicit in mob_storage.cpp, never a dump of this layout.
@@ -103,6 +104,7 @@ struct Arena {
     // City generation is independent of the dragon ritual. mob_storage
     // writes this ledger even before the central arena is initialized.
     std::uint16_t city_sites = 0;
+    ShipFrame ship_frame;
     Phase phase = None;
     std::uint16_t elapsed = 0;
     Death death;

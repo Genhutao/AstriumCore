@@ -158,8 +158,9 @@ def main():
         coords = residents(admin, True)
         tests = combat(admin, join)
     raw = (out / 'world/DIM1/mobs.dat').read_bytes()
-    check(raw.startswith(b'MCMOB17') and int.from_bytes(raw[-6:-4], 'little') == 0x3ff and
-          zlib.crc32(raw[:-4]) == int.from_bytes(raw[-4:], 'little'), 'MCMOB17 mask or CRC')
+    check(raw.startswith(b'MCMOB18\n') and raw[-7] == 1 and
+          int.from_bytes(raw[-6:-4], 'little') == 0x3ff and
+          zlib.crc32(raw[:-4]) == int.from_bytes(raw[-4:], 'little'), 'MCMOB18 frame, mask or CRC')
     with server(out, args, 'second', ADMIN, properties={'difficulty': 'normal'}) as (admin, _):
         fp.wait_initial_sync(admin)
         check(residents(admin, False) == coords, 'positions changed across restart')

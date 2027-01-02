@@ -2218,6 +2218,10 @@ public final class Bootstrap {
         return com.mcchajian.rt.bukkit.FireballEvents.blocks(dimension, wire, kind, x, y, z, yield, positions);
     }
 
+    public static boolean networkShipFrame(int wire, int player, int projectile, int action, int hand) {
+        return com.mcchajian.rt.bukkit.ShipFrameView.act(wire, player, projectile, action, hand);
+    }
+
     public static long networkCrystalHit(int dimension, int wire, int attacker, int projectile, double amount) {
         return com.mcchajian.rt.bukkit.DragonEvents.crystalHit(dimension, wire, attacker, projectile, amount);
     }

@@ -42,6 +42,7 @@ void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32
 // before Java events and only publishes it after rechecking the hand and site.
 void crystal_tracking_players(int dimension, int wire, std::vector<std::int32_t>& out);
 void crystal_snapshots(int dimension, int wire, std::vector<std::int32_t>& out);
+void ship_frame_snapshot(int dimension, int wire, std::vector<std::int32_t>& out);
 int dragon_breath(int actor, int expected);
 void publish_end_gateway(int dim, int x, int y, int z);
 void publish_beacon(int dim, int x, int y, int z);

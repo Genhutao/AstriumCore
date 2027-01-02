@@ -170,6 +170,7 @@ public final class PlayerArrows {
         org.bukkit.entity.Entity victim = target(arrow,entity);
         if (entity > 0 && victim == null && arrow.getWorld() instanceof McWorld world) {
             victim = CrystalView.byId(world, entity);
+            if (victim == null) victim = ShipFrameView.byId(world, entity);
         }
         if (entity > 0 && victim == null) return null;
         if (arrow instanceof AbstractArrow && victim instanceof McPlayer target && arrow.getShooter() instanceof McPlayer shooter

@@ -39,6 +39,37 @@ void append_crystal(WriteBuffer& frame, const Crystal& c, bool spawn) {
     packet_append(frame,kPlayClientboundSetEntityData,fields.data(),fields.size());
 }
 
+// Like vanilla ClientboundAddEntityPacket(Entity, int, BlockPos), a
+// hanging entity sends its integer attachment cell and face, not its AABB.
+void append_ship_frame(WriteBuffer& frame,const ShipFrame& item,bool spawn) {
+    if (spawn) {
+        std::uint8_t uuid[16]{};
+        mob_views::mob_entity_uuid(static_cast<std::uint32_t>(item.wire),uuid);
+        uuid[2]='F'; uuid[3]='R'; uuid[4]='A'; uuid[5]='M';
+        WriteBuffer data;
+        data.append_varint(item.wire);
+        data.append(uuid,sizeof uuid);
+        data.append_varint(ShipFrame::entity);
+        for (auto pos : {ShipFrame::x,ShipFrame::y,ShipFrame::z})
+            data.append_i64(std::bit_cast<std::int64_t>(static_cast<double>(pos)));
+        data.append_u8(0); // LpVec3
+        data.append_u8(0); data.append_u8(128); data.append_u8(128);
+        data.append_varint(ShipFrame::face);
+        packet_append(frame,kPlayClientboundAddEntity,data.data(),data.size());
+    }
+    WriteBuffer fields;
+    fields.append_varint(item.wire);
+    fields.append_u8(8); fields.append_varint(7);
+    if (item.stage==ShipFrame::Mounted) {
+        fields.append_varint(1);
+        fields.append_varint(ShipFrame::elytra);
+        fields.append_varint(0); fields.append_varint(0);
+    } else fields.append_varint(0);
+    fields.append_u8(9); fields.append_varint(1); fields.append_varint(item.rotation);
+    fields.append_u8(255);
+    packet_append(frame,kPlayClientboundSetEntityData,fields.data(),fields.size());
+}
+
 void publish(const PlaySlotPtr& peer, int dim) {
     std::lock_guard guard(peer->mob_publish_mutex);
     if (peer->dimension != dim || peer->respawning || peer->portal_travel_pending ||
@@ -54,6 +85,14 @@ void publish(const PlaySlotPtr& peer, int dim) {
         const bool spawn = !std::binary_search(prior.begin(),prior.end(),c.wire);
         if (spawn || changed) append_crystal(frame,c,spawn);
         next.push_back(c.wire);
+    }
+    if (dim==2) {
+        const auto& item=arena().ship_frame;
+        if (item.wire>0 && peer->mob_scope.contains(item.x>>4,item.z>>4)) {
+            const bool spawn=!std::binary_search(prior.begin(),prior.end(),item.wire);
+            if (spawn || changed) append_ship_frame(frame,item,spawn);
+            next.push_back(item.wire);
+        }
     }
     std::sort(next.begin(),next.end());
     std::set_difference(prior.begin(),prior.end(),next.begin(),next.end(),std::back_inserter(removed));

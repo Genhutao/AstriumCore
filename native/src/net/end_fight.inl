@@ -157,9 +157,21 @@ void blast(int dim, const Crystal& c, double radius, bool fire, int actor) {
     fireball_tick::explode(dim,c.wire,0,actor,actor>0,{c.x+.5,c.y+1.,c.z+.5},radius,fire);
 }
 
+#include "ship_frame.inl"
+
 int projectile_contact(const projectiles::Arrow& arrow, const PlaySlotPtr& shooter, double& nearest) {
     int hit = 0;
     if (arrow.dimension < 0 || arrow.dimension > 2) return hit;
+    if (arrow.dimension==2 && !arrow.throwable()) {
+        const int wire=arena().ship_frame.wire;
+        if (wire && !arrow.struck(wire)) {
+            const auto t=ship_contact(arrow);
+            if (t<nearest && known(shooter,2,wire)) {
+                nearest=t;
+                hit=wire;
+            }
+        }
+    }
     for (const auto& c : arena(arrow.dimension).crystals) {
         const auto t = projectiles::contact(arrow,c.x+.5,c.y+1.,c.z+.5,2.,2.);
         if (t < nearest && !arrow.struck(c.wire) && known(shooter,arrow.dimension,c.wire)) {
@@ -174,6 +186,11 @@ bool attack_crystal(const PlaySlotPtr& attacker,int target,const projectiles::Ar
     const int dim = attacker->dimension;
     if (dim < 0 || dim > 2) return false;
     auto& a = arena(dim);
+    if (dim==2 && target>0 && a.ship_frame.wire==target) {
+        const auto action=a.ship_frame.stage==ShipFrame::Mounted ? ShipFrame::Pop : ShipFrame::Break;
+        (void)change_ship_frame(target,action,attacker,-1,projectile);
+        return true;
+    }
     const auto* found = a.find(target);
     if (!found) return false;
     const auto c = *found;
@@ -311,8 +328,9 @@ void ritual_tick() {
 }
 
 void tick() {
+    tick_ship_frame();
     const auto& end = arena();
-    if (!state().wire && !breath_sent && end.crystals.empty() && !end.death.remaining && !end.check_ritual && end.phase == None &&
+    if (!end.ship_frame.wire && !state().wire && !breath_sent && end.crystals.empty() && !end.death.remaining && !end.check_ritual && end.phase == None &&
         !sent[2] && arena(0).crystals.empty() && !sent[0] &&
         arena(1).crystals.empty() && !sent[1]) return;
     const auto slots = play_slots_snapshot_all();
@@ -338,7 +356,7 @@ void tick() {
         }
     }
     for (int dim=0;dim<3;++dim) {
-        const bool active = !arena(dim).crystals.empty();
+        const bool active = !arena(dim).crystals.empty() || (dim==2 && end.ship_frame.wire);
         if (!active && !sent[dim]) continue;
         for (const auto& p : slots) if (p && p->dimension == dim && !p->closed) publish(p,dim);
         sent[dim] = active;

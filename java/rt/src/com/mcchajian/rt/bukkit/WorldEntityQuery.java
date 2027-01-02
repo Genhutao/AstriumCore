@@ -21,8 +21,8 @@ import org.bukkit.util.BoundingBox;
 final class WorldEntityQuery {
     private WorldEntityQuery() {}
 
-    private static final int DROPS = 1, MOBS = 2, ORBS = 4, PROJECTILES = 8, CRYSTALS = 16, FIREBALLS = 32, HOOKS = 64;
-    static final int ALL = DROPS | MOBS | ORBS | PROJECTILES | CRYSTALS | FIREBALLS | HOOKS;
+    private static final int DROPS = 1, MOBS = 2, ORBS = 4, PROJECTILES = 8, CRYSTALS = 16, FIREBALLS = 32, HOOKS = 64, FRAMES = 128;
+    static final int ALL = DROPS | MOBS | ORBS | PROJECTILES | CRYSTALS | FIREBALLS | HOOKS | FRAMES;
 
     private static int sources(Class<?> type) {
         if (type == null || type.isAssignableFrom(Entity.class)) return ALL;
@@ -31,6 +31,8 @@ final class WorldEntityQuery {
         if (type.isAssignableFrom(McItem.class)) result |= DROPS;
         if (type.isAssignableFrom(org.bukkit.entity.EnderCrystal.class) || type.isAssignableFrom(Proxy.class)
                 || org.bukkit.entity.EnderCrystal.class.isAssignableFrom(type)) result |= CRYSTALS;
+        if (type.isAssignableFrom(org.bukkit.entity.ItemFrame.class) || type.isAssignableFrom(Proxy.class)
+                || org.bukkit.entity.ItemFrame.class.isAssignableFrom(type)) result |= FRAMES;
         if (type.isAssignableFrom(ExperienceOrb.class) || type.isAssignableFrom(Proxy.class)
                 || ExperienceOrb.class.isAssignableFrom(type)) result |= ORBS;
         if (type.isAssignableFrom(org.bukkit.entity.LargeFireball.class) ||
@@ -54,6 +56,7 @@ final class WorldEntityQuery {
         // exclude families which cannot be native living-mob handles.
         if (!Item.class.isAssignableFrom(type) && !ExperienceOrb.class.isAssignableFrom(type)
                 && !org.bukkit.entity.EnderCrystal.class.isAssignableFrom(type)
+                && !org.bukkit.entity.ItemFrame.class.isAssignableFrom(type)
                 && !org.bukkit.entity.AreaEffectCloud.class.isAssignableFrom(type)
                 && !org.bukkit.entity.Projectile.class.isAssignableFrom(type)) result |= MOBS;
         return result;
@@ -82,6 +85,7 @@ final class WorldEntityQuery {
         if (!crystals.isEmpty()) result.addAll(crystals);
         if (!fireballs.isEmpty()) result.addAll(fireballs);
         if ((sources & HOOKS) != 0) Fishing.addTo(result, world, box, anchors);
+        if ((sources & FRAMES) != 0) ShipFrameView.addTo(result, world, box, anchors);
         return result;
     }
 
