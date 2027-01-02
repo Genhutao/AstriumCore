@@ -36,6 +36,7 @@ struct Access {
             case kOpenWindowNone: return "CRAFTING";
             case kOpenWindowCrafting: return "WORKBENCH";
             case kOpenWindowEnder: return "ENDER_CHEST";
+            case kOpenWindowMerchant: return "MERCHANT";
             case kOpenWindowStonecutter: return "STONECUTTER";
             case kOpenWindowSmithing: return "SMITHING";
             case kOpenWindowEnchanting: return "ENCHANTING";
@@ -71,6 +72,8 @@ struct Access {
                 }
                 return view.top_count() == (r.open_window_kind == kOpenWindowNone
                     ? mc::net::PlayerGridView::kSlots : mc::net::kPlayCraftingContainerSlots);
+            case kOpenWindowMerchant:
+                return read_merchant(slot->entity_id, r.merchant, view) == EnderRead::changed;
             case kOpenWindowPlugin:
                 return read_plugin_inventory(slot->entity_id, view, r.protocol_menu) == EnderRead::changed;
             case kOpenWindowEnder:
@@ -170,7 +173,7 @@ bool send(PlayRuntime& r, StoredWindow& view) {
     r.window_state_id = state;
     if (r.open_window_kind == kOpenWindowChest) r.chest_binding = view.chest;
     if (r.stored_window_kind != Kind::none || r.open_window_kind == kOpenWindowEnder ||
-            r.open_window_kind == kOpenWindowPlugin) {
+            r.open_window_kind == kOpenWindowPlugin || r.open_window_kind == kOpenWindowMerchant) {
         r.stored_window_revision = view.storage.menu_revision();
         r.stored_progress = view.storage.progress();
     }
@@ -256,6 +259,8 @@ bool apply(Access& access, StoredWindow& view, std::span<const std::uint8_t> edi
 }
 } // namespace menu_bridge
 
+#include "merchant_commit.inl"
+
 jbyteArray JNICALL read_menu_view(JNIEnv* env, jclass, jint entity) {
     try {
         menu_bridge::Access access;
@@ -283,6 +288,11 @@ jboolean JNICALL edit_menu_view(JNIEnv* env, jclass, jint entity, jbyteArray exp
         WriteBuffer bytes;
         if (!access.image(view, bytes) || bytes.size() != before.size() ||
             !std::equal(before.begin(), before.end(), bytes.data())) return JNI_FALSE;
+        if (access.owner->open_window_kind == kOpenWindowMerchant) {
+            bool committed = false;
+            return menu_bridge::trade_edit(env, access, view, changes, nullptr, 0, committed)
+                ? JNI_TRUE : JNI_FALSE;
+        }
         return menu_bridge::apply(access, view, changes) ? JNI_TRUE : JNI_FALSE;
     } catch (...) { return JNI_FALSE; }
 }
@@ -351,7 +361,10 @@ jboolean JNICALL open_custom_menu(JNIEnv* env, jclass, jint entity, jlong expect
         if (window < 1 || window > 100) window = 1;
         StoredWindow view;
         WriteBuffer frame;
-        if (read_plugin_inventory(entity, view, protocol) != EnderRead::changed ||
+        const bool merchant = protocol == mc::net::kPlayMenuTypeMerchant;
+        const auto opened = merchant ? read_merchant(entity, r.merchant, view)
+                                     : read_plugin_inventory(entity, view, protocol);
+        if (opened != EnderRead::changed ||
             !encode_stored_window(view) || !menu_bridge::title_packet(env, title, window, protocol, frame))
             return JNI_FALSE;
         // A player may have unreturned ingredients in their personal grid.
@@ -365,7 +378,7 @@ jboolean JNICALL open_custom_menu(JNIEnv* env, jclass, jint entity, jlong expect
         r.stored_window_kind = mc::containers::Kind::none;
         r.stored_window_revision = view.storage.revision;
         r.stored_window_incarnation = 0;
-        r.open_window_kind = kOpenWindowPlugin;
+        r.open_window_kind = merchant ? kOpenWindowMerchant : kOpenWindowPlugin;
         r.stored_crafting_window = false;
         r.open_window_id = window;
         r.window_state_id = 1;

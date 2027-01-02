@@ -72,7 +72,7 @@ public final class PlayerMenus {
             if (event.titleOverride() != null) next.rename(event.titleOverride());
             if (image.access != null && !image.access.permits(player)) return "DENY";
             response[0] = next.title().equals(original) && (image.access == null || image.access.title == null)
-                    ? new byte[0] : ItemComponentCodec.componentValue(next.title());
+                    ? new byte[0] : MenuImage.title(next.title());
             menus.pending = next;
             return "OK";
         });
@@ -123,25 +123,54 @@ public final class PlayerMenus {
         return open(new PlayerMenu(player, virtual));
     }
 
+    public InventoryView openMerchant(org.bukkit.inventory.Merchant merchant, boolean force) {
+        return open(new TradeMenu(player, merchant, null, force));
+    }
+
     public InventoryView open(InventoryView candidate) {
         if (!(candidate instanceof PlayerMenu next) || next.player != player ||
-                !(next.top instanceof VirtualInventory inventory) || next.image.window != -1 || next.closed)
+                (!(next.top instanceof VirtualInventory) && !(next instanceof TradeMenu)) ||
+                next.image.window != -1 || next.closed)
             throw new IllegalArgumentException("Expected an unopened view for this player");
         int entity = player.getEntityId();
-        int menuId = inventory.menuId();
+        TradeMenu trade = next instanceof TradeMenu t ? t : null;
+        VirtualInventory inventory = trade == null ? (VirtualInventory) next.top : null;
+        int menuId = inventory == null ? 19 : inventory.menuId();
+        if (trade != null && trade.book.isTrading() && !trade.force) return null;
         PlayerMenu previous = (PlayerMenu) current();
         var event = new InventoryOpenEvent(next);
         BukkitBridge.pluginManager().call(event);
         if (event.isCancelled() || previous != view || previous.closed || PlayerRegistry.get(entity) != player)
             return null;
         if (event.titleOverride() != null) next.rename(event.titleOverride());
-        byte[] title = ItemComponentCodec.componentValue(next.title());
+        byte[] title = MenuImage.title(next.title());
         // Check serializability before closing any existing window.
-        inventory.snapshot(0);
+        if (inventory != null) inventory.snapshot(0);
+        else {
+            synchronized (trade.book) { trade.book.offers(); }
+            var owner = trade.book.getTrader();
+            if (owner != null && !trade.force) return null;
+            if (owner != null && owner != player) {
+                owner.closeInventory(InventoryCloseEvent.Reason.OPEN_NEW);
+                if (trade.book.isTrading() || previous != view || previous.closed) return null;
+            }
+        }
         if (previous.image.window > 0) {
             previous.close(InventoryCloseEvent.Reason.OPEN_NEW, true);
             if (!previous.closed || previous != view) return null;
             previous = (PlayerMenu) current();
+        }
+        if (trade != null) {
+            if (!trade.acquire()) return null;
+            try {
+                if (!InventoryBridge.openCustom(entity, previous.image.generation, menuId, title)) return null;
+                previous.closed = true;
+                view = next;
+                next.activated(MenuImage.read(entity));
+                return next;
+            } finally {
+                if (view != next) TradeMenu.detach(entity);
+            }
         }
         if (CUSTOM.putIfAbsent(entity, next) != null) return null;
         try {
@@ -172,7 +201,7 @@ public final class PlayerMenus {
     private static final long ALREADY_SYNCED = -2;
 
     static long beforeClick(int entity, int window, int state, int slot, int button, int mode) {
-        if (!MenuActions.needsDrop(slot, mode) &&
+        if (!TradeMenu.observes(entity, slot) && !MenuActions.needsDrop(slot, mode) &&
                 InventoryClickEvent.getHandlerList().getRegisteredListeners().length == 0) return 0;
         String result = Bootstrap.runMenuAction(entity,
                 () -> Long.toString(click(entity, window, state, slot, button, mode)));
@@ -207,6 +236,10 @@ public final class PlayerMenus {
             view.flush();
             if (event.isCancelled() || view.closed || PlayerRegistry.get(entity) != player
                     || !image.matches(MenuImage.read(entity))) return -1;
+            if (raw == 2 && view instanceof TradeMenu trade) {
+                var plan = TradePlan.begin(trade, revision);
+                return plan != null && plan.purchase(button, mode) ? ALREADY_SYNCED : -1;
+            }
             if (MenuActions.needsDrop(raw, mode)) {
                 if (mode == 4 && raw < 0) return -1;
                 boolean dropped = MenuActions.drop(view, raw, button, revision);
@@ -237,6 +270,10 @@ public final class PlayerMenus {
         if (mode == 0 && raw == InventoryView.OUTSIDE && carried)
             return button == 0 ? InventoryAction.DROP_ALL_CURSOR : InventoryAction.DROP_ONE_CURSOR;
         if (raw < 0) return InventoryAction.NOTHING;
+        if (raw == 2 && view instanceof TradeMenu && !empty) {
+            if (mode == 0 && !carried) return InventoryAction.PICKUP_ALL;
+            if (mode == 4 && !carried) return InventoryAction.DROP_ALL_SLOT;
+        }
         return switch (mode) {
             case 0 -> {
                 if (!carried) yield empty ? InventoryAction.NOTHING : button == 0

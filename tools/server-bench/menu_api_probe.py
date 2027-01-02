@@ -290,7 +290,7 @@ class Custom(Table):
         actual, offset = fp.read_vi(body, offset)
         raw = title.encode('utf-8')
         check(self.window > 0 and actual == menu and body[offset:] ==
-              b'\x0a\x08\x00\x04text' + len(raw).to_bytes(2, 'big') + raw + b'\x00',
+              b'\x08' + len(raw).to_bytes(2, 'big') + raw,
               'menu or title', menu, title, body)
         self.sync(start)
 

@@ -344,6 +344,14 @@ public final class InventoryBridge {
 
     private static void closeCustom(int entity) { PlayerMenus.detach(entity); }
 
+    private static byte[] readMerchant(int entity, long previous, byte[] inputs) throws java.io.IOException {
+        return TradeMenu.read(entity, previous, inputs);
+    }
+    private static void closeMerchant(int entity) { TradeMenu.detach(entity); }
+    private static boolean selectTrade(int entity, int index) { return TradeMenu.select(entity, index); }
+    static native boolean exchange(int entity, byte[] expected, byte[] edits, Object plan, int experience);
+    private static boolean commitTrade(Object plan) { return ((TradePlan) plan).commit(); }
+
     private static boolean clickCustom(int entity, long transaction) {
         var inventory = inventoryOf(entity);
         var top = PlayerMenus.attached(entity);

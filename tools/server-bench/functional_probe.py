@@ -145,6 +145,7 @@ class Bot(threading.Thread):
         self.stop_evt = threading.Event()
         self.kicked = False
         self.trace = []
+        self.capture = None  # Optional full phase trace for stock codec tests.
 
     def send_raw(self, payload: bytes):
         frame = payload
@@ -152,6 +153,8 @@ class Bot(threading.Thread):
             frame = (vi(len(payload)) + zlib.compress(payload, 6)
                      if len(payload) >= self.threshold else b'\0' + payload)
         with self.send_lock:
+            if self.capture is not None:
+                self.capture(b'S', payload)
             self.sock.sendall(vi(len(frame)) + frame)
 
     def send(self, pid: int, body: bytes = b''):
@@ -216,6 +219,8 @@ class Bot(threading.Thread):
             payload = raw[off:] if self.threshold is not None else raw
         pid, poff = read_vi(payload)
         body = payload[poff:]
+        if self.capture is not None:
+            self.capture(b'C', payload)
         self.trace.append((self.state, pid, len(body)))
         if self.state == 'login':
             if pid == 3:

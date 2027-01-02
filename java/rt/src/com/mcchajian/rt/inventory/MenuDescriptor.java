@@ -50,6 +50,7 @@ public final class MenuDescriptor<V extends InventoryView, B extends InventoryVi
 
     @SuppressWarnings("unchecked")
     @Override public B builder() {
+        if (type == org.bukkit.inventory.view.MerchantView.class) return (B) new TradeMenu.Builder();
         if (type != InventoryView.class) throw new UnsupportedOperationException("No builder for " + key);
         return (B) new Builder(key.getKey());
     }

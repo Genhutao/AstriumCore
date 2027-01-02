@@ -86,7 +86,7 @@ bool read_orb(net::Reader& buffer, Orb& orb, std::uint8_t version) {
     if (version >= 3) {
         std::uint8_t tag;
         if (buffer.read_u8(tag) != CodecError::none ||
-            tag > static_cast<std::uint8_t>(SpawnReason::block_break)) return false;
+            tag > static_cast<std::uint8_t>(SpawnReason::villager_trade)) return false;
         orb.reason = static_cast<SpawnReason>(tag);
     }
     return orb.dimension >= 0 && orb.dimension <= 2 && orb.value > 0 && orb.count > 0 &&

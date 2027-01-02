@@ -25,16 +25,29 @@ final class MenuImage {
     final TileAccess access;
 
     MenuImage(VirtualInventory inventory) {
+        this(inventory.getType(), inventory.getSize());
+    }
+
+    MenuImage(InventoryType kind, int size) {
         bytes = null;
         generation = 0;
         window = -1;
         state = -1;
         x = y = z = 0;
-        top = new ItemStack[inventory.getSize()];
+        top = new ItemStack[size];
         cursor = null;
         access = null;
-        type = inventory.getType();
+        type = kind;
         recipe = "";
+    }
+
+    // The stock Open Screen writer represents a plain literal as TAG_String.
+    // Keep styled titles and translatable components in their structured form.
+    static byte[] title(net.kyori.adventure.text.Component value) {
+        if (value instanceof net.kyori.adventure.text.TextComponent text &&
+                text.style().isEmpty() && text.children().isEmpty())
+            return Nbt.toBytes(new Nbt.StringTag(text.content()));
+        return ItemComponentCodec.componentValue(value);
     }
 
     static MenuImage read(int entity) {

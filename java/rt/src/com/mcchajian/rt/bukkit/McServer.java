@@ -1033,20 +1033,17 @@ public final class McServer implements Server {
         return com.mcchajian.rt.inventory.VirtualInventory.create(p0, p1, com.mcchajian.rt.inventory.VirtualInventory.legacy(p2));
     }
     public  org.bukkit.inventory.Merchant createMerchant(net.kyori.adventure.text.Component p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createMerchant（缺交易系统实现）");
+        return new com.mcchajian.rt.inventory.McMerchant(p0);
     }
     public  org.bukkit.inventory.Merchant createMerchant(java.lang.String p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createMerchant（缺交易系统实现）");
+        return new com.mcchajian.rt.inventory.McMerchant(p0 == null ? null : com.mcchajian.rt.inventory.VirtualInventory.legacy(p0));
     }
     public  int getMaxChainedNeighborUpdates() {
         throw new UnsupportedOperationException(
                 "not implemented: McServer.getMaxChainedNeighborUpdates（缺服务器配置）");
     }
     public  org.bukkit.inventory.Merchant createMerchant() {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.createMerchant（缺交易系统实现）");
+        return new com.mcchajian.rt.inventory.McMerchant(null);
     }
     public  int getSpawnLimit(org.bukkit.entity.SpawnCategory p0) {
         throw new UnsupportedOperationException(

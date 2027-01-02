@@ -1,0 +1,7 @@
+name: MerchantProbe
+version: '1.0'
+main: probe.MerchantProbe
+api-version: '1.21.11'
+commands:
+  market:
+    description: Exercise server-owned trades

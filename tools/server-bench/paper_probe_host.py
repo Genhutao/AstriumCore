@@ -75,7 +75,7 @@ def command(bot, line, expected, timeout=15):
 
 
 @contextmanager
-def server(out, args, name, admin, *, properties=None, compatibility=None, **options):
+def server(out, args, name, admin, *, properties=None, compatibility=None, capture=None, **options):
     port = fp.free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
     env.update(ASTRIUM_LITE='0', MCCHAJIAN_OPS_JSON=str(out / 'ops.json'), **options)
@@ -94,6 +94,7 @@ def server(out, args, name, admin, *, properties=None, compatibility=None, **opt
     with log.open('wb') as stream:
         proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=stream, stderr=subprocess.STDOUT)
         probe, bots = Probe(out, port), []
+        probe.capture = capture
 
         def join(user):
             bot = probe.run_bot(user, len(bots) + 1, timeout=20)

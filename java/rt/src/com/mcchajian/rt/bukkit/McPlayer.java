@@ -3809,12 +3809,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.inventory.InventoryView openMerchant(org.bukkit.inventory.Merchant p0, boolean p1) {
-        throw new UnsupportedOperationException("not implemented: openMerchant（缺交易/GUI 子系统：无 Merchant 实现与 InventoryView）");
+        return menus.openMerchant(p0, p1);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openMerchant(org.bukkit.entity.Villager p0, boolean p1) {
-        throw new UnsupportedOperationException("not implemented: openMerchant（缺交易/GUI 子系统：无 Merchant 实现与 InventoryView）");
+        return openMerchant((org.bukkit.inventory.Merchant) p0, p1);
     }
 
     @Override

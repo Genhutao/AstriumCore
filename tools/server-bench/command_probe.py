@@ -317,6 +317,7 @@ class Probe:
     def __init__(self, out: Path, port: int):
         self.out = out
         self.port = port
+        self.capture = None
         self.result = {'checks': {}, 'commands': {}, 'details': {}}
         self.failed = []
 
@@ -379,6 +380,8 @@ class Probe:
         deadline = time.monotonic() + deadline_s
         while time.monotonic() < deadline:
             bot = fp.Bot(self.port, index, name, self.result)
+            if self.capture is not None:
+                bot.capture = self.capture(bot)
             bot.start()
             end = time.monotonic() + timeout
             while time.monotonic() < end:

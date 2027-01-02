@@ -591,6 +591,9 @@ inline constexpr std::int32_t kPlayClientboundOpenWindow = 0x39;
 // 箱子窗口（MenuType.GENERIC_9X3 = registry ordinal 2，Paper 抓包 inventoryType=2）：
 // 27 个容器槽 + 27 主背包 + 9 快捷栏 = 63 槽（与 Paper 抓包 count=0x3f 一致）。
 inline constexpr std::int32_t kPlayMenuTypeGeneric9x3 = 2;
+inline constexpr std::int32_t kPlayMenuTypeMerchant = 19;
+inline constexpr std::int32_t kPlayServerboundSelectTrade = 0x32;
+inline constexpr std::int32_t kPlayClientboundMerchantOffers = 0x32;
 inline constexpr std::int32_t kPlayChestContainerSlots = 27;
 inline constexpr std::int32_t kPlayChestWindowSlots = 63;
 // 箱子方块 raw registry id（protocol 0x07 的 blockId 字段口径；双证据：

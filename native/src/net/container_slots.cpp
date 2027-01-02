@@ -30,6 +30,7 @@ bool valid_top_count(const Snapshot& snapshot) noexcept {
         case MenuKind::enchanting: return snapshot.top_count == 2;
         // B1b：铁砧 = 3 容器槽（左/右输入 + 派生结果）+ 36 玩家槽。
         case MenuKind::grindstone:
+        case MenuKind::merchant:
         case MenuKind::anvil: return snapshot.top_count == 3;
         case MenuKind::furnace: return snapshot.top_count == 3;
         case MenuKind::brewing: return snapshot.top_count == BREWING_SLOT_COUNT;
@@ -151,11 +152,13 @@ bool Planner::crafting_result(SlotAddress address) const noexcept {
 }
 
 bool Planner::may_take(SlotAddress address, const Stack& stack) const noexcept {
+    if (snapshot_.menu == MenuKind::merchant && address == top(2)) return false;
     return rules_.may_take == nullptr || rules_.may_take(rules_.context, address, stack);
 }
 
 bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept {
     if (crafting_result(address)) return false;
+    if (snapshot_.menu == MenuKind::merchant && address == top(2)) return false;
     if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) return false;
     if (snapshot_.menu == MenuKind::grindstone && address.owner == Owner::top) {
         return address.index < 2 && stack.grindable;
@@ -330,6 +333,10 @@ void Planner::quick_move(int slot, SlotAddress address) noexcept {
                 if (from.stack.empty() || player_[40].stack.empty()) return;
             }
             if (slot == 45) move_range(from, main_begin, end, false);
+            else between_player_rows();
+            return;
+        case MenuKind::merchant:
+            if (slot < main_begin) move_range(from, main_begin, end, false);
             else between_player_rows();
             return;
         case MenuKind::chest:
@@ -672,6 +679,7 @@ bool Planner::is_result(SlotAddress address) const noexcept {
         case MenuKind::smithing: return address.index == mc::smithing::kResult;
         case MenuKind::anvil:
         case MenuKind::grindstone:
+        case MenuKind::merchant:
         case MenuKind::furnace: return address.index == 2;
         case MenuKind::stonecutter: return address.index == 1;
         default: return false;
@@ -779,6 +787,8 @@ void Planner::click(Click click) noexcept {
         gather(address, click.button == 1);
         return;
     }
+    // Result clicks are authorized by the separate purchase transaction.
+    if (snapshot_.menu == MenuKind::merchant && address == top(2)) return;
     if (click.type == ClickType::clone) {
         const auto& source = at(address);
         if (cursor_.stack.empty() && !source.stack.empty() && known(source.stack)) {

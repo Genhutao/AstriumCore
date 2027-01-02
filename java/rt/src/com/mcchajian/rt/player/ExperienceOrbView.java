@@ -89,6 +89,7 @@ public final class ExperienceOrbView implements InvocationHandler {
             case 5 -> ExperienceOrb.SpawnReason.BREED;
             case 6 -> ExperienceOrb.SpawnReason.FISHING;
             case 7 -> ExperienceOrb.SpawnReason.BLOCK_BREAK;
+            case 8 -> ExperienceOrb.SpawnReason.VILLAGER_TRADE;
             default -> ExperienceOrb.SpawnReason.UNKNOWN;
         };
     }

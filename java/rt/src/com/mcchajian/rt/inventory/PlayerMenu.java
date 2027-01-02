@@ -21,7 +21,7 @@ import org.bukkit.inventory.MenuType;
 import org.bukkit.inventory.Recipe;
 
 /** A view belongs to one connection and one open/close generation, even after a window id wraps. */
-final class PlayerMenu implements InventoryView {
+class PlayerMenu implements InventoryView {
     final McPlayer player;
     final int entity;
     final Inventory top;
@@ -55,6 +55,16 @@ final class PlayerMenu implements InventoryView {
             default -> new Top(image.top.length);
         };
         accept(image);
+    }
+
+    PlayerMenu(McPlayer player, Component title) {
+        this.player = player;
+        entity = player.getEntityId();
+        type = InventoryType.MERCHANT;
+        top = new TradeMenu.Inputs(this);
+        image = new MenuImage(type, 3);
+        currentTitle = title;
+        originalTitle = getTitle();
     }
 
     PlayerMenu(McPlayer player, VirtualInventory inventory) {
@@ -234,7 +244,7 @@ final class PlayerMenu implements InventoryView {
         check();
         if (currentTitle.equals(title)) return;
         if (image.window != -1) {
-            if (!InventoryBridge.titleMenu(entity, image.generation, ItemComponentCodec.componentValue(title)))
+            if (!InventoryBridge.titleMenu(entity, image.generation, MenuImage.title(title)))
                 throw new IllegalStateException("Cannot rename this inventory");
             update(MenuImage.read(entity));
         }
@@ -251,7 +261,7 @@ final class PlayerMenu implements InventoryView {
         } : type.getMenuType();
     }
 
-    private class Top extends StorageInventory {
+    class Top extends StorageInventory {
         boolean exposed;
         Top(int size) { super(size); }
         @Override void readable() { refresh(); }

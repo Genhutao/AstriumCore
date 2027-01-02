@@ -19,6 +19,7 @@
 | 敌对生物 | `blaze_fireball_checks.py`、`creeper_checks.py`、`skeleton_checks.py`、`enderman_checks.py` 和 `sunlight_checks.py` 覆盖射击、点燃、躲避、视线、头盔与重启。 |
 | 维度与末地 | [末影之眼](2027-01-01-ender-eyes.md)、[末影龙](2027-01-01-dragon.md)以及 `end_crystal_probe.py`、`end_gateway_probe.py` 和 `end_return_checks.py` 检查战斗、重召、折跃门、出生点和物品保留。 |
 | 钓鱼与酿造 | `fishing_checks.py` 检查抛竿、咬钩、水域、实体牵引与收线。[药水](2027-01-01-potions.md)覆盖普通玩家放置酿造台、装瓶、燃料、酿造、喷溅、滞留、伤害归属与存档。[生物药效与重启](2027-01-02-mob-effects.md)记录了生物效果的适用范围。 |
+| 商人 | [交易菜单测试](2027-01-02-merchant.md)核对插件创建的商人、交易价格、存量、经验球、并发查看及物品归还。 |
 | 多人观察 | `tracking_stream_checks.py` 从生成、相对移动、绝对校正、朝向和移除包重建四名玩家彼此看到的状态。旧构建有两名观察者在第 32 步偏了 1,024 个定点单位，等于 0.25 格。修复后压缩 160 步、无压缩 104 步均通过，超距离开和再进入只产生一次移除与重建。参见[128 人与 256 人移动实测](2027-01-02-multiplayer.md)。 |
 
 ## 版本与兼容边界
