@@ -1,0 +1,11 @@
+name: WitherRoseProbe
+version: "1.0"
+main: probe.WitherRoseProbe
+api-version: "1.21"
+commands:
+  roseprobe:
+    description: Observe settled Wither deaths and rose formation
+    permission: roseprobe.admin
+permissions:
+  roseprobe.admin:
+    default: op

@@ -216,6 +216,9 @@ public final class PlayerDeathHandler {
             System.err.printf("[death] player=%s tick=%d failed to clear effects: %s%n", name, tick, ex);
         }
         com.mcchajian.rt.bukkit.TrialEffects.publish(trials);
+        if (source.getCausingEntity() instanceof org.bukkit.entity.Wither) {
+            com.mcchajian.rt.bukkit.WitherRoses.publish(player, location);
+        }
         boolean autoRespawnRequested = false;
         if (immediateRespawn) {
             try {

@@ -25,6 +25,7 @@ final class MobDeath {
     private final byte[] result;
     private final int directReward;
     private final boolean witherReward;
+    private final LivingEntity roseSource;
     private final McPlayer killer;
     private final TrialEffects.Result trial;
 
@@ -90,6 +91,8 @@ final class MobDeath {
                 }
             }
         }
+        roseSource = !event.isCancelled() && hit.getDamageSource().getCausingEntity() instanceof org.bukkit.entity.Wither
+                ? entity : null;
         trial = event.isCancelled() ? null : TrialEffects.capture(entity, position);
         directReward = xpCapacity ? 0 : experience;
         result = ByteBuffer.allocate(25).putDouble(revive).putInt(xpCapacity ? experience : 0).putInt(sound)
@@ -129,6 +132,7 @@ final class MobDeath {
             killer.giveExp(change.getAmount(), true);
         }
         TrialEffects.publish(trial);
+        if (roseSource != null) WitherRoses.publish(roseSource, position);
     }
 
     private static List<ItemStack> rolls(LivingEntity entity, boolean playerKill, int context, boolean onFire, int[] fallback) {
