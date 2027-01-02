@@ -377,7 +377,7 @@ class Route:
               'death before interaction', self.pos)
         self.life_offset = stop
 
-    def dig(self, pos, kind, ticks, face=1):
+    def dig(self, pos, kind, ticks, face=1, *, after_stop=None):
         self.check_alive()
         check(self.block(pos) == kind, 'terrain mismatch', pos, kind, self.block(pos))
         self.aim(pos, face)
@@ -389,6 +389,8 @@ class Route:
         # ticks. Never send a redundant STOP while it is still outstanding.
         if ticks:
             self.bot.player_action(2, *pos, face, self.next_seq())
+            if after_stop:
+                after_stop()
         self.update(start, pos, AIR)
         self.breaks[kind] += 1
 
@@ -1079,6 +1081,8 @@ def route_arguments(description):
                                             'farm', 'harvest', 'shaft', 'room', 'frame', 'end', 'island', 'crystal', 'perch',
                                             'dragon', 'egg', 'home'),
                         help='Prepare extra gear, hunt, or continue through the stronghold and End.')
+    parser.add_argument('--rapid-pick-switch', action='store_true',
+                        help='In a stock leg, switch hotbar slots immediately on the 118 to 119 pick hit.')
     parser.add_argument('--eyes', type=int, choices=range(2, 11),
                         help='Total number of eyes to craft in a gather stage using existing powder.')
     parser.add_argument('--resume', type=Path,
@@ -1098,6 +1102,8 @@ def main():
 
 
 def run_arguments(parser, args):
+    if args.rapid_pick_switch and args.stage != 'stock':
+        parser.error('--rapid-pick-switch requires --stage stock')
     if args.verify or args.verify_attempt:
         if any((args.verify and args.verify_attempt, args.resume, args.stage, args.bundle, args.journey,
                 args.eyes, args.via_crystal, args.take_egg, args.armor, args.materials, args.blaze, args.pearls, args.eye,

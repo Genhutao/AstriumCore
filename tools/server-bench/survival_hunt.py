@@ -109,6 +109,27 @@ class Encounter:
                 nearest = dist, uid
         return nearest
 
+    def blaze_threat(self, *, eating=False):
+        """Identify an incoming small fireball or a blaze about to start its volley."""
+        _, wire = self.incoming(22., kind=118)
+        if wire is not None:
+            return wire
+        # Allow five ticks for the shield to activate plus time to stop
+        # walking. Before eating, also cover the uninterrupted use interval.
+        now = time.monotonic()
+        threshold = .55 if eating else 2.25
+        candidates = []
+        for uid, actor in self.actors.items():
+            if actor['type'] == 14:
+                if 'charged' not in actor or not threshold <= now - actor['charged'] <= 3.85:
+                    continue
+            elif actor['type'] != 118 or 'velocity' in actor or now > self.last_volley + .45:
+                continue
+            distance = math.dist(self.r.pos, (actor['x'], actor['y'], actor['z']))
+            if distance <= 22.:
+                candidates.append((distance, uid))
+        return min(candidates, default=(math.inf, None))[1]
+
     def lure(self, uid, guard):
         """Try to draw one distant enderman across a cliff with eye contact."""
         from survival_route_probe import AIR
@@ -355,7 +376,7 @@ def pearls(route, amount=1):
     # around. Ignore a failed route, never a nearby returning attacker.
     provoked = set()
 
-    def cover():
+    def cover(*, eating=False):
         if not guard:
             return
         # Host sends a fresh position and velocity each tick. Stop walking
@@ -364,7 +385,21 @@ def pearls(route, amount=1):
         while True:
             distance, wire = encounter.incoming()
             if wire is None:
-                return
+                small = encounter.blaze_threat(eating=eating)
+                if small is None:
+                    return
+                # A blaze may pursue us down from the fortress. A small
+                # fireball can be blocked but cannot be reflected. Keep
+                # the previous enderman target for the next counterattack.
+                target, species = guard.target, guard.species
+                guard.target, guard.species = small, 14
+                try:
+                    guard.raise_shield()
+                finally:
+                    guard.target, guard.species = target, species
+                time.sleep(.03)
+                encounter.scan()
+                continue
             guard.raise_shield()
             ball = encounter.actors.get(wire)
             if ball and distance < 3. and encounter.nearest(41)[0] > 5.:
@@ -388,7 +423,7 @@ def pearls(route, amount=1):
         # Never keep waiting in open terrain for passive regeneration while
         # a ghast can launch another volley. Cover a shot already in flight
         # before freeing the hand to eat, then keep moving.
-        cover()
+        cover(eating=food < 20)
         if guard:
             guard.release()
         return food < 20 or encounter.nearest(57)[0] > 64.

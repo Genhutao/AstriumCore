@@ -18,13 +18,13 @@ from pathlib import Path
 import struct
 from types import SimpleNamespace
 
-from functional_probe import read_vi
+from functional_probe import pack_block_pos, read_vi
 from mob_probe import parse_remove
 from survival_route_compat import Adapter, Payload, check_trace, replay
 from survival_route_entities import BLAZE, DRAGON, ENDERMAN, EntityPackets
 from survival_route_matrix import checked_stock, read_json
 from survival_route_metrics import PHASES, TICKS
-from survival_route_probe import check
+from survival_route_probe import check, item
 from survival_stronghold import runtime_key, verify_attempt
 
 
@@ -62,10 +62,102 @@ def summarize_cpu(runs):
                 over_50ms=sum(slow.values()), slowest_phase_of_slow_ticks=dict(slow), worst=worst)
 
 
+class PickEvidence:
+    """Match the deliberate STOP and immediate switch to the two hotbar stacks."""
+
+    def __init__(self, adapter, record):
+        self.adapter, self.record = adapter, record
+        self.names = {pid: name for name, pid in adapter.profile.sb.items()}
+        self.pos = struct.pack('>q', pack_block_pos(*record['block']))
+        self.before, self.after = record['original'], record['selected']
+        check((record['before'], record['after']) == (118, 119)
+              and 0 <= self.before < 9 and 0 <= self.after < 9 and self.before != self.after,
+              'invalid rapid pick switch')
+        self.hot = None
+        self.stacks = [None] * 9
+        self.phase = 'before'
+        self.held_updates = []
+
+    def sent(self, pid, raw):
+        name = self.names.get(pid)
+        if self.phase == 'restored' or name in ('KEEP_ALIVE', 'CHUNK_BATCH_RECEIVED'):
+            return
+        if self.phase == 'paid':
+            check(name == 'SET_CARRIED_ITEM' and raw == struct.pack('>h', self.before),
+                  'pick was not reselected after payment')
+            self.phase = 'restored'
+            return
+        if self.phase == 'stop':
+            check(name == 'SET_CARRIED_ITEM' and raw == struct.pack('>h', self.after),
+                  'STOP not immediately followed by hotbar change')
+            self.phase = 'switched'
+        if name == 'SET_CARRIED_ITEM':
+            check(self.phase != 'switched' or self.hot == self.before, 'reselected before wear')
+            self.hot, = struct.unpack('>h', raw)
+        elif name == 'PLAYER_ACTION' and raw[:9] == b'\2' + self.pos:
+            check(self.phase == 'before' and self.hot == self.before, 'wrong pick at STOP')
+            check(self.stacks[self.hot] == (1, item('STONE_PICKAXE'), {3: 118}),
+                  'missing pick with damage 118')
+            self.other = self.stacks[self.after]
+            check(self.other and self.other[1] in (item('STONE_SWORD'), item('SHIELD')),
+                  'second slot does not hold the sword or shield')
+            self.phase = 'stop'
+
+    def received(self, name, raw):
+        if self.phase == 'restored':
+            return
+        if self.phase in ('switched', 'paid') and name in ('SET_HELD_SLOT', 'SET_CARRIED_ITEM'):
+            self.held_updates.append(raw[0])
+        if self.phase == 'paid':
+            return
+        if self.phase == 'stop':
+            check(name not in ('CONTAINER_SET_CONTENT', 'CONTAINER_SET_SLOT', 'SET_PLAYER_INVENTORY')
+                  and not (name in ('BLOCK_UPDATE', 'BLOCK_BREAK_ACK') and raw[:8] == self.pos),
+                  'already received block or inventory result before switching')
+        if name not in ('CONTAINER_SET_CONTENT', 'CONTAINER_SET_SLOT', 'SET_PLAYER_INVENTORY'):
+            return
+        # Use the normal stack decoder, including 1.17's named Damage tag.
+        from grindstone_probe import content
+        data = Payload(raw)
+        def stack():
+            return content(b'\0\0\1' + self.adapter.stack(data) + b'\0')[2][0]
+        if name == 'SET_PLAYER_INVENTORY':
+            index = data.varint()
+            if 0 <= index < 9:
+                self.stacks[index] = stack()
+        else:
+            window = data.unpack('>b')[0] if self.adapter.protocol < 768 else data.varint()
+            if self.adapter.protocol != 755:
+                data.varint()
+            if name == 'CONTAINER_SET_CONTENT':
+                count = data.unpack('>H')[0] if self.adapter.protocol == 755 else data.varint()
+                check((not window and count == 46) or (window and count in (39, 46, 63)),
+                      'unexpected stock inventory layout')
+                start = count - 9 if window else 36
+                self.stacks = [stack() for _ in range(start + 9)][start:]
+            else:
+                index, = data.unpack('>h')
+                if window == 0 and 36 <= index < 45:
+                    self.stacks[index - 36] = stack()
+                elif window == -2 and 0 <= index < 9:
+                    self.stacks[index] = stack()
+        if self.phase == 'switched' and self.stacks[self.before] == (1, item('STONE_PICKAXE'), {3: 119}):
+            check(self.stacks[self.after] == self.other, 'wear transferred to another item')
+            self.phase = 'paid'
+
+    def finish(self):
+        check(self.phase == 'restored', 'missing rapid pick switch or paid pick wear', self.phase)
+        if 'server_held_updates' in self.record:
+            check(self.held_updates == self.record['server_held_updates']
+                  and all(value == self.after for value in self.held_updates), 'stale held slot', self.held_updates)
+        return dict(self.record, observed_held_updates=self.held_updates)
+
+
 class CombatEvidence:
     """Read the actual attack packets and associate outcomes within one spawn lifetime."""
 
-    def __init__(self, adapter):
+    def __init__(self, adapter, pick=None):
+        self.pick = PickEvidence(adapter, pick) if pick is not None else None
         self.codec = EntityPackets(adapter)
         self.names = adapter.clientbound
         self.actions = {n: k for k, n in adapter.profile.sb.items() if k in ('ATTACK', 'INTERACT')}
@@ -78,6 +170,8 @@ class CombatEvidence:
         self.boss = []
 
     def sent(self, pid, raw):
+        if self.pick:
+            self.pick.sent(pid, raw)
         action = self.actions.get(pid)
         if not action:
             return
@@ -100,6 +194,8 @@ class CombatEvidence:
 
     def received(self, pid, raw):
         name = self.names.get(pid)
+        if self.pick:
+            self.pick.received(name, raw)
         packet = self.codec.translate(name, raw)
         if name == 'ENTITY_EVENT':
             uid, status = struct.unpack('>iB', raw)
@@ -136,6 +232,8 @@ class CombatEvidence:
             check(delta == self.kills[label], 'kill counter lacks matching attack, death and removal',
                   label, delta, self.kills[label])
         row = dict(attacks=dict(self.attempts), kills=dict(self.kills))
+        if self.pick:
+            row['switched_pick'] = self.pick.finish()
         if data['stage'] == 'crystal':
             check(self.crystals == 1 and self.explosions, 'missing crystal attack, explosion or removal')
             row.update(crystals_removed=self.crystals, explosions=self.explosions)
@@ -180,7 +278,7 @@ def stock_rows(runs, readbacks, tables, references, java, *, siblings=False):
             replay(run, references, java, out, tables=tables)
         values = checked_stock(out, release, wire, require_movement=False)
         adapter = Adapter(tables, protocol, release=release)
-        combat = CombatEvidence(adapter)
+        combat = CombatEvidence(adapter, data.get('switched_pick'))
         check_trace(run, wire, profile=adapter.profile, expected_frames=values['frames'], observer=combat)
         history = sorted((run / 'history').glob('*.json'))
         previous = read_json(history[-1]) if history else {}

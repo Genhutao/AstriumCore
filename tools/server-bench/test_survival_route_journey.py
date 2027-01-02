@@ -9,17 +9,17 @@ import unittest
 from unittest.mock import patch
 
 from dragon_battle_probe import TITLE, TITLE_NBT
-from functional_probe import vi
+from functional_probe import pack_block_pos, vi
 from mob_probe import parse_add_entity, parse_remove, parse_sync_position
 from survival_armor import guard_mine, starting_wear
-from survival_end import remaining_orbs
+from survival_end import orb_route, remaining_orbs
 from survival_hunt import Encounter
 from survival_route_compat import Adapter, itinerary
 from survival_route_entities import EntityPackets
 from survival_route_legacy import LegacyAdapter, LegacyClient
 from survival_route_metrics import REPORT, TICKS, tick_summary, validate
 from survival_route_probe import Route
-from survival_route_report import CombatEvidence, audit, check_link
+from survival_route_report import CombatEvidence, PickEvidence, audit, check_link
 from survival_supplies import worksite_targets
 from survival_wing import Guard, hall_targets, lane_targets, lane_hunt
 from viaproxy import encode_string
@@ -176,6 +176,24 @@ class JourneyPackets(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'dragon hits'):
                 proof.finish(data, {})
 
+    def test_blaze_volleys_during_ender_pearl_hunt(self):
+        fight = Encounter.__new__(Encounter)
+        fight.r = SimpleNamespace(pos=(-19.5, 38., -18.5))
+        fight.actors = {7: dict(type=14, x=-13., y=38., z=-18., charged=100.)}
+        fight.last_volley = 0.
+        with patch('survival_hunt.time.monotonic', return_value=101.):
+            self.assertIsNone(fight.blaze_threat())
+            self.assertEqual(fight.blaze_threat(eating=True), 7)
+        with patch('survival_hunt.time.monotonic', return_value=102.5):
+            self.assertEqual(fight.blaze_threat(), 7)
+        with patch('survival_hunt.time.monotonic', return_value=104.):
+            self.assertIsNone(fight.blaze_threat())
+            ball = dict(type=118, x=-13., y=39., z=-18., velocity=(-1., 0., 0.))
+            fight.actors[18] = ball
+            self.assertEqual(fight.blaze_threat(), 18)
+            ball['velocity'] = (1., 0., 0.)
+            self.assertIsNone(fight.blaze_threat())
+
     def test_head_over_a_two_block_ledge_requires_no_second_threat(self):
         guard = SimpleNamespace(active=True, target=39)
         fight = Encounter(SimpleNamespace(bot=None, entity_start=0, pos=(13.5, 33., -16.5)))
@@ -208,6 +226,68 @@ class JourneyPackets(unittest.TestCase):
             self.assertEqual(actions, [0, 2] if block == 'stone' else [0])
             self.assertEqual(observations, [((-10, 65, 8), True)])
             self.assertEqual(r.breaks[block], 1)
+
+    def test_stop_then_switch_sends_both_before_observing_an_update(self):
+        route = Route.__new__(Route)
+        log = []
+        route.seq = 1
+        route.bot = SimpleNamespace(packets=[], player_action=lambda op, *_: log.append(op))
+        route.check_alive = lambda: None
+        route.block = lambda *_: 'stone'
+        route.aim = lambda *_: None
+        route.breaks = {'stone': 0}
+        route.update = lambda *_: log.append('block')
+        with patch('survival_route_probe.time.sleep'):
+            route.dig((39, 59, -24), 'stone', 12, after_stop=lambda: log.append('slot'))
+        self.assertEqual(log, [0, 2, 'slot', 'block'])
+
+    def test_stock_pick_receipts_from_legacy_slots(self):
+        adapter = Adapter.__new__(Adapter)
+        adapter.protocol = 755
+        adapter.profile = SimpleNamespace(sb={'SET_CARRIED_ITEM': 1, 'PLAYER_ACTION': 2})
+        adapter.reverse = {'item': {11: 921, 12: 923}}
+        record = dict(original=8, selected=3, before=118, after=119, block=(39, 59, -24))
+        pos = struct.pack('>q', pack_block_pos(*record['block']))
+
+        def stack(key, wear):
+            return b'\1' + vi(key) + b'\1\x0a\0\0\x03\0\x06Damage' + struct.pack('>iB', wear, 0)
+
+        def start():
+            tracker = PickEvidence(adapter, record)
+            tracker.received('CONTAINER_SET_SLOT', b'\0\0\x27' + stack(11, 26))
+            tracker.received('CONTAINER_SET_SLOT', b'\0\0\x2c' + stack(12, 118))
+            tracker.sent(1, b'\0\10')
+            tracker.sent(2, b'\2' + pos + b'\3')
+            return tracker
+
+        with patch('survival_route_report.item', side_effect={'STONE_PICKAXE': 923, 'SHIELD': 1295,
+                                                              'STONE_SWORD': 921}.__getitem__):
+            tracker = start()
+            tracker.sent(1, b'\0\3')
+            tracker.received('BLOCK_UPDATE', pos + b'\0')
+            tracker.received('CONTAINER_SET_SLOT', b'\xfe\0\10' + stack(12, 119))
+            tracker.sent(1, b'\0\10')
+            self.assertEqual(tracker.finish()['after'], 119)
+            record['server_held_updates'] = [8]
+            tracker = start()
+            tracker.sent(1, b'\0\3')
+            tracker.received('SET_CARRIED_ITEM', b'\10')
+            tracker.received('CONTAINER_SET_SLOT', b'\xfe\0\10' + stack(12, 119))
+            tracker.sent(1, b'\0\10')
+            with self.assertRaisesRegex(AssertionError, 'stale held slot'):
+                tracker.finish()
+            with self.assertRaisesRegex(AssertionError, 'already received'):
+                start().received('BLOCK_UPDATE', pos + b'\0')
+            with self.assertRaisesRegex(AssertionError, 'immediately followed'):
+                start().sent(1, b'\0\4')
+            tracker = start()
+            tracker.sent(1, b'\0\3')
+            tracker.received('CONTAINER_SET_SLOT', b'\0\0\x2c' + stack(12, 118))
+            with self.assertRaisesRegex(AssertionError, 'missing rapid pick'):
+                tracker.finish()
+            tracker.received('CONTAINER_SET_SLOT', b'\0\0\x27' + stack(11, 27))
+            with self.assertRaisesRegex(AssertionError, 'wear transferred'):
+                tracker.received('CONTAINER_SET_SLOT', b'\0\0\x2c' + stack(12, 119))
 
     def test_mine_holds_previous_pick_until_damage_is_observed(self):
         slots = [(0, 0, {})] * 46
@@ -426,6 +506,26 @@ class JourneyDecisions(unittest.TestCase):
         self.assertTrue(lane_hunt(r, encounter, guard, path, 0))
         self.assertEqual((r.blaze_kills, path[-1]), (2, (49, 65, 8)))
         self.assertFalse(lane_hunt(r, encounter, guard, path, 1))
+
+    def test_orb_at_the_pedestal_requires_approaching_the_far_rim(self):
+        # A portal floor that is passable to an orb is not safe for a player.
+        def block(position):
+            x, y, z = position
+            d = x*x + z*z
+            if y == 63:
+                return 'end_stone'
+            if (d == 0 and 64 <= y <= 67) or (6 < d <= 12 and y == 64):
+                return 'bedrock'
+            return 'end_portal' if y == 64 and d <= 6 else 'air'
+
+        route = SimpleNamespace(pos=(.5, 65., -2.5), dimension=2, block=block,
+                                chunks={(x, z) for x in (-1, 0) for z in (-1, 0)})
+        path = orb_route(route, (.5063, 64., 1.02004))
+        self.assertTrue(path and path[-1][2] >= 2)
+        for x, y, z in path:
+            self.assertEqual(block((x, y, z)), 'air')
+            self.assertIn(block((x, y - 1, z)), ('end_stone', 'bedrock'))
+        self.assertEqual(orb_route(route, (.5, 65., -2.5)), [])
 
     def test_cpu_and_native_phase_sum(self):
         header = 'tick,start_ns,deadline_ns,work_ns,store_ns,blocks_ns,flush_ns,plugins_ns,java_ns,net_ns,tail_ns\n'

@@ -687,7 +687,7 @@ def main(adapter=Adapter, versions=VERSIONS, default=770):
     parser.add_argument('--references', type=Path, help='Parent of verified <release>/server.jar folders')
     parser.add_argument('--java', type=Path, help='Java 21 executable for 1.19–1.21, Java 25 for 26.x')
     args = parser.parse_args()
-    if (args.matrix or args.readback) and any((args.stage, args.journey, args.armor, args.resume,
+    if (args.matrix or args.readback) and any((args.stage, args.journey, args.armor, args.resume, args.rapid_pick_switch,
             args.via_crystal, args.eyes, args.blaze, args.pearls, args.eye, args.take_egg,
             args.verify, args.verify_attempt)):
         parser.error('choose either replay or a survival stage')

@@ -313,6 +313,27 @@ def remaining_orbs(packets):
     return visible
 
 
+def orb_route(r, goal):
+    """Stay outside the live portal even when an orb rests against the pillar."""
+    from survival_hunt import path_to
+    steps = path_to(r, goal, 1.9)
+    if steps is not None:
+        return steps
+    x, y, z = goal
+    if not (62. <= y <= 67. and math.hypot(x - .5, z - .5) < 2.6):
+        return None
+    # The middle of the portal has no safe cell within a 1.9-block walk.
+    # Approach along the bedrock on the orb's own side and wait for it to
+    # move away from the pedestal instead of pulling it through bedrock.
+    rim = [(i + .5, 65., j + .5) for i in range(-3, 4) for j in range(-3, 4)
+           if 6 < i*i + j*j <= 12 and r.block((i, 64, j)) == 'bedrock']
+    for point in sorted(rim, key=lambda p: math.dist(p, goal)):
+        steps = path_to(r, point, .01)
+        if steps is not None:
+            return steps
+    return None
+
+
 def follow_experience(r, complete):
     # A low initial velocity can leave a bouncing orb behind the central
     # pedestal. Approach from that side and let attraction finish the pickup.
@@ -324,7 +345,7 @@ def follow_experience(r, complete):
         print('REMAINING END ORBS', targets, flush=True)
         paths = []
         for goal in targets.values():
-            steps = path_to(r, goal, 1.9)
+            steps = orb_route(r, goal)
             if steps:
                 paths.append(steps)
         if not paths:

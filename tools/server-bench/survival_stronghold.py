@@ -105,6 +105,7 @@ class Attempt:
                                          journey=args.journey, via_crystal=args.via_crystal,
                                           runtime=self.runtime, input_first=getattr(args, 'input_first', False),
                                          take_egg=getattr(args, 'take_egg', False),
+                                         rapid_pick_switch=getattr(args, 'rapid_pick_switch', False),
                                          armor=getattr(args, 'armor', False))) + '\n')
         print('Attempt log', self.path, flush=True)
 
@@ -372,6 +373,8 @@ def verify_attempt(path):
                   'journal differs from saved record', leg)
             stage = data.get('stage', 'eye' if data['items'].get('ENDER_EYE') else 'route')
             check(stage == event['stage'], 'stage mismatch', stage, event['stage'])
+            check(first.get('rapid_pick_switch', False) == ('switched_pick' in data),
+                  'missing or unexpected immediate pick switch')
             if leg == 1 and origin == 'resume':
                 # Use only the copied history. The original need not be present.
                 history = (folder / 'history').glob('*.json')
@@ -989,6 +992,9 @@ def finish(r, checkpoint, out, stage, elapsed, attempt):
                    outgoing_play={hex(pid): n for pid, n in sorted(r.bot.sent.items())})
     if hasattr(r.bot, 'evidence'):
         summary['wire'] = r.bot.evidence()
+    summary.pop('switched_pick', None)
+    if hasattr(r, 'switched_pick'):
+        summary['switched_pick'] = r.switched_pick
     if hasattr(r, 'battle'):
         summary['battle'] = r.battle
         summary['xp_before_dragon'] = checkpoint.player['XpTotal']
@@ -1143,7 +1149,9 @@ def continue_route(args, registry, parent, *, checkpoint=None):
             smith(r)
         if args.stage == 'stock':
             from survival_armor import restock
+            r.rapid_pick_switch = getattr(args, 'rapid_pick_switch', False)
             restock(r)
+            check(not r.rapid_pick_switch or hasattr(r, 'switched_pick'), 'rapid pick test missed wear 118')
         if args.stage == 'shields':
             from survival_armor import shields
             shields(r)

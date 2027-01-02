@@ -76,6 +76,50 @@ def starting_wear(stops, mined):
         'nether_gold_ore', 'nether_brick_fence', 'cobblestone'))
 
 
+def switch_after_stop(r, cell, kind, face):
+    """Reproduce the original stock-branch race with a real hotbar change."""
+    r.pocket.refresh()
+    pick = r.hot
+    pick_id = item('STONE_PICKAXE')
+    check(r.pocket.slots[pick + 36] == (1, pick_id, {3: 118}), 'expected original worn pick')
+    target = next((i for i in range(9) if r.pocket.slots[36 + i][1]
+                   in (item('SHIELD'), item('STONE_SWORD'))), None)
+    check(target is not None, 'need shield or sword in a different slot')
+    other = r.pocket.slots[target + 36]
+
+    mark = None
+
+    def select_now():
+        nonlocal mark
+        # Send both actions before observing any block or inventory result.
+        mark = len(r.bot.packets)
+        r.bot.send(0x34, struct.pack('>h', target))
+        r.hot = target
+
+    r.dig(cell, kind, TICKS[kind], face, after_stop=select_now)
+    deadline = time.monotonic() + 2.
+    while True:
+        r.check_alive()
+        r.pocket.refresh()
+        actual = r.pocket.slots[pick + 36]
+        if actual == (1, pick_id, {3: 119}):
+            break
+        check(time.monotonic() < deadline, 'wrong wear after rapid switch', cell, pick, actual)
+        time.sleep(.02)
+    # Leave the new selection in place past the delayed break callback.
+    # A stale clientbound selection can undo the change on a real client.
+    time.sleep(.15)
+    r.check_alive()
+    r.pocket.refresh()
+    updates = [fp.read_vi(body)[0] for pid, body, _ in r.bot.packets[mark:] if pid == 0x67]
+    check(all(value == target for value in updates), 'stale server held slot after switching', target, updates)
+    check(r.hot == target and other == r.pocket.slots[target + 36], 'wrong item damaged', other)
+    r.switched_pick = dict(block=cell, original=pick, selected=target, before=118, after=119,
+                           server_held_updates=updates)
+    r.select('STONE_PICKAXE', wear=119)
+    result(f'rapid switch after STOP at {cell}, original slot {pick} paid wear 118 -> 119, slot {target} intact')
+
+
 def guard_mine(r, start, hp):
     """Stop the pick before engaging a pursuer that got past the plug."""
     end = len(r.bot.packets)
@@ -144,7 +188,10 @@ def extract(r, *, stock=False):
         if kind in AIR:
             return
         check(kind in TICKS, 'unexpected mine block', cell, kind)
-        r.dig(cell, kind, TICKS[kind], face)
+        if stock and getattr(r, 'rapid_pick_switch', False) and r.stone_wear == 118:
+            switch_after_stop(r, cell, kind, face)
+        else:
+            r.dig(cell, kind, TICKS[kind], face)
         mined[kind] += 1
         r.stone_wear += 1
         if r.stone_wear == 131:
