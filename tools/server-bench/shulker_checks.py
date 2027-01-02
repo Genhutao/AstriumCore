@@ -227,6 +227,10 @@ def mine(bot, point, seq, *, creative=False):
     start = len(bot.packets)
     bot.player_action(0, *point, 1, seq)
     if not creative:
+        # Start the survival mining interval at the server's START receipt.
+        # Under concurrent joins the connection may still be processing its tool switch.
+        check(bot.wait_packet(lambda p: p[0] == 4 and fp.read_vi(p[1])[0] == seq, 12, start),
+              'no dig start acknowledgement', seq, bot.error)
         time.sleep(.64)
         seq += 1
         bot.player_action(2, *point, 1, seq)
