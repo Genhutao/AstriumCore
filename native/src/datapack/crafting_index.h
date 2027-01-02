@@ -37,6 +37,7 @@ class CraftingIndex {
     };
     using Terms = std::array<Term, 9>;
     DetailsById details_;
+    const mc_recipe_info* rocket_ = nullptr;
     struct Candidate {
         const mc_recipe_info* info;
         bool transmute;
@@ -182,9 +183,10 @@ public:
         : details_(std::move(details)) {
         by_first_.reserve(rows.size());
         for (const auto& row : rows) {
-            if (!row.info.result[0]) continue;
             std::string_view type(row.info.type);
             if (type.starts_with("minecraft:")) type.remove_prefix(10);
+            if (type == "crafting_special_firework_rocket" && !rocket_) rocket_ = &row.info;
+            if (!row.info.result[0]) continue;
             if (type == "crafting_shaped") {
                 append(row, true, false);
                 append(row, true, true);
@@ -195,6 +197,10 @@ public:
             }
         }
     }
+
+    // The special recipe has no declared result. Only consider it while
+    // present in the published pack, after explicit recipes have had priority.
+    [[nodiscard]] const mc_recipe_info* flight_rocket() const noexcept { return rocket_; }
 
     [[nodiscard]] const Details* details(const mc_recipe_info& info) const {
         const auto it = details_.find(info.id);

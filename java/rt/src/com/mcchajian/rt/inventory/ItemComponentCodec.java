@@ -69,6 +69,7 @@ public final class ItemComponentCodec {
     static final int POTION_CONTENTS = 49;
     static final int SUSPICIOUS_STEW_EFFECTS = 51;
     static final int TRIM = 54;
+    static final int FIREWORKS = 67;
 
     /** 空补丁的真实字节（{@code DataComponentPatch.EMPTY} 的编码）。 */
     public static final byte[] EMPTY_PATCH = {0, 0};
@@ -238,6 +239,7 @@ public final class ItemComponentCodec {
         if (meta.boxLock != null) ++count;
         if (meta.potionContents != null) ++count;
         if (meta.stewEffects != null) ++count;
+        if (meta.rocket != null) ++count;
         if (meta.trim != null) ++count;
         writeVarInt(out, count);
         // Both header counts precede the additions. Only the removed ids
@@ -320,6 +322,10 @@ public final class ItemComponentCodec {
             writeVarInt(out, BLOCK_ENTITY_DATA);
             meta.boxValues.write(out);
         }
+        if (meta.rocket != null) {
+            writeVarInt(out, FIREWORKS);
+            append(out, meta.rocket.wire());
+        }
         if (meta.containerContents != null) {
             writeVarInt(out, CONTAINER);
             append(out, meta.containerContents.wire());
@@ -389,6 +395,9 @@ public final class ItemComponentCodec {
                 switch (id) {
                     case SUSPICIOUS_STEW_EFFECTS:
                         meta.stewEffects = StewEffects.read(in);
+                        break;
+                    case FIREWORKS:
+                        meta.rocket = RocketFlight.read(in);
                         break;
                     case TRIM:
                         meta.runtimeSetDataComponent(TRIM, ArmorTrimValue.read(in));
@@ -484,7 +493,7 @@ public final class ItemComponentCodec {
                                         + "custom_data/max_stack_size/damage/unbreakable/"
                                         + "custom_name/item_name/lore/enchantments/"
                                         + "custom_model_data/repair_cost/"
-                                        + "enchantment_glint_override/intangible_projectile/glider/stored_enchantments/charged_projectiles/potion_contents/suspicious_stew_effects/trim/container）");
+                                        + "enchantment_glint_override/intangible_projectile/glider/stored_enchantments/charged_projectiles/potion_contents/suspicious_stew_effects/trim/fireworks/container）");
                 }
                 if (fields != null && (id < 0 || id >= fields.length || fields[id] == null ||
                         before - in.available() != fields[id].length)) {
@@ -635,6 +644,7 @@ public final class ItemComponentCodec {
         if (meta.intangibleProjectile) root.put("minecraft:intangible_projectile", new Nbt.CompoundTag());
         if (meta.chargedShots != null) root.put("minecraft:charged_projectiles", meta.chargedShots.disk());
         if (meta.potionContents != null) root.put("minecraft:potion_contents", meta.potionContents.disk());
+        if (meta.rocket != null) root.put("minecraft:fireworks", meta.rocket.disk());
         if (meta.stewEffects != null) root.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
         if (meta.trim != null) root.put("minecraft:trim", meta.trim.disk());
         if (meta.boxValues != null) root.put("minecraft:block_entity_data", meta.boxValues.disk());

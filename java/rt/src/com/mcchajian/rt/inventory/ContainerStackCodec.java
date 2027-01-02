@@ -223,6 +223,7 @@ public final class ContainerStackCodec {
                 || !Objects.equals(meta.boxLock, restored.boxLock)
                 || !Objects.equals(meta.potionContents, restored.potionContents)
                 || !Objects.equals(meta.stewEffects, restored.stewEffects)
+                || !Objects.equals(meta.rocket, restored.rocket)
                 || !Objects.equals(meta.trim, restored.trim)
                 || meta.unbreakable != restored.unbreakable
                 || !Objects.equals(meta.glider, restored.glider)
@@ -302,6 +303,7 @@ public final class ContainerStackCodec {
             if (meta.potionContents != null) {
                 components.put("minecraft:potion_contents", meta.potionContents.disk());
             }
+            if (meta.rocket != null) components.put("minecraft:fireworks", meta.rocket.disk());
             if (meta.stewEffects != null) {
                 components.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
             }
@@ -461,6 +463,7 @@ public final class ContainerStackCodec {
                         case CONTAINER -> wire = containerContents(nbt, value).wire();
                         case BLOCK_ENTITY_DATA, LOCK -> wire = ShulkerData.fromDisk(type, nbt.networkTag(value)).wire();
                         case POTION_CONTENTS -> wire = potionContents(value).wire();
+                        case FIREWORKS -> wire = rocketFlight(value).wire();
                         case SUSPICIOUS_STEW_EFFECTS -> wire = stewEffects(value).wire();
                         case TRIM -> wire = trimValue(value).wire();
                         default -> throw invalid("unsupported component " + key);
@@ -555,6 +558,21 @@ public final class ContainerStackCodec {
             slots.set(slot, nestedStack(nbt, fields.get("item"), false));
         }
         return ContainerContents.of(slots);
+    }
+
+    private static RocketFlight rocketFlight(Value value) {
+        var fields = value.compound();
+        var power = fields.get("flight_duration");
+        var stars = fields.get("explosions");
+        if (fields.size() != (power == null ? 0 : 1) + (stars == null ? 0 : 1)
+                || (stars != null && (stars.type != TAG_LIST || !stars.list().isEmpty()))) {
+            throw invalid("unsupported fireworks fields or explosion payload");
+        }
+        // The vanilla saved codec treats the signed TAG_Byte as unsigned.
+        int duration = power == null ? 0 : power.type == TAG_BYTE
+                ? (rangedInt(power, -128, 127, "rocket duration") & 255)
+                : rangedInt(power, 0, 255, "rocket duration");
+        return new RocketFlight(duration);
     }
 
     private static StewEffects stewEffects(Value value) {

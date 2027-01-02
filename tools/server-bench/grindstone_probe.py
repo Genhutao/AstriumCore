@@ -56,6 +56,10 @@ def content(body):
                 offset = reader.off
             elif kind == 51:
                 patch[kind] = [(varint(), varint()) for _ in range(varint())]
+            elif kind == 67:
+                power = varint()
+                require(0 <= power <= 255 and varint() == 0, 'invalid flight rocket')
+                patch[kind] = power
             elif kind in (13, 41):
                 size = varint()
                 patch[kind] = {varint(): varint() for _ in range(size)}

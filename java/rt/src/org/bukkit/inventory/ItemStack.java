@@ -1061,6 +1061,7 @@ public class ItemStack implements Cloneable,
             case 47:
             case 49:
             case 51:
+            case 67:
             case 73:
                 return;
             default:
@@ -1072,7 +1073,7 @@ public class ItemStack implements Cloneable,
     }
 
     /** {@link ItemMetaImpl} 补丁实际存储的组件 id（真实 774 patch 编码支持集）。 */
-    private static final int[] PATCH_TYPE_IDS = {0, 1, 3, 4, 6, 9, 11, 13, 17, 19, 21, 22, 34, 41, 47, 49, 51, 73};
+    private static final int[] PATCH_TYPE_IDS = {0, 1, 3, 4, 6, 9, 11, 13, 17, 19, 21, 22, 34, 41, 47, 49, 51, 67, 73};
 
     /** 真实线缆 id；非本运行时类型对象返回 -1。 */
     private static int componentId(final DataComponentType type) {

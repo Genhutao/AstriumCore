@@ -44,7 +44,7 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
  * legacy CustomItemTagContainer、本地化名、附魔冲突判定（exclusive_set 数据未接入）、
  * custom_model_data 的 flags/strings/colors 列表（只支持 legacy int）。
  */
-public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments, StewMeta, CrossbowMetaImpl, PotionMetaImpl, ShulkerMeta {
+public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments, RocketMeta, StewMeta, CrossbowMetaImpl, PotionMetaImpl, ShulkerMeta {
 
     /** {@code custom_name}（显示名）。 */
     Component customName;
@@ -76,6 +76,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
     ShulkerData boxLock;
     BasePotionContents potionContents;
     StewEffects stewEffects;
+    RocketFlight rocket;
     /** {@code trim}（盔甲纹饰；null = 无）。 */
     ArmorTrimValue trim;
     private static final String PUBLIC_VALUES = "PublicBukkitValues";
@@ -94,6 +95,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
     public ItemMetaImpl copy() {
         if (this instanceof ShulkerMeta box) return copyInto(new ShulkerMeta(box.material));
         if (this instanceof CrossbowMetaImpl) return copyInto(new CrossbowMetaImpl());
+        if (this instanceof RocketMeta) return copyInto(new RocketMeta());
         if (this instanceof StewMeta) return copyInto(new StewMeta());
         if (this instanceof PotionMetaImpl) return copyInto(new PotionMetaImpl());
         return copyInto(this instanceof BookEnchantments ? new BookEnchantments() : new ItemMetaImpl());
@@ -102,6 +104,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
     public static ItemMetaImpl forType(final org.bukkit.Material type) {
         if (ContainerContents.isShulker(type)) return new ShulkerMeta(type);
         if (type == org.bukkit.Material.CROSSBOW) return new CrossbowMetaImpl();
+        if (type == org.bukkit.Material.FIREWORK_ROCKET) return new RocketMeta();
         if (type == org.bukkit.Material.SUSPICIOUS_STEW) return new StewMeta();
         if (type == org.bukkit.Material.POTION || type == org.bukkit.Material.SPLASH_POTION
                 || type == org.bukkit.Material.LINGERING_POTION || type == org.bukkit.Material.TIPPED_ARROW)
@@ -142,6 +145,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         copy.boxLock = boxLock;
         copy.potionContents = potionContents;
         copy.stewEffects = stewEffects;
+        copy.rocket = rocket;
         copy.trim = trim;
         copy.customData = (customData == null) ? null : Nbt.copyCompound(customData);
         copy.version = version;
@@ -156,7 +160,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 && customModelData == null && maxStackSize == null
                 && !intangibleProjectile && chargedShots == null && containerContents == null && boxValues == null && boxLock == null
                 && repairCost == null && glintOverride == null && potionContents == null
-                && stewEffects == null && trim == null
+                && stewEffects == null && rocket == null && trim == null
                 && (customData == null || customData.isEmpty());
     }
 
@@ -1048,6 +1052,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 && java.util.Objects.equals(boxLock, other.boxLock)
                 && java.util.Objects.equals(potionContents, other.potionContents)
                 && java.util.Objects.equals(stewEffects, other.stewEffects)
+                && java.util.Objects.equals(rocket, other.rocket)
                 && java.util.Objects.equals(trim, other.trim)
                 && compoundEqual(customData, other.customData);
     }
@@ -1125,6 +1130,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         hash = 31 * hash + java.util.Objects.hashCode(boxLock);
         hash = 31 * hash + java.util.Objects.hashCode(potionContents);
         hash = 31 * hash + java.util.Objects.hashCode(stewEffects);
+        if (rocket != null) hash = 31 * hash + rocket.hashCode();
         hash = 31 * hash + java.util.Objects.hashCode(trim);
         hash = 31 * hash + (damage == null ? 0 : damage);
         hash = 31 * hash + (unbreakable ? 1 : 0);
@@ -1219,6 +1225,8 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 return potionContents;
             case ItemComponentCodec.SUSPICIOUS_STEW_EFFECTS:
                 return stewEffects;
+            case ItemComponentCodec.FIREWORKS:
+                return rocket;
             default:
                 return null;
         }
@@ -1300,6 +1308,12 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 } else {
                     throw new IllegalArgumentException("unsupported stew effects");
                 }
+                break;
+            case ItemComponentCodec.FIREWORKS:
+                if (value == null || value instanceof RocketFlight) rocket = (RocketFlight) value;
+                else if (value instanceof io.papermc.paper.datacomponent.item.Fireworks fireworks)
+                    rocket = RocketFlight.of(fireworks.effects(), fireworks.flightDuration());
+                else throw new IllegalArgumentException("Expected a fireworks component");
                 break;
             case ItemComponentCodec.TRIM:
                 if (value == null) {
