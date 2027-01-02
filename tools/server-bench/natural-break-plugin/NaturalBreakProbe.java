@@ -112,12 +112,58 @@ public final class NaturalBreakProbe extends JavaPlugin {
         check(block.getType() == Material.DIAMOND_ORE, "mutated snapshot leaked");
     }
 
+    private void act(Block block, String[] args) {
+        String name = args[2];
+        ItemStack item = tool(name);
+        var copy = item.clone();
+        var originalState = block.getBlockData().getAsString();
+        boolean broken = switch (args[1]) {
+            case "default" -> block.breakNaturally();
+            case "tool" -> block.breakNaturally(item);
+            case "defaultEffect" -> block.breakNaturally(true);
+            case "toolEffect" -> block.breakNaturally(item, true);
+            case "defaultXP" -> block.breakNaturally(false, true);
+            case "toolXP" -> block.breakNaturally(item, true, true);
+            case "force" -> block.breakNaturally(item, false, true, true);
+            default -> throw new IllegalArgumentException(args[1]);
+        };
+        check(broken == Boolean.parseBoolean(args[3]), "break result " + broken + " from " +
+                originalState + " to " + block.getBlockData().getAsString() + " in " + block.getWorld().getName());
+        check(copy.equals(item), "tool changed");
+    }
+
+    private void fill(Block block) {
+        var box = (org.bukkit.block.Container) block.getState();
+        var chest = box.getInventory();
+        chest.setItem(0, new ItemStack(Material.APPLE, 7));
+        var blade = new ItemStack(Material.IRON_SWORD);
+        blade.addUnsafeEnchantment(Enchantment.SHARPNESS, 3);
+        chest.setItem(7, blade);
+        check(chest.getItem(0).getAmount() == 7 && blade.equals(chest.getItem(7)), "container contents");
+    }
+
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         try {
             assertions = 0;
             Player player = (Player) sender;
-            Block block = player.getWorld().getBlockAt(15, -59, 5);
+            int y = player.getWorld().getEnvironment() == org.bukkit.World.Environment.NORMAL ? -59 : 221;
+            int x = args.length > 4 && args[4].equals("next") ? 16 : 15;
+            Block block = player.getWorld().getBlockAt(x, y, 5);
             if (args[0].equals("inspect")) inspect(player, block);
+            else if (args[0].equals("act")) act(block, args);
+            else if (args[0].equals("fill")) fill(block);
+            else if (args[0].equals("intact")) {
+                var chest = ((org.bukkit.block.Container) block.getState()).getInventory();
+                check(chest.getItem(0).getAmount() == 7 &&
+                        chest.getItem(7).getEnchantmentLevel(Enchantment.SHARPNESS) == 3, "chest lost items");
+            } else if (args[0].equals("blade")) {
+                long copies = player.getWorld().getEntitiesByClass(org.bukkit.entity.Item.class).stream()
+                        .map(org.bukkit.entity.Item::getItemStack)
+                        .filter(item -> item.getType() == Material.IRON_SWORD &&
+                                item.getEnchantmentLevel(Enchantment.SHARPNESS) == 3)
+                        .count();
+                check(copies == 1, "enchanted blade count " + copies);
+            }
             else throw new IllegalArgumentException(args[0]);
             sender.sendMessage("NB " + args[0] + " ok checks=" + assertions + " state=" + block.getType());
         } catch (Throwable failure) {

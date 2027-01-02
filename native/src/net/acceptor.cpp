@@ -143,6 +143,7 @@
 #include "../world/blast_trace.h"
 #include "../world/block_tags.h"
 #include "../bridge/command_blocks.h"
+#include "natural_break.h"
 #include "../world/collision_ray.h"
 #include "../world/ender_eye.h"
 #include "../world/ender_eye_storage.h"
@@ -19809,6 +19810,28 @@ bool managed_placement_pending() noexcept {
     return managed_placement_queued.load(std::memory_order_acquire);
 }
 
+// Retain the encoded patch storage until batch.reserve has copied it.
+static bool append_container_drops(const mc::containers::Snapshot& snapshot, StoredWindow& encoded,
+                                   std::span<mc_itemdrop_batch_entry> entries, std::uint32_t& size) {
+    encoded.storage = snapshot;
+    if (!encode_stored_window(encoded)) return false;
+    for (int i = 0; i < snapshot.slot_count; ++i) {
+        const auto& stack = snapshot.slots[static_cast<std::size_t>(i)];
+        if (stack.count <= 0) continue;
+        const int item_id = encoded.descriptors.top[i].item_id;
+        if (item_id <= 0) return false;
+        const auto& patch = encoded.patches[i];
+        const auto size_bytes = static_cast<std::uint32_t>(stack.payload.empty() ? 0 : patch.size());
+        constexpr int max_count = static_cast<int>(MC_ITEMDROP_MAX_STACK);
+        for (int remaining = stack.count; remaining > 0; remaining -= max_count) {
+            if (size == entries.size()) return false;
+            entries[size++] = {item_id, std::min(remaining, max_count),
+                               size_bytes ? patch.data() : nullptr, size_bytes};
+        }
+    }
+    return true;
+}
+
 static bool apply_managed_break(const ManagedPlacement& request, int decision,
                                 mc::containers::Snapshot&& snapshot) {
     if (decision == 0 || mc::containers::block_generation(request.store, request.position) !=
@@ -19832,25 +19855,8 @@ static bool apply_managed_break(const ManagedPlacement& request, int decision,
                         "pos=(%d,%d,%d) state=%u (container contents still drop)",
                         x, y, z, static_cast<unsigned>(request.before));
         }
-        // Reserve the *actual* component patches ahead of the block CAS. If a stack
-        // cannot be represented in the drop pool, leave the block and its NBT intact.
         StoredWindow encoded;
-        encoded.storage = snapshot;
-        if (!encode_stored_window(encoded)) return false;
-        for (int i = 0; i < snapshot.slot_count; ++i) {
-            const auto& stack = snapshot.slots[static_cast<std::size_t>(i)];
-            if (stack.count <= 0) continue;
-            const int item_id = encoded.descriptors.top[i].item_id;
-            if (item_id <= 0) return false;
-            const auto& patch = encoded.patches[i];
-            const auto size_bytes = static_cast<std::uint32_t>(stack.payload.empty() ? 0 : patch.size());
-            constexpr int max_count = static_cast<int>(MC_ITEMDROP_MAX_STACK);
-            for (int remaining = stack.count; remaining > 0; remaining -= max_count) {
-                if (size == entries.size()) return false;
-                entries[size++] = {item_id, std::min(remaining, max_count),
-                                   size_bytes ? patch.data() : nullptr, size_bytes};
-            }
-        }
+        if (!append_container_drops(snapshot, encoded, entries, size)) return false;
         if (drops.reserve(x + 0.5, y + 0.25, z + 0.5, entries.data(), size,
                           registered_drop_extension) != MC_ITEMDROP_OK) {
             return false;
@@ -19931,6 +19937,8 @@ static void publish_managed_block(const ManagedPlacement& request) {
         (void)broadcast_play_block_update(ox, oy, oz, other.after, dimension);
     }
 }
+
+#include "natural_break.inl"
 
 // Requeues do not constitute another attempt in the player-facing totals.
 struct ManagedResult {

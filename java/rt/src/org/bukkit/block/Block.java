@@ -92,17 +92,16 @@ public interface Block {
     org.bukkit.block.PistonMoveReaction getPistonMoveReaction();
     boolean breakNaturally();
     boolean breakNaturally(org.bukkit.inventory.ItemStack p0);
-    default boolean breakNaturally(boolean p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: Block.breakNaturally（缺方块掉落/破坏系统实现）");
+    default boolean breakNaturally(boolean triggerEffect) {
+        return breakNaturally(triggerEffect, false);
     }
-    boolean breakNaturally(boolean p0, boolean p1);
-    default boolean breakNaturally(org.bukkit.inventory.ItemStack p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: Block.breakNaturally（缺 ItemStack 实现）");
+    boolean breakNaturally(boolean triggerEffect, boolean dropExperience);
+    default boolean breakNaturally(org.bukkit.inventory.ItemStack tool, boolean triggerEffect) {
+        return breakNaturally(tool, triggerEffect, false);
     }
-    boolean breakNaturally(org.bukkit.inventory.ItemStack p0, boolean p1, boolean p2);
-    boolean breakNaturally(org.bukkit.inventory.ItemStack p0, boolean p1, boolean p2, boolean p3);
+    boolean breakNaturally(org.bukkit.inventory.ItemStack tool, boolean triggerEffect, boolean dropExperience);
+    boolean breakNaturally(org.bukkit.inventory.ItemStack tool, boolean triggerEffect, boolean dropExperience,
+                           boolean forceEffect);
     void tick();
     void fluidTick();
     void randomTick();

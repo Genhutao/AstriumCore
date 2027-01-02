@@ -577,6 +577,10 @@ public final class NativeBridge {
 
     /** Conditional same-dimension block writes, including managed block entity snapshots. */
     public static native int worldApplyCommandBlocks(int dimension, long[] edits, int count, boolean destroy);
+    /** Conditional block removal. Reserve all encoded drops before changing the cell. */
+    public static native boolean worldBreakNaturally(int dimension, int x, int y, int z,
+            int before, int after, long generation, int sibling, int[] stacks, byte[][] patches,
+            int experience, int effect);
     /** Queue experience for a committed break. A zero UUID denotes a break without a player. */
     public static native boolean worldBlockExperience(int dimension, int x, int y, int z,
             int amount, long triggerMost, long triggerLeast);

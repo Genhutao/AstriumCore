@@ -504,25 +504,21 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
     public org.bukkit.block.PistonMoveReaction getPistonMoveReaction() {
         return getBlockData().getPistonMoveReaction();
     }
-    public  boolean breakNaturally() {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.breakNaturally（缺方块掉落/破坏系统实现）");
+    @Override public boolean breakNaturally() {
+        return breakNaturally(null);
     }
-    public  boolean breakNaturally(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.breakNaturally（缺 ItemStack 实现）");
+    @Override public boolean breakNaturally(ItemStack tool) {
+        return breakNaturally(tool, false, false);
     }
-    public  boolean breakNaturally(boolean p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.breakNaturally（缺方块掉落/破坏系统实现）");
+    @Override public boolean breakNaturally(boolean triggerEffect, boolean dropExperience) {
+        return breakNaturally(null, triggerEffect, dropExperience);
     }
-    public  boolean breakNaturally(org.bukkit.inventory.ItemStack p0, boolean p1, boolean p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.breakNaturally（缺 ItemStack 实现）");
+    @Override public boolean breakNaturally(ItemStack tool, boolean triggerEffect, boolean dropExperience) {
+        return breakNaturally(tool, triggerEffect, dropExperience, false);
     }
-    public  boolean breakNaturally(org.bukkit.inventory.ItemStack p0, boolean p1, boolean p2, boolean p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: McBlock.breakNaturally（缺 ItemStack 实现）");
+    @Override public boolean breakNaturally(ItemStack tool, boolean triggerEffect, boolean dropExperience,
+                                             boolean forceEffect) {
+        return NaturalBlockBreak.apply(this, tool, triggerEffect, dropExperience, forceEffect);
     }
     public  void tick() {
         throw new UnsupportedOperationException(

@@ -72,6 +72,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../net/play_state.h"  // P0：World.save() 落盘期间持 store 写锁
 #include "attrs.h" // P1-12：mc_attrs_biome / mc_attrs_biome_name（群系数据）
 #include "command_blocks.h"
+#include "../net/natural_break.h"
 #include "store.h" // P1-12：mc_store_has_chunk / mc_store_chunk_bounds（光照/群系数据源）
 #include "../net/tile_inventory.h"
 #include "../datapack/crafting_index.h"
@@ -2827,6 +2828,40 @@ static jint apply_command_batch(JNIEnv* env, jint dim, jlongArray rows, jint cou
     env->GetByteArrayRegion(entities, 0, size, reinterpret_cast<jbyte*>(payload.data()));
     if (env->ExceptionCheck()) return mc::command::invalid_entity;
     return mc_command_templates_apply(store, data.data(), count, payload.data(), size);
+}
+
+jboolean JNICALL mc_jni_worldBreakNaturally(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+        jint before, jint after, jlong generation, jint sibling, jintArray stacks, jobjectArray patches,
+        jint xp, jint effect) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldBreakNaturally"), dim);
+    if (!store || !stacks || !patches || generation < 0) return JNI_FALSE;
+    const int n = env->GetArrayLength(patches);
+    if (n > mc::net::kMaxNaturalDrops || env->GetArrayLength(stacks) != 2 * n) return JNI_FALSE;
+    std::array<jint, 2 * mc::net::kMaxNaturalDrops> rows;
+    if (n) env->GetIntArrayRegion(stacks, 0, n * 2, rows.data());
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    std::vector<mc::net::NaturalDrop> drops(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        auto& drop = drops[i];
+        drop.item = rows[i*2];
+        drop.count = rows[i*2 + 1];
+        auto patch = static_cast<jbyteArray>(env->GetObjectArrayElement(patches, i));
+        if (env->ExceptionCheck()) return JNI_FALSE;
+        if (!patch) continue;
+        const auto size = env->GetArrayLength(patch);
+        if (size > mc::net::kMaxNaturalPatch) {
+            env->DeleteLocalRef(patch);
+            return JNI_FALSE;
+        }
+        drop.patch.resize(static_cast<std::size_t>(size));
+        if (size) env->GetByteArrayRegion(patch, 0, size, reinterpret_cast<jbyte*>(drop.patch.data()));
+        env->DeleteLocalRef(patch);
+        if (env->ExceptionCheck()) return JNI_FALSE;
+    }
+    return mc::net::break_naturally(store, x, y, z, before, after, generation,
+                                    sibling, drops, xp, effect) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldBreakNaturally", JNI_FALSE)
 }
 
 jboolean JNICALL mc_jni_worldBlockExperience(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
@@ -5731,6 +5766,14 @@ bool JvmHost::bind_bridge(std::string& error) {
                 if (env_->GetStaticMethodID(local,"worldPrecipitation","(IIII)I")) {
                     JNINativeMethod entry={const_cast<char*>("worldPrecipitation"),const_cast<char*>("(IIII)I"),
                                           to_jni_fn(&mc_jni_worldPrecipitation)};
+                    rc=env_->RegisterNatives(local,&entry,1);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                constexpr const char* signature = "(IIIIIIJI[I[[BII)Z";
+                if (env_->GetStaticMethodID(local,"worldBreakNaturally",signature)) {
+                    JNINativeMethod entry={const_cast<char*>("worldBreakNaturally"),const_cast<char*>(signature),
+                                           to_jni_fn(&mc_jni_worldBreakNaturally)};
                     rc=env_->RegisterNatives(local,&entry,1);
                 } else env_->ExceptionClear();
             }

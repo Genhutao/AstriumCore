@@ -1873,10 +1873,10 @@ static Status apply_block_locked(mc_chunk_store* store, Position pos, std::uint3
     const auto [cx, cz] = chunk_of(pos);
     auto& entries = repository[store][{cx, cz}];
     const auto* neighbor = chest && chest->neighbor ? &*chest->neighbor : nullptr;
-    (void)mc_world_dirty_mark_chunk(cx, cz);
+    (void)mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), cx, cz);
     if (neighbor && chunk_of(neighbor->position) != chunk_of(pos)) {
         const auto [x, y, z] = neighbor->position;
-        (void)mc_world_dirty_mark_block(x, y, z);
+        (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), x, y, z);
     }
     const auto [entry, inserted] = entries.try_emplace(pos);
     // 先 CAS 邻箱属性，主格失败则只撤销自己的写入；绝不把新 NBT 发布给失败的操作。
@@ -1937,7 +1937,7 @@ Status block_changed(const mc_chunk_store* store, Position pos, Kind before, Kin
     }
     if (removed) *removed = std::move(previous->snapshot);
     repository[store][chunk_of(pos)].insert_or_assign(pos, std::move(next));
-    (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+    (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), pos.x, pos.y, pos.z);
     return Status::ok;
 }
 
@@ -2051,7 +2051,7 @@ int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out,
                 const auto after = furnace_lit_state(state, lit ? 1 : 0);
                 if (after != 0 && mc::store_detail::compare_exchange(
                         store, pos.x, pos.y, pos.z, state, after) != 0) {
-                    (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+                    (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), pos.x, pos.y, pos.z);
                     final_state = after;
                     toggled = true;
                 } else {
@@ -2061,7 +2061,7 @@ int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out,
             if (modified || toggled) ++changed;
             if (!edits.empty() || toggled) out.push_back({pos, !edits.empty(), toggled, final_state});
         }
-        if (dirty) (void)mc_world_dirty_mark_chunk(chunk.first, chunk.second);
+        if (dirty) (void)mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), chunk.first, chunk.second);
     }
     return changed;
 }
@@ -2158,7 +2158,7 @@ std::vector<SlotEdit> diff_slot_edits(const Snapshot& before, const Snapshot& af
 }
 
 // 在锁内把 edit 应用到 entry（直接 update_entity，不重复加锁）；返回是否产生变更。
-bool apply_edits_locked(Entry& entry, Position pos, const Snapshot& before,
+bool apply_edits_locked(mc_chunk_store* store, Entry& entry, Position pos, const Snapshot& before,
                         const Snapshot& after, const int* cooldown, const bool* triggered,
                         const int* brew_time = nullptr, const int* brew_fuel = nullptr) {
     const std::vector<SlotEdit> edits = diff_slot_edits(before, after);
@@ -2174,7 +2174,7 @@ bool apply_edits_locked(Entry& entry, Position pos, const Snapshot& before,
     if (update_entity(edit, next) != Status::ok) return false;
     if (next.snapshot.revision == entry.snapshot.revision) return false;
     entry = std::move(next);
-    (void)mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4);
+    (void)mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), pos.x >> 4, pos.z >> 4);
     return true;
 }
 
@@ -2252,7 +2252,7 @@ bool transfer_compost_locked(mc_chunk_store* store, Position hopper_pos, Entry& 
     const Edit edit{hopper_pos, hopper.snapshot.revision, {&slot, 1}, nullptr, &kHopperCooldown};
     if (update_entity(edit, next) != Status::ok) return false;
     // 上下方向的两个坐标必在同一区块；即便概率未中，扣料与冷却也要保存。
-    if (mc_world_dirty_mark_chunk(bin.x >> 4, bin.z >> 4) != MC_WS_OK) return false;
+    if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), bin.x >> 4, bin.z >> 4) != MC_WS_OK) return false;
     auto& change = out.emplace_back();
     change.block_changed = true;
     change.block_position = bin;
@@ -2284,7 +2284,7 @@ void tick_brewing_stand(mc_chunk_store* store, Position pos, std::uint32_t state
         const ClockEdit step{entry.clock_offsets[0], &time, time - 1, 2};
         if (time > 1 && patch_clock(entry, std::span(&step, 1))) {
             entry.brew_checked_revision = entry.snapshot.revision;
-            (void)mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4);
+            (void)mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), pos.x >> 4, pos.z >> 4);
             return;
         }
     }
@@ -2342,7 +2342,7 @@ void tick_brewing_stand(mc_chunk_store* store, Position pos, std::uint32_t state
     const bool changed = slots_changed || before.brew_time != next.brew_time ||
                          before.brew_fuel != next.brew_fuel;
     if (changed) {
-        if (!apply_edits_locked(entry, pos, before, next, nullptr, nullptr,
+        if (!apply_edits_locked(store, entry, pos, before, next, nullptr, nullptr,
                                 &next.brew_time, &next.brew_fuel)) return;
         if (remainder) remainder->publish(mc_store_dimension(store));
     }
@@ -2353,7 +2353,7 @@ void tick_brewing_stand(mc_chunk_store* store, Position pos, std::uint32_t state
     }
     const bool toggled = updated != state && mc::store_detail::compare_exchange(
         store, pos.x, pos.y, pos.z, state, updated) != 0;
-    if (toggled) (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+    if (toggled) (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), pos.x, pos.y, pos.z);
     // A completion or interruption can expose another valid recipe immediately.
     // Spending the last charge must also allow a refill on the following tick.
     if ((toggled || updated == state) && (next.brew_time || !before.brew_time) &&
@@ -2536,7 +2536,7 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                                            toggled) != 0) {
                         state = toggled;
                         state_changed = true;
-                        (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+                        (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), pos.x, pos.y, pos.z);
                     }
                 }
 
@@ -2612,7 +2612,7 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                 const Edit edit{pos, ep->snapshot.revision, {&*added, 1}, nullptr,
                                                 &kHopperCooldown};
                                 if (update_entity(edit, next) != Status::ok ||
-                                    mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4) != MC_WS_OK ||
+                                    mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), pos.x >> 4, pos.z >> 4) != MC_WS_OK ||
                                     !mcchajian::bridge::hot::itemdrop_take_one(view)) break;
                                 *ep = std::move(next);
                                 moved = true;
@@ -2624,9 +2624,9 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                 if (!moved && cooldown != ep->snapshot.transfer_cooldown) {
                     const ClockEdit change{ep->clock_offsets[0], &ep->snapshot.transfer_cooldown, cooldown, 4};
                     if (patch_clock(*ep, std::span(&change, 1))) {
-                        (void)mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4);
+                        (void)mc_world_dirty_mark_chunk_dim(mc_store_dimension(store), pos.x >> 4, pos.z >> 4);
                     } else {
-                        (void)apply_edits_locked(*ep, pos, ep->snapshot, ep->snapshot, &cooldown, nullptr);
+                        (void)apply_edits_locked(store, *ep, pos, ep->snapshot, ep->snapshot, &cooldown, nullptr);
                     }
                 }
                 if (moved || state_changed) {
@@ -2657,7 +2657,7 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                             state = toggled;
                             triggered = true;
                             state_changed = true;
-                            (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+                            (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), pos.x, pos.y, pos.z);
                         }
                     }
                 } else if (!powered) {
@@ -2673,7 +2673,7 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                             state = toggled;
                             triggered = false;
                             state_changed = true;
-                            (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+                            (void)mc_world_dirty_mark_block_dim(mc_store_dimension(store), pos.x, pos.y, pos.z);
                         }
                     }
                 }
