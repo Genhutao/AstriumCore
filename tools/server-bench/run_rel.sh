@@ -285,6 +285,8 @@ else
   if [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-itemdrop-physics 180 python -B -X utf8 tools/server-bench/itemdrop_physics_checks.py \
       --dll "$BRIDGE_ABS" --world-dir "$WORLD" --out "$OUT"
+    run_logged rel-potion-storage 180 python -B -X utf8 tools/server-bench/potion_storage_checks.py \
+      --library "$BRIDGE_ABS"
     run_logged rel-light-parity 240 python -B -X utf8 native/tests/light_flat_parity.py \
       "$BRIDGE_ABS" --runs 20 --out "$OUT/light-flat.json"
     run_logged rel-chunk-metadata 240 python -B -X utf8 tools/server-bench/chunk_metadata_probe.py \
@@ -297,6 +299,7 @@ else
       --dll "$BRIDGE_ABS" --chunks 64 --rounds 1 --stress-limits --out "$OUT/store.json"
   else
     skip rel-itemdrop-physics "bridge or fixture world missing"
+    skip rel-potion-storage "bridge or fixture world missing"
     skip rel-light-parity "bridge or fixture world missing"
     skip rel-chunk-metadata "bridge or fixture world missing"
     skip rel-container-command "bridge or fixture world missing"
@@ -317,7 +320,7 @@ else
                 difficulty spawner_lifecycle)
   INTERACTION_CHECKS=(mining_tool field_tool nether_portal portal_travel portal_cooldown spawner blaze_fireball
                       creeper skeleton enderman daylight sunlight placement_receipt entity_exposure end_return
-                      natural_light fishing teleport_order tracking_stream)
+                      natural_light fishing teleport_order tracking_stream potion)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \
