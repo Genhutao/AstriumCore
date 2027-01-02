@@ -507,6 +507,47 @@ void check_shulker(const std::shared_ptr<const Tables>& tables) {
     reject_stack(fields({1,1,1,0,73,0}));
 }
 
+void check_rocket(const std::shared_ptr<const Tables>& tables) {
+    Client client(tables);
+    const int p = tables->protocol();
+    const auto packet = [&](Registry direction, int id) { return p == 773 ? id : tables->client(direction, id); };
+    const int rocket = tables->client(Registry::item, 1242);
+    const int component = p < 766 ? -1 : tables->client(Registry::component, 67);
+    const auto meta = packet(Registry::clientbound, 0x61);
+    const auto creative = packet(Registry::serverbound, 0x37);
+    const int index = p < 755 ? 7 : 8;
+    const int optional = p < 761 ? 17 : p == 761 ? 18 : p >= 766 && p <= 772 ? 20 : 19;
+    require(rocket > 0 && tables->client(Registry::entity, 53) >= 0 && (p < 766 || component >= 0),
+            "missing firework mapping");
+    for (int flight : {1, 2, 3}) {
+        const auto stack = fields({1,1242,1,0,67,flight,0});
+        const auto attach = [](int first, int integer, int boolean, const Bytes& item) {
+            auto row = join(fields({48,first,boolean - 1}), item);
+            return join(join(row, fields({first + 1,integer,300,first + 2,boolean,1})), {255});
+        };
+        auto wire = fields({1,rocket});
+        if (p < 766) {
+            wire = join(wire, p < 764 ? Bytes{1,10,0,0} : Bytes{1,10});
+            wire = join(wire, decode_hex("0a000946697265776f726b73010006466c69676874"));
+            wire = join(wire, fields({flight,0,0}));
+        } else wire = join(wire, fields({1,0,component,flight,0}));
+        require(convert(client, 0x61, attach(8, 19, 8, stack), meta) ==
+                attach(index, optional, p < 761 ? 7 : 8, wire), "wrong firework flight or owner");
+        inbound(client, creative, creative_frame(p, wire), 0x37, creative_frame(774, stack));
+        auto invalid = wire;
+        invalid[invalid.size() - (p < 766 ? 3 : 2)] = 4;
+        inbound(client, creative, creative_frame(p, invalid), -1);
+        invalid = wire;
+        if (p < 766) {
+            invalid.resize(invalid.size() - 2);
+            const auto list = join(invalid, decode_hex("09000a4578706c6f73696f6e730a000000000000"));
+            inbound(client, creative, creative_frame(p, list), 0x37, creative_frame(774, stack));
+            invalid = join(invalid, decode_hex("09000a4578706c6f73696f6e730a00000001000000"));
+        } else invalid.back() = 1;
+        inbound(client, creative, creative_frame(p, invalid), -1);
+    }
+}
+
 void check_hanging_frame(const std::shared_ptr<const Tables>& tables) {
     Client client(tables);
     const int p = tables->protocol();
@@ -636,6 +677,7 @@ void check_beacon(const std::shared_ptr<const Tables>& tables) {
 
 void check_merchant(std::shared_ptr<const Tables> tables) {
     check_hanging_frame(tables);
+    check_rocket(tables);
     check_beacon(tables);
     check_shulker(tables);
     Client client(tables);

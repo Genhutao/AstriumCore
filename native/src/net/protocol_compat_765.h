@@ -133,18 +133,45 @@ inline bool read_charges(Reader& in, int& count, WriteBuffer* result) {
 
 inline bool read_container(const Tables& tables, Reader& in, LegacyPatch* target);
 
+// A vanilla rocket without visual effects carries Flight and optionally an
+// empty Explosions list. Do not erase unsupported explosion data on import.
+inline bool read_rocket(Reader& in, WriteBuffer* result) {
+    std::uint8_t flight{}, kind{};
+    bool empty_list = false;
+    for (;;) {
+        if (in.read_u8(kind) != ok) return false;
+        if (!kind) break;
+        std::string_view key;
+        if (!prediction_name(in, key)) return false;
+        if (kind == 1 && key == "Flight" && !flight) {
+            if (in.read_u8(flight) != ok || flight < 1 || flight > 3) return false;
+        } else if (kind == 9 && key == "Explosions" && !empty_list) {
+            std::int32_t length{};
+            if (in.read_u8(kind) != ok || (kind != 0 && kind != 10) ||
+                in.read_i32(length) != ok || length) return false;
+            empty_list = true;
+        } else return false;
+    }
+    if (!flight) return false;
+    if (result) {
+        result->append_varint(flight);
+        result->append_varint(0);
+    }
+    return true;
+}
+
 inline bool read_item_tag(const Tables& tables, Reader& in, int item, int backend, bool& patched,
                           LegacyPatch* target) {
     bool enchanted = false, damaged = false, has_potion = false, repair = false, unbreakable = false;
     int charges = -1, charged = -1;
-    bool display = false, box = false;
+    bool display = false, box = false, rocket = false;
     std::string_view values;
     for (;;) {
         std::uint8_t kind{};
         std::string_view key;
         if (in.read_u8(kind) != ok) return false;
         if (!kind) return (enchanted || damaged || has_potion || repair || unbreakable || charges >= 0 ||
-                            display || box || !values.empty()) &&
+                            display || box || rocket || !values.empty()) &&
             (charges < 0 ? charged < 0 : charged == (charges > 0 ? 1 : 0));
         if (!prediction_name(in, key)) return false;
         if (kind == 10 && key == "display" && !display) {
@@ -154,6 +181,9 @@ inline bool read_item_tag(const Tables& tables, Reader& in, int item, int backen
             if (!read_values(in, values)) return false;
             if (target) write_box_data(target->add(0), false, values);
             patched = true;
+        } else if (kind == 10 && key == "Fireworks" && backend == 1242 && !rocket) {
+            if (!read_rocket(in, target ? &target->add(67) : nullptr)) return false;
+            rocket = patched = true;
         } else if (kind == 10 && key == "BlockEntityTag" && shulker(backend) && !box) {
             if (!read_container(tables, in, target)) return false;
             box = patched = true;
@@ -513,6 +543,16 @@ inline bool write_item(const Tables& tables, Reader& in, WriteBuffer& out, ItemF
             if (contained || !shulker(id) || count != 1 || in.read_varint(value) != ok ||
                 value != box_type || !read_box_data(in, false, block_values)) return false;
             break;
+        case 67: {
+            std::int32_t explosions{};
+            if (id != 1242 || in.read_varint(value) != ok || value < 1 || value > 3 ||
+                in.read_varint(explosions) != ok || explosions) return false;
+            field(out, 10, "Fireworks");
+            field(out, 1, "Flight");
+            out.append_u8(static_cast<std::uint8_t>(value));
+            out.append_u8(0);
+            break;
+        }
         case 73:
             if (contained || !shulker(id) || count != 1 || !write_container(tables, in, contents)) return false;
             break;

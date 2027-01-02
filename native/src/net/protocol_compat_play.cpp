@@ -386,6 +386,8 @@ class Payload {
             return true;
         case 58: return !depth && nbt765::shulker(item) && shulker_data();
         case 76: return !depth && nbt765::shulker(item) && shulker_lock();
+        case 67:  // Plain firework rocket. Flight and explosion count are both VarInts.
+            return item == 1242 && number(n, 3) && n > 0 && number(n, 0);
         case 73: {
             // The generic component allows 256 entries, but a shulker has
             // only 27 slots. The backend prohibits containers in containers.
