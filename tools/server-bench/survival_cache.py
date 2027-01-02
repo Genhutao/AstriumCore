@@ -82,8 +82,9 @@ def reopen(r, expected):
 
 
 def deposit(r):
-    from survival_stronghold import walk
-    from survival_supplies import clear_worksite
+    from survival_stronghold import eat, health, walk
+    from survival_hunt import Encounter
+    from survival_supplies import clear_worksite, worksite_targets
 
     def move(cell):
         walk(r, cell, patrol=bool(r.pocket.total('SHIELD')))
@@ -106,12 +107,26 @@ def deposit(r):
 
     # A separate oak, untouched by the branch for shield supplies.
     move((43, 70, -22))
-    r.select()
+    lookout = Encounter(r)
+
+    def cut(y, face):
+        # Six hand-mined logs take at least eighteen seconds. Check the
+        # movement packets between cuts, including enemies following the walk.
+        lookout.scan()
+        if worksite_targets(lookout)[1][0] <= 8.:
+            clear_worksite(r, minimum=1.5)
+        if health(r)[1] <= 17:
+            eat(r)
+        r.pocket.refresh()
+        # A log pickup can use the last free slot while the sword is drawn.
+        r.select('STICK' if EMPTY not in r.pocket.slots[9:45] else None)
+        r.dig((43, y, -23), 'oak_log', 60, face)
+
     for y in (71, 70):
-        r.dig((43, y, -23), 'oak_log', 60, 3)
+        cut(y, 3)
     r.step(43, 70, -23)
     for y in range(72, 76):
-        r.dig((43, y, -23), 'oak_log', 60, 0)
+        cut(y, 0)
     r.wait_for('OAK_LOG', 6)
     move((39, 67, -14))
     if r.pocket.total('SHIELD'):
