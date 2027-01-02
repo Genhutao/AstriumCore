@@ -4928,48 +4928,46 @@ bool parse_play_set_creative_mode_slot(const PacketView& packet,
         why = "play: Set Creative Mode Slot payload truncated (count)";
         return false;
     }
-    if (count <= 0) {
-        // 空栈：ItemStack 线缆只写一个 0，后面不允许再有字节。
-        if (!payload.empty()) {
-            why = "play: Set Creative Mode Slot trailing bytes after empty stack";
-            return false;
-        }
-        out.count = 0;
-        out.item_id = 0;
-        out.has_components = false;
-        return true;
-    }
-    std::int32_t item_id = 0;
-    if (payload.read_varint(item_id) != CodecError::none) {
-        why = "play: Set Creative Mode Slot payload truncated (itemId)";
+    if (count < 0 || count > 99) {
+        why = "play: invalid creative item count";
         return false;
     }
-    if (item_id < 0) {
-        why = "play: Set Creative Mode Slot negative itemId";
+    if (!count) {
+        if (payload.empty()) return true;
+        why = "play: trailing data after empty creative stack";
         return false;
     }
     out.count = count;
-    out.item_id = item_id;
-    std::int32_t added_components = 0;
-    if (payload.read_varint(added_components) != CodecError::none) {
-        why = "play: Set Creative Mode Slot payload truncated (addedComponents)";
+    if (payload.read_varint(out.item_id) != CodecError::none || out.item_id <= 0) {
+        why = "play: invalid creative item";
         return false;
     }
-    if (added_components > 0) {
-        out.has_components = true;  // 组件值长度不可知：调用方拒绝，不伪造
-        return true;
-    }
-    std::int32_t removed_components = 0;
-    if (payload.read_varint(removed_components) != CodecError::none) {
-        why = "play: Set Creative Mode Slot payload truncated (removedComponents)";
+    out.patch = payload.current();
+    out.patch_size = payload.remaining();
+    std::array<bool, 104> seen{};
+    std::int32_t added{}, removed{};
+    if (out.patch_size > 32768 || payload.read_varint(added) != CodecError::none ||
+        payload.read_varint(removed) != CodecError::none || added < 0 || added > 104 ||
+        removed < 0 || removed > 104 - added) {
+        why = "play: invalid creative patch size";
         return false;
     }
-    if (removed_components > 0) {
-        out.has_components = true;
-        return true;
+    out.has_components = added + removed != 0;
+    for (int i = 0; i < added + removed; ++i) {
+        std::int32_t type{}, length{};
+        if (payload.read_varint(type) != CodecError::none || type < 0 || type >= 104 || seen[type]) {
+            why = "play: unknown or duplicate creative component";
+            return false;
+        }
+        seen[type] = true;
+        if (i < added && (payload.read_varint(length) != CodecError::none || length < 0 ||
+                          !payload.advance(static_cast<std::size_t>(length)))) {
+            why = "play: invalid creative component length";
+            return false;
+        }
     }
     if (!payload.empty()) {
-        why = "play: Set Creative Mode Slot trailing bytes";
+        why = "play: trailing creative patch data";
         return false;
     }
     return true;

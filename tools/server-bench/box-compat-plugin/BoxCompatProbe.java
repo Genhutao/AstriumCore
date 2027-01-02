@@ -76,6 +76,11 @@ public final class BoxCompatProbe extends JavaPlugin {
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!(sender instanceof Player player) || args.length != 1) return false;
         var inv = player.getInventory();
+        if (args[0].equals("sync")) {
+            player.updateInventory();
+            sender.sendMessage("BOX sync end");
+            return true;
+        }
         if (args[0].equals("seed")) {
             inv.clear();
             inv.setItem(0, make(true));

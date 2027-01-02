@@ -540,10 +540,22 @@ public final class Nbt {
         }
     }
 
+    /** Share a single tag budget across all components and nested item stacks
+     * decoded from a bounded, in-memory source. */
+    static final class BoundedInput extends DataInputStream {
+        private final ReadBudget budget;
+
+        BoundedInput(byte[] input, int maxDepth, int maxTags) {
+            super(new ByteArrayInputStream(input));
+            budget = new ReadBudget(maxDepth, maxTags);
+        }
+    }
+
     /** 从流里读一个完整 tag（{@code u8 tagId + payload}）。 */
     public static Tag readTag(final DataInputStream in) throws IOException {
         final byte id = in.readByte();
-        return readPayload(in, id);
+        return in instanceof BoundedInput bounded ? readPayload(in, id, bounded.budget, 1)
+                : readPayload(in, id);
     }
 
     /**

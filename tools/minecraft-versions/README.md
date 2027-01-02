@@ -177,6 +177,32 @@ python -B -u $test @common --readback "$batch/boxes-live" --out "$batch/boxes-st
 
 2027-01-02 实测 39 个发行版、27 个协议、41 次登录含 2 次冷重启、164 次背包点击。原版服务端 JAR 共复读 5,182 帧、2,009 个区块和 46,256 个区段。另测 774 至 778 实际普通箭与光灵箭多重射击、同场观察和五个原版 JAR 的 4,480 帧。盒子验证覆盖生存背包、玩家存档和换版，不含创造模式写入、在世界中放置、采集或任意自定义组件。
 
+### 创造模式、箱锁和插件数据
+
+`--mode creative` 使用上面的红蓝两盒，逐版通过 Set Creative Mode Slot 写入新槽、清空旧槽，随后用插件和玩家存档核实原物品。原版协议允许成功写入后沿用客户端预测，因此探针另行请求一次背包同步核对。每次换版都先检查刚登录时收到的原有物品。以下命令沿用前文的 PowerShell 变量，三个模式各使用新目录。
+
+```powershell
+$boxes = @('--host', $exe, '--classes', 'java/rt/build/classes', '--demo', 'java/demo/build/classes',
+           '--world', $world, '--deps-cp', 'tools/codegen/deps-cp.txt', '--tables', "$run/tables")
+foreach ($mode in 'creative', 'state') {
+    python -u -B $test @boxes @common --mode $mode --out "$batch/box-$mode"
+    if ($LASTEXITCODE) { throw "$mode failed" }
+}
+python -u -B $test @boxes --java $java --mode reject --out "$batch/box-reject"
+```
+
+| 本地回环场景 | 2027-01-02 的验证结果 |
+|---|---|
+| [创造写入](../../build/tmp/continuation/versions/acceptance-creative/creative/report.json) | 39 个发行版共 164 次写入或清空，39 份原版 JAR 完整复读 5,820 帧。 |
+| [独立箱体状态](../../build/tmp/continuation/versions/acceptance-creative/state/report.json) | 82 次普通点击、82 次创造写入或清空。物品和箱体在同一插件键下分别保存 73 和 71，另核实盒名、钥匙名和第 27 格的 3 颗钻石。39 份原版 JAR 完整复读 5,148 帧。 |
+| [拒绝写入](../../build/tmp/continuation/versions/acceptance-creative/reject/report.json) | 325 次非法输入均要求收到原槽物品、完整菜单重同步和插件复核。随后完成 164 次合法点击。畸形包不交给原版复读。 |
+
+每个场景分别启动 256 格专用世界和普通超平坦世界，各自换版后再冷启动一次，共 41 次登录。两项原版回读各含 2,009 个区块、46,256 个区段。可用 `@common --mode state --readback "$batch/box-state" --out "$batch/box-state-replay"` 在新目录复读同一批帧。原版可将纯文本复合标签缩写为字符串。仅状态探针允许容器、槽位和装备包内指定的两个字面量做这种等价转换，其他字节仍须匹配。
+
+线缆上，1.16.2 至 1.20.4 的旧物品 NBT 只还原已验证可往返的字段。1.20.5 至 1.21.8 的箱体数据在 NBT 内携带方块实体名称，1.21.9 起改为前置注册表编号。1.21.1 及更早版本只能表示单一钥匙名。1.21.2 至 1.21.4 的锁条件内部使用 JSON 文本字符串，1.21.5 起使用 NBT 文本。旧客户端无法表达的额外锁条件不会被简化成无锁物品。
+
+创造写入先验证字段计数、长度和实际消耗，再检查背包与存盘往返。单件提交的组件补丁最多 32 KiB，NBT 限深 32、共 16,384 个标签。潜影盒最多 27 格，不允许嵌套潜影盒。未支持、会丢数据或畸形的输入不得用空白物品替代。独立 Java 测试 `CreativeStackCodecTest` 另覆盖 8 KiB 插件数据、相邻字段错位、中文、补充字符与空字符等 34 项。这组探针只验证物品、菜单和玩家存档，地面放置和采集另测。
+
 ## 1.17 至 1.21.10 原生接入可写的 1.21.11 世界
 
 | 普通宿主参数 | 可接入版本 | 动态注册表 | 主要差异 |

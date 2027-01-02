@@ -458,19 +458,16 @@ public final class InventoryBridge {
         return type == Material.POTION || type == Material.SPLASH_POTION || type == Material.LINGERING_POTION;
     }
 
-    // Called only after the native creative-mode gate and the untrusted, length-prefixed
-    // component codec have validated a single base potion. Reject unsupported combinations.
-    private static int setCreativePotion(int entityId, int menuSlot, int itemId, int potionId) {
+    // Only the connected player's creative-mode handler passes delimited
+    // patches here. Validate the entire stack before any event or mutation.
+    private static int setCreativePatch(int entityId, int menuSlot, int count, int itemId, byte[] patch) {
         PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) return CREATIVE_SET_NO_INVENTORY;
         ensureItemTables();
-        if (inventory == null || itemId <= 0 || itemId >= itemMaterials.length
-                || !isPotion(itemMaterials[itemId])) return CREATIVE_SET_BAD_ITEM;
+        if (itemId <= 0 || itemId >= itemMaterials.length) return CREATIVE_SET_BAD_ITEM;
         try {
             int slot = InventoryLayout.localSlotOf(menuSlot);
-            ItemStack stack = new ItemStack(itemMaterials[itemId], 1);
-            ItemMetaImpl meta = new ItemMetaImpl();
-            meta.potionContents = BasePotionContents.byId(potionId);
-            if (!stack.setItemMeta(meta) || !stack.hasItemMeta()) return CREATIVE_SET_BAD_ITEM;
+            ItemStack stack = CreativeStackCodec.decode(itemMaterials[itemId], count, patch);
             if (MenuActions.observesCreative()) return MenuActions.creative(entityId, menuSlot, stack);
             synchronized (inventory) {
                 if (inventoryOf(entityId) != inventory || !inventory.isContainerItemReliable(slot)) {

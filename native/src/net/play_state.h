@@ -2551,20 +2551,18 @@ bool parse_play_pick_item_from_entity(const PacketView& packet,
 //  线缆（paper-1.21.11.jar 真实 STREAM_CODEC 解码验证，J:/tmp/creative_codec）：
 //    short slotNum（**大端 2 字节**；ByteBufCodecs.SHORT）
 //    + ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC：
-//        VarInt(count)（<=0 = 空栈，后无字段）
-//        [+ VarInt(itemId) + VarInt(addedComponents) + 组件×N + VarInt(removedComponents)]
-//
-//  解析边界（本运行时不做"NBT/组件值"的通用跳过 —— 组件值的长度由各组件 codec
-//  决定，native 无注册表，**不猜**）：
-//    · added/removed 组件数 > 0 → `has_components = true`，由调用方**显式拒绝**
-//      （日志写明原因；普通方块/物品无组件，不影响用户实测场景）；
-//    · 结构非法（截断 / 多余字节 / 负 itemId）→ 返回 false（协议错误）。
+//        VarInt(count), zero for an empty stack
+//        [itemId, addedCount, removedCount, (id, length, value)*, removedIds*]
+//  The top-level 774 creative patch is length-delimited. Nested stacks use
+//  ordinary item codecs. The returned view borrows the packet's storage.
 // ---------------------------------------------------------------------------
 struct PlayCreativeModeSlot {
-    std::int32_t slot = -1;        // short slotNum；负值 = drop 路径（-1）
-    std::int32_t count = 0;        // ItemStack count；<=0 表示空栈/清槽
-    std::int32_t item_id = 0;      // 网络 item registry id（count>0 时有效）
-    bool has_components = false;   // 携带 DataComponent 补丁（本运行时显式拒绝）
+    std::int32_t slot = -1;
+    std::int32_t count = 0;
+    std::int32_t item_id = 0;
+    bool has_components = false;
+    const std::uint8_t* patch = nullptr;
+    std::size_t patch_size = 0;
 };
 
 bool parse_play_set_creative_mode_slot(const PacketView& packet,

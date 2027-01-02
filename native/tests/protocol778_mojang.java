@@ -258,7 +258,9 @@ final class Protocol778Mojang {
                 var again = codec.decode(encoded);
                 check(!encoded.isReadable(), "trailing re-encoded bytes");
                 encoded.readerIndex(0);
-                if (phase == 3 && !client && StockClick.matches(this.protocol, id)) {
+                if (phase == 3 && client && StockBoxLiterals.matches(this.protocol, id, wire, encoded)) {
+                    reordered++;
+                } else if (phase == 3 && !client && StockClick.matches(this.protocol, id)) {
                     StockClick.compare(wire, encoded, this.protocol);
                     reordered++;
                 } else if (packet instanceof ClientboundLevelChunkWithLightPacket) {

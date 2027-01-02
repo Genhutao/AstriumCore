@@ -188,7 +188,8 @@ public:
     // and the ordered socket writer uses outgoing(), with separate storage.
     bool incoming(PacketView& packet, std::string& why, int own_entity = -1,
                   float yaw = std::numeric_limits<float>::quiet_NaN(),
-                  float pitch = std::numeric_limits<float>::quiet_NaN());
+                  float pitch = std::numeric_limits<float>::quiet_NaN(),
+                  bool* rejected_creative = nullptr);
     bool outgoing(const std::uint8_t*& data, std::size_t& length, std::string& why);
     // Called by the connection owner only after the authoritative click.
     void confirm_classic_click(WriteBuffer& frames, bool committed);

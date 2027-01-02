@@ -20,6 +20,87 @@ final class StockTerrain {
     }
 }
 
+// Enabled only for the portable tile fixture. The official codecs can
+// compact plain NBT text to TAG_String. Permit exactly the two complete
+// fixture literals in that direction and require all other bytes unchanged.
+final class StockBoxLiterals {
+    private static final boolean ENABLED = Boolean.getBoolean("astrium.boxLiterals");
+    private record Literal(byte[] compound, byte[] string) {
+        static Literal of(String value) {
+            var text = value.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] string = new byte[3 + text.length];
+            string[0] = 8;
+            string[2] = (byte) text.length;
+            System.arraycopy(text, 0, string, 3, text.length);
+            byte[] compound = new byte[8 + string.length];
+            byte[] key = {10, 8, 0, 4, 't', 'e', 'x', 't'};
+            System.arraycopy(key, 0, compound, 0, key.length);
+            System.arraycopy(string, 1, compound, key.length, string.length - 1);
+            return new Literal(compound, string);
+        }
+
+        static Literal lockKey() {
+            // Inside the lock predicate this is a named tag. Its key
+            // follows the tag type in both encodings.
+            var key = "minecraft:custom_name".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            var literal = of("Key");
+            return new Literal(named(literal.compound(), key), named(literal.string(), key));
+        }
+
+        private static byte[] named(byte[] tag, byte[] key) {
+            byte[] result = new byte[tag.length + 2 + key.length];
+            result[0] = tag[0];
+            result[2] = (byte) key.length;
+            System.arraycopy(key, 0, result, 3, key.length);
+            System.arraycopy(tag, 1, result, 3 + key.length, tag.length - 1);
+            return result;
+        }
+    }
+    private static final Literal[] VALUES = {Literal.of("Vault"), Literal.of("Key"), Literal.lockKey()};
+
+    private static boolean starts(byte[] data, int i, byte[] expected) {
+        return i + expected.length <= data.length &&
+               java.util.Arrays.equals(data, i, i + expected.length, expected, 0, expected.length);
+    }
+
+    static boolean matches(int protocol, int id, ByteBuf original, ByteBuf encoded) {
+        if (!ENABLED || original.readableBytes() <= encoded.readableBytes()) return false;
+        // The fixture's names can occur only in menu contents, slot changes
+        // and the held item of an equipment update.
+        final int equipment = switch (protocol) {
+            case 766, 767 -> 0x5b;
+            case 768, 769 -> 0x60;
+            case 770, 771, 772 -> 0x5f;
+            case 773, 774 -> 0x64;
+            case 775, 776 -> 0x66;
+            case 777 -> 0x68;
+            case 778 -> 0x69;
+            default -> -1;
+        };
+        final int content = protocol < 770 || protocol == 778 ? 0x13 : 0x12;
+        if (equipment < 0 || (id != content && id != content + 2 && id != equipment)) return false;
+        byte[] a = ByteBufUtil.getBytes(original), b = ByteBufUtil.getBytes(encoded);
+        int i = 0, j = 0, changes = 0;
+        next: while (i < a.length && j < b.length) {
+            if (a[i] == b[j]) {
+                i++;
+                j++;
+                continue;
+            }
+            for (var value : VALUES) {
+                if (starts(a, i, value.compound()) && starts(b, j, value.string())) {
+                    i += value.compound().length;
+                    j += value.string().length;
+                    changes++;
+                    continue next;
+                }
+            }
+            return false;
+        }
+        return i == a.length && j == b.length && changes > 0;
+    }
+}
+
 // Shared by the pinned 755–778 stock replay drivers. The complete packets
 // already passed decode -> encode -> decode using the original release.
 // Locate the boundaries of the exact fixture stacks and compare each as raw

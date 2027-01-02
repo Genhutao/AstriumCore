@@ -27,7 +27,7 @@ SOURCES[774] = SOURCES[773]  # 1.21.11 control, using its own published class na
 CLICK_SOURCE = ROOT / 'native/tests/protocol_compat_click.java'
 
 
-def official(java, directory, release, traces, out, *, expected=None, terrain=None):
+def official(java, directory, release, traces, out, *, expected=None, terrain=None, box_literals=False):
     protocol = PER_VERSION.get(release) or RELEASE_PROTOCOL[release]
     require(protocol > 754 or terrain is None, 'the dedicated world always has sixteen sections')
     jar = (directory / release / 'server.jar').resolve(strict=True)
@@ -54,6 +54,8 @@ def official(java, directory, release, traces, out, *, expected=None, terrain=No
                    '-Djava.awt.headless=true', loopback_java_hosts(work), '--class-path', classpath,
                    str(driver), release,
                    *(str(trace) for trace in traces)]
+        if box_literals:
+            command.insert(1, '-Dastrium.boxLiterals=true')
         if terrain is not None:
             # One character per chunk, obtained from the separately checked
             # respawn sequence. A trip can revisit the same dimension.

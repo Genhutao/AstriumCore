@@ -121,43 +121,8 @@ class Payload {
         return number(n, 131068) && bytes(static_cast<unsigned>(n));
     }
 
-    bool nbt_string() {
-        std::uint16_t n{};
-        return in_.read_u16(n) == ok && in_.advance(n);
-    }
-
     bool tag(std::uint8_t kind, unsigned depth) {
-        if (depth > 32 || !tags_left_) return false;
-        --tags_left_;
-        switch (kind) {
-        case 1: return in_.advance(1);
-        case 2: return in_.advance(2);
-        case 3: case 5: return in_.advance(4);
-        case 4: case 6: return in_.advance(8);
-        case 8: return nbt_string();
-        case 7: case 11: case 12: {
-            const unsigned width = kind == 7 ? 1 : kind == 11 ? 4 : 8;
-            std::int32_t n{};
-            return in_.read_i32(n) == ok && n >= 0 && static_cast<unsigned>(n) <= in_.remaining() / width &&
-                   in_.advance(static_cast<unsigned>(n) * width);
-        }
-        case 9: {
-            std::uint8_t type{};
-            std::int32_t n{};
-            if (in_.read_u8(type) != ok || type > 12 || in_.read_i32(n) != ok ||
-                n < 0 || static_cast<unsigned>(n) > tags_left_) return false;
-            for (int i = 0; i < n; ++i) if (!tag(type, depth + 1)) return false;
-            return true;
-        }
-        case 10:
-            for (;;) {
-                std::uint8_t type{};
-                if (in_.read_u8(type) != ok) return false;
-                if (!type) return true;
-                if (!nbt_string() || !tag(type, depth + 1)) return false;
-            }
-        default: return false;
-        }
+        return nbt765::skip_tag(in_, kind, depth, tags_left_);
     }
 
     bool nbt() {
@@ -323,6 +288,40 @@ class Payload {
         return true;
     }
 
+    bool shulker_data() {
+        const bool legacy = tables_.protocol() < 773;
+        std::int32_t id{};
+        if ((!legacy || !to_backend_) && in_.read_varint(id) != ok) return false;
+        if (!legacy && full_tables_ && to_backend_) id = tables_.backend(Registry::block_entity, id);
+        if ((!legacy || !to_backend_) && id != nbt765::box_type) return false;
+        std::string_view values;
+        if (!nbt765::read_box_data(in_, legacy && to_backend_, values)) return false;
+        if (!legacy || to_backend_) {
+            id = full_tables_ && !to_backend_ ? tables_.client(Registry::block_entity, nbt765::box_type)
+                                              : nbt765::box_type;
+            if (id < 0) return false;
+            out_.append_varint(id);
+        }
+        nbt765::write_box_data(out_, legacy && !to_backend_, values);
+        return true;
+    }
+
+    bool shulker_lock() {
+        if (tables_.protocol() >= 770) return !in_.empty() && *in_.current() == 10 && nbt();
+        if (!tables_.format().pre_1_21_2()) return nbt765::json_key_lock(in_, out_, to_backend_);
+        std::string_view key;
+        if (to_backend_) {
+            std::uint8_t kind{};
+            if (in_.read_u8(kind) != ok || kind != 8 || !nbt765::read_string(in_, key)) return false;
+            nbt765::write_key_lock(out_, key);
+        } else {
+            if (!nbt765::read_key_lock(in_, key)) return false;
+            out_.append_u8(8);
+            nbt765::name(out_, key);
+        }
+        return true;
+    }
+
     bool component(int backend_id, unsigned depth, int item) {
         std::int32_t n{};
         std::uint8_t present{};
@@ -363,6 +362,8 @@ class Payload {
             if (!number(n, 256)) return false;
             for (int i = 0; i < n; ++i) if (!stack(depth + 1, true)) return false;
             return true;
+        case 58: return !depth && nbt765::shulker(item) && shulker_data();
+        case 76: return !depth && nbt765::shulker(item) && shulker_lock();
         case 73: {
             // The generic component allows 256 entries, but a shulker has
             // only 27 slots. The backend prohibits containers in containers.
@@ -409,7 +410,7 @@ class Payload {
     }
 
     bool stack(unsigned depth = 0, bool template_entry = false, bool required = false,
-               bool contained = false) {
+               bool contained = false, bool creative = false) {
         if (!tables_.format().item_components() && !in_book_entry_) {
             return to_backend_ ? nbt765::read_item(tables_, in_, out_, false)
                                : nbt765::write_item(tables_, in_, out_);
@@ -452,7 +453,25 @@ class Payload {
             if (!field(Registry::component, 0, &type) || seen[static_cast<unsigned>(type)]) return false;
             seen.set(static_cast<unsigned>(type));
             if (i < added && type == 73 && nbt765::shulker(id) && count != 1) return false;
-            if (i < added && !component(type, depth, id)) return false;
+            if (i < added) {
+                // The top-level creative patch is delimited from 1.21.5 on.
+                // Nested stacks remain ordinary. The converted component may
+                // change length when registry numbers or stack formats differ.
+                const bool delimited = creative && tables_.protocol() >= 770;
+                std::int32_t length{};
+                if (delimited && (in_.read_varint(length) != ok || length < 0 ||
+                                  static_cast<std::size_t>(length) > in_.remaining())) return false;
+                const auto available = in_.remaining(), begin = out_.size();
+                if (!component(type, depth, id)) return false;
+                if (delimited && available - in_.remaining() != static_cast<std::size_t>(length)) return false;
+                if (creative) {
+                    const auto end = out_.size();
+                    if (end - begin > 32768) return false;
+                    out_.append_varint(static_cast<int>(end - begin));
+                    auto* start = out_.raw().data();
+                    std::rotate(start + begin, start + end, start + out_.size());
+                }
+            }
         }
         return true;
     }
@@ -551,6 +570,12 @@ class Payload {
             const int key = tables_.backend(Registry::component, type);
             if (key < 0 || key >= 104 || seen[static_cast<unsigned>(key)]) return false;
             seen.set(static_cast<unsigned>(key));
+            if (key == 0 || key == 6 || (!contained && nbt765::shulker(item) && (key == 58 || key == 76))) {
+                const auto size = out_.size();
+                if (!component(key, contained ? 1U : 0U, item)) return false;
+                out_.raw().resize(size); // a prediction must not change the authoritative patch
+                continue;
+            }
             if (key == 4 && durable) {
                 if (!tooltip()) return false;
                 continue;
@@ -570,7 +595,7 @@ class Payload {
                 continue;
             }
             if (key == 73 && !contained && nbt765::shulker(item)) {
-                if (n > nbt765::box_slots || added != 1) return false;
+                if (n > nbt765::box_slots) return false;
                 for (int j = 0; j < n; ++j) if (!predicted_stack(true)) return false;
                 continue;
             }
@@ -2331,7 +2356,7 @@ public:
                 if (id == 0x19) return interact();
             }
             if (id == 0x32) return value() && in_.empty(); // invalid indices are resynced by the server
-            if (id == 0x37) return bytes(2) && stack() && in_.empty();
+            if (id == 0x37) return bytes(2) && stack(0, false, false, false, true) && in_.empty();
             if (id == 0x11) return click() && in_.empty();
             if (tables_.protocol() < 770 && (id == 0x08 || id == 0x07)) {
                 if (tables_.format().pre_1_19_3()) return legacy_chat_request();
@@ -2530,7 +2555,9 @@ public:
 };
 }  // namespace
 
-bool Client::incoming(PacketView& packet, std::string& why, int own_entity, float yaw, float pitch) {
+bool Client::incoming(PacketView& packet, std::string& why, int own_entity, float yaw, float pitch,
+                      bool* rejected_creative) {
+    if (rejected_creative) *rejected_creative = false;
     if (classic_world() && packet.id == 0x07) {
         Reader ack(packet.payload, packet.length);
         std::uint8_t window{}, accepted{};
@@ -2587,6 +2614,7 @@ bool Client::incoming(PacketView& packet, std::string& why, int own_entity, floa
         if (valid) input_flags_ = *flags;
     }
     if (!valid) {
+        if (rejected_creative) *rejected_creative = id == 0x37;
         why = "unsupported or malformed " + std::to_string(protocol()) +
               " serverbound PLAY packet " + std::to_string(packet.id);
         return false;

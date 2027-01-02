@@ -1431,7 +1431,7 @@ struct InventoryJni {
     jmethodID encode_stored_stack = nullptr;
     jmethodID stored_prototype_id = nullptr;
     jmethodID player_potion_payload = nullptr;
-    jmethodID set_creative_potion = nullptr;
+    jmethodID set_creative_patch = nullptr;
     jmethodID return_menu_cursor = nullptr;
     jmethodID smithing_trim = nullptr;
     jmethodID crafting_components = nullptr;
@@ -2317,7 +2317,7 @@ bool inventory_jni_ensure() {
     if (env->ExceptionCheck()) env->ExceptionClear();
     jni.player_potion_payload = env->GetStaticMethodID(jni.cls, "playerPotionPayload", "(III)[B");
     if (env->ExceptionCheck()) env->ExceptionClear();
-    jni.set_creative_potion = env->GetStaticMethodID(jni.cls, "setCreativePotion", "(IIII)I");
+    jni.set_creative_patch = env->GetStaticMethodID(jni.cls, "setCreativePatch", "(IIII[B)I");
     if (env->ExceptionCheck()) env->ExceptionClear();
     jni.smithing_trim = env->GetStaticMethodID(jni.cls, "smithingTrimPayload", "(Ljava/lang/String;[BII)[B");
     if (env->ExceptionCheck()) env->ExceptionClear();
@@ -2638,6 +2638,31 @@ int inventory_set_creative_item(int entity_id, int menu_slot, int count, int ite
     return static_cast<int>(inventory_call4(
         inventory_jni().set_creative_item, entity_id, menu_slot, count, item_id,
         "setCreativeItem", -9));
+}
+
+int inventory_set_creative_patch(int entity_id, const mc::net::PlayCreativeModeSlot& stack) {
+    InventoryJni& jni = inventory_jni();
+    if (!inventory_jni_ensure() || !jni.set_creative_patch || !stack.patch ||
+        stack.patch_size == 0 || stack.patch_size > 32768) return -9;
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (!env) return -9;
+    int result = -9;
+    const auto size = static_cast<jsize>(stack.patch_size);
+    jbyteArray patch = env->NewByteArray(size);
+    if (patch) {
+        env->SetByteArrayRegion(patch, 0, size, reinterpret_cast<const jbyte*>(stack.patch));
+        if (!env->ExceptionCheck())
+            result = env->CallStaticIntMethod(jni.cls, jni.set_creative_patch, entity_id, stack.slot,
+                                              stack.count, stack.item_id, patch);
+        env->DeleteLocalRef(patch);
+    }
+    if (env->ExceptionCheck()) {
+        inventory_jni_note_exception(env, "setCreativePatch");
+        result = -9;
+    }
+    inventory_detach(jni, attached);
+    return result;
 }
 
 /**
@@ -19021,7 +19046,12 @@ bool handle_play_set_creative_mode_slot(std::uint64_t conn_index,
     const auto t_start = std::chrono::steady_clock::now();
     mc::net::PlayCreativeModeSlot creative;
     if (!mc::net::parse_play_set_creative_mode_slot(packet, creative, why)) {
-        return false;  // 截断/多余字节/负 itemId = 协议错误
+        // This complete packet is already framed. A malformed creative stack
+        // must not clear an occupied slot or leave the client with a ghost.
+        ++runtime.creative_slot_packets;
+        ++runtime.creative_slot_rejected;
+        why.clear();
+        return inventory_send_container_sync(runtime.slot, conn_index, "invalid creative stack", false);
     }
     ++runtime.creative_slot_packets;
     // 1) 模式闸门：非创造模式直接拒绝（这是防作弊语义，不是"没实现"）。
@@ -19070,39 +19100,15 @@ bool handle_play_set_creative_mode_slot(std::uint64_t conn_index,
         }
         return true;
     }
-    // 2) 仅药水走下方校验过的组件 49 路径；不支持的药水补丁绝不降级为裸物品。
-    //    其余物品沿用既有 B18 基础 id/count 兼容路径并记录未建模组件。
-    const char* type = furnace_item_name_by_id(creative.item_id);
-    const bool potion = type && mc::brewing::may_place(0, type) &&
-                        !std::string_view(type).ends_with("glass_bottle");
-    int base_potion = -1;
-    if (potion && creative.has_components) {
-        // ServerboundSetCreativeModeSlot uses DELIMITED_STREAM_CODEC. Only a single
-        // base potion, with no removals or optional custom fields, is supported.
-        mc::net::Reader in(packet.payload, packet.length);
-        std::uint16_t slot = 0;
-        const auto expect = [&](int expected) {
-            std::int32_t actual = -1;
-            return in.read_varint(actual) == mc::net::CodecError::none && actual == expected;
-        };
-        if (in.read_u16(slot) != mc::net::CodecError::none || creative.count != 1 ||
-            !expect(1) || !expect(creative.item_id) || !expect(1) || !expect(0) || !expect(49) ||
-            !expect(5) || !expect(1) || in.read_varint(base_potion) != mc::net::CodecError::none ||
-            base_potion < 0 || !expect(0) || !expect(0) || !expect(0) || !in.empty()) {
-            ++runtime.creative_slot_rejected;
-            return true;
-        }
-    }
-    const bool components_unmodeled = creative.has_components && !potion;
     // 3) 写该玩家自己的服务端背包（entity_id 路由）。
     const std::int32_t entity_id =
         (runtime.slot != nullptr) ? runtime.slot->entity_id : 0;
     const auto t_jni = std::chrono::steady_clock::now();
-    int status = base_potion >= 0 ? inventory_call4(inventory_jni().set_creative_potion, entity_id,
-        creative.slot, creative.item_id, base_potion, "setCreativePotion", -3) :
-        inventory_set_creative_item(entity_id, creative.slot, creative.count, creative.item_id);
+    int status = creative.has_components
+        ? inventory_set_creative_patch(entity_id, creative)
+        : inventory_set_creative_item(entity_id, creative.slot, creative.count, creative.item_id);
     bool compat_path = false;
-    if (status == -1 && base_potion < 0) {
+    if (status == -1 && !creative.has_components && entity_id <= 0) {
         // multi-conn 接线前（PlayerRegistry.onJoin 尚无调用点）：BY_ENTITY_ID 为空。
         // 与既有放块/切槽一致走 current() 兼容路径，但**日志必须写明**，不静默降级。
         compat_path = true;
@@ -19134,13 +19140,7 @@ bool handle_play_set_creative_mode_slot(std::uint64_t conn_index,
         compat_path ? " | creative slot: entity inventory not registered -> using "
                       "current() compat path (multi-conn 接线后自动切回 entityId)"
                     : "";
-    // fix-recv-more（B18 放宽）：带 DataComponent 补丁的栈已按基础物品接受；
-    // 日志必须明确写出"组件补丁未保留"（可观测的降级，不是静默丢弃）。
-    const std::string component_note =
-        components_unmodeled
-            ? " | DataComponentPatch NOT preserved (base item applied; runtime has no "
-              "component registry -> no fabricated components)"
-            : "";
+    const std::string component_note = creative.has_components ? " | verified DataComponentPatch" : "";
     if (status == 1) {
         ++runtime.creative_slot_applied;
         if (runtime.creative_slot_detail_logs < kCreativeDetailLogLimit) {
@@ -19173,14 +19173,13 @@ bool handle_play_set_creative_mode_slot(std::uint64_t conn_index,
         return true;
     }
     ++runtime.creative_slot_rejected;
-    if (status == -5 && runtime.slot)
-        return inventory_send_container_sync(runtime.slot, conn_index, "creative event rejected");
     if (runtime.creative_slot_detail_logs < kCreativeDetailLogLimit) {
         ++runtime.creative_slot_detail_logs;
         const char* reason =
             (status == -1) ? "player inventory not registered"
             : (status == -2) ? "menu slot invalid (valid: 5..45; 0..4 are crafting slots)"
-            : (status == -3) ? "itemId not in item registry"
+            : (status == -3) ? "unsupported item or invalid component patch"
+            : (status == -5) ? "creative event rejected"
             : (status == -4) ? "count exceeds maxStackSize"
             : (status == -9) ? "inventory JNI bridge unavailable"
                               : "inventory bridge rejected";
@@ -19193,7 +19192,7 @@ bool handle_play_set_creative_mode_slot(std::uint64_t conn_index,
                 compat_note.c_str(),
                 static_cast<unsigned long long>(runtime.creative_slot_rejected));
     }
-    return true;
+    return inventory_send_container_sync(runtime.slot, conn_index, "creative write rejected", false);
 }
 
 // 处理一个 PLAY 阶段的 serverbound 包。返回 false = 协议错误（调用方断开）。
@@ -23927,11 +23926,17 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             bool ok = true;
             if (state == ConnectionState::play) {
                 auto* adapter = codec->compatibility.get();
+                bool rejected_creative = false;
                 ok = !adapter || adapter->incoming(packet, why,
                     play_runtime.slot ? play_runtime.slot->entity_id : -1,
-                    play_runtime.position.yaw, play_runtime.position.pitch);
+                    play_runtime.position.yaw, play_runtime.position.pitch, &rejected_creative);
                 const bool classic = adapter && adapter->classic_world();
-                if (ok && classic && packet.id == mc::net::kPlayServerboundWindowClick) {
+                if (!ok && rejected_creative) {
+                    ++play_runtime.creative_slot_packets;
+                    ++play_runtime.creative_slot_rejected;
+                    why.clear();
+                    ok = inventory_send_container_sync(play_runtime.slot, index, "unrepresentable creative stack", false);
+                } else if (ok && classic && packet.id == mc::net::kPlayServerboundWindowClick) {
                     play_runtime.classic_player_click_committed.reset();
                     const auto before = play_runtime.window_click_set_slots;
                     const auto rejected = play_runtime.window_click_rejected;

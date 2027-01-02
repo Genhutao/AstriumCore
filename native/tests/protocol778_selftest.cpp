@@ -350,6 +350,24 @@ void check_effects(Client& client, int p, int update, int remove, int block) {
 
 void check_villager(Client& client, int protocol, int metadata);
 
+// Independent producer for one-component SET_CREATIVE_MODE_SLOT fixtures.
+// 1.21.5+ puts a VarInt length before that top-level component value.
+Bytes creative_frame(int protocol, const Bytes& stack) {
+    if (protocol < 770) return join({0,36}, stack);
+    Reader in(stack.data(), stack.size());
+    std::int32_t n{};
+    for (int i = 0; i < 5; ++i) {
+        require(in.read_varint(n) == CodecError::none, "truncated test stack");
+        if (i == 2) require(n == 1, "single creative component expected");
+        if (i == 3) require(!n, "unexpected test removals");
+    }
+    Bytes packet{0,36};
+    packet.insert(packet.end(), stack.data(), stack.data() + in.position());
+    packet = join(packet, fields({static_cast<int>(in.remaining())}));
+    packet.insert(packet.end(), in.current(), stack.data() + stack.size());
+    return packet;
+}
+
 void check_shulker(const std::shared_ptr<const Tables>& tables) {
     Client output(tables);
     const int p = tables->protocol();
@@ -377,6 +395,38 @@ void check_shulker(const std::shared_ptr<const Tables>& tables) {
     for (std::size_t i = 0; i < stack.size(); ++i)
         convert(output, 0x14, join(header, Bytes(stack.begin(), stack.begin() + static_cast<std::ptrdiff_t>(i))), -1);
     const auto reject_stack = [&](const Bytes& invalid) { convert(output, 0x14, join(header, invalid), -1); };
+    // The lock name includes a double quote, a backslash, a tab, NUL,
+    // an ideograph and a surrogate pair, all in Java modified UTF-8.
+    const auto nested_literal = decode_hex("08000474657874000e225c09c080e992a5eda0bdedb491");
+    const auto lock = join(join(fields({1,596,1,0,76}), decode_hex(
+        "0a0a000a636f6d706f6e656e74730a00156d696e6563726166743a637573746f6d5f6e616d65")),
+        join(nested_literal, {0,0,0}));
+    const auto tile = join(fields({1,596,1,0,58,24}), decode_hex(
+        "0a0a00125075626c696342756b6b697456616c756573030008746573743a696e74000000470000"));
+    Client creative_writer(tables);
+    for (const auto& fixture : {tile, lock}) {
+        const auto encoded = make_packet(fixture);
+        inbound(creative_writer, creative, creative_frame(p, encoded), 0x37, creative_frame(774, fixture));
+    }
+    auto invalid_tile = tile;
+    invalid_tile[fields({1,596,1,0,58}).size()] = 1;
+    reject_stack(invalid_tile);
+    auto invalid_wire = make_packet(tile);
+    constexpr std::string_view values_key = "PublicBukkitValues";
+    const auto key_byte = std::search(invalid_wire.begin(), invalid_wire.end(), values_key.begin(), values_key.end());
+    require(key_byte != invalid_wire.end(), "missing shulker tile data");
+    *key_byte = 'X';
+    inbound(creative_writer, creative, creative_frame(p, invalid_wire), -1);
+    if (p < 770) {
+        auto extra = lock;
+        extra.pop_back();
+        reject_stack(join(extra, decode_hex("080005657874726100015800")));
+        if (p < 766) {
+            const auto display = join(fields({1,596,1,0,6,10}), join(nested_literal, {0}));
+            const auto legacy_name = make_packet(display);
+            inbound(creative_writer, creative, creative_frame(p, legacy_name), 0x37, creative_frame(774, display));
+        }
+    }
     auto too_many = join(prefix, {28});
     too_many.insert(too_many.end(), 28, 0);
     reject_stack(too_many);
@@ -399,24 +449,30 @@ void check_shulker(const std::shared_ptr<const Tables>& tables) {
                                     : fields({1,box,1,0,key,1,1,box,0,0});
         const auto overflow = join(fields({1,box,1,0,key,28}), Bytes(28,0));
         Client writer(tables);
-        inbound(writer, creative, join({0,36}, wire), 0x37, join({0,36}, stack));
+        inbound(writer, creative, creative_frame(p, wire), 0x37, creative_frame(774, stack));
+        if (p >= 770) {
+            inbound(writer, creative, join({0,36}, wire), -1);
+            auto truncated = creative_frame(p, wire);
+            truncated.pop_back();
+            inbound(writer, creative, truncated, -1);
+        }
         if (p >= 775) {
             const int diamond = tables->client(Registry::item, 898);
             const auto short_box = fields({1,box,1,0,key,2,0,1,diamond,3,0,0});
             require(make_packet(fields({1,596,1,0,73,2,0,3,898,0,0})) == short_box, "invalid optional template");
-            inbound(writer, creative, fields({0,36,1,box,1,0,key,1,2,diamond,1,0,0}), -1);
-            inbound(writer, creative, fields({0,36,1,box,1,0,key,1,1,0,1,0,0}), -1);
-            inbound(writer, creative, fields({0,36,1,box,1,0,key,1,1,diamond,0,0,0}), -1);
+            inbound(writer, creative, fields({0,36,1,box,1,0,key,6,1,2,diamond,1,0,0}), -1);
+            inbound(writer, creative, fields({0,36,1,box,1,0,key,6,1,1,0,1,0,0}), -1);
+            inbound(writer, creative, fields({0,36,1,box,1,0,key,6,1,1,diamond,0,0,0}), -1);
         }
         for (const auto& bad : {wrong, overflow}) {
-            inbound(writer, creative, join({0,36}, bad), -1);
+            inbound(writer, creative, creative_frame(p, bad), -1);
             if (p < 770) legacy_prediction(bad, false);
         }
         return;
     }
-    // NBT from a client is never accepted as creative shulker contents.
+    // Reconstruct only the typed subset. Do not pass through client NBT.
     Client writer(tables);
-    inbound(writer, creative, join({0,36}, wire), -1);
+    inbound(writer, creative, join({0,36}, wire), 0x37, creative_frame(774, stack));
     const auto offset = [&](std::string_view text) {
         auto it = std::search(wire.begin(), wire.end(), text.begin(), text.end());
         require(it != wire.end(), "missing shulker item field");
@@ -436,6 +492,7 @@ void check_shulker(const std::shared_ptr<const Tables>& tables) {
         auto corrupt = wire;
         corrupt.at(index) = value;
         legacy_prediction(corrupt, false);
+        inbound(writer, creative, join({0,36}, corrupt), -1);
     };
     change(list, 8);
     change(list + 4, 28);
@@ -567,9 +624,9 @@ void check_merchant(std::shared_ptr<const Tables> tables) {
         valid(fields({1,tool,1,0,damage,17}));
         return;
     }
-    // These precise NBT shapes may only occur in ignored predictions.
-    inbound(client, creative, join({0,36}, book), -1);
-    inbound(client, creative, join({0,36}, encoded(936, 1, false, 13, 33)), -1);
+    inbound(client, creative, join({0,36}, book), 0x37, fields({0,36,1,1244,1,0,41,3,1,23,1}));
+    inbound(client, creative, join({0,36}, encoded(936, 1, false, 13, 33)),
+            0x37, fields({0,36,1,936,1,0,13,3,1,33,1}));
     const auto start = fields({1,id(Registry::item, 1244),1}).size() + (p < 764 ? 3 : 1);
     const auto list = start + 21;
     const auto entry = list + 5;
@@ -1031,14 +1088,11 @@ void charged(int protocol, const char* directory) {
         auto expected_cursor = wire;
         if (protocol < 768) expected_cursor.insert(expected_cursor.begin(), {0xff,0,0xff,0xff});
         require(convert(client, 94, server, cursor) == expected_cursor, "changed crossbow charges");
-        auto input = wire, expected = server;
-        input.insert(input.begin(), {0,36});
-        expected.insert(expected.begin(), {0,36});
-        inbound(client, creative, input, 55, expected);
-        const auto one = fields({0,36,1,shot.crossbow,1,0,shot.charged,1,
+        inbound(client, creative, creative_frame(protocol, wire), 55, creative_frame(774, server));
+        const auto one = fields({1,shot.crossbow,1,0,shot.charged,1,
                                  protocol >= 775 ? shot.arrow : 1,protocol >= 775 ? 1 : shot.arrow});
-        inbound(client, creative, join(one, fields({2,0,shot.intangible,10,0,shot.intangible,10,0})), -1);
-        inbound(client, creative, join(one, fields({1,0,shot.intangible})), -1);
+        inbound(client, creative, creative_frame(protocol, join(one, fields({2,0,shot.intangible,10,0,shot.intangible,10,0}))), -1);
+        inbound(client, creative, creative_frame(protocol, join(one, fields({1,0,shot.intangible}))), -1);
         if (protocol >= 775) {
             inbound(client, creative, fields({0,36,1,shot.crossbow,1,0,shot.charged,1,1,shot.arrow,0,0}), -1);
             inbound(client, creative, fields({0,36,1,shot.crossbow,1,0,shot.charged,1,shot.arrow,0,0,0}), -1);
@@ -1223,13 +1277,13 @@ void patch_1206(Client& client, const Tables& tables) {
     // The 1.20.6 enchantments registry is static, with a different order.
     const auto creative = tables.client(Registry::serverbound, 55);
     inbound(client, creative, fields({0,36,1,834,1,0,9,2,13,3,22,2,1}),
-            55, fields({0,36,1,933,1,0,13,2,33,3,40,2}));
+            55, fields({0,36,1,933,1,0,13,5,2,33,3,40,2}));
     inbound(client, creative, fields({0,36,1,834,1,0,9,1,38,1,1}), -1);
     inbound(client, creative, fields({0,36,1,1093,0,0}), -1);
     for (int pattern = 1; pattern <= 16; ++pattern) {
         const int mapped = pattern < 4 ? pattern + 1 : pattern + 2;
         inbound(client, creative, fields({0,36,1,1,1,0,35,10,pattern,1}),
-                55, fields({0,36,1,1,1,0,54,10,mapped}));
+                55, fields({0,36,1,1,1,0,54,2,10,mapped}));
         auto expected = fields({1,1,1,0,35,10,pattern,1});
         expected.insert(expected.begin(), {0xff,0,0xff,0xff});
         require(convert(client, 0x5e, fields({1,1,1,0,54,10,mapped}), 0x15) == expected,
@@ -1285,7 +1339,7 @@ void patch_1204(Client& client, const Tables& tables) {
     auto item = decode_hex("002401bf06010a03000644616d6167650000000000");
     inbound(client, 0x2f, item, 0x37, fields({0,36,1,933,0,0}));
     item[item.size() - 2] = 27;
-    inbound(client, 0x2f, item, 0x37, fields({0,36,1,933,1,0,3,27}));
+    inbound(client, 0x2f, item, 0x37, fields({0,36,1,933,1,0,3,1,27}));
     item.pop_back();
     auto duplicate = decode_hex("03000644616d6167650000000000");
     item.insert(item.end(), duplicate.begin(), duplicate.end());
@@ -1317,7 +1371,7 @@ void json_1202(Client& client, const Tables& tables) {
     require(convert(client, 0x5e, fields({1,933,0,0}), 0x15) ==
             decode_hex("ff00ffff019a06010a03000644616d6167650000000000"), "764 default Damage");
     inbound(client, 0x2e, decode_hex("0024019a06010a03000644616d6167650000000700"),
-            0x37, fields({0,36,1,933,1,0,3,7}));
+            0x37, fields({0,36,1,933,1,0,3,1,7}));
     inbound(client, 0x2e, decode_hex("0024019a06010a03000644616d61676500000007010001780000"), -1);
     WriteBuffer want;
     want.append_string("{\"text\":\"x\"}");
@@ -1884,7 +1938,7 @@ void pre_config(Client& client, const Tables& tables) {
     }
     if (!tables.format().menu_state()) tool.erase(tool.begin() + 1);
     require(convert(client, 0x5e, fields({1,933,0,0}), slot) == tool, "pre-CONFIG default Damage");
-    inbound(client, creative, damaged, 0x37, fields({0,36,1,933,1,0,3,7}));
+    inbound(client, creative, damaged, 0x37, fields({0,36,1,933,1,0,3,1,7}));
     inbound(client, creative, decode_hex("0024019a06010a03000644616d6167650000000700"), -1);
     inbound(client, creative, decode_hex("0024019a06010a000003000644616d61676500000007010001780000"), -1);
     auto stew = decode_hex("ff00ffff01f808010a0000090007456666656374730a0000000101000845666665637449640a"
@@ -2123,7 +2177,7 @@ void earlier(int protocol, const char* path, const char* recipes) {
                 fields({1,3,0,0,0,2,1,0,54,1,1240,6,0,0,0}));
         inbound(client, 16, fields({1,3,0,0,0,2,0,1,star,1,0,3,0}), -1);
         inbound(client, creative, fields({0,36,1,star,1,0,4,0}), -1);
-        inbound(client, creative, fields({0,36,1,star,1,0,4,1}), 55, fields({0,36,1,1240,1,0,4}));
+        inbound(client, creative, fields({0,36,1,star,1,0,4,1}), 55, fields({0,36,1,1240,1,0,4,0}));
         require(convert(client, 94, fields({1,1340,1,0,51,1,9,140}), 90) ==
                 fields({1,before_garden ? 1234 : 1244,1,0,42,1,9,140}), "suspicious stew patch");
         require(convert(client, 128, {0,0,0,0,1}, 123) == Bytes{0,0,0,0}, "advancement flag");
@@ -2262,7 +2316,7 @@ void test(const char* path, const char* recipes, const char* output) {
             "new-only ID invented a 774 value");
 
     Client client(tables);
-    inbound(client, 57, fields({0,36,1,1416,1,1,6,8,0,1,65,11}), 55, fields({0,36,1,1240,1,1,6,8,0,1,65,11}));
+    inbound(client, 57, fields({0,36,1,1416,1,1,6,4,8,0,1,65,11}), 55, fields({0,36,1,1240,1,1,6,4,8,0,1,65,11}));
     inbound(client, 57, fields({0,36,1,1277,0,0}), -1);
     inbound(client, 57, fields({0,36,1,1416,0,1,42}), -1);
     inbound(client, 57, fields({0,36,1,1416,0,2,6,6}), -1);

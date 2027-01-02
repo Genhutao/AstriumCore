@@ -361,6 +361,13 @@ public final class ItemComponentCodec {
     enum Scope { ROOT, SLOT, PROJECTILE }
 
     static ItemMetaImpl readPatch(final java.io.DataInputStream in, final Scope scope) {
+        return readPatch(in, scope, null);
+    }
+
+    // Creative stack fields have lengths on the wire. Check what the ordinary
+    // decoder actually consumes, even when adjacent fields concatenate into
+    // another valid patch. Nested patches use the normal two-argument path.
+    static ItemMetaImpl readPatch(final java.io.DataInputStream in, final Scope scope, final byte[][] fields) {
         try {
             final ItemMetaImpl meta = new ItemMetaImpl();
             final int added = readVarInt(in);
@@ -374,6 +381,7 @@ public final class ItemComponentCodec {
             long seen = 0;
             for (int i = 0; i < added; ++i) {
                 final int id = readVarInt(in);
+                final int before = fields == null ? 0 : in.available();
                 if (id >= 0 && id < 64) {
                     if ((seen & (1L << id)) != 0) throw new IllegalStateException("Duplicate component " + id);
                     seen |= 1L << id;
@@ -477,6 +485,10 @@ public final class ItemComponentCodec {
                                         + "custom_name/item_name/lore/enchantments/"
                                         + "custom_model_data/repair_cost/"
                                         + "enchantment_glint_override/intangible_projectile/glider/stored_enchantments/charged_projectiles/potion_contents/suspicious_stew_effects/trim/container）");
+                }
+                if (fields != null && (id < 0 || id >= fields.length || fields[id] == null ||
+                        before - in.available() != fields[id].length)) {
+                    throw new java.io.IOException("Invalid component boundary at " + id);
                 }
             }
             if (removed != 0) {

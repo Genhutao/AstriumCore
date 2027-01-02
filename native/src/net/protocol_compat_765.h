@@ -6,71 +6,62 @@
 #include <cstring>
 #include <string_view>
 
-#include "protocol_compat.h"
+#include "protocol_compat_item_nbt.h"
 
 // 1.20.3/4 sends a presence boolean, item ID, signed byte count and an
 // unnamed, nullable NBT compound. Keep the conversion at the wire boundary.
 // No NBT bytes received from a client are copied into backend storage.
 namespace mc::net::protocol_compat::nbt765 {
-inline constexpr auto ok = CodecError::none;
+// A creative write is rebuilt from typed values. Never copy an opaque
+// client tag into a player save. Keep component order canonical even when
+// a legacy client serialized tag fields in a different order.
+struct LegacyPatch {
+    struct Entry { int type; WriteBuffer payload; };
+    std::vector<Entry> entries;
 
-// Names originate in the pinned vanilla registries and contain ASCII only.
-inline void name(WriteBuffer& out, std::string_view value) {
-    out.append_u16(static_cast<std::uint16_t>(value.size()));
-    out.append(value.data(), value.size());
-}
+    WriteBuffer& add(int id) {
+        entries.push_back({id, {}});
+        return entries.back().payload;
+    }
 
-inline void field(WriteBuffer& out, std::uint8_t type, std::string_view key) {
-    out.append_u8(type);
-    name(out, key);
-}
+    bool append(WriteBuffer& out, bool delimited) {
+        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+            return a.type < b.type;
+        });
+        out.append_varint(static_cast<int>(entries.size()));
+        out.append_varint(0);
+        int last = -1;
+        for (const auto& [type, value] : entries) {
+            if (type <= last || value.size() > 32768) return false;
+            last = type;
+            out.append_varint(type);
+            if (delimited) out.append_varint(static_cast<int>(value.size()));
+            if (!value.empty()) out.append(value.data(), value.size());
+        }
+        return true;
+    }
+};
 
-inline void integer(WriteBuffer& out, std::string_view key, int value) {
-    field(out, 3, key);
-    out.append_i32(value);
-}
-
-inline void string(WriteBuffer& out, std::string_view key, std::string_view value) {
-    field(out, 8, key);
-    name(out, value);
-}
-
-inline void list(WriteBuffer& out, std::string_view key, int count) {
-    field(out, 9, key);
-    out.append_u8(count ? 10 : 0);
-    out.append_i32(count);
-}
-
-// A click prediction never grants an item. Validate only the bounded vanilla
-// fields displayed by the server, without accepting a generic NBT tree.
-inline bool prediction_name(Reader& in, std::string_view& value) {
-    std::uint16_t length{};
-    const std::uint8_t* data{};
-    if (in.read_u16(length) != ok || !length || length > 64 || in.read_bytes(length, data) != ok)
-        return false;
-    value = std::string_view(reinterpret_cast<const char*>(data), length);
-    return true;
-}
-
-inline bool predicted_enchantments(const Tables& tables, Reader& in) {
+inline bool read_enchantments(const Tables& tables, Reader& in, WriteBuffer* result) {
     std::uint8_t kind{};
     std::int32_t count{};
     if (in.read_u8(kind) != ok || kind != 10 ||
         in.read_i32(count) != ok || count <= 0 || count > 43) return false;
     std::bitset<43> seen;
+    if (result) result->append_varint(count);
     for (int i = 0; i < count; ++i) {
         bool has_id = false, has_level = false;
+        unsigned id = 0;
+        std::uint16_t level{};
         for (int j = 0; j < 2; ++j) {
             std::string_view key;
             if (in.read_u8(kind) != ok || !prediction_name(in, key)) return false;
             if (kind == 2 && key == "lvl" && !has_level) {
-                std::uint16_t level{};
                 if (in.read_u16(level) != ok || !level || level > 255) return false;
                 has_level = true;
             } else if (kind == 8 && key == "id" && !has_id) {
                 std::string_view name;
                 if (!prediction_name(in, name)) return false;
-                unsigned id = 0;
                 while (id < seen.size() && tables.legacy_key(Registry::enchantment, id) != name) ++id;
                 if (id == seen.size() || seen[id]) return false;
                 seen.set(id);
@@ -78,6 +69,10 @@ inline bool predicted_enchantments(const Tables& tables, Reader& in) {
             } else return false;
         }
         if (in.read_u8(kind) != ok || kind) return false;
+        if (result) {
+            result->append_varint(static_cast<int>(id));
+            result->append_varint(level);
+        }
     }
     return true;
 }
@@ -102,10 +97,14 @@ inline constexpr bool shulker(int id) noexcept { return id >= 581 && id <= 597; 
 inline constexpr bool potion(int id) noexcept { return id == 1121 || id == 1291 || id == 1293 || id == 1294; }
 inline constexpr int box_slots = 27;
 
-inline bool predicted_charges(Reader& in, int& count) {
+inline bool read_charges(Reader& in, int& count, WriteBuffer* result) {
     std::uint8_t type{};
     if (in.read_u8(type) != ok || in.read_i32(count) != ok ||
         (count != 0 && count != 1 && count != 3) || type != (count ? 10 : 0)) return false;
+    // Legacy Multishot omits which shots are intangible. It may be
+    // predicted for display, but cannot be re-imported without a guess.
+    if (result && count != 1) return false;
+    if (result) result->append_varint(count);
     for (int i = 0; i < count; ++i) {
         bool id = false, amount = false;
         for (int j = 0; j < 2; ++j) {
@@ -115,6 +114,12 @@ inline bool predicted_charges(Reader& in, int& count) {
                 std::string_view arrow;
                 if (!prediction_name(in, arrow) || (arrow != "minecraft:arrow" && arrow != "minecraft:spectral_arrow"))
                     return false;
+                if (result) {
+                    result->append_varint(1);
+                    result->append_varint(arrow == "minecraft:arrow" ? 895 : 1292);
+                    result->append_varint(0);
+                    result->append_varint(0);
+                }
                 id = true;
             } else if (!amount && type == 1 && key == "Count") {
                 if (in.read_u8(type) != ok || type != 1) return false;
@@ -126,33 +131,61 @@ inline bool predicted_charges(Reader& in, int& count) {
     return true;
 }
 
-inline bool prediction_tag(const Tables& tables, Reader& in, int item, int backend, bool& patched) {
+inline bool read_container(const Tables& tables, Reader& in, LegacyPatch* target);
+
+inline bool read_item_tag(const Tables& tables, Reader& in, int item, int backend, bool& patched,
+                          LegacyPatch* target) {
     bool enchanted = false, damaged = false, has_potion = false, repair = false, unbreakable = false;
     int charges = -1, charged = -1;
+    bool display = false, box = false;
+    std::string_view values;
     for (;;) {
         std::uint8_t kind{};
         std::string_view key;
         if (in.read_u8(kind) != ok) return false;
-        if (!kind) return (enchanted || damaged || has_potion || repair || unbreakable || charges >= 0) &&
+        if (!kind) return (enchanted || damaged || has_potion || repair || unbreakable || charges >= 0 ||
+                            display || box || !values.empty()) &&
             (charges < 0 ? charged < 0 : charged == (charges > 0 ? 1 : 0));
         if (!prediction_name(in, key)) return false;
-        if (kind == 3 && key == "Damage" && !damaged && tables.damageable(item)) {
+        if (kind == 10 && key == "display" && !display) {
+            if (!read_display(in, target ? &target->add(6) : nullptr)) return false;
+            display = patched = true;
+        } else if (kind == 10 && key == values_key) {
+            if (!read_values(in, values)) return false;
+            if (target) write_box_data(target->add(0), false, values);
+            patched = true;
+        } else if (kind == 10 && key == "BlockEntityTag" && shulker(backend) && !box) {
+            if (!read_container(tables, in, target)) return false;
+            box = patched = true;
+        } else if (kind == 3 && key == "Damage" && !damaged && tables.damageable(item)) {
             std::int32_t amount{};
             if (in.read_i32(amount) != ok || amount < 0) return false;
             damaged = true;
             patched |= amount != 0;
+            if (amount && target) target->add(3).append_varint(amount);
         } else if (kind == 9 && !enchanted &&
                    ((key == "StoredEnchantments" && backend == 1244) ||
                     (key == "Enchantments" && tables.damageable(item)))) {
-            if (!predicted_enchantments(tables, in)) return false;
+            auto* enchantments = target ? &target->add(backend == 1244 ? 41 : 13) : nullptr;
+            if (!read_enchantments(tables, in, enchantments)) return false;
             enchanted = patched = true;
         } else if (kind == 8 && key == "Potion" && !has_potion && potion(backend)) {
             std::string_view value;
             if (!prediction_name(in, value) || (value != "minecraft:empty" &&
                 std::find(potion_names.begin(), potion_names.end(), value) == potion_names.end())) return false;
+            if (target) {
+                const auto entry = std::find(potion_names.begin(), potion_names.end(), value);
+                if (entry == potion_names.end()) return false;
+                auto& data = target->add(49);
+                data.append_u8(1);
+                data.append_varint(static_cast<int>(entry - potion_names.begin()));
+                data.append_u8(0);
+                data.append_varint(0);
+                data.append_u8(0);
+            }
             has_potion = patched = true;
         } else if (kind == 9 && key == "ChargedProjectiles" && backend == 1339 && charges < 0) {
-            if (!predicted_charges(in, charges)) return false;
+            if (!read_charges(in, charges, target ? &target->add(47) : nullptr)) return false;
             patched = true;
         } else if (kind == 1 && key == "Charged" && backend == 1339 && charged < 0) {
             if (in.read_u8(kind) != ok || kind > 1) return false;
@@ -160,9 +193,11 @@ inline bool prediction_tag(const Tables& tables, Reader& in, int item, int backe
         } else if (kind == 3 && key == "RepairCost" && !repair && tables.damageable(item)) {
             std::int32_t amount{};
             if (in.read_i32(amount) != ok || amount < 0) return false;
+            if (target) target->add(19).append_varint(amount);
             repair = patched = true;
         } else if (kind == 1 && key == "Unbreakable" && !unbreakable && tables.damageable(item)) {
             if (in.read_u8(kind) != ok || kind != 1) return false;
+            if (target) target->add(4);
             unbreakable = patched = true;
         } else return false;
     }
@@ -170,18 +205,26 @@ inline bool prediction_tag(const Tables& tables, Reader& in, int item, int backe
 
 // The item compound order is independent of slot order. Accept only the
 // flat vanilla schema and never recurse into another container or opaque tag.
-inline bool predicted_slot(const Tables& tables, Reader& in, std::bitset<box_slots>& seen) {
+using BoxItems = std::array<WriteBuffer, box_slots>;
+inline bool read_slot(const Tables& tables, Reader& in, std::bitset<box_slots>& seen, BoxItems* slots) {
     int item = -1, backend = -1;
     bool has_slot = false, tag = false;
-    std::uint8_t count{};
+    std::uint8_t count{}, slot{};
+    LegacyPatch patch;
     for (int field_number = 0; field_number <= 4; ++field_number) {
         std::uint8_t type{};
         if (in.read_u8(type) != ok) return false;
-        if (!type) return has_slot && count && backend > 0 && (!tables.damageable(item) || count == 1);
+        if (!type) {
+            if (!has_slot || !count || backend <= 0 || (tables.damageable(item) && count != 1)) return false;
+            if (!slots) return true;
+            auto& value = (*slots)[slot];
+            value.append_varint(count);
+            value.append_varint(backend);
+            return patch.append(value, false);
+        }
         std::string_view key;
         if (!prediction_name(in, key)) return false;
         if (type == 1 && key == "Slot" && !has_slot) {
-            std::uint8_t slot{};
             if (in.read_u8(slot) != ok || slot >= box_slots || seen[slot]) return false;
             seen.set(slot);
             has_slot = true;
@@ -195,17 +238,17 @@ inline bool predicted_slot(const Tables& tables, Reader& in, std::bitset<box_slo
             if (backend <= 0 || shulker(backend)) return false;
         } else if (type == 10 && key == "tag" && !tag && backend > 0) {
             bool ignored{};
-            if (!prediction_tag(tables, in, item, backend, ignored)) return false;
+            if (!read_item_tag(tables, in, item, backend, ignored, slots ? &patch : nullptr)) return false;
             tag = true;
         } else return false;
     }
     return false;
 }
 
-inline bool predicted_container(const Tables& tables, Reader& in) {
+inline bool read_container(const Tables& tables, Reader& in, LegacyPatch* target) {
     std::string_view key;
     std::uint8_t type{};
-    if (in.read_u8(type) != ok || type != 10 || !prediction_name(in, key) || key != "BlockEntityTag") return false;
+    std::string_view values, lock;
     bool items = false, id = false;
     for (;;) {
         if (in.read_u8(type) != ok) return false;
@@ -216,14 +259,35 @@ inline bool predicted_container(const Tables& tables, Reader& in) {
             if (in.read_u8(type) != ok || in.read_i32(count) != ok || count < 0 || count > box_slots ||
                 type != (count ? 10 : 0)) return false;
             std::bitset<box_slots> seen;
-            for (int i = 0; i < count; ++i) if (!predicted_slot(tables, in, seen)) return false;
+            BoxItems slots;
+            for (int i = 0; i < count; ++i) if (!read_slot(tables, in, seen, target ? &slots : nullptr)) return false;
+            if (target) {
+                auto& contents = target->add(73);
+                int end = box_slots;
+                while (end && !seen[end - 1]) --end;
+                contents.append_varint(end);
+                for (int i = 0; i < end; ++i) {
+                    if (!seen[i]) contents.append_u8(0);
+                    else contents.append(slots[i].data(), slots[i].size());
+                }
+            }
             items = true;
+        } else if (type == 10 && key == values_key) {
+            if (!read_values(in, values)) return false;
+            if (target) {
+                auto& block = target->add(58);
+                block.append_varint(box_type);
+                write_box_data(block, false, values);
+            }
+        } else if (type == 8 && key == "Lock" && lock.empty()) {
+            if (!read_string(in, lock)) return false;
+            if (target) write_key_lock(target->add(76), lock);
         } else if (type == 8 && key == "id" && !id) {
             if (!prediction_name(in, key) || key != "minecraft:shulker_box") return false;
             id = true;
         } else return false;
     }
-    return items && id == (tables.protocol() >= 757) && in.read_u8(type) == ok && !type;
+    return (items || !values.empty() || !lock.empty()) && id == (tables.protocol() >= 757);
 }
 
 inline bool read_item(const Tables& tables, Reader& in, WriteBuffer& out, bool prediction) {
@@ -233,46 +297,30 @@ inline bool read_item(const Tables& tables, Reader& in, WriteBuffer& out, bool p
         out.append_u8(0);
         return true;
     }
-    std::int32_t item{}, damage = 0;
+    std::int32_t item{};
     if (in.read_varint(item) != ok || item <= 0 || in.read_u8(count) != ok ||
-        count == 0 || count > 127 || in.read_u8(tag) != ok) return false;
+        count == 0 || count > 99 || in.read_u8(tag) != ok) return false;
     const int backend = tables.backend(Registry::item, item);
     if (backend <= 0) return false;
+    LegacyPatch patch;
     if (tag != 0) {
         std::uint16_t root{};
         if (tag != 10 || (tables.format().named_nbt() && (in.read_u16(root) != ok || root))) return false;
-        if (prediction) {
-            bool patched = false;
-            if (shulker(backend)) {
-                if (count != 1 || !predicted_container(tables, in)) return false;
-                patched = true;
-            } else if ((count != 1 && backend != 1293) ||
-                       !prediction_tag(tables, in, item, backend, patched)) return false;
-            if (patched) {
-                // No compatible component hashes. Let the authoritative
-                // menu supply the stack instead of fabricating a hash.
-                out.append_u8(0);
-                return true;
-            }
-        } else {
-            // Creative writes still require exactly one canonical Damage field.
-            constexpr std::uint8_t key[] = {3, 0, 6, 'D', 'a', 'm', 'a', 'g', 'e'};
-            const std::uint8_t* bytes{};
-            if (!tables.damageable(item) || in.read_bytes(sizeof(key), bytes) != ok ||
-                std::memcmp(bytes, key, sizeof(key)) != 0 || in.read_i32(damage) != ok || damage < 0 ||
-                in.read_u8(tag) != ok || tag != 0) return false;
+        bool patched = false;
+        auto* target = prediction ? nullptr : &patch;
+        if ((count != 1 && backend != 1293) ||
+            !read_item_tag(tables, in, item, backend, patched, target)) return false;
+        if (prediction && patched) {
+            // No compatible component hashes. Let the authoritative menu
+            // supply the stack instead of fabricating a hash.
+            out.append_u8(0);
+            return true;
         }
     }
     out.append_varint(prediction ? 1 : count);
     out.append_varint(backend);
     if (prediction) out.append_varint(count);
-    out.append_varint(damage ? 1 : 0);
-    out.append_varint(0);
-    if (damage) {
-        out.append_varint(3);
-        out.append_varint(damage);
-    }
-    return true;
+    return patch.append(out, !prediction);
 }
 
 inline bool effects(const Tables& tables, Reader& in, WriteBuffer& out) {
@@ -380,12 +428,8 @@ inline bool write_container(const Tables& tables, Reader& in, WriteBuffer& out) 
         if (!write_item(tables, in, entries, ItemForm::contained, i)) return false;
         ++used;
     }
-    field(out, 10, "BlockEntityTag");
     list(out, "Items", used);
     if (used) out.append(entries.data(), entries.size());
-    // From 1.18, BlockEntity.saveToItem also writes the block entity type.
-    if (tables.protocol() >= 757) string(out, "id", "minecraft:shulker_box");
-    out.append_u8(0);
     return true;
 }
 
@@ -426,12 +470,22 @@ inline bool write_item(const Tables& tables, Reader& in, WriteBuffer& out, ItemF
     std::int32_t damage{};
     // Delay bow enchantments to reproduce the stock compound entry order
     // independently of the order of 774's DataComponentPatch entries.
-    WriteBuffer bow_enchantments;
+    WriteBuffer bow_enchantments, display, contents;
+    std::string_view block_values, lock;
     for (int i = 0; i < added; ++i) {
         std::int32_t key{}, value{};
         if (in.read_varint(key) != ok || key < 0 || key >= 104 || seen[static_cast<unsigned>(key)]) return false;
         seen.set(static_cast<unsigned>(key));
         switch (key) {
+        case 0: {
+            std::string_view values;
+            if (!read_box_data(in, false, values)) return false;
+            write_values(out, values);
+            break;
+        }
+        case 6:
+            if (!write_display(in, display)) return false;
+            break;
         case 3:
             if (!tables.damageable(item) || in.read_varint(damage) != ok || damage < 0) return false;
             break;
@@ -455,13 +509,29 @@ inline bool write_item(const Tables& tables, Reader& in, WriteBuffer& out, ItemF
         case 51:
             if (id != 1340 || !effects(tables, in, out)) return false;
             break;
+        case 58:
+            if (contained || !shulker(id) || count != 1 || in.read_varint(value) != ok ||
+                value != box_type || !read_box_data(in, false, block_values)) return false;
+            break;
         case 73:
-            if (contained || !shulker(id) || count != 1 || !write_container(tables, in, out)) return false;
+            if (contained || !shulker(id) || count != 1 || !write_container(tables, in, contents)) return false;
+            break;
+        case 76:
+            if (contained || !shulker(id) || count != 1 || !read_key_lock(in, lock)) return false;
             break;
         default:
             return false;
         }
     }
+    if (!block_values.empty() || !contents.empty() || !lock.empty()) {
+        field(out, 10, "BlockEntityTag");
+        if (!block_values.empty()) write_values(out, block_values);
+        if (!contents.empty()) out.append(contents.data(), contents.size());
+        if (tables.protocol() >= 757) string(out, "id", box_name);
+        if (!lock.empty()) string(out, "Lock", lock);
+        out.append_u8(0);
+    }
+    if (!display.empty()) out.append(display.data(), display.size());
     if (!bow_enchantments.empty()) out.append(bow_enchantments.data(), bow_enchantments.size());
     if (tables.damageable(item)) integer(out, "Damage", damage);
     if (contained) out.append_u8(0);
