@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from mob_probe import parse_add_entity
 from survival_route_probe import (
     CACHE, EMPTY, OVEN, PLAYER, SEED, SURVIVAL_PACKETS, TABLE, Route, Survivor,
-    arguments, check, content, fp, item, login, profile, result, terrain, world,
+    arguments, check, content, fp, generation_protocol, item, login, profile, result, terrain, world,
 )
 from survival_stronghold import hashes, record_hash, runtime_hashes, saved_inventory
 
@@ -57,6 +57,7 @@ class MixedHost:
         peer = (PairedClient(self.miner, port, directory) if self.protocol <= 760
                 else self.miner.create(port, directory))
         peer.name = MINER
+        peer.generation = generation_protocol(self.protocol)
         peer.prepare_stage('coop', previous)
         return peer
 
@@ -149,6 +150,9 @@ def readback(args):
         for who, directory, protocol in zip(USERS, (source, source / MINER), report['protocols']):
             metadata = json.loads((directory / 'results.json').read_text(encoding='utf8'))
             wire = metadata['wire']
+            if 'generation_protocol' in wire:
+                check(wire['generation_protocol'] == generation_protocol(report['protocols'][1]),
+                      'cooperative generation settings disagree', who, stage)
             check(metadata['name'] == who and wire['protocol'] == protocol
                   and wire['stage'] == 'coop' and wire['source_stage'] == ('coop' if stage == 'resume' else None)
                   and record_hash(wire) == report['wire'][stage][who], 'changed wire record', who, stage)

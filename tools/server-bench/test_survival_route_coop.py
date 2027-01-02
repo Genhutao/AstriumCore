@@ -4,6 +4,7 @@ import unittest
 
 from functional_probe import vi
 from survival_coop_probe import Handoff
+from survival_route_probe import generation_protocol
 
 
 class CoopEvidenceTest(unittest.TestCase):
@@ -21,6 +22,12 @@ class CoopEvidenceTest(unittest.TestCase):
                 viewer.received(2, vi(entity) + vi(200) + vi(sequence))
         # The miner may also pick up genuine materials after the handoff.
         self.clients[1].received(2, vi(131) + vi(200) + vi(1))
+
+    def test_generation_minimum_includes_new_species_before_774(self):
+        for protocol in range(755, 774):
+            self.assertEqual(generation_protocol(protocol), protocol)
+        for protocol in range(774, 779):
+            self.assertIsNone(generation_protocol(protocol))
 
     def test_both_viewers_must_agree_on_the_recipient_and_count(self):
         self.exchange()

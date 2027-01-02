@@ -22,7 +22,7 @@ import time
 import functional_probe as fp
 import worldgen_probe as terrain
 from paper_probe_host import ROOT
-from survival_route_probe import PLAYER, Survivor, check, route_arguments, run_arguments, result
+from survival_route_probe import PLAYER, Survivor, check, generation_protocol, route_arguments, run_arguments, result
 
 sys.path.insert(0, str(ROOT / 'tools' / 'minecraft-versions'))
 from generate_native773 import KEYS
@@ -56,7 +56,7 @@ def itinerary(stage, source):
         return 'OE'
     if stage == 'home':
         return 'EO'
-    if stage in ('island', 'crystal', 'perch', 'dragon', 'egg'):
+    if stage in ('island', 'crystal', 'perch', 'dragon', 'egg', 'city'):
         return 'E'
     check(stage in ('coop', 'reserve', 'iron', 'armor', 'village', 'equipped', 'mine', 'supplies',
                     'stock', 'shields', 'cache', 'farm', 'harvest', 'shaft', 'room', 'frame'),
@@ -200,6 +200,9 @@ def check_trace(root, evidence, *, profile=None, expected_frames=None, observer=
     route = itinerary(stage, source)
     check(identity == PLAYER or stage == 'coop', 'only the cooperative route has a second player')
     check(source or stage in ('route', 'reserve', 'eye', 'coop'), 'non-initial stage without source')
+    if 'generation_protocol' in evidence and stage != 'coop':
+        check(evidence['generation_protocol'] == generation_protocol(protocol),
+              'incorrect compatibility generation setting', protocol)
     session = SessionEvidence(profile, fresh=source is None) if profile else None
     play_start = None
     identifiers = evidence.get('dimension_ids')
@@ -648,6 +651,7 @@ class Client(Survivor):
             data.update(stage=self.stage, source_stage=self.source_stage)
         if self.protocol < 767:
             data['structure_protocol'] = self.protocol
+        data['generation_protocol'] = self.generation
         check_trace(self.path.parent, data, profile=self.profile, identity=self.name)
         result(f"{self.profile.release} full wire capture, {len(self.terrain)} chunks, "
                f"{sum(self.outbound.values())} PLAY actions and replies")
@@ -655,11 +659,14 @@ class Client(Survivor):
 
 
 def replay(root, directory, java, out, *, release=None, tables=None):
+    from survival_stronghold import verify
+    return replay_wire(root, verify(root)['wire'], directory, java, out, release=release, tables=tables)
+
+
+def replay_wire(root, wire, directory, java, out, *, release=None, tables=None):
+    """Decode a recorded session after the caller verifies its journey or side expedition."""
     from verify_native773 import official
     from viaproxy import check_java
-    from survival_stronghold import verify
-    data = verify(root)
-    wire = data['wire']
     release = release or wire['release']
     check(RELEASE_PROTOCOL.get(release) == wire['protocol'], 'replay requires the same protocol')
     profile = Adapter(tables, wire['protocol'], release=release).profile if tables else None
@@ -674,6 +681,7 @@ def replay(root, directory, java, out, *, release=None, tables=None):
                   read_as=release, official=checked)
     (out / 'readback.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf8')
     result(f"{release} original codec readback including all {moves} movements")
+    return report
 
 
 def main(adapter=Adapter, versions=VERSIONS, default=770):

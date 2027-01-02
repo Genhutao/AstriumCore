@@ -87,6 +87,12 @@ def normal_difficulty(bot):
     return frame[1][0]
 
 
+def generation_protocol(protocol):
+    # The same explicit minimum controls new structure placement before
+    # 767 and the natural spawn species pool for older clients through 773.
+    return protocol if 755 <= protocol < 774 else None
+
+
 @contextmanager
 def world(args, out, resume=None):
     fresh = out / 'world'
@@ -122,10 +128,11 @@ def world(args, out, resume=None):
     if resume is None:
         cmd.extend(['--world-time', '6000'])
     compatibility = getattr(args, 'compatibility', None)
+    generation = generation_protocol(compatibility.protocol if compatibility else 774)
     if compatibility is not None and compatibility.protocol != 774:
         cmd.extend([f'--compat-{compatibility.protocol}', str(compatibility.folder)])
-        if compatibility.protocol < 767:
-            env['MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL'] = str(compatibility.protocol)
+    if generation is not None:
+        env['MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL'] = str(generation)
     metrics = None
     if getattr(args, 'metrics', False):
         from survival_route_metrics import ExpeditionMetrics
@@ -136,6 +143,7 @@ def world(args, out, resume=None):
         bot = Survivor(port) if compatibility is None else compatibility.create(port, out)
         try:
             if compatibility is not None:
+                bot.generation = generation
                 bot.prepare_stage(args.attempt.leg['stage'], resume, combat=args.blaze or args.pearls)
             wait_for_host(proc, log, args.startup_timeout)
             if metrics:
