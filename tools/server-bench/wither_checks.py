@@ -234,7 +234,12 @@ def natural(admin,runner):
                 hp=300.0,charged=False,ticks=0)
     frames=boss_meta(runner,start,wire)
     charges=[state[4] for state in frames]
-    check(charges==list(range(219,-1,-1)),'warmup metadata',charges)
+    # Acquisition can publish another full frame (including ticks=0)
+    # before the probe receives its reply. Verify every charging tick,
+    # then require any extra frames to represent a real head change.
+    check(charges[:220]==list(range(219,-1,-1)),'warmup metadata',charges)
+    for previous,current in zip(frames[219:],frames[220:]):
+        check(current[4]==0 and current[1:4]!=previous[1:4], 'idle metadata', previous, current)
     check(frames[-1][0]==300.,'full boss health',frames[-1])
     before=bar_state(runner,start)
     check(before['steps']==220 and before['last']==1.,'charge progress',before)

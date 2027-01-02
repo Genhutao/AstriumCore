@@ -2097,6 +2097,18 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
     }
 
+    public static void networkWitherEffect(int dimension, int wire, int target, int ticks) {
+        com.mcchajian.rt.bukkit.FireballEvents.witherEffect(dimension, wire, target, ticks);
+    }
+
+    public static int networkWitherTarget(int dimension, int wire, int target, boolean retaliation) {
+        return com.mcchajian.rt.entity.WitherActions.target(dimension, wire, target, retaliation);
+    }
+
+    public static boolean networkWitherBreak(int dimension, int wire, int x, int y, int z) {
+        return com.mcchajian.rt.entity.WitherActions.block(dimension, wire, x, y, z);
+    }
+
     public static void networkWitherBars(int[] rows) {
         com.mcchajian.rt.entity.WitherActions.bars(rows);
     }

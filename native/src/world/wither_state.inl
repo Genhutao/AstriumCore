@@ -55,13 +55,32 @@ bool action(int dim,int wire,int op,int value) {
         mc_entity_set_health(m->pool_slot,m->health);
     } else if (op>=3 && op<=5 && value!=wire) {
         boss.meta.targets[op-3]=value;
-        if (op==3) m->target_player=value;
+        if (op==3) {
+            m->target_player=value;
+            boss.blind=0;
+            boss.search=10;
+            boss.retaliation=0;
+        }
     } else return false;
+    ++boss.revision;
     if ((op==0 || op==2) && boss.meta.ticks>0) {
         boss.meta.targets={};
         m->target_player=0;
         boss.delays={20,10,15};
+        boss.retaliation=boss.destroy=boss.search=boss.blind=0;
+        boss.idle={};
     }
+    return true;
+}
+
+bool commit_target(int dimension,const Event& proposal,int resolved) {
+    auto* m=resolve(dimension,proposal.wire);
+    if (!m || m->pending_spawn || m->boss->revision!=proposal.revision ||
+        m->boss->meta.ticks>0 || resolved<=0 || proposal.wire==resolved) return false;
+    m->boss->meta.targets[0]=resolved;
+    m->target_player=resolved;
+    m->boss->blind=0;
+    ++m->boss->revision;
     return true;
 }
 

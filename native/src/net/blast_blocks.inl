@@ -12,9 +12,9 @@ struct Source {
     bool current() const {
         if (kind!=0 && !mc::rules::enabled(mc::rules::Id::MobGriefing)) return false;
         if (kind==4) return mc::mobs::creeper::active(dim,wire);
-        if (kind==11) return mc::mobs::wither::active(dim,wire);
+        if (kind==11 || kind==13) return mc::mobs::wither::active(dim,wire);
         if (kind==2) return wire>0 && mc::mobs::end::state().wire==wire;
-        if (kind==1) return fireball_tick::active(wire);
+        if (kind==1 || kind==12) return fireball_tick::active(wire);
         return wire>0 && mc::mobs::end::arena(dim).find(wire);
     }
 };
@@ -103,7 +103,8 @@ void drops(int dim,const Cell& cell,float yield) {
 }
 
 int commit(const Source& src,mc_chunk_store* store,Cells& candidates,float yield,Cells* ignition=nullptr) {
-    if (!src.current() || (src.kind==2 && candidates.empty()) || !approve(src,candidates,yield)) return -1;
+    if (!src.current() || (src.kind==2 && candidates.empty()) ||
+        (src.kind!=13 && !approve(src,candidates,yield))) return -1;
     std::size_t n=0;
     {
         std::lock_guard guard(play_store_write_mutex());
@@ -147,7 +148,22 @@ void ignite(const Source& src,mc_chunk_store* store,const Cells& candidates) {
     }
 }
 
-int explode(const Source& src,mc_chunk_store* store,float radius,bool fire) {
+// Charged skulls use a resistance cap on breakable blocks. Keep the
+// tag lookup out of individual ray steps, and fluids fully shielding.
+bool vulnerable_to_wither(std::uint32_t state) {
+    if (!mc::blast::known(state) || mc::blast::unbreakable(state) || mc::blast::has_fluid(state)) return false;
+    static const auto table=[] {
+        std::vector<std::uint8_t> vulnerable(mc_reg_block_count());
+        for (std::uint32_t block=0;block<vulnerable.size();++block)
+            if (const auto* name=mc_reg_block_name(block))
+                vulnerable[block]=!mc_block_tag_contains_name("minecraft:wither_immune",name);
+        return vulnerable;
+    }();
+    const auto id=mc_reg_block_of_state_exact(state);
+    return id<table.size() && table[id];
+}
+
+int explode(const Source& src,mc_chunk_store* store,float radius,bool fire,bool charged=false) {
     if (!store || !src.current()) return 0;
     const bool decay=mc::rules::enabled(src.kind==0 ? mc::rules::Id::BlockExplosionDropDecay :
                                                      mc::rules::Id::MobExplosionDropDecay);
@@ -169,9 +185,11 @@ int explode(const Source& src,mc_chunk_store* store,float radius,bool fire) {
             if (air) {
                 if (ignition.size()<mc::blast::kCandidateLimit) ignition.push_back(cell);
             } else if (candidates.size()<mc::blast::kCandidateLimit && allowed(cell.state,false)) {
-                if (!ritual || !trophy(src.dim,cell)) candidates.push_back(cell);
+                if ((!ritual || !trophy(src.dim,cell)) &&
+                    ((src.kind!=11 && src.kind!=12) || vulnerable_to_wither(cell.state)))
+                    candidates.push_back(cell);
             }
-        });
+        }, charged ? vulnerable_to_wither : nullptr);
     const int broken=commit(src,store,candidates,decay && radius>1.f ? 1.f/radius : 1.f,fire?&ignition:nullptr);
     if (broken>=0 && fire) ignite(src,store,ignition);
     return (std::max)(0,broken);

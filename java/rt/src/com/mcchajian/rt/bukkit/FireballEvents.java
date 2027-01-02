@@ -20,7 +20,8 @@ import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LargeFireball;
 import org.bukkit.entity.LivingEntity;
-import org.bukkit.entity.SizedFireball;
+import org.bukkit.entity.Fireball;
+import org.bukkit.entity.WitherSkull;
 import org.bukkit.entity.SmallFireball;
 import org.bukkit.event.block.BlockIgniteEvent;
 import org.bukkit.event.entity.EntityCombustByEntityEvent;
@@ -42,7 +43,7 @@ public final class FireballEvents {
         return dimension >= 0 && dimension <= 2 ? BukkitBridge.world(dimension) : null;
     }
 
-    public static SizedFireball source(World world, int wire) {
+    public static Fireball source(World world, int wire) {
         return world instanceof McWorld level && wire > 0 ? FireballView.byId(level, wire) : null;
     }
 
@@ -70,7 +71,7 @@ public final class FireballEvents {
             block = world.getBlockAt(x, y, z);
         } else {
             victim = PlayerRegistry.get(target);
-            if (victim == null) victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(target));
+            if (victim == null) victim = MobViews.byWire(world, target);
             if (victim == null) victim = CrystalView.byId(world, target);
             if (victim == null || victim.getWorld() != world || !victim.isValid()) return false;
         }
@@ -81,11 +82,27 @@ public final class FireballEvents {
 
     public static long prime(int dimension, int wire) {
         var shot = source(level(dimension), wire);
-        if (!(shot instanceof LargeFireball)) return -1;
+        if (!(shot instanceof LargeFireball || shot instanceof WitherSkull)) return -1;
         var event = new ExplosionPrimeEvent(shot);
         call(event);
         return event.isCancelled() || !shot.isValid() ? -1 :
                 DragonEvents.explosion(event.getRadius(), event.getFire());
+    }
+
+    /** A vetoed, shielded or lethal contact never reaches this stage. */
+    public static void witherEffect(int dimension, int wire, int target, int ticks) {
+        var world = level(dimension);
+        if (world == null || !(source(world, wire) instanceof WitherSkull skull) ||
+                target <= 0 || (ticks != 200 && ticks != 800)) return;
+        LivingEntity victim = PlayerRegistry.get(target);
+        if (victim == null) victim = MobViews.byWire(world, target);
+        if (victim == null || !victim.isValid() || victim.isDead() || victim.getWorld() != world) return;
+        var next = new org.bukkit.potion.PotionEffect(org.bukkit.potion.PotionEffectType.WITHER, ticks, 1);
+        var current = victim.getPotionEffect(next.getType());
+        if (current != null && (current.getAmplifier() > 1 ||
+                current.getAmplifier() == 1 && !current.isShorterThan(next))) return;
+        com.mcchajian.rt.entity.MobPotionEffects.give(victim, next,
+                org.bukkit.event.entity.EntityPotionEffectEvent.Cause.ATTACK);
     }
 
     private static boolean canDeflect(McPlayer player, McWorld world) {
@@ -135,6 +152,7 @@ public final class FireballEvents {
             case 23 -> DamageType.INDIRECT_MAGIC;
             case 27, 127 -> DamageType.MAGIC;
             case 48 -> DamageType.WITHER;
+            case 49 -> DamageType.WITHER_SKULL;
             case 31 -> DamageType.ON_FIRE;
             case 14 -> DamageType.FIREBALL;
             case 46 -> DamageType.UNATTRIBUTED_FIREBALL;
@@ -215,7 +233,7 @@ public final class FireballEvents {
         if (shot == null) shot = SkeletonArrows.source(world, wire);
         if (!burning(shot)) return 0;
         LivingEntity victim = PlayerRegistry.get(target);
-        if (victim == null) victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(target));
+        if (victim == null) victim = MobViews.byWire(world, target);
         if (!burnable(world, victim)) return 0;
         var event = new EntityCombustByEntityEvent(shot, victim, ticks / 20f);
         call(event);
@@ -224,7 +242,7 @@ public final class FireballEvents {
     }
 
     private static boolean burning(Entity shot) {
-        return shot instanceof SizedFireball fireball ? fireball.isIncendiary() :
+        return shot instanceof Fireball fireball ? fireball.isIncendiary() :
                 shot instanceof org.bukkit.entity.Arrow && shot.getFireTicks() > 0;
     }
 
@@ -240,6 +258,7 @@ public final class FireballEvents {
         return switch (kind) {
             case 0 -> CrystalView.byId(world, wire);
             case 1 -> FireballView.byId(world, wire) instanceof LargeFireball large ? large : null;
+            case 12 -> FireballView.byId(world, wire) instanceof WitherSkull skull ? skull : null;
             case 2 -> MobViews.byUuid(world, WireEntityUuid.MOB.encode(wire)) instanceof EnderDragon dragon
                     ? dragon : null;
             case 4 -> CreeperActions.source(world, wire);
@@ -251,7 +270,7 @@ public final class FireballEvents {
     /** Post-blast fire is a separate proposal for each candidate, after entity damage and block removal. */
     public static boolean ignite(int dimension, int wire, int kind, int x, int y, int z) {
         var world = level(dimension);
-        if (world == null || wire <= 0 || kind < 0 || kind > 4 && kind != 11) return false;
+        if (world == null || wire <= 0 || kind < 0 || kind > 4 && kind != 11 && kind != 12) return false;
         if (kind != 3 && BlockIgniteEvent.getHandlerList().getRegisteredListeners().length == 0) return true;
         Entity source;
         if (kind == 3) {
@@ -273,7 +292,7 @@ public final class FireballEvents {
                                int[] xyz) {
         if (wire <= 0 || xyz == null || xyz.length % 3 != 0 || xyz.length > 3 * 65536 ||
                 !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) ||
-                !Float.isFinite(yield) || yield < 0 || kind < 0 || kind > 4 && kind != 11 || kind == 3) return null;
+                !Float.isFinite(yield) || yield < 0 || kind < 0 || kind > 4 && kind != 11 && kind != 12 || kind == 3) return null;
         var world = level(dimension);
         if (world == null) return null;
         if (EntityExplodeEvent.getHandlerList().getRegisteredListeners().length == 0) {

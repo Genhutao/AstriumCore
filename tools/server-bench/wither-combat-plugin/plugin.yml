@@ -1,0 +1,11 @@
+name: WitherCombatProbe
+version: "1.0"
+main: probe.WitherCombatProbe
+api-version: "1.21"
+commands:
+  withercombat:
+    description: Observe Wither attack targets, skull projectiles and combat events
+    permission: withercombat.admin
+permissions:
+  withercombat.admin:
+    default: op

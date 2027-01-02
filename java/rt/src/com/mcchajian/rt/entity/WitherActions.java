@@ -128,6 +128,37 @@ public final class WitherActions {
         return MobViews.byWire(BukkitBridge.world(dimension), wire) instanceof Wither value ? value : null;
     }
 
+    public static int target(int dimension, int wire, int target, boolean retaliation) {
+        var boss = boss(dimension, wire);
+        if (boss == null || target <= 0) return 0;
+        var world = (McWorld)boss.getWorld();
+        LivingEntity next = PlayerRegistry.get(target);
+        if (next == null) next = MobViews.byWire(world, target);
+        if (next == null || next.getWorld() != world || !next.isValid()) return 0;
+        var reason = retaliation ? org.bukkit.event.entity.EntityTargetEvent.TargetReason.TARGET_ATTACKED_ENTITY :
+                next instanceof org.bukkit.entity.Player ? org.bukkit.event.entity.EntityTargetEvent.TargetReason.CLOSEST_PLAYER :
+                        org.bukkit.event.entity.EntityTargetEvent.TargetReason.CLOSEST_ENTITY;
+        var event = new org.bukkit.event.entity.EntityTargetLivingEntityEvent(boss, next, reason);
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins != null) plugins.call(event);
+        var resolved = event.getTarget();
+        return !event.isCancelled() && boss.isValid() && resolved != null && resolved != boss &&
+                resolved.getWorld() == world && resolved.isValid() ? resolved.getEntityId() : 0;
+    }
+
+    public static boolean block(int dimension, int wire, int x, int y, int z) {
+        if (org.bukkit.event.entity.EntityChangeBlockEvent.getHandlerList().getRegisteredListeners().length == 0)
+            return true;
+        var boss = boss(dimension, wire);
+        if (boss == null || !boss.getWorld().isChunkLoaded(x >> 4, z >> 4)) return false;
+        var hit = boss.getWorld().getBlockAt(x, y, z);
+        var event = new org.bukkit.event.entity.EntityChangeBlockEvent(boss, hit,
+                org.bukkit.Bukkit.createBlockData(org.bukkit.Material.AIR));
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins != null) plugins.call(event);
+        return !event.isCancelled() && boss.isValid();
+    }
+
     public static long prime(int dimension, int wire) {
         var boss = boss(dimension, wire);
         if (boss == null) return -1;

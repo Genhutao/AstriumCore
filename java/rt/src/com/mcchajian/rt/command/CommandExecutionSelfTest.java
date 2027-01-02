@@ -3851,6 +3851,8 @@ public final class CommandExecutionSelfTest {
         expectContains(op, "selector.small fireball nbt",
                 "/execute unless entity @e[type=small_fireball,nbt={Item:{id:'minecraft:fire_charge'}}]",
                 "Test passed, count: 1");
+        expectContains(op, "selector.wither skull nbt",
+                "/execute unless entity @e[type=wither_skull,nbt={dangerous:1b}]", "Test passed, count: 1");
         expectContains(op, "selector.creeper powers",
                 "/execute unless entity @e[type=creeper,nbt={powered:1b,ignited:1b,Fuse:40s,ExplosionRadius:2b}]",
                 "Test passed, count: 1");

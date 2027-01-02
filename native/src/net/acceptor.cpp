@@ -7611,6 +7611,7 @@ bool apply(const mc_worldtime& clock, mc_chunk_store* store, std::span<const mc_
            std::uint64_t now);
 }
 void settle_withers(int dimension);
+void wither_regain(int dim,int wire,int reason,double amount);
 void publish_wither_bars();
 namespace enderman_tick { void settle(int dim); }
 namespace projectile_tick {
@@ -9960,6 +9961,9 @@ struct ClientStateJni {
     jmethodID wither_bars = nullptr;
     jmethodID wither_prime = nullptr;
     jmethodID wither_heal = nullptr;
+    jmethodID wither_target = nullptr;
+    jmethodID wither_break = nullptr;
+    jmethodID wither_effect = nullptr;
     jmethodID villager_career = nullptr;
     jmethodID villager_work = nullptr;
     jmethodID animal_love = nullptr;
@@ -10418,6 +10422,9 @@ bool client_state_actions_ensure(std::string& why) {
     jni.wither_bars = optional("networkWitherBars","([I)V");
     jni.wither_prime = optional("networkWitherPrime","(II)J");
     jni.wither_heal = optional("networkWitherHeal","(IIID)D");
+    jni.wither_target = optional("networkWitherTarget","(IIIZ)I");
+    jni.wither_break = optional("networkWitherBreak","(IIIII)Z");
+    jni.wither_effect = optional("networkWitherEffect","(IIII)V");
     jni.villager_career = optional("networkVillagerCareer","(III)I");
     jni.villager_work = optional("networkVillagerWork","(IIZ)V");
     jni.animal_love = optional("networkAnimalLove", "(IIII)I");
@@ -21430,7 +21437,7 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
     // cancelled hits and fully blocked shots without arming a new timer.
     // A ghast blast is a separate area effect with its own plugin veto
     // and knockback, independent of the preceding projectile contact.
-    const bool ranged = ranged_source > 0 && (dtype==0 || dtype==14 || dtype==46);
+    const bool ranged = ranged_source > 0 && (dtype==0 || dtype==14 || dtype==46 || dtype==49);
     auto& status=mcchajian::bridge::hot::combat_state()->slots[pool_slot];
     const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
     const bool stronger=ranged && status.hurt_until_tick>now;
@@ -21468,7 +21475,8 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
     const int source = ranged_source > 0 ? ranged_source : -1;
     const auto* arrow=dtype==0 ? projectiles::by_id(source) : nullptr;
     const int owner = arrow ? arrow->mob_owner :
-                      dtype==9 && mc::mobs::creeper::active(slot->dimension,source) ? source :
+                      dtype==9 && (mc::mobs::creeper::active(slot->dimension,source) ||
+                                   mc::mobs::wither::active(slot->dimension,source)) ? source :
                       ranged_source>0 ? fireball_tick::owner(ranged_source) : 0;
     mc::net::append_play_damage_event(frame, slot->entity_id, dtype, owner>0 ? owner : source, source);
     mc::net::append_play_entity_status(frame, slot->entity_id, 2 /* hurt */);
@@ -22667,7 +22675,7 @@ void fireball_snapshots(int dim, int wire, std::vector<double>& out) {
         if (b.removed || b.dimension!=dim || (wire && wire!=b.wire)) continue;
         out.insert(out.end(),{static_cast<double>(b.wire),static_cast<double>(dim),
             static_cast<double>(b.owner),b.player?1.:0.,b.position.x,b.position.y,b.position.z,
-            b.velocity.x,b.velocity.y,b.velocity.z,b.power,static_cast<double>(b.age),b.fire?1.:0.,
+            b.velocity.x,b.velocity.y,b.velocity.z,b.power,static_cast<double>(b.age),(b.fire?1.:0.)+(b.charged?2.:0.),
             static_cast<double>(b.type())});
     }
 }

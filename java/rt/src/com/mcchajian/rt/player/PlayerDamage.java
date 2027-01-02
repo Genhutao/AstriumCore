@@ -128,6 +128,7 @@ public final class PlayerDamage {
             case 40 -> DamageType.STARVE;
             case 46 -> DamageType.UNATTRIBUTED_FIREBALL;
             case 48 -> DamageType.WITHER;
+            case 49 -> DamageType.WITHER_SKULL;
             default -> DamageType.GENERIC;
         };
     }

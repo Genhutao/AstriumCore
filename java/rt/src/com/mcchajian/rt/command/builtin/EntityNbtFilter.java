@@ -21,7 +21,7 @@ final class EntityNbtFilter {
             "Inventory", "EnderItems", "Item", "Age", "PickupDelay", "Owner", "Thrower", "Value",
             "Count", "LeftOwner", "HasBeenShot", "life", "inGround", "pickup", "damage", "crit",
             "powered", "ignited", "Fuse", "ExplosionRadius",
-            "PierceLevel", "item", "weapon", "Duration", "ExplosionPower", "ShowBottom",
+            "PierceLevel", "item", "weapon", "Duration", "ExplosionPower", "dangerous", "ShowBottom",
             "beam_target", "Invulnerable");
 
     private record Test(Nbt.CompoundTag filter, boolean negated) {}

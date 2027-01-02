@@ -68,7 +68,7 @@ void launch(const mc_mob_attack_event& ev, int dim, const PlaySlotPtr& target) {
 bool deflect(const PlaySlotPtr& player, int wire) {
     auto* b=find(wire);
     if (!b) return false;
-    if (b->small) return true; // Small fireballs do not accept a deflection.
+    if (b->small || b->skull) return true; // Only large fireballs can be returned.
     const auto tick=mcchajian::bridge::hot::host_tick(mc_bridge_current());
     const int actor=player->entity_id;
     const auto generation=b->generation;
@@ -107,7 +107,8 @@ bool publish(const PlaySlotPtr& player) {
         if (b.removed || b.dimension!=player->dimension ||
             !player->mob_scope.contains(static_cast<int>(std::floor(p.x))>>4,
                                         static_cast<int>(std::floor(p.z))>>4)) continue;
-        if (std::find(before.begin(),before.end(),b.wire)==before.end()) {
+        const bool added=std::find(before.begin(),before.end(),b.wire)==before.end();
+        if (added) {
             std::uint8_t uuid[16]{};
             mob_views::mob_entity_uuid(static_cast<std::uint32_t>(b.wire),uuid);
             uuid[2]='F'; uuid[3]='I'; uuid[4]='R'; uuid[5]='E';
@@ -120,6 +121,13 @@ bool publish(const PlaySlotPtr& player) {
             data.append_u8(0); data.append_u8(0); data.append_u8(0);
             data.append_varint(b.owner);
             packet_append(frame,kPlayClientboundAddEntity,data.raw());
+        }
+        if (b.skull && (added || b.charge_dirty)) {
+            WriteBuffer data;
+            data.append_varint(b.wire);
+            data.append_u8(8); data.append_varint(8); data.append_u8(b.charged ? 1 : 0);
+            data.append_u8(0xff);
+            packet_append(frame,kPlayClientboundSetEntityData,data.raw());
         }
         append_play_sync_entity_position(frame,b.wire,p.x,p.y,p.z,v.x,v.y,v.z,0,0,false);
         next.push_back(b.wire);
@@ -144,7 +152,7 @@ struct Cause {
     int owner;
     bool player;
     bool valid() const {
-        if (kind==1 || kind==3) return active(wire);
+        if (kind==1 || kind==3 || kind==12) return active(wire);
         if (kind==4) return mc::mobs::creeper::active(dimension,wire);
         if (kind==11) return mc::mobs::wither::active(dimension,wire);
         if (kind==5 || kind==7 || kind==8 || kind==10) return wire==0;
@@ -177,7 +185,9 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
     // Bound dragons have separate crystal-link damage and a durable death
     // record. A general explosion must not commit their reward twice.
     if (m.net_type==mc::mobs::wither::type &&
-        mc::mobs::wither::invulnerable(cause.dimension,m.wire_id,type==0)) return false;
+        (mc::mobs::wither::invulnerable(cause.dimension,m.wire_id,type==0) ||
+         (!cause.player && (cause.kind==11 || cause.kind==12) &&
+          mc::mobs::wither::active(cause.dimension,cause.owner)))) return 0;
     if (m.net_type==mc::mobs::kDragonType || !cause.valid() || m.health<=0 || m.pool_slot<0 ||
         mc_combat_hurt_time(m.pool_slot)>0 || !(amount>0) ||
         mc_mobs_pool_slot_of_wire(m.wire_id)!=m.pool_slot) return 0;
@@ -297,7 +307,9 @@ void explode(int dim, int wire, int kind, int actor, bool player, Vec center,
     }
     if (!cause.valid()) return;
     const auto x=static_cast<int>(std::floor(center.x)), z=static_cast<int>(std::floor(center.z));
-    const int broken=blast_blocks::explode({dim,wire,kind,center},store,static_cast<float>(radius),fire);
+    const auto* skull=kind==12 ? find(wire) : nullptr;
+    const int broken=blast_blocks::explode({dim,wire,kind,center},store,static_cast<float>(radius),fire,
+                                          skull && skull->charged);
     WriteBuffer frame;
     end_world::explosion_frame(frame,center.x,center.y,center.z,radius,broken);
     end_world::send_near(frame,dim,x,z);
@@ -518,29 +530,53 @@ void step(Ball& b,const Slots& players,const MobList& mobs) {
         if (call.failed("networkFireballHit") || !ok || b.removed) { b.removed=true; return; }
         if (before!=b.generation) return; // The plugin redirected a live projectile.
     }
-    const Cause cause{b.dimension,b.wire,b.small ? 3 : 1,b.owner,b.player};
-    const int type=cause.pool()>=0 ? 14 : 46;
+    const Cause cause{b.dimension,b.wire,b.skull ? 12 : b.small ? 3 : 1,b.owner,b.player};
+    const bool attributed=cause.pool()>=0;
+    const int type=b.skull ? 49 : attributed ? 14 : 46;
+    int skull_hit=0;
     if (victim) {
         if (!available_for_combat(victim) || victim->dimension!=b.dimension ||
             combat_has_pending_teleport(victim->entity_id) || arrow_player_contact(ray,victim)>=wall.t) {
             b.removed=true;
             return;
         }
-        const auto effects=survival_collect_effects(mcchajian::bridge::hot::ext_state(),
-            mcchajian::bridge::hot::host_tick(mc_bridge_current()),victim->entity_id);
-        const double base=b.small ? 5. : 6.;
-        const double amount=!b.player && b.owner ? scale_hostile_damage(base) : base;
-        if (effects.fire_resistance<0 && mc::rules::enabled(mc::rules::Id::FireDamage) &&
-            end_world::hurt(victim,type,b.wire,amount,"fireball") && b.small && b.generation==before)
-            combust(b,victim,nullptr);
+        if (b.skull) {
+            const double base=attributed ? 8. : 5.;
+            const auto slot=host_player_slot(target);
+            if (slot>=0 && end_world::hurt(victim,type,b.wire,
+                    b.player ? base : scale_hostile_damage(base),"wither_skull") &&
+                host_player_slot(target)==slot) skull_hit=mc_entity_health(slot)>0 ? 1 : 2;
+        } else {
+            const auto effects=survival_collect_effects(mcchajian::bridge::hot::ext_state(),
+                mcchajian::bridge::hot::host_tick(mc_bridge_current()),victim->entity_id);
+            const double base=b.small ? 5. : 6.;
+            const double amount=!b.player && b.owner ? scale_hostile_damage(base) : base;
+            if (effects.fire_resistance<0 && mc::rules::enabled(mc::rules::Id::FireDamage) &&
+                end_world::hurt(victim,type,b.wire,amount,"fireball") && b.small && b.generation==before)
+                combust(b,victim,nullptr);
+        }
     } else if (mob) {
-        const bool returned=!b.small && b.player && mob->net_type==mc::mobs::kGhastType;
-        if ((returned || !fire_immune(mob->net_type)) &&
-            damage_mob(cause,*mob,type,returned ? 1000. : b.small ? 5. : 6.,0.,b.velocity)==1 &&
-            b.small && b.generation==before) combust(b,{},mob);
+        if (b.skull) skull_hit=damage_mob(cause,*mob,type,attributed ? 8. : 5.,0.,b.velocity);
+        else {
+            const bool returned=!b.small && b.player && mob->net_type==mc::mobs::kGhastType;
+            if ((returned || !fire_immune(mob->net_type)) &&
+                damage_mob(cause,*mob,type,returned ? 1000. : b.small ? 5. : 6.,0.,b.velocity)==1 &&
+                b.small && b.generation==before) combust(b,{},mob);
+        }
     } else if (mc_store_get(store,wall.x,wall.y,wall.z)!=static_cast<std::uint32_t>(wall.state)) {
         b.removed=true;
         return;
+    }
+    if (b.removed || before!=b.generation) return;
+    if (skull_hit==2 && !cause.player && cause.owner>0)
+        wither_regain(b.dimension,cause.owner,2,5.);
+    if (skull_hit==1 && call.env && call.jni.wither_effect) {
+        const int difficulty=play_difficulty_state().difficulty;
+        if (difficulty>=2) {
+            call.env->CallStaticVoidMethod(call.jni.bootstrap_cls,call.jni.wither_effect,
+                                           b.dimension,b.wire,target,difficulty==3 ? 800 : 200);
+            (void)call.failed("networkWitherEffect");
+        }
     }
     if (b.removed || before!=b.generation) return;
     if (b.small) {
@@ -557,7 +593,8 @@ void step(Ball& b,const Slots& players,const MobList& mobs) {
         radius=std::bit_cast<float>(static_cast<std::uint32_t>(result));
         fire=(result>>32)&1;
     }
-    explode(b.dimension,b.wire,1,b.owner,b.player,b.position,radius,fire);
+    if (b.removed || b.generation!=before) return;
+    explode(b.dimension,b.wire,b.skull ? 12 : 1,b.owner,b.player,b.position,radius,fire);
     b.removed=true;
 }
 
@@ -575,6 +612,7 @@ void tick() {
     }
     pending=false;
     for (const auto& p : players) pending |= publish(p);
+    if (!pending) for (auto& b : balls) b.charge_dirty=false;
     std::erase_if(balls,[](const Ball& b){ return b.removed; });
 }
 } // namespace fireball_tick

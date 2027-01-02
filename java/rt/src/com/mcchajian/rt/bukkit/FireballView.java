@@ -23,7 +23,8 @@ import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LargeFireball;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
-import org.bukkit.entity.SizedFireball;
+import org.bukkit.entity.Fireball;
+import org.bukkit.entity.WitherSkull;
 import org.bukkit.entity.SmallFireball;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.util.BoundingBox;
@@ -31,7 +32,7 @@ import org.bukkit.util.Vector;
 
 /** Fireballs belong to the host. A deflection changes the owner but keeps this identity. */
 final class FireballView implements InvocationHandler {
-    private static final int LEGACY = 13, STRIDE = 14, LARGE = 52, SMALL = 118;
+    private static final int LEGACY = 13, STRIDE = 14, LARGE = 52, SMALL = 118, SKULL = 147;
     private static final double SMALL_SIZE = .3125;
     private static final WeakHashMap<UUID, WeakReference<FireballView>> VIEWS = new WeakHashMap<>();
     private static boolean supported = true;
@@ -39,21 +40,29 @@ final class FireballView implements InvocationHandler {
     private final McWorld world;
     private final int wire;
     private final UUID uuid;
-    private final SizedFireball handle;
-    private final boolean small;
+    private final Fireball handle;
+    private final EntityType type;
     private final double size;
     private final double[] row = new double[LEGACY];
     private long tick;
     private boolean removed;
 
-    private FireballView(McWorld world, int wire, UUID uuid, boolean small) {
+    private FireballView(McWorld world, int wire, UUID uuid, int kind) {
         this.world = world;
         this.wire = wire;
         this.uuid = uuid;
-        this.small = small;
-        size = small ? SMALL_SIZE : 1;
-        var api = small ? SmallFireball.class : LargeFireball.class;
-        handle = (SizedFireball) Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, this);
+        type = switch (kind) {
+            case SMALL -> EntityType.SMALL_FIREBALL;
+            case SKULL -> EntityType.WITHER_SKULL;
+            default -> EntityType.FIREBALL;
+        };
+        size = kind == LARGE ? 1 : SMALL_SIZE;
+        Class<? extends Fireball> api = switch (kind) {
+            case SMALL -> SmallFireball.class;
+            case SKULL -> WitherSkull.class;
+            default -> LargeFireball.class;
+        };
+        handle = (Fireball) Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, this);
     }
 
     private static double[] query(McWorld world, int wire) {
@@ -88,13 +97,14 @@ final class FireballView implements InvocationHandler {
 
     private static boolean valid(double[] row, int i, int dimension, int stride) {
         if (stride == 0 || i < 0 || i > row.length - stride || i % stride != 0 ||
-                (stride == STRIDE && row[i+13] != LARGE && row[i+13] != SMALL) ||
+                (stride == STRIDE && row[i+13] != LARGE && row[i+13] != SMALL && row[i+13] != SKULL) ||
                 dimension < 0 || dimension > 2 ||
                 row[i+1] != dimension || row[i] != (int)row[i] || row[i] <= 0 ||
                 row[i+2] != (int)row[i+2] || row[i+2] < 0 || row[i+3] != 0 && row[i+3] != 1 ||
                 !Float.isFinite((float)row[i+10]) || row[i+10] < 0 ||
                 row[i+11] != (int)row[i+11] || row[i+11] < 0 ||
-                row[i+12] != 0 && row[i+12] != 1) return false;
+                row[i+12] != (int)row[i+12] || row[i+12] < 0 ||
+                row[i+12] > (stride == STRIDE && row[i+13] == SKULL ? 3 : 1)) return false;
         for (int j = 4; j < 10; j++) if (!Double.isFinite(row[i+j])) return false;
         return true;
     }
@@ -104,14 +114,18 @@ final class FireballView implements InvocationHandler {
         tick = Bootstrap.playerTick();
     }
 
-    private static SizedFireball restore(McWorld world, double[] source, int first, int stride) {
+    private int kind() {
+        return type == EntityType.WITHER_SKULL ? SKULL : type == EntityType.SMALL_FIREBALL ? SMALL : LARGE;
+    }
+
+    private static Fireball restore(McWorld world, double[] source, int first, int stride) {
         int wire = (int)source[first];
-        boolean small = stride == STRIDE && source[first+13] == SMALL;
+        int kind = stride == STRIDE ? (int)source[first+13] : LARGE;
         UUID uuid = WireEntityUuid.FIREBALL.encode(wire);
         var ref = VIEWS.get(uuid);
         var view = ref == null ? null : ref.get();
-        if (view == null || view.world != world || view.removed || view.small != small) {
-            view = new FireballView(world, wire, uuid, small);
+        if (view == null || view.world != world || view.removed || view.kind() != kind) {
+            view = new FireballView(world, wire, uuid, kind);
             VIEWS.remove(uuid);
             VIEWS.put(uuid, new WeakReference<>(view));
         }
@@ -119,23 +133,23 @@ final class FireballView implements InvocationHandler {
         return view.handle;
     }
 
-    static SizedFireball byId(McWorld world, int wire) {
+    static Fireball byId(McWorld world, int wire) {
         if (wire <= 0) return null;
         var row = query(world, wire);
         return valid(row, 0, world.dimensionId()) && row.length <= STRIDE && row[0] == wire
                 ? restore(world, row, 0, row.length) : null;
     }
 
-    static List<SizedFireball> snapshot(McWorld world, BoundingBox box, boolean anchors) {
+    static List<Fireball> snapshot(McWorld world, BoundingBox box, boolean anchors) {
         var source = query(world, 0);
         int width = stride(source, world.dimensionId());
         if (width == 0) return List.of();
-        var result = new ArrayList<SizedFireball>();
+        var result = new ArrayList<Fireball>();
         for (int i = 0; i < source.length; i += width) {
             if (!valid(source, i, world.dimensionId(), width)) continue;
             if (box != null) {
                 double x = source[i+4], y = source[i+5], z = source[i+6];
-                double size = width == STRIDE && source[i+13] == SMALL ? SMALL_SIZE : 1.;
+                double size = width == STRIDE && source[i+13] != LARGE ? SMALL_SIZE : 1.;
                 double half = size / 2;
                 if (anchors ? x < box.getMinX() || x >= box.getMaxX() || z < box.getMinZ() || z >= box.getMaxZ()
                         : x+half <= box.getMinX() || x-half >= box.getMaxX() || y+size <= box.getMinY()
@@ -152,7 +166,7 @@ final class FireballView implements InvocationHandler {
         if (!force && tick == Bootstrap.playerTick()) return true;
         var next = query(world, wire);
         if (!valid(next, 0, world.dimensionId()) || next.length > STRIDE || next[0] != wire ||
-                (next.length == STRIDE && next[13] == SMALL) != small) {
+                (next.length == STRIDE ? next[13] : LARGE) != kind()) {
             removed = true;
             return false;
         }
@@ -163,7 +177,7 @@ final class FireballView implements InvocationHandler {
     private LivingEntity owner() {
         int id = (int)row[2];
         if (id <= 0) return null;
-        if (row[3] == 0) return MobViews.byUuid(world, WireEntityUuid.MOB.encode(id));
+        if (row[3] == 0) return MobViews.byWire(world, id);
         var player = PlayerRegistry.get(id);
         return player != null && player.getWorld() == world ? player : null;
     }
@@ -176,8 +190,7 @@ final class FireballView implements InvocationHandler {
             if (!(shooter instanceof LivingEntity entity) || entity.getWorld() != world || entity.isDead() ||
                     !entity.isValid() || (id = entity.getEntityId()) <= 0 ||
                     (player ? PlayerRegistry.get(id) != shooter :
-                            WireEntityUuid.MOB.decode(entity.getUniqueId()) != id ||
-                            MobViews.byUuid(world, entity.getUniqueId()) != shooter)) {
+                            MobViews.byWire(world, id) != shooter)) {
                 throw new IllegalArgumentException("Expected a live shooter in the same world");
             }
         }
@@ -232,18 +245,24 @@ final class FireballView implements InvocationHandler {
         if (radius != null && (!Float.isFinite(radius) || radius < 0))
             throw new IllegalArgumentException("Invalid explosion radius");
         if (!refresh(true)) throw new IllegalStateException("Fireball no longer present");
-        double[] values = {radius != null ? radius : row[10], fire == null ? row[12] : fire ? 1 : 0};
+        double[] values = {radius != null ? radius : row[10], fire == null ? (int)row[12] & 1 : fire ? 1 : 0};
         if (!NativeBridge.worldFireballAction(wire, 2, values))
             throw new IllegalArgumentException("Fireball explosion settings rejected");
         row[10] = values[0];
-        row[12] = values[1];
+        row[12] = ((int)row[12] & 2) | (int)values[1];
+    }
+
+    private void setCharged(boolean charged) {
+        if (type != EntityType.WITHER_SKULL || !refresh(true) ||
+                !NativeBridge.worldFireballAction(wire, 4, new double[]{charged ? 1 : 0}))
+            throw new IllegalStateException("Wither skull no longer present");
+        row[12] = ((int)row[12] & 1) | (charged ? 2 : 0);
     }
 
     @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         String name = method.getName();
         var exposure = EntityExposure.forMethod(name);
         if (exposure != null) {
-            var type = small ? EntityType.SMALL_FIREBALL : EntityType.FIREBALL;
             return refresh(false) && exposure.test(world, row[4], row[5], row[6],
                     size, size, com.mcchajian.rt.entity.EntityDefaults.forType(type).eyeHeight());
         }
@@ -252,12 +271,12 @@ final class FireballView implements InvocationHandler {
             case "getUniqueId": return uuid;
             case "getWorld": return world;
             case "getServer": return Bukkit.getServer();
-            case "getName": return small ? "small_fireball" : "fireball";
-            case "getType": return small ? EntityType.SMALL_FIREBALL : EntityType.FIREBALL;
+            case "getName": return type.getKey().getKey();
+            case "getType": return type;
             case "getHeight": case "getWidth": return size;
             case "equals": return proxy == args[0];
             case "hashCode": return System.identityHashCode(proxy);
-            case "toString": return (small ? "SmallFireball" : "LargeFireball") + "[id=" + wire + ", uuid=" + uuid + "]";
+            case "toString": return type.name() + "[id=" + wire + ", uuid=" + uuid + "]";
             case "isValid": case "isInWorld": return refresh(true);
             case "isDead": return !refresh(true);
             case "remove":
@@ -267,6 +286,7 @@ final class FireballView implements InvocationHandler {
                 setVelocity((Vector) args[0], name.equals("setDirection"));
                 return null;
             case "setShooter": setShooter(args[0]); return null;
+            case "setCharged": setCharged((Boolean)args[0]); return null;
             case "setYield": configure((Float) args[0], null); return null;
             case "setIsIncendiary": configure(null, (Boolean) args[0]); return null;
             case "getTrackedBy": case "getTrackedPlayers": return trackers();
@@ -284,10 +304,14 @@ final class FireballView implements InvocationHandler {
             case "getVelocity", "getDirection", "getAcceleration", "getPower" -> velocity();
             case "getTicksLived" -> (int)row[11];
             case "getYield" -> (float)row[10];
-            case "isIncendiary" -> row[12] != 0;
+            case "isIncendiary" -> ((int)row[12] & 1) != 0;
+            case "isCharged" -> ((int)row[12] & 2) != 0;
             case "getDisplayItem" -> new ItemStack(Material.FIRE_CHARGE);
             case "getOwnerUniqueId" -> {
-                if (row[3] == 0 && row[2] > 0) yield WireEntityUuid.MOB.encode((int)row[2]);
+                if (row[3] == 0 && row[2] > 0) {
+                    var live = owner();
+                    yield live == null ? WireEntityUuid.MOB.encode((int)row[2]) : live.getUniqueId();
+                }
                 var player = owner();
                 yield player == null ? null : player.getUniqueId();
             }
@@ -299,7 +323,7 @@ final class FireballView implements InvocationHandler {
                     (double)args[0], (double)args[1], (double)args[2]), other -> other != handle));
             default -> {
                 if (method.isDefault()) yield InvocationHandler.invokeDefault(proxy, method, args);
-                throw new UnsupportedOperationException((small ? "SmallFireball." : "LargeFireball.") + name);
+                throw new UnsupportedOperationException(type.name() + "." + name);
             }
         };
     }

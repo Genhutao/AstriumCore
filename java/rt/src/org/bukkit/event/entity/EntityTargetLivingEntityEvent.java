@@ -8,6 +8,12 @@ public class EntityTargetLivingEntityEvent extends EntityTargetEvent {
         super(entity, target, reason);
     }
 
+    // Both endermen and Withers dispatch this subtype. Keep the shared
+    // target handler list so parent and subtype listeners see one event.
+    public static org.bukkit.event.HandlerList getHandlerList() {
+        return EntityTargetEvent.getHandlerList();
+    }
+
     @Override public LivingEntity getTarget() { return (LivingEntity) super.getTarget(); }
 
     @Override public void setTarget(Entity target) {

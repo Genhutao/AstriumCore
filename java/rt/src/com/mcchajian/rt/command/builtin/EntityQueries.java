@@ -17,6 +17,7 @@ import org.bukkit.entity.EnderCrystal;
 import org.bukkit.entity.Ghast;
 import org.bukkit.entity.LargeFireball;
 import org.bukkit.entity.SizedFireball;
+import org.bukkit.entity.WitherSkull;
 import org.bukkit.entity.SmallFireball;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.SpectralArrow;
@@ -49,7 +50,8 @@ final class EntityQueries {
                 && type != EntityType.SPLASH_POTION && type != EntityType.LINGERING_POTION
                 && type != EntityType.AREA_EFFECT_CLOUD
                 && type != EntityType.SNOWBALL && type != EntityType.END_CRYSTAL && type != EntityType.FISHING_BOBBER
-                && type != EntityType.FIREBALL && type != EntityType.SMALL_FIREBALL && !type.isAlive()) {
+                && type != EntityType.FIREBALL && type != EntityType.SMALL_FIREBALL
+                && type != EntityType.WITHER_SKULL && !type.isAlive()) {
             throw new IllegalArgumentException("No runtime entity view for " + raw);
         }
         return key;
@@ -66,7 +68,7 @@ final class EntityQueries {
         return entity instanceof Item || entity instanceof LivingEntity || entity instanceof ExperienceOrb
                 || entity instanceof AbstractArrow || entity instanceof ThrowableProjectile
                 || entity instanceof org.bukkit.entity.FishHook
-                || entity instanceof EnderCrystal || entity instanceof SizedFireball || entity instanceof AreaEffectCloud;
+                || entity instanceof EnderCrystal || entity instanceof org.bukkit.entity.Fireball || entity instanceof AreaEffectCloud;
     }
 
     // Select one native pool before taking entity snapshots. Inverted-only
@@ -79,6 +81,7 @@ final class EntityQueries {
             case "minecraft:fishing_bobber" -> org.bukkit.entity.FishHook.class;
             case "minecraft:fireball" -> LargeFireball.class;
             case "minecraft:small_fireball" -> SmallFireball.class;
+            case "minecraft:wither_skull" -> WitherSkull.class;
             case "minecraft:arrow", "minecraft:spectral_arrow" -> AbstractArrow.class;
             case "minecraft:area_effect_cloud" -> AreaEffectCloud.class;
             case "minecraft:splash_potion", "minecraft:lingering_potion" -> org.bukkit.entity.ThrownPotion.class;
@@ -295,6 +298,10 @@ final class EntityQueries {
         if (key == null || "Owner".equals(key)) {
             UUID owner = entity.getOwnerUniqueId();
             if (owner != null) root.put("Owner", uuid(owner));
+        }
+        if (entity instanceof WitherSkull skull) {
+            if (key == null || "dangerous".equals(key)) root.putByte("dangerous", (byte)(skull.isCharged() ? 1 : 0));
+            return;
         }
         if (entity instanceof SizedFireball shot) {
             if (shot instanceof LargeFireball && (key == null || "ExplosionPower".equals(key)))

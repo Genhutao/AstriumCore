@@ -6,11 +6,12 @@
 #include <cstdint>
 #include <numbers>
 
-// Ghast and blaze fireballs are separate from throwable inventory items. They have a
+// Ghast fireballs, blaze fireballs and Wither skulls are separate from throwable inventory items. They have a
 // mob or player owner and fly along an accelerating, drag-limited direction.
 namespace mc::fireballs {
 inline constexpr int kType = 52;
 inline constexpr int kSmall = 118;
+inline constexpr int kSkull = 147;
 inline constexpr int kLimit = 512;
 inline constexpr int kMaxAge = 600;
 inline constexpr double kMaxPower = 32.;
@@ -40,8 +41,8 @@ struct Ball {
     bool fire=true, fresh=true, removed=false;
     unsigned generation{};
     std::uint64_t last_deflection{};
-    bool small{};
-    int type() const noexcept { return small ? kSmall : kType; }
+    bool small{}, skull{}, charged{}, charge_dirty{};
+    int type() const noexcept { return skull ? kSkull : small ? kSmall : kType; }
     bool valid() const {
         return wire>0 && owner>=0 && (!player || owner) && dimension>=0 && dimension<=2 && age>=0 && age<kMaxAge &&
                std::abs(position.x)<30000000. && std::abs(position.z)<30000000. &&
@@ -68,6 +69,12 @@ struct Ball {
             fire=args[1]!=0;
             return true;
         }
+        if (op==4 && skull && count==1 && (args[0]==0. || args[0]==1.)) {
+            const bool next=args[0]!=0.;
+            charge_dirty |= next!=charged;
+            charged=next;
+            return true;
+        }
         if (op==3 && count==2 && args[0]>=0. && args[0]<=2147483647. &&
             args[0]==std::floor(args[0]) && (args[1]==0. || (args[1]==1. && args[0]>0.))) {
             owner=static_cast<int>(args[0]);
@@ -77,7 +84,7 @@ struct Ball {
         return false;
     }
     void reflect(int actor, double yaw, double pitch, std::uint64_t now) {
-        if (small) return;
+        if (small || skull) return;
         velocity=look(yaw,pitch);
         player=true;
         owner=actor;
@@ -86,11 +93,18 @@ struct Ball {
     }
     void advance(bool water) {
         position=position+velocity;
-        velocity=(velocity+velocity.unit()*.1)*(water?.8:.95);
+        velocity=(velocity+velocity.unit()*.1)*(water?.8:charged?.73:.95);
         ++age;
         if (!valid()) removed=true;
     }
 };
+inline Ball launch_skull(int wire,int dim,int owner,Vec origin,Vec target,bool charged) {
+    Ball shot{wire,dim,owner,false,origin,(target-origin).unit()*.1};
+    shot.skull=true;
+    shot.charged=charged;
+    shot.fire=false;
+    return shot;
+}
 inline Ball launch(int wire,int dim,int owner,Vec origin,Vec aim) {
     const auto toward=aim-origin;
     const Vec horizontal=Vec{toward.x,0,toward.z}.unit();

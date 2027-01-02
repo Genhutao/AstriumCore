@@ -20,15 +20,18 @@ struct Controller {
     bool portal{};
     std::array<int,3> delays{20,10,15};
     std::array<int,3> idle{};
-    int retaliation{}, destroy{};
+    int retaliation{}, destroy{}, search{}, blind{};
+    std::uint32_t revision{};
 };
 
-enum class Phase { starting, regenerate, detonate, fire, break_blocks };
+enum class Phase { starting, regenerate, detonate, acquire, fire, break_blocks };
 struct Event {
     int wire;
     Phase phase;
     int head{}, target{};
-    bool charged{};
+    bool charged{}, retaliation{};
+    double x{}, y{}, z{};
+    std::uint32_t revision{};
 };
 
 int begin(int dimension,int x,int y,int z,float yaw);
@@ -38,5 +41,7 @@ bool read(int dimension,int wire,Meta& data,bool* portal=nullptr);
 bool action(int dimension,int wire,int op,int value);
 bool heal(int dimension,int wire,double before,double amount);
 void consume(int dimension,std::vector<Event>& events);
+bool commit_target(int dimension,const Event& proposal,int resolved);
+bool allied(int target_type);
 
 } // namespace mc::mobs::wither
