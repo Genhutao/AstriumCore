@@ -1680,6 +1680,17 @@ def run_mod_content(bot, arg: str = '', timeout: float = 5.0, settle: float = 0.
     }
 
 
+def move_observer(bot, point):
+    """Wait for the wire position, not just the command acknowledgement."""
+    start = len(bot.packets)
+    reply = run_cmd(bot, '/tp ' + BOT_NAME + ' ' + ' '.join(map(str, point)), 'Teleported')
+    frame = bot.wait_packet(lambda pkt: pkt[0] == PID_PLAY_SYNC_POSITION
+                            and fp.parse_sync_pos(pkt[1])[1:] == point, start=start, timeout=10)
+    if not frame or 'Teleported' not in reply['reply']:
+        raise AssertionError(('observer teleport failed', point, reply['reply'], bot.error))
+    bot.move(*point)
+
+
 def wait_summon_add_entity(bot, start: int, network_id, timeout: float = 1.5):
     """Wait for the Add Entity (0x01) that matches the /summon reply's network id."""
     end = time.monotonic() + timeout
@@ -2757,6 +2768,12 @@ def run_slug(slug: str, args) -> dict:
         # Success is judged ONLY from the server reply ("Summoned new ..."), never
         # from a stray Add Entity (0x01) in the window: an earlier vanilla /summon
         # zombie or a world-entity spawn can arrive late and would be misattributed.
+        # This fixture starts at the superflat floor (-59), while the mod
+        # summon and horde arena is built at Y=100. Leave the production
+        # 128-block hostile despawn rule enabled and observe from the arena.
+        grave_home = bot.pos if slug == 'the-graveyard-fabric' else None
+        if grave_home:
+            move_observer(bot, (grave_home[0], 101., grave_home[2]))
         mod_entities = []
         for ent in tgt['entities']:
             st_ent = len(bot.packets)
@@ -2787,6 +2804,8 @@ def run_slug(slug: str, args) -> dict:
                                          else ('java_only_registered' if r['java_only']
                                                else classify_command(r['reply']))))
             mod_entities.append(r)
+        if grave_home:
+            move_observer(bot, grave_home)
 
         # 4b-sexies. /loot: real loot-table evaluation -> give (vanilla + mod item) / spawn
         # (item entity via World.dropItemNaturally) / insert (round 138: real container slots
@@ -4000,6 +4019,8 @@ def run_slug(slug: str, args) -> dict:
         mod_commands = []
         cmd_expect = tgt.get('command_expect', {})
         for cmd in tgt['commands']:
+            if cmd == 'horde trigger' and grave_home:
+                move_observer(bot, (grave_home[0], 101., grave_home[2]))
             payloads_before = len(CUSTOM_PAYLOAD_EVIDENCE)
             packets_before = len(bot.packets)
             r = run_cmd(bot, '/' + cmd, timeout=10.0)
@@ -4031,6 +4052,8 @@ def run_slug(slug: str, args) -> dict:
                 # 仅凭文字回执不算成功。
                 r['side_effect_spawn_ok'] = new_add_entities >= 1
                 r['expect_met'] = bool(r['expect_met']) and r['side_effect_spawn_ok']
+                if grave_home:
+                    move_observer(bot, grave_home)
             mod_commands.append(r)
         # 4f-bis. /forceload: real chunk loading + an honest failure for chunks that cannot load.
         # 只对命令真实存在时才检查（未实现时 probe 报 unknown_command，不伪造通过）。
