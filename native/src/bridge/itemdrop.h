@@ -99,7 +99,7 @@ extern "C" {
 #define MC_ITEMDROP_HEADER_BYTES MC_LAYOUT_ITEMDROP_HEADER_BYTES
 #define MC_ITEMDROP_CORE_STRIDE  MC_LAYOUT_ITEMDROP_CORE_STRIDE /* 与冻结池槽同布局 */
 #define MC_ITEMDROP_EXTRA_STRIDE MC_LAYOUT_ITEMDROP_EXTRA_STRIDE
-#define MC_ITEMDROP_NBT_STRIDE   MC_LAYOUT_ITEMDROP_NBT_STRIDE /* 完整 DataComponentPatch 字节 */
+#define MC_ITEMDROP_NBT_STRIDE   MC_LAYOUT_ITEMDROP_NBT_STRIDE /* 内联 DataComponentPatch 字节容量 */
 #define MC_ITEMDROP_CORE_OFFSET  MC_LAYOUT_ITEMDROP_CORE_OFFSET
 /* 派生偏移与总字节数来自 layout/sidecar_layout.json（single source of truth）。
  * 活跃位图：NBT 区之后，4096 位 = 512 B。1 = 槽非空（含“正在分配”哨兵）。
@@ -136,7 +136,7 @@ enum {
     MC_ITEMDROP_FULL         = -1, /* 表满（capacity 个存活实体） */
     MC_ITEMDROP_BAD_PARAM    = -2, /* item_id<=0 / count<=0 / 非有限坐标 / NaN dt */
     MC_ITEMDROP_NO_JNI       = -3, /* 拾取需要 Java 背包，但 JVM/类不可用 */
-    MC_ITEMDROP_NBT_TOO_LONG = -4, /* NBT 超过每槽 4096 B 上限（绝不截断） */
+    MC_ITEMDROP_NBT_TOO_LONG = -4, /* NBT 超过每槽 写入接口的上限（绝不截断） */
     MC_ITEMDROP_NO_SLOT      = -5  /* 无效槽号 / 空槽 */
 };
 
@@ -287,7 +287,7 @@ int mc_itemdrop_slot_of_entity_id(uint32_t entity_id);
 /* 读快照：返回 1 = 有效（槽存活），0 = 空槽/无效。 */
 int mc_itemdrop_view_at(int slot, mc_itemdrop_view* out);
 
-/* 当前存活掉落物实体数（O(512 B 位图)，诊断/断言用）。 */
+/* 已占用槽数（含预留，O(512 B 位图)）。仅统计已发布实体请用 mc_itemdrop_active_slots(nullptr, 0)。 */
 int mc_itemdrop_active_count(void);
 
 /* 枚举存活槽号（升序）到 out[0..cap)；返回写入数量。供网络层每 tick 快照
@@ -303,7 +303,9 @@ int mc_itemdrop_set_velocity(int slot, double vx, double vy, double vz);
 int mc_itemdrop_set_thrower(int slot, uint32_t thrower_entity_id);
 /* 可选 NBT/DataComponent 原始字节：len > MC_ITEMDROP_NBT_STRIDE → MC_ITEMDROP_NBT_TOO_LONG（不截断）。 */
 int mc_itemdrop_set_nbt(int slot, const void* data, int len);
-/* 读 NBT：返回字节数（0 = 无），*out 指向侧车里的只读副本（永不 nullptr 当 len>0）。 */
+/* Read-only bytes. Above the inline stride use this API, never index the raw
+ * sidecar by nbt_len. Large results are pinned until the next read of a
+ * large patch on this thread. Inline results remain valid until mutation. */
 int mc_itemdrop_nbt(int slot, const uint8_t** out);
 
 /* 诊断：把存活掉落物写成 ASCII 多行文本（每行一个实体），返回写入字节数（不含 NUL）。
@@ -347,7 +349,7 @@ struct mc_itemdrop_batch_entry {
 
 /* 宿主初始化掉落物池后使用。预留时复制组件字节，槽保持不可见；世界事务成功后
  * publish() 无分配发布，事务失败则 cancel() 或析构释放全部槽。调用方独占此对象。
- * 每项只接受协议 774 的有效非空物品 ID、1..64 件和最多 MC_ITEMDROP_NBT_STRIDE 字节。
+ * 每项只接受协议 774 的有效非空物品 ID、1..64 件和最多 mc::drops::kMaxPatchBytes 字节。
  * size == 0 合法；有未发布的预留时再次 reserve() 返回 BAD_PARAM，保留当前预留。
  * publish() / cancel() 都消费当前预留，之后可再次使用同一对象。 */
 class mc_itemdrop_batch {
@@ -424,6 +426,7 @@ static_assert(MC_ITEMDROP_BYTES ==
 #include <bit>
 #include <cmath>
 #include "itemdrop_lifecycle.h"
+#include "itemdrop_payload.h"
 
 #include "entitypool.h"              /* mc_entity_type_item（类型分类常量） */
 #include "mcchajian/registry/api.h" /* solid 判定（MC_REG_FLAG_SOLID） */
@@ -493,6 +496,15 @@ static_assert(offsetof(ItemDropBlock, active) == MC_ITEMDROP_ACTIVE_OFFSET,
 
 __forceinline ItemDropBlock* itemdrop_block() noexcept {
     return &g_itemdrop_block;
+}
+
+// Length is the storage discriminator. Callers keep the pin alive while
+// reading a large patch and never dereference the inline slot beyond its stride.
+inline const std::uint8_t* itemdrop_patch(int slot, std::uint32_t length, mc::drops::PatchPin& pin) noexcept {
+    if (!length) return nullptr;
+    if (length <= MC_ITEMDROP_NBT_STRIDE) return g_itemdrop_block.nbt[slot];
+    pin = mc::drops::large_patches().pin(slot, length);
+    return pin ? pin->bytes.data() : nullptr;
 }
 
 /* 有效槽：越界 / 空槽 / 正在分配 → nullptr（原语只读，不做二次获取）。 */
@@ -614,6 +626,7 @@ __forceinline void itemdrop_release_slot(int slot) noexcept {
     }
     mc_itemdrop_core& c = g_itemdrop_block.core[slot];
     mc_itemdrop_extra& e = g_itemdrop_block.extra[slot];
+    if (e.nbt_len > MC_ITEMDROP_NBT_STRIDE) mc::drops::large_patches().clear(slot);
     std::memset(&e, 0, sizeof(e));
     c.type = 0u;
     c.health = 0.0;
@@ -888,7 +901,25 @@ __forceinline bool itemdrop_same_components(std::uint32_t i, std::uint32_t j) no
     if (len_i == 0u) {
         return true;
     }
+    if (len_i > MC_ITEMDROP_NBT_STRIDE) {
+        auto lhs = mc::drops::large_patches().pin(i, len_i);
+        auto rhs = mc::drops::large_patches().pin(j, len_j);
+        return lhs && rhs && lhs->bytes == rhs->bytes;
+    }
     return std::memcmp(b.nbt[i], b.nbt[j], len_i) == 0;
+}
+
+inline int itemdrop_large_limit(unsigned i, int item, std::uint32_t length) noexcept {
+    const auto pin = mc::drops::large_patches().pin(i, length);
+    if (!pin) return 1;
+    const auto key = static_cast<std::uint64_t>(item) << 8;
+    const auto cache = pin->stack_limit.load(std::memory_order_relaxed);
+    if ((cache & ~std::uint64_t{255}) == key && (cache & 255)) return static_cast<int>(cache & 255);
+    const auto limit = itemdrop_limit(item, pin->bytes.data(), length, static_cast<int>(i),
+                                     static_cast<int>(g_itemdrop_block.core[i].id));
+    if (itemdrop_events && limit > 0)
+        pin->stack_limit.store(key | static_cast<unsigned>(limit), std::memory_order_relaxed);
+    return limit;
 }
 
 using ItemDropMask = std::array<std::uint64_t, MC_ITEMDROP_ACTIVE_WORDS>;
@@ -905,7 +936,8 @@ __forceinline void itemdrop_merge_pass(const ItemDropMask& paused = {}) noexcept
         if (!limits[i]) {
             const auto value = row.nbt_len <= MC_ITEMDROP_NBT_STRIDE
                 ? itemdrop_limit(row.item_id, b.nbt[i], row.nbt_len, static_cast<int>(i),
-                                 static_cast<int>(b.core[i].id)) : 1;
+                                 static_cast<int>(b.core[i].id))
+                : itemdrop_large_limit(i, row.item_id, row.nbt_len);
             limits[i] = static_cast<std::uint8_t>(value);
         }
         return static_cast<int>(limits[i]);

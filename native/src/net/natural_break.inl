@@ -4,7 +4,6 @@
 bool break_naturally(mc_chunk_store* store, int x, int y, int z, int before, int after,
                      std::uint64_t generation, int sibling, std::span<const NaturalDrop> items,
                      int xp, int effect) {
-    static_assert(kMaxNaturalPatch == MC_ITEMDROP_NBT_STRIDE);
     const int dim = mc_store_dimension(store);
     if (!store || dim < 0 || dim > 2 || before <= 0 || before > 65535 || after < 0 || after > 65535 ||
         before == after || items.size() > kMaxNaturalDrops || xp < 0 ||

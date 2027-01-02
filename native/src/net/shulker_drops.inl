@@ -32,7 +32,7 @@ static bool reserve_shulker(const ManagedPlacement& request, const mc::container
     }
     if (!release.patch) return false;
     const auto size = env->GetArrayLength(release.patch);
-    if (size < 2 || static_cast<std::uint32_t>(size) > MC_ITEMDROP_NBT_STRIDE) return false;
+    if (size < 2 || static_cast<std::uint32_t>(size) > mc::drops::kMaxPatchBytes) return false;
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
     env->GetByteArrayRegion(release.patch, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
     if (env->ExceptionCheck()) {

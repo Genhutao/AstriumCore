@@ -15,6 +15,7 @@
 #include "miniz.h"
 #include "furnace_data.h"
 #include "../bridge/itemdrop.h"
+#include "../bridge/itemdrop_dimension.h"
 #include "../net/buffer.h"
 
 namespace mc::drops {
@@ -94,7 +95,7 @@ bool valid(const SavedDrop& drop, bool named) {
         e.pickup_delay <= 0x7fffffffu && e.fire_ticks <= 0x7fffffffu &&
         std::abs(e.vx) <= 1024 && std::abs(e.vy) <= 1024 && std::abs(e.vz) <= 1024 &&
         std::isfinite(e.fall_distance) && e.fall_distance >= 0 &&
-        e.nbt_len <= MC_ITEMDROP_NBT_STRIDE && (!e.nbt_len || drop.patch != nullptr);
+        e.nbt_len <= kMaxPatchBytes && (!e.nbt_len || drop.patch != nullptr);
 }
 
 bool read_row(net::Reader& in, SavedDrop& drop, std::uint8_t version) {
@@ -105,7 +106,7 @@ bool read_row(net::Reader& in, SavedDrop& drop, std::uint8_t version) {
         in.read_i32(delay) != CodecError::none || in.read_i32(age) != CodecError::none ||
         in.read_i32(flags) != CodecError::none || in.read_i32(fire) != CodecError::none ||
         in.read_i32(bytes) != CodecError::none || bytes < 0 ||
-        static_cast<std::uint32_t>(bytes) > MC_ITEMDROP_NBT_STRIDE) return false;
+        static_cast<std::uint32_t>(bytes) > kMaxPatchBytes) return false;
     e.pickup_delay = static_cast<std::uint32_t>(delay);
     e.age_ticks = std::bit_cast<std::uint32_t>(age);
     e.flags = static_cast<std::uint32_t>(flags);
@@ -151,8 +152,10 @@ bool write_row(net::WriteBuffer& out, int slot, bool& has_names) {
     // Do not replace a readable world file with an undecodable component patch.
     const auto owner = itemdrop_owner(slot, c.id);
     const bool named = e.item_id > kMaxVanillaItemId;
-    if (!valid({dim, c.x, c.y, c.z, c.health, e, owner, b.nbt[slot]}, named) ||
-        (!named && e.nbt_len && !valid_patch(b.nbt[slot], e.nbt_len, e.count))) return false;
+    PatchPin pin;
+    const auto* patch = itemdrop_patch(slot, e.nbt_len, pin);
+    if (!valid({dim, c.x, c.y, c.z, c.health, e, owner, patch}, named) ||
+        (!named && e.nbt_len && !valid_patch(patch, e.nbt_len, e.count))) return false;
     out.append_i32(dim);
     out.append_i32(named ? 0 : e.item_id);
     out.append_i32(e.count);
@@ -172,7 +175,7 @@ bool write_row(net::WriteBuffer& out, int slot, bool& has_names) {
         out.append(key.data(), key.size());
         has_names = true;
     }
-    if (e.nbt_len) out.append(b.nbt[slot], e.nbt_len);
+    if (e.nbt_len) out.append(patch, e.nbt_len);
     return true;
 }
 
@@ -188,7 +191,12 @@ bool publish(const std::vector<SavedDrop>& drops, Deferred& pending) {
             while (n) itemdrop_release_slot(claimed[--n]);
             return false;
         }
+        const auto& row = drops[n];
         claimed[n++] = slot;
+        if (!mc_itemdrop_write_patch(slot, kItemDropClaimId, row.patch, row.extra.nbt_len)) {
+            while (n) itemdrop_release_slot(claimed[--n]);
+            return false;
+        }
     }
     auto& b = g_itemdrop_block;
     for (std::size_t i = 0; i < drops.size(); ++i) {
@@ -206,8 +214,6 @@ bool publish(const std::vector<SavedDrop>& drops, Deferred& pending) {
         // Entity IDs and thrower IDs are session-local. Never attach a saved
         // item to a new player merely because their wire identifier matches.
         b.extra[slot].thrower_entity_id = 0;
-        if (drop.extra.nbt_len) std::memcpy(b.nbt[slot], drop.patch, drop.extra.nbt_len);
-        else b.nbt[slot][0] = 0;
         const std::uint32_t id = itemdrop_alloc_entity_id();
         itemdrop_tag_dimension(slot, id, drop.dimension);
         if (drop.owner.assigned) itemdrop_record_owner(slot, id, drop.owner);
@@ -220,7 +226,8 @@ bool publish(const std::vector<SavedDrop>& drops, Deferred& pending) {
 int restore(const std::filesystem::path& path) {
     if (!std::filesystem::exists(path)) return 0;
     const auto size = std::filesystem::file_size(path);
-    if (size < kHeader || size > kHeader + kItemDropCapacity * (kFixed + 16 + 2 + kMaxDropKeyBytes + MC_ITEMDROP_NBT_STRIDE)) return -1;
+    if (size < kHeader || size > kHeader + kLargePatchBudget +
+            kItemDropCapacity * (kFixed + 16 + 2 + kMaxDropKeyBytes + MC_ITEMDROP_NBT_STRIDE)) return -1;
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
     std::ifstream file(path, std::ios::binary);
     if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) ||
@@ -236,9 +243,14 @@ int restore(const std::filesystem::path& path) {
         mz_crc32(MZ_CRC32_INIT, in.current(), in.remaining()) != std::bit_cast<std::uint32_t>(crc)) return -1;
     std::vector<SavedDrop> drops(static_cast<std::size_t>(count));
     Deferred pending;
+    std::size_t large_bytes = 0;
     for (auto& drop : drops) {
         const auto* start = in.current();
         if (!read_row(in, drop, version)) return -1;
+        if (drop.extra.nbt_len > MC_ITEMDROP_NBT_STRIDE) {
+            large_bytes += drop.extra.nbt_len;
+            if (large_bytes > kLargePatchBudget) return -1;
+        }
         if (!drop.extra.item_id) pending.bytes.insert(pending.bytes.end(), start, in.current());
     }
     if (in.remaining() || !publish(drops, pending)) return -1;

@@ -129,6 +129,8 @@ public class McItem implements Item {
      * 补丁会写进别的槽的 nbt 区。
      */
     private static final int NBT_STRIDE;
+    // Must match mc::drops::kMaxPatchBytes. Only large patches enter the native pool.
+    private static final int MAX_PATCH_BYTES = 1024 * 1024;
     /** 基址/布局校验失败的原因（成功时为 {@code null}）。 */
     private static final String ITEM_BASE_ERROR;
 
@@ -528,7 +530,7 @@ public class McItem implements Item {
             }
         }
         final int count = Math.max(1, stack.getAmount());
-        // 先在**认领槽之前**编码组件补丁。编码失败（超 NBT_STRIDE / 组件不支持）时
+        // 先在**认领槽之前**编码组件补丁。编码失败（超 MAX_PATCH_BYTES / 组件不支持）时
         // 直接抛出，不占槽、不分配 id —— 绝不生成"看起来掉了但组件已被悄悄丢弃"的实体。
         final byte[] componentPatch = encodeSidecarPatch(stack);
         final int slot = claimSlot();
@@ -551,7 +553,6 @@ public class McItem implements Item {
         UnsafeAccess.putInt(extra + OFF_FLAGS, initialFlags);
         UnsafeAccess.putInt(extra + OFF_FIRE, 0);
         UnsafeAccess.putInt(extra + OFF_THROWER, 0);
-        writeSidecarPatch(slot, componentPatch);
         // core（与冻结池槽同布局；id 最后发布）
         UnsafeAccess.putInt(core + OFF_TYPE, ENTITY_TYPE_ITEM);
         UnsafeAccess.putLong(core + OFF_X, Double.doubleToRawLongBits(location.getX()));
@@ -561,6 +562,7 @@ public class McItem implements Item {
                 Double.doubleToRawLongBits(DEFAULT_ITEM_HEALTH));
         UnsafeAccess.putInt(core + OFF_DEAD, 0);
         try {
+            writeSidecarPatch(slot, CLAIM_SENTINEL, componentPatch);
             if (dimension != 0 && !com.mcchajian.rt.NativeBridge.itemDropDimension(slot, wireId, dimension)) {
                 throw new IllegalStateException("Invalid item dimension or slot: " + dimension + "/" + slot);
             }
@@ -568,7 +570,7 @@ public class McItem implements Item {
                     true, owner.getMostSignificantBits(), owner.getLeastSignificantBits())) {
                 throw new IllegalStateException("Cannot reserve pickup target for item " + wireId);
             }
-        } catch (RuntimeException | LinkageError failure) {
+        } catch (RuntimeException | Error failure) {
             releaseSlot(slot);
             throw failure;
         }
@@ -604,7 +606,7 @@ public class McItem implements Item {
     }
 
     // ------------------------------------------------------------------
-    // B2：ItemStack 组件补丁 ↔ C++ 侧车 nbt 列（0 JNI 直写）
+    // B2：ItemStack 组件补丁 ↔ C++ 侧车 nbt 列（小组件 0 JNI 直写）
     //
     // 线缆/真值格式：ItemComponentCodec 编码出来的 **DataComponentPatch 字节本体**
     // （不含 count/item_id）。C++ 网络层 0x61 Set Entity Data 把它原样追加在
@@ -616,7 +618,7 @@ public class McItem implements Item {
      *
      * @param stack 物品栈（不能为空）
      * @return 补丁字节；无任何组件时返回 {@code null}（侧车 nbt_len=0，与改动前逐字节一致）
-     * @throws IllegalArgumentException 补丁超过 {@link #NBT_STRIDE}（显式失败，绝不截断）
+     * @throws IllegalArgumentException 补丁超过 {@link #MAX_PATCH_BYTES}（显式失败，绝不截断）
      * @throws UnsupportedOperationException 物品带有本运行时编码器不支持的组件（显式失败）
      */
     private static byte[] encodeSidecarPatch(final ItemStack stack) {
@@ -640,9 +642,9 @@ public class McItem implements Item {
                     && java.util.Arrays.equals(patch, ItemComponentCodec.EMPTY_PATCH))) {
             return null;
         }
-        if (patch.length > NBT_STRIDE) {
+        if (patch.length > MAX_PATCH_BYTES) {
             throw new IllegalArgumentException("掉落物组件补丁 " + patch.length + " B 超过上限 "
-                    + NBT_STRIDE + " B（拒绝截断：截断会让组件解码失败/静默丢组件）");
+                    + MAX_PATCH_BYTES + " B（拒绝截断：截断会让组件解码失败/静默丢组件）");
         }
         return patch;
     }
@@ -663,7 +665,7 @@ public class McItem implements Item {
     }
 
     public static boolean validateSavedStack(final byte[] patch, int count) {
-        if (count < 1 || count > 99 || patch == null || patch.length < 2 || patch.length > NBT_STRIDE ||
+        if (count < 1 || count > 99 || patch == null || patch.length < 2 || patch.length > MAX_PATCH_BYTES ||
                 patch[0] < 0 || patch[0] > 32 || patch[1] != 0) return false;
         try {
             // The runtime emits only the component types handled by this codec.
@@ -676,8 +678,16 @@ public class McItem implements Item {
     }
 
     /** 写侧车 nbt 槽 + nbt_len（{@code patch == null} → 清空 nbt_len）。 */
-    private static void writeSidecarPatch(final int slot, final byte[] patch) {
+    private static void writeSidecarPatch(final int slot, final int expectedId, final byte[] patch) {
         final long extra = extraAddress(slot);
+        if ((patch != null && patch.length > NBT_STRIDE) || UnsafeAccess.getInt(extra + OFF_NBT_LEN) > NBT_STRIDE) {
+            // Large -> inline replacement releases the old charge only after a
+            // successful write. A failed reservation must leave the old item intact.
+            if (!com.mcchajian.rt.NativeBridge.itemDropPatch(slot, expectedId, patch, true)) {
+                throw new IllegalStateException("Cannot reserve item components for slot " + slot);
+            }
+            return;
+        }
         if (patch == null || patch.length == 0) {
             UnsafeAccess.putInt(extra + OFF_NBT_LEN, 0);
             return;
@@ -698,16 +708,19 @@ public class McItem implements Item {
     }
 
     /** 读侧车 nbt 槽（返回 {@code null} = 无补丁）。 */
-    private static byte[] readSidecarPatch(final int slot) {
+    private static byte[] readSidecarPatch(final int slot, int expectedId) {
         final int len = UnsafeAccess.getInt(extraAddress(slot) + OFF_NBT_LEN);
         if (len <= 0) {
             return null;
         }
-        if (len > NBT_STRIDE) {
-            throw new IllegalStateException("掉落物 nbt_len=" + len + " 超过槽步长 "
-                    + NBT_STRIDE + "（侧车被破坏或布局版本不匹配）");
-        }
+        if (len > MAX_PATCH_BYTES) throw new IllegalStateException("Invalid item component size " + len);
         final byte[] patch = new byte[len];
+        if (len > NBT_STRIDE) {
+            if (!com.mcchajian.rt.NativeBridge.itemDropPatch(slot, expectedId, patch, false)) {
+                throw new IllegalStateException("Missing item components for slot " + slot);
+            }
+            return patch;
+        }
         final long nbt = ITEM_NBT_BASE + (long) slot * NBT_STRIDE;
         for (int i = 0; i < len; i += 4) {
             final int word = UnsafeAccess.getInt(nbt + i);
@@ -758,6 +771,9 @@ public class McItem implements Item {
         }
         final long core = coreAddress(slot);
         final long extra = extraAddress(slot);
+        if (UnsafeAccess.getInt(extra + OFF_NBT_LEN) > NBT_STRIDE) {
+            writeSidecarPatch(slot, CLAIM_SENTINEL, null);
+        }
         for (int off = 0; off < EXTRA_STRIDE; off += 8) {
             UnsafeAccess.putLong(extra + off, 0L);
         }
@@ -1213,7 +1229,7 @@ public class McItem implements Item {
                     + "（物品注册表未生成该 id；不能返回假物品）");
         }
         final ItemStack stack = new ItemStack(material, count);
-        final byte[] patch = readSidecarPatch(itemSlot);
+        final byte[] patch = readSidecarPatch(itemSlot, staged ? CLAIM_SENTINEL : entityId);
         if (patch != null) {
             final ItemMetaImpl meta;
             try {
@@ -1230,13 +1246,13 @@ public class McItem implements Item {
     }
 
     /**
-     * 替换实体携带的物品（写入 C++ 侧车 item_id/count/nbt，0 JNI）。
+     * 替换实体携带的物品（内联组件直接写入 C++ 侧车）。
      *
      * <p>组件补丁与 item_id/count **同一事务**更新：先编码（失败则不写任何字段），
-     * 再写 item_id/count，最后写 nbt 并发布 nbt_len。
+     * 成功预留组件后再写 item_id/count。
      *
      * @throws IllegalArgumentException 物品栈为空 / Material 无网络物品 id /
-     *         组件补丁超过 {@link #NBT_STRIDE}（显式失败，不截断）
+     *         组件补丁超过 {@link #MAX_PATCH_BYTES}（显式失败，不截断）
      */
     @Override
     public void setItemStack(final ItemStack stack) {
@@ -1254,10 +1270,10 @@ public class McItem implements Item {
         final byte[] componentPatch = encodeSidecarPatch(stack);
         final int itemSlot = requireItemSlot();
         final long extra = extraAddress(itemSlot);
+        writeSidecarPatch(itemSlot, staged ? CLAIM_SENTINEL : entityId, componentPatch);
         if (UnsafeAccess.getInt(extra + OFF_ITEM_ID) != itemId) clearWitherBonus(extra);
         UnsafeAccess.putInt(extra + OFF_ITEM_ID, itemId);
         UnsafeAccess.putInt(extra + OFF_COUNT, Math.max(1, stack.getAmount()));
-        writeSidecarPatch(itemSlot, componentPatch);
         if (staged) stagedStack = stack.clone();
         if (pickup != null) pickup.replaced(stack);
     }
@@ -1462,7 +1478,7 @@ public class McItem implements Item {
         if (ITEM_BASE == 0L || slot < 0 || slot >= ITEM_CAPACITY || id <= 0
                 || AtomicInt.getVolatile(coreAddress(slot) + OFF_ID) != id) return -1;
         try {
-            byte[] patch = readSidecarPatch(slot);
+            byte[] patch = readSidecarPatch(slot, id);
             if (patch == null) return 0;
             var meta = ItemComponentCodec.decodePatch(patch);
             return meta.hasMaxStackSize() ? meta.getMaxStackSize() : 0;

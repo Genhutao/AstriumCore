@@ -6831,11 +6831,8 @@ std::uint64_t broadcast_play_sound_effect(std::int32_t sound_registry_id, int x,
 constexpr double kItemDropPickupRange = 1.5;  // 拾取半径（格，球形）
 // 连接线程 → tick 线程的 spawn 请求（唯一跨线程数据；锁保护、tick 线程 swap 走）。
 //
-// Q/Ctrl+Q 丢物品（P0/P1 drop）：在破块掉落的基础上追加两个**可选**字段：
-//   · velocity：真实客户端丢物是"抛出"（ItemEntity 初始速度沿视线/轻微随机），
-//     不设置就原地生成；0,0,0 = 不调用 set_velocity（破块掉落路径逐字节不变）；
-//   · nbt：ItemStack 的 DataComponentPatch 字节本体（自定义名/附魔等），由
-//     InventoryBridge.itemComponents(II)[B 读取；空 = 无组件（破块掉落路径为空）。
+// Only legacy plain block drops use this queue. Player drops are reserved by
+// McItem.spawnPrepared before inventory debit. Containers use mc_itemdrop_batch.
 struct PendingItemDropSpawn {
     int dimension = 0;
     double x = 0.0;
@@ -6843,15 +6840,6 @@ struct PendingItemDropSpawn {
     double z = 0.0;
     std::int32_t item_id = 0;
     std::int32_t count = 0;
-    double vx = 0.0;
-    double vy = 0.0;
-    double vz = 0.0;
-    /* 拾取延迟（tick）：方块破坏 = MC_ITEMDROP_DEFAULT_PICKUP_DELAY(10)；
-     * 玩家 Q 丢 = MC_ITEMDROP_THROWN_PICKUP_DELAY(40)，见 queue_itemdrop_spawn_for_player。 */
-    std::uint32_t pickup_delay = MC_ITEMDROP_DEFAULT_PICKUP_DELAY;
-    /* 投掷者 wire entity id（0 = 无）：仅玩家主动丢弃路径填写（vanilla setThrower 等价）。 */
-    std::uint32_t thrower_entity_id = 0U;
-    std::vector<std::uint8_t> nbt;  // 空 = 无组件（0,0 线缆由编码器补）
 };
 std::mutex g_itemdrop_spawn_mutex;
 std::vector<PendingItemDropSpawn> g_itemdrop_spawn_queue;
@@ -6949,10 +6937,10 @@ void publish_item_views(const std::vector<PlaySlotPtr>& slots, mc_chunk_store* p
             loaded = store ? mc_store_chunk_is_loaded(store, cx, cz) != 0 : dimension == 0;
         }
         if (!loaded) continue;
-        const std::uint8_t* bytes = nullptr;
-        const int length = view.nbt_len ? mc_itemdrop_nbt(view.slot, &bytes) : 0;
-        if (length < 0 || (length > 0 && !bytes) || static_cast<std::uint32_t>(length) != view.nbt_len) continue;
-        g_item_views[dimension].observe(view, {bytes, static_cast<std::size_t>(length)});
+        mc::drops::PatchPin pin;
+        const auto* bytes = mcchajian::bridge::hot::itemdrop_patch(view.slot, view.nbt_len, pin);
+        if (view.nbt_len && !bytes) continue;
+        g_item_views[dimension].observe(view, {bytes, view.nbt_len}, std::move(pin));
     }
     for (int dimension = 0; dimension < 3; ++dimension) {
         auto& registry = g_item_views[dimension];
@@ -9625,54 +9613,6 @@ void itemdrop_net_tick() {
                                            pending.item_id, pending.count);
         if (slot >= 0) {
             ++g_itemdrop_spawned_total;
-            // Q 丢物品：ItemStack 的 DataComponentPatch（自定义名/附魔/耐久等）必须随
-            // 实体一起走，否则客户端看到的掉落物会丢 NBT，拾取回来变成普通物品 =
-            // 静默数据丢失。空 nbt = 无组件（破块掉落路径），跳过调用，旧路径逐字节不变。
-            if (!pending.nbt.empty()) {
-                const int nbt_rc = mc_itemdrop_set_nbt(slot, pending.nbt.data(),
-                                                       static_cast<int>(pending.nbt.size()));
-                if (nbt_rc != MC_ITEMDROP_OK) {
-                    log_net("play item entity component patch NOT applied rc=%d bytes=%zu "
-                            "itemId=%d count=%d (explicit; entity still spawned without "
-                            "patch而不是伪造组件)",
-                            nbt_rc, pending.nbt.size(), pending.item_id, pending.count);
-                }
-            }
-            // 速度全 0 = 破块掉落路径（不调用 set_velocity，保证旧路径行为不变）。
-            if (pending.vx != 0.0 || pending.vy != 0.0 || pending.vz != 0.0) {
-                (void)mc_itemdrop_set_velocity(slot, pending.vx, pending.vy, pending.vz);
-            }
-            // 拾取延迟：spawn 默认值是 MC_ITEMDROP_DEFAULT_PICKUP_DELAY(10)，
-            // 只有 **玩家主动丢弃** 走到这里（= 40，vanilla setPickUpDelay(40)）；
-            // 破块/World.dropItem 不调用 → 旧路径（10）逐字节不变。
-            if (pending.pickup_delay != MC_ITEMDROP_DEFAULT_PICKUP_DELAY) {
-                const int delay_rc =
-                    mc_itemdrop_set_pickup_delay(slot, static_cast<int>(pending.pickup_delay));
-                if (delay_rc != MC_ITEMDROP_OK) {
-                    log_net("play item entity pickup delay NOT applied rc=%d slot=%d "
-                            "delay=%u (explicit; entity spawned with default delay)",
-                            delay_rc, slot, static_cast<unsigned>(pending.pickup_delay));
-                }
-            }
-            // 投掷者（0 = 无 → 旧路径不调用）。只记录 Owner 语义，不影响拾取判定。
-            if (pending.thrower_entity_id != 0U) {
-                (void)mc_itemdrop_set_thrower(slot, pending.thrower_entity_id);
-            }
-            // 证据：Q 丢路径把侧车**实际生效**值打出来（速度 / 拾取延迟 / thrower）。
-            if (pending.vx != 0.0 || pending.vy != 0.0 || pending.vz != 0.0 ||
-                pending.pickup_delay != MC_ITEMDROP_DEFAULT_PICKUP_DELAY ||
-                pending.thrower_entity_id != 0U) {
-                mc_itemdrop_view spawned{};
-                if (mc_itemdrop_view_at(slot, &spawned) != 0) {
-                    log_net_hot("play item entity THROWN: entity_id=%u slot=%d itemId=%d "
-                            "count=%d pickup_delay=%u thrower=%u pos=(%.2f,%.2f,%.2f) "
-                            "v=(%.3f,%.3f,%.3f) on_ground=%u",
-                            spawned.entity_id, spawned.slot, spawned.item_id, spawned.count,
-                            spawned.pickup_delay, spawned.thrower_entity_id, spawned.x,
-                            spawned.y, spawned.z, spawned.vx, spawned.vy, spawned.vz,
-                            (spawned.flags & MC_ITEMDROP_FLAG_ON_GROUND) ? 1U : 0U);
-                }
-            }
         } else {
             ++g_itemdrop_spawn_failed_total;
             log_net("play item entity spawn FAILED rc=%d itemId=%d count=%d "
@@ -9795,44 +9735,6 @@ void queue_itemdrop_spawn(int block_x, int block_y, int block_z, int item_id, in
     (void)enqueue_itemdrop_spawn(std::move(pending));
 }
 
-/**
- * Q / Ctrl+Q 丢物品：把玩家手上的真实 ItemStack（含组件补丁、抛出速度、拾取延迟、
- * 投掷者身份）投递给 tick 线程生成 item entity。
- *
- * 与破块掉落的差异：破块是"方块中心 + 无速度 + 无组件 + pickup_delay=10"；丢物品是
- * "眼睛高度-0.3 + 沿视线抛出 + DataComponentPatch + pickup_delay=40 + thrower"。
- * entity id 仍由 itemdrop 侧车统一分配，Add Entity(0x01, type=71) 由 tick 线程广播
- * （与破块掉物同一通道）。
- *
- * @param pickup_delay    拾取延迟 tick；vanilla Q 丢 = 40（LivingEntity.createItemStackToDrop
- *                        setPickUpDelay(40)），**不能**沿用方块破坏的 10。
- * @param thrower_entity_id 投掷者 wire entity id（= 连接的 PlaySlot::entity_id；0 = 无）。
- * @return true = 已入队（tick 线程下一拍必定 spawn 或明确记录失败）；false = 队列满。
- */
-bool queue_itemdrop_spawn_for_player(double x, double y, double z, int item_id, int count,
-                                     double vx, double vy, double vz,
-                                     std::uint32_t pickup_delay,
-                                     std::uint32_t thrower_entity_id,
-                                     std::vector<std::uint8_t> nbt, int dimension) {
-    if (item_id <= 0 || count <= 0) {
-        return false;  // 明确不生成（由调用方记录原因）
-    }
-    PendingItemDropSpawn pending;
-    pending.dimension = dimension;
-    pending.x = x;
-    pending.y = y;
-    pending.z = z;
-    pending.item_id = item_id;
-    pending.count = count;
-    pending.vx = vx;
-    pending.vy = vy;
-    pending.vz = vz;
-    pending.pickup_delay = pickup_delay;
-    pending.thrower_entity_id = thrower_entity_id;
-    pending.nbt = std::move(nbt);
-    return enqueue_itemdrop_spawn(std::move(pending));
-}
-
 // ---------------------------------------------------------------------------
 // P1-14：放块耗时剖析的冷启动样本数（前 N 次含 JNI/JIT 预热，不计入热路径均值）。
 constexpr std::uint64_t kPlaceProfileWarmup = 10;
@@ -9856,10 +9758,14 @@ std::size_t queue_container_drops(int x, int y, int z,
         if (drop.item_id <= 0 || drop.count <= 0) continue;
         // 与方块本体破块掉落同口径：方块中心、零速度、pickup_delay=10；只带原型
         // 物品（组件载荷不随破块掉落物往返，见审计"诚实边界"）。
-        if (queue_itemdrop_spawn_for_player(
-                static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5,
-                static_cast<double>(z) + 0.5, drop.item_id, drop.count, 0.0, 0.0, 0.0,
-                MC_ITEMDROP_DEFAULT_PICKUP_DELAY, 0U, {}, dimension)) {
+        PendingItemDropSpawn pending;
+        pending.dimension = dimension;
+        pending.x = x + .5;
+        pending.y = y + .5;
+        pending.z = z + .5;
+        pending.item_id = drop.item_id;
+        pending.count = drop.count;
+        if (enqueue_itemdrop_spawn(pending)) {
             ++queued;
         }
     }

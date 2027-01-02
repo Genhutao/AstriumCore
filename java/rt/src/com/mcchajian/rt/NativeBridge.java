@@ -799,6 +799,9 @@ public final class NativeBridge {
     public static native int worldAdjustRespawnAnchor(int dimension, int x, int y, int z,
                                                        int expectedState, int delta);
 
+    /** Large item patches. The caller owns the claim sentinel or the exact live entity ID. */
+    public static native boolean itemDropPatch(int slot, int expectedId, byte[] bytes, boolean write);
+
     /** Tag an unpublished non-overworld drop without extending the shared slot layout. */
     public static native boolean itemDropDimension(int slot, int entityId, int dimension);
 

@@ -3920,6 +3920,21 @@ jint JNICALL mc_jni_worldAdjustRespawnAnchor(JNIEnv* env, jclass, jint dim, jint
     MC_JNI_GUARD_END(env, "mc_jni_worldAdjustRespawnAnchor", -1)
 }
 
+// Only extended rows enter JNI. Inline reads and writes keep their direct path.
+jboolean JNICALL mc_jni_itemDropPatch(JNIEnv* env, jclass, jint slot, jint expected,
+                                      jbyteArray patch, jboolean write) {
+    const jsize len = patch ? env->GetArrayLength(patch) : 0;
+    if (len < 0 || static_cast<std::uint32_t>(len) > mc::drops::kMaxPatchBytes) return JNI_FALSE;
+    auto* raw = len ? env->GetByteArrayElements(patch, nullptr) : nullptr;
+    if (len && !raw) return JNI_FALSE;
+    auto* bytes = reinterpret_cast<std::uint8_t*>(raw);
+    const auto id = static_cast<std::uint32_t>(expected);
+    const bool ok = write ? mc_itemdrop_write_patch(slot, id, bytes, static_cast<std::uint32_t>(len))
+                          : mc_itemdrop_read_patch(slot, id, bytes, static_cast<std::uint32_t>(len));
+    if (raw) env->ReleaseByteArrayElements(patch, raw, write || !ok ? JNI_ABORT : 0);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
 jboolean JNICALL mc_jni_itemDropDimension(JNIEnv*, jclass, jint slot, jint entity_id, jint dim) {
     return mc_itemdrop_assign_dimension(slot, entity_id, dim) ? JNI_TRUE : JNI_FALSE;
 }
@@ -5997,6 +6012,17 @@ bool JvmHost::bind_bridge(std::string& error) {
             }
         } else {
             env_->ExceptionClear(); // Older runtime with damage-event handles only.
+        }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "itemDropPatch", "(II[BZ)Z")) {
+            JNINativeMethod patch[] = {
+                {const_cast<char*>("itemDropPatch"), const_cast<char*>("(II[BZ)Z"),
+                 to_jni_fn(&mc_jni_itemDropPatch)},
+            };
+            rc = env_->RegisterNatives(local, patch, static_cast<jint>(std::size(patch)));
+        } else {
+            env_->ExceptionClear();
         }
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {

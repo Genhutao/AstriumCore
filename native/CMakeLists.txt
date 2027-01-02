@@ -215,3 +215,15 @@ add_custom_target(check_container_cooking
     COMMAND container_cooking_selftest "${ASTRIUM_TEST_REGION}"
     DEPENDS container_cooking_selftest
     VERBATIM)
+
+# A fresh process exercises the actual exported drop pool and its allocation budget.
+add_executable(itemdrop_payload_selftest EXCLUDE_FROM_ALL tests/itemdrop_payload_test.cpp)
+target_include_directories(itemdrop_payload_selftest PRIVATE src include src/bridge)
+target_link_libraries(itemdrop_payload_selftest PRIVATE mcchajian_bridge)
+if(MSVC)
+    target_compile_options(itemdrop_payload_selftest PRIVATE /W4 /WX)
+endif()
+add_custom_target(check_itemdrop_payload
+    COMMAND itemdrop_payload_selftest
+    DEPENDS itemdrop_payload_selftest
+    VERBATIM)

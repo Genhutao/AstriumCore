@@ -747,7 +747,7 @@ int mc_itemdrop_batch::reserve(double x, double y, double z,
             entry.count > static_cast<int>(MC_ITEMDROP_MAX_STACK)) {
             return MC_ITEMDROP_BAD_PARAM;
         }
-        if (entry.patch_len > MC_ITEMDROP_NBT_STRIDE) {
+        if (entry.patch_len > mc::drops::kMaxPatchBytes) {
             return MC_ITEMDROP_NBT_TOO_LONG;
         }
         if (entry.patch_len != 0u && entry.patch == nullptr) {
@@ -796,12 +796,11 @@ int mc_itemdrop_batch::reserve(double x, double y, double z,
             .item_id = entry.item_id,
             .count = entry.count,
             .pickup_delay = MC_ITEMDROP_DEFAULT_PICKUP_DELAY,
-            .nbt_len = entry.patch_len,
         };
-        if (entry.patch_len != 0u) {
-            std::memcpy(b.nbt[slot], entry.patch, entry.patch_len);
-        } else {
-            b.nbt[slot][0] = 0u;
+        if (!mc_itemdrop_write_patch(slot, mcchajian::bridge::hot::kItemDropClaimId,
+                                     static_cast<const std::uint8_t*>(entry.patch), entry.patch_len)) {
+            cancel();
+            return MC_ITEMDROP_FULL;
         }
     }
     return MC_ITEMDROP_OK;
@@ -1126,7 +1125,7 @@ int mc::drops::extension_id(const std::string& key) noexcept {
 bool mc::drops::valid_patch(const std::uint8_t* patch, std::size_t size, int count) noexcept {
     if (count < 1 || count > 99) return false;
     if (size == 0) return count <= 64;
-    if (!patch || size > MC_ITEMDROP_NBT_STRIDE) return false;
+    if (!patch || size > mc::drops::kMaxPatchBytes) return false;
     // Storage runs on the already attached host thread. A missing codec
     // rejects the file as a whole, leaving its original bytes untouched.
     auto& java = java_itemdrop();
@@ -1149,6 +1148,39 @@ bool mc::drops::valid_patch(const std::uint8_t* patch, std::size_t size, int cou
         return false;
     }
     return valid;
+}
+
+bool mc_itemdrop_write_patch(int slot, std::uint32_t expected, const std::uint8_t* bytes,
+                             std::uint32_t length) noexcept {
+    using namespace mcchajian::bridge::hot;
+    if (static_cast<unsigned>(slot) >= kItemDropCapacity || !expected ||
+        (length && !bytes) || length > mc::drops::kMaxPatchBytes) return false;
+    auto& b = g_itemdrop_block;
+    if (std::atomic_ref<std::uint32_t>(b.core[slot].id).load(std::memory_order_acquire) != expected)
+        return false;
+    auto& current = b.extra[slot].nbt_len;
+    if (length > MC_ITEMDROP_NBT_STRIDE) {
+        if (!mc::drops::large_patches().replace(slot, bytes, length)) return false;
+    } else {
+        if (length) std::memmove(b.nbt[slot], bytes, length);
+        else b.nbt[slot][0] = 0;
+        if (current > MC_ITEMDROP_NBT_STRIDE) mc::drops::large_patches().clear(slot);
+    }
+    current = length;
+    return true;
+}
+
+bool mc_itemdrop_read_patch(int slot, std::uint32_t expected, std::uint8_t* bytes,
+                            std::uint32_t length) noexcept {
+    using namespace mcchajian::bridge::hot;
+    if (static_cast<unsigned>(slot) >= kItemDropCapacity || !expected || !bytes ||
+        length <= MC_ITEMDROP_NBT_STRIDE || length > mc::drops::kMaxPatchBytes) return false;
+    const auto id = std::atomic_ref<std::uint32_t>(g_itemdrop_block.core[slot].id);
+    if (id.load(std::memory_order_acquire) != expected) return false;
+    const auto pin = mc::drops::large_patches().pin(slot, length);
+    if (!pin || id.load(std::memory_order_acquire) != expected) return false;
+    std::memcpy(bytes, pin->bytes.data(), length);
+    return true;
 }
 
 bool mc_itemdrop_assign_dimension(int slot, int entity_id, int dimension) noexcept {
@@ -1269,10 +1301,13 @@ int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entit
             const auto owner = mcchajian::bridge::hot::itemdrop_owner(slot, c->id);
             if (owner.assigned && (player_dim < 0 || owner.uuid != player_uuid)) continue;
             const auto wire = std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_acquire);
+            mc::drops::PatchPin pin;
+            const auto* patch = mcchajian::bridge::hot::itemdrop_patch(slot, e.nbt_len, pin);
+            if (e.nbt_len && !patch) continue;
             int animate = 0;
             const int added = java_collect_item(
                 static_cast<int>(player_entity_id), e.item_id, e.count,
-                (e.nbt_len > 0u) ? b.nbt[static_cast<std::size_t>(i)] : nullptr,
+                patch,
                 static_cast<int>(e.nbt_len), slot, static_cast<int>(wire), range_sq, &animate);
             if (added == kJavaNoInventory) {
                 // 该 entity id 没有已登记背包（如 onJoin 尚未完成）：物品原地保留，
@@ -1394,15 +1429,8 @@ int mc_itemdrop_set_nbt(int slot, const void* data, int len) {
     if (len > static_cast<int>(MC_ITEMDROP_NBT_STRIDE)) {
         return MC_ITEMDROP_NBT_TOO_LONG;
     }
-    mc_itemdrop_extra& e = g_itemdrop_block.extra[slot];
-    if (len == 0) {
-        e.nbt_len = 0u;
-        g_itemdrop_block.nbt[slot][0] = 0u;
-        return MC_ITEMDROP_OK;
-    }
-    std::memcpy(g_itemdrop_block.nbt[slot], data, static_cast<std::size_t>(len));
-    e.nbt_len = static_cast<std::uint32_t>(len);
-    return MC_ITEMDROP_OK;
+    return mc_itemdrop_write_patch(slot, c->id, static_cast<const std::uint8_t*>(data),
+                                   static_cast<std::uint32_t>(len)) ? MC_ITEMDROP_OK : MC_ITEMDROP_NO_SLOT;
 }
 
 int mc_itemdrop_nbt(int slot, const uint8_t** out) {
@@ -1418,7 +1446,13 @@ int mc_itemdrop_nbt(int slot, const uint8_t** out) {
         return 0;
     }
     if (out != nullptr) {
-        *out = g_itemdrop_block.nbt[slot];
+        if (len <= MC_ITEMDROP_NBT_STRIDE) {
+            *out = g_itemdrop_block.nbt[slot];
+        } else {
+            static thread_local mc::drops::PatchPin pin;
+            *out = mcchajian::bridge::hot::itemdrop_patch(slot, len, pin);
+            if (!*out) return MC_ITEMDROP_NO_SLOT;
+        }
     }
     return static_cast<int>(len);
 }

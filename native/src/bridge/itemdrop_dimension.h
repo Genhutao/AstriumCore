@@ -18,3 +18,10 @@ bool mc_itemdrop_assign_owner(int slot, int entity_id, bool claimed, bool assign
 // exposing owner/dimension storage in the shared ITEMDROP layout.
 void mc_itemdrop_snapshot(mc_chunk_store* store, int dimension, std::uint32_t wanted,
                           std::vector<std::int64_t>& out);
+
+// Claim sentinel for unpublished/retiring rows, exact ID for live replacements.
+// The host must finish reserving the patch before charging an inventory.
+bool mc_itemdrop_write_patch(int slot, std::uint32_t expected, const std::uint8_t* bytes,
+                             std::uint32_t length) noexcept;
+bool mc_itemdrop_read_patch(int slot, std::uint32_t expected, std::uint8_t* bytes,
+                            std::uint32_t length) noexcept;

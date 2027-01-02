@@ -9,6 +9,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include <utility>
 #include "play_chunk_scope.h"
 #include "play_state.h"
 #include "../bridge/itemdrop.h"
@@ -45,12 +46,14 @@ struct Entry {
     Seen version;
     mc_itemdrop_view view{};
     std::vector<std::uint8_t> patch;
+    mc::drops::PatchPin large;
     int cx = 0, cz = 0;
     double x = 0, y = 0, z = 0;
     bool observed = false;
 
     void metadata(WriteBuffer& out) const {
-        append_play_set_entity_data_item(out, version.id, view.count, view.item_id, patch.data(), patch.size());
+        const auto& bytes = large ? large->bytes : patch;
+        append_play_set_entity_data_item(out, version.id, view.count, view.item_id, bytes.data(), bytes.size());
     }
     void movement(WriteBuffer& out) const {
         append_play_sync_entity_position(out, version.id, view.x, view.y, view.z,
@@ -66,15 +69,18 @@ struct Registry {
 
     // Called once per live row in this dimension. No per-tick patch allocation
     // for unchanged stacks. An item moving across a chunk edge is sent promptly.
-    void observe(const mc_itemdrop_view& sample, std::span<const std::uint8_t> patch) {
+    void observe(const mc_itemdrop_view& sample, std::span<const std::uint8_t> patch,
+                 mc::drops::PatchPin large = {}) {
         const auto id = static_cast<std::int32_t>(sample.entity_id);
         auto [iterator, fresh] = entries.try_emplace(id);
         auto& item = iterator->second;
         const auto& prior = item.view;
         const int cx = static_cast<int>(std::floor(sample.x)) >> 4;
         const int cz = static_cast<int>(std::floor(sample.z)) >> 4;
-        const bool components = patch.size() != item.patch.size() ||
-                (!patch.empty() && std::memcmp(item.patch.data(), patch.data(), patch.size()) != 0);
+        // Pins identify immutable snapshots, even if a plugin changes a stack
+        // without changing its encoded length. No per-tick scan of full boxes.
+        const bool components = large != item.large || (!large && (patch.size() != item.patch.size() ||
+                (!patch.empty() && std::memcmp(item.patch.data(), patch.data(), patch.size()) != 0)));
         const bool changed = fresh || prior.count != sample.count || prior.item_id != sample.item_id || components;
         const bool crossed = item.cx != cx || item.cz != cz;
         const bool grounded = ((prior.flags ^ sample.flags) & MC_ITEMDROP_FLAG_ON_GROUND) != 0;
@@ -85,7 +91,11 @@ struct Registry {
         const bool sync = fresh || crossed || grounded || impulse > 0.015625 ||
                 (moving && (tick - item.version.motion >= 10 || distance >= 4));
         if (changed || sync) ++generation;
-        if (components) item.patch.assign(patch.begin(), patch.end());
+        if (components) {
+            if (large) item.patch.clear();
+            else item.patch.assign(patch.begin(), patch.end());
+            item.large = std::move(large);
+        }
         if (changed) item.version.data = tick;
         if (sync) {
             item.version.motion = tick;

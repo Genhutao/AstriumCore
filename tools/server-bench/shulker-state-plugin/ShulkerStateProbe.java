@@ -2,7 +2,9 @@ package probe;
 
 import io.papermc.paper.datacomponent.DataComponentTypes;
 import io.papermc.paper.datacomponent.item.ItemContainerContents;
+import java.util.Arrays;
 import java.util.List;
+import org.bukkit.entity.Item;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -75,11 +77,84 @@ public final class ShulkerStateProbe extends JavaPlugin {
         verify((ShulkerBox)meta.getBlockState(), false);
     }
 
+    private static byte[] payload(int slot, int revision) {
+        byte[] bytes = new byte[2048];
+        for (int i = 0; i < bytes.length; i++) bytes[i] = (byte)(slot * 11 + i * 37 + (i >>> 8) * 19 + revision);
+        return bytes;
+    }
+
+    private static ItemStack large(int revision) {
+        var box = new ItemStack(Material.RED_SHULKER_BOX);
+        var meta = (BlockStateMeta) box.getItemMeta();
+        var state = (ShulkerBox) meta.getBlockState();
+        for (int i = 0; i < 27; i++) {
+            var item = new ItemStack(Material.STONE, i + 1);
+            var data = payload(i, revision);
+            item.editMeta(m -> m.getPersistentDataContainer().set(KEY, PersistentDataType.BYTE_ARRAY, data));
+            state.getInventory().setItem(i, item);
+        }
+        meta.setBlockState(state);
+        check(box.setItemMeta(meta), "large item");
+        return box;
+    }
+
+    private static void verifyLarge(ItemStack box, int revision) {
+        check(box != null && box.getType() == Material.RED_SHULKER_BOX && box.getAmount() == 1, "lost box");
+        var contents = box.getData(DataComponentTypes.CONTAINER).contents();
+        check(contents.size() == 27, "truncated container");
+        for (int i = 0; i < 27; i++) {
+            var item = contents.get(i);
+            check(item.getType() == Material.STONE && item.getAmount() == i + 1 &&
+                    Arrays.equals(item.getItemMeta().getPersistentDataContainer().get(KEY,
+                            PersistentDataType.BYTE_ARRAY), payload(i, revision)), "bad slot " + i);
+        }
+    }
+
+    private static Item onlyDrop(Player player) {
+        var items = player.getWorld().getEntitiesByClass(Item.class);
+        check(items.size() == 1, "drop count " + items.size());
+        return items.iterator().next();
+    }
+
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!(sender instanceof Player player) || args.length != 1) return false;
         var inventory = player.getInventory();
         try {
             switch (args[0]) {
+                case "large" -> {
+                    var box = large(0);
+                    verifyLarge(box, 0);
+                    inventory.clear();
+                    inventory.setItem(0, box);
+                    inventory.setItem(1, new ItemStack(Material.DIAMOND_PICKAXE));
+                    player.updateInventory();
+                }
+                case "largecheck" -> verifyLarge(inventory.getItem(0), 0);
+                case "largeground" -> verifyLarge(onlyDrop(player).getItemStack(), 0);
+                case "largeedit" -> {
+                    var item = onlyDrop(player);
+                    verifyLarge(item.getItemStack(), 0);
+                    item.setItemStack(large(1));
+                    verifyLarge(item.getItemStack(), 1);
+                }
+                case "largereuse" -> {
+                    var item = onlyDrop(player);
+                    verifyLarge(item.getItemStack(), 1);
+                    item.setItemStack(new ItemStack(Material.EMERALD, 3));
+                    check(item.getItemStack().equals(new ItemStack(Material.EMERALD, 3)), "small replacement");
+                    item.setItemStack(large(0));
+                    verifyLarge(item.getItemStack(), 0);
+                    var pos = item.getLocation();
+                    item.remove();
+                    var spawned = player.getWorld().dropItem(pos, large(0));
+                    check(item != spawned && !item.isValid(), "stale item");
+                    verifyLarge(onlyDrop(player).getItemStack(), 0);
+                }
+                case "largeblock", "largenatural" -> {
+                    var block = player.getWorld().getBlockAt(15, -59, 5);
+                    verifyLarge(block.getDrops().iterator().next(), 0);
+                    if (args[0].equals("largenatural")) check(block.breakNaturally(), "natural");
+                }
                 case "seed" -> {
                     var item = create(Material.RED_SHULKER_BOX);
                     inspect(item);

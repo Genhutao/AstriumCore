@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../bridge/itemdrop_payload.h"
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -8,7 +9,7 @@ struct mc_chunk_store;
 
 namespace mc::net {
 inline constexpr int kMaxNaturalDrops = 128;
-inline constexpr int kMaxNaturalPatch = 4096;
+inline constexpr int kMaxNaturalPatch = static_cast<int>(mc::drops::kMaxPatchBytes);
 
 struct NaturalDrop {
     int item{}, count{};
