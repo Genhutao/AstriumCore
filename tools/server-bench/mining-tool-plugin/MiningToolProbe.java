@@ -1,16 +1,19 @@
 package probe;
 
+import com.destroystokyo.paper.event.player.PlayerPickupExperienceEvent;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.ExperienceOrb;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExpEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemBreakEvent;
 import org.bukkit.event.player.PlayerItemDamageEvent;
@@ -27,6 +30,8 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
     private String mode = "none", errors = "-", order = "", block = "-";
     private int clicks, breaks, wear, broken, amount, requested;
     private Material material;
+    private int originalXp, xpEvents, awarded, locked;
+    private boolean release;
 
     @Override public void onEnable() { getServer().getPluginManager().registerEvents(this, this); }
 
@@ -64,6 +69,12 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
         breaks++;
         order += "M";
         block = e.getBlock().getType().name();
+        originalXp = e.getExpToDrop();
+        if (mode.startsWith("xp")) {
+            e.setExpToDrop(mode.equals("xpzero") ? 0 : mode.equals("xpnegative") ? -2 : 17);
+            if (mode.equals("xpsuppress")) e.setDropItems(false);
+            if (mode.equals("xpcancel")) e.setCancelled(true);
+        }
         if (mode.equals("cancel")) e.setCancelled(true);
         if (mode.equals("suppress")) e.setDropItems(false);
         if (mode.equals("swap")) swap(e.getPlayer());
@@ -71,6 +82,27 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
             e.getPlayer().getInventory().setHeldItemSlot(1);
             e.getPlayer().updateInventory();
         }
+    }
+
+    @EventHandler public void experience(BlockExpEvent event) {
+        if (event instanceof BlockBreakEvent e && e.getPlayer() != null &&
+                RUNNER.equals(e.getPlayer().getName())) ++xpEvents;
+    }
+
+    @EventHandler public void collect(PlayerPickupExperienceEvent event) {
+        var orb = event.getExperienceOrb();
+        if (orb.getSpawnReason() != ExperienceOrb.SpawnReason.BLOCK_BREAK) return;
+        if (!RUNNER.equals(event.getPlayer().getName())) {
+            event.setCancelled(true);
+            return;
+        }
+        check(Bukkit.isPrimaryThread() && orb.getSourceEntityId() == null &&
+                event.getPlayer().getUniqueId().equals(orb.getTriggerEntityId()) &&
+                orb.getExperience() > 0, "xp-owner");
+        if (!release) {
+            ++locked;
+            event.setCancelled(true);
+        } else awarded += orb.getExperience();
     }
 
     @EventHandler public void damage(PlayerItemDamageEvent e) {
@@ -115,6 +147,8 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
         inv.setItemInOffHand(new ItemStack(Material.CARROT, 7));
         player.updateInventory();
         clicks = breaks = wear = broken = amount = requested = 0;
+        xpEvents = originalXp = locked = awarded = 0;
+        release = false;
         order = "";
         block = "-";
     }
@@ -122,7 +156,8 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         try {
             var player = Bukkit.getPlayerExact(RUNNER);
-            if (args.length > 0 && !args[0].equals("read")) setup(player, args);
+            if (args.length > 0 && args[0].equals("release")) release = true;
+            else if (args.length > 0 && !args[0].equals("read")) setup(player, args);
             var inv = player.getInventory();
             var first = inv.getItem(0);
             var second = inv.getItem(1);
@@ -130,6 +165,8 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
                     " wear=" + wear + " broken=" + broken + " block=" + block + " requested=" + requested +
                     " amount=" + amount + " order=" + (order.isEmpty() ? "-" : order) +
                     " slot=" + inv.getHeldItemSlot() + " damage=" + damage(first) + " spare=" + damage(second) +
+                    " xp=" + originalXp + " xpEvents=" + xpEvents + " locked=" + locked +
+                    " paid=" + awarded + " total=" + player.getTotalExperience() +
                     " mark=" + mark(first) + " errors=" + errors + " end");
         } catch (RuntimeException | LinkageError failure) {
             failure.printStackTrace();

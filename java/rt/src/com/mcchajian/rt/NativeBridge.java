@@ -577,6 +577,9 @@ public final class NativeBridge {
 
     /** Conditional same-dimension block writes, including managed block entity snapshots. */
     public static native int worldApplyCommandBlocks(int dimension, long[] edits, int count, boolean destroy);
+    /** Queue experience for a committed break. A zero UUID denotes a break without a player. */
+    public static native boolean worldBlockExperience(int dimension, int x, int y, int z,
+            int amount, long triggerMost, long triggerLeast);
 
     /** Atomically attach sorted [row, byte length, named NBT] records to the same block batch. */
     public static native int worldApplyCommandTemplate(int dimension, long[] edits, int count, byte[] entities);

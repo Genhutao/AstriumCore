@@ -1909,7 +1909,7 @@ public final class Bootstrap {
                                         final int actorEntityId, final MiningBreak mining) {
         final SimplePluginManager pm = bukkitPluginManager;
         if (pm == null) {
-            if (mining != null) mining.commit();
+            if (mining != null) mining.commit(mining.experience());
             return BLOCK_ACCEPTED;
         }
         final BlockPreview preview = networkOrigin ? new BlockPreview(world, x, y, z, prevState) : null;
@@ -1918,6 +1918,7 @@ public final class Bootstrap {
         // （{@code getPlayer()} 不再是 null）；0=未知 → 旧行为（null，回退启发式）。
         final Player eventPlayer = breakEventPlayer(actorEntityId);
         final BlockBreakEvent event = new BlockBreakEvent(block, eventPlayer);
+        if (mining != null) event.setExpToDrop(mining.experience());
         // 一处派发 → 两个订阅者：同一次真实破块先 post 到 Forge 游戏总线
         // （Forge 侧取消与 Bukkit 取消合并到同一个 A-7 回滚路径）。
         final boolean forgeCancelled = com.mcchajian.rt.mod.forge.ForgeGameEvents.postBlockBreak(
@@ -1942,7 +1943,7 @@ public final class Bootstrap {
             // A-7：回滚必须经 C++（写段 + 刷槽、不发事件），不得 Java 直写权威段
             return rollbackBlockState(world, x, y, z, writtenState, prevState);
         }
-        if (mining != null) mining.commit();
+        if (mining != null) mining.commit(event.getExpToDrop());
         // Fabric：PlayerBlockBreakEvents.AFTER（破坏真的发生后才派发）。
         com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(world),
@@ -2777,6 +2778,7 @@ public final class Bootstrap {
                 com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(oldState), null);
         final SimplePluginManager pm = bukkitPluginManager;
         final BlockBreakEvent event = new BlockBreakEvent(world.getBlockAt(x, y, z), player);
+        if (mining != null) event.setExpToDrop(mining.experience());
         if (pm != null) {
             bukkitDispatched++;
             pm.call(event);
@@ -2786,6 +2788,7 @@ public final class Bootstrap {
             return 0;
         }
         pendingMiningBreak = mining;
+        pendingBreakExperience = event.getExpToDrop();
         if (!event.isDropItems()) return 1;
         final Material previous = BlockRegistry.materialOfState(oldState);
         final ItemStack held = mining != null ? mining.original() : player.getInventory().getItemInMainHand();
@@ -2811,11 +2814,12 @@ public final class Bootstrap {
     // A rejected native compare-and-set never charges the hand and the next
     // decision discards its pending snapshot.
     private static MiningBreak pendingMiningBreak;
+    private static int pendingBreakExperience;
 
     private static void afterManagedBreak() {
         MiningBreak mining = pendingMiningBreak;
         pendingMiningBreak = null;
-        if (mining != null) mining.commit();
+        if (mining != null) mining.commit(pendingBreakExperience);
         com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(null, null, null, null, null);
     }
 

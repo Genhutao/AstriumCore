@@ -3,6 +3,8 @@ package com.mcchajian.rt.inventory;
 import java.util.LinkedHashMap;
 import org.bukkit.GameMode;
 import org.bukkit.inventory.ItemStack;
+import com.mcchajian.rt.BlockRegistry;
+import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.BukkitBridge;
 import com.mcchajian.rt.bukkit.PlayerProtection;
 import com.mcchajian.rt.command.builtin.BlockStates;
@@ -80,12 +82,29 @@ public final class MiningBreak {
         return hand == null ? null : hand.item().before();
     }
 
+    /** Use the captured hand, including the last use of a worn-out tool. */
+    public int experience() {
+        if (!BlockRegistry.hasTable()) return 0;
+        var block = BlockRegistry.materialOfState(key.state);
+        int amount = BlockExperience.sample(block, original());
+        return amount > 0 && BlockHarvest.isCorrectTool(block, BlockHarvest.heldOf(original())) ? amount : 0;
+    }
+
     /** Host tick only, after the listeners and any managed two-block commit. */
-    public void commit() {
-        if (hand == null || original().isModItem()) return;
+    public void commit(int experience) {
         var player = PlayerRegistry.get(key.actor);
         if (player == null || !player.isOnline() || player.getGameMode() != GameMode.SURVIVAL ||
                 player.getWorld() != BukkitBridge.world(key.dimension)) return;
+        // Neither the item-drop flag nor a last-use hand replacement cancels
+        // the experience chosen by the listeners for the accepted break.
+        if (experience > 0) {
+            var trigger = player.getUniqueId();
+            if (!NativeBridge.worldBlockExperience(key.dimension, key.x, key.y, key.z, experience,
+                    trigger.getMostSignificantBits(), trigger.getLeastSignificantBits())) {
+                System.err.println("[mining] experience pool full at " + key + ", amount=" + experience);
+            }
+        }
+        if (hand == null || original().isModItem()) return;
         int amount = BlockHarvest.damagePerBlock(original(), BlockStates.blockIdOfState(key.state), key.state);
         if (amount > 0) PlayerProtection.miningWear(player, hand, amount);
     }

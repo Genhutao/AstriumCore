@@ -88,6 +88,7 @@ public final class ExperienceOrbView implements InvocationHandler {
             case 4 -> ExperienceOrb.SpawnReason.FURNACE;
             case 5 -> ExperienceOrb.SpawnReason.BREED;
             case 6 -> ExperienceOrb.SpawnReason.FISHING;
+            case 7 -> ExperienceOrb.SpawnReason.BLOCK_BREAK;
             default -> ExperienceOrb.SpawnReason.UNKNOWN;
         };
     }
@@ -300,7 +301,7 @@ public final class ExperienceOrbView implements InvocationHandler {
             case "isValid", "isInWorld" -> refresh(false);
             case "getType" -> EntityType.EXPERIENCE_ORB;
             case "getName" -> "experience_orb";
-            case "getSourceEntityId" -> id == 0 ? null : new UUID(most, least);
+            case "getSourceEntityId" -> id == 0 || (most | least) == 0 ? null : new UUID(most, least);
             case "getTriggerEntityId" -> (triggerMost | triggerLeast) == 0
                     ? null : new UUID(triggerMost, triggerLeast);
             case "isFromBottle" -> false;

@@ -10,6 +10,7 @@ from command_probe import decode_block_updates, wait_until
 from harvest_probe import _collect_drops
 from nether_portal_checks import check, hands, tp
 from paper_probe_host import arguments, command, compile_plugin, server, stage
+from player_death_probe import collects, experience, orb_values, saved_orbs
 
 ADMIN, RUNNER = 'MineWitness', 'MinerRunner'
 POINT = (15, -59, 5)
@@ -161,8 +162,84 @@ def run(args):
               'unbreaking wire', hands(miner, first))
         report['unbreaking'] = row
         print('PASS unbreaking', row, flush=True)
+        tp(admin, admin, (29.5, -59., 8.5), ADMIN)
+        total = int(paper(admin)['total'])
+
+        def payout(start, value, name):
+            nonlocal total
+            if not value:
+                time.sleep(.42)
+                check(not orb_values(miner, start), 'unexpected orb', name, orb_values(miner, start))
+                paper(admin, locked=0, paid=0, total=total)
+                return
+            check(wait_until(lambda: sum(v for _, v in orb_values(miner, start)) == value, 5),
+                  'XP spawn', name, value, orb_values(miner, start))
+            orbs = dict(orb_values(miner, start))
+            check(wait_until(lambda: int(paper(admin)['locked']) > 0, 7), 'no pickup', name)
+            paper(admin, paid=0, total=total)
+            check(not any(e in orbs for e, _, _ in collects(miner, start)), 'pickup while held', name)
+            paper(admin, 'release')
+            total += value
+            check(wait_until(lambda: experience(miner, start) and experience(miner, start)[-1][1] == total, 8),
+                  'XP sync', name, total, experience(miner, start))
+            paper(admin, paid=value, total=total)
+            taken = [e for e, _, _ in collects(miner, start) if e in orbs]
+            check(len(taken) == len(orbs) and set(taken) == set(orbs), 'XP collects', name, taken, orbs)
+
+        def xp(name, mode, block, limits, *, tool='DIAMOND_PICKAXE', duration=.72, reward=None,
+               creative=False, initial=4, hold=False):
+            equip(mode, tool, initial)
+            start = dig(block, duration, creative=creative, cancelled=mode == 'xpcancel')
+            row = paper(admin, breaks=1, xpEvents=1)
+            sampled = int(row['xp'])
+            check(limits[0] <= sampled <= limits[1], 'sampled XP', name, limits, row)
+            value = sampled if reward is None else reward
+            if hold:
+                check(wait_until(lambda: sum(v for _, v in orb_values(miner, start)) == value, 5),
+                      'XP before restart', name, orb_values(miner, start))
+                check(wait_until(lambda: int(paper(admin)['locked']) > 0, 7), 'no held orbs', name)
+            else:
+                payout(start, value, name)
+            if mode == 'xpsuppress':
+                check(not any(d.get('item_id') == fp.item_id('DIAMOND') for d in
+                              _collect_drops(miner, start, POINT[0], POINT[2])[1]), 'suppressed item', name)
+            report[name] = {'sampled': sampled, 'orbs': value, 'held': hold, 'total': total}
+            print('PASS', name, report[name], flush=True)
+
+        xp('ore-worn-to-zero', 'allow', 'diamond_ore', (3, 7), initial=1560)
+        xp('ore-silk', 'silk', 'diamond_ore', (0, 0))
+        xp('ore-bad-tier', 'allow', 'diamond_ore', (0, 0), tool='STONE_PICKAXE', duration=3.95)
+        xp('ore-hand-swap', 'slot', 'redstone_ore', (1, 5))
+        xp('ore-no-items', 'xpsuppress', 'diamond_ore', (3, 7), reward=17)
+        xp('ore-veto', 'xpcancel', 'diamond_ore', (3, 7), reward=0)
+        xp('ore-zero', 'xpzero', 'emerald_ore', (3, 7), reward=0)
+        xp('ore-negative', 'xpnegative', 'lapis_ore', (2, 5), reward=0)
+        xp('ore-managed', 'xpedit', 'chest', (0, 0), tool='DIAMOND_AXE', reward=17)
+        xp('ore-managed-veto', 'xpcancel', 'chest', (0, 0), tool='DIAMOND_AXE', reward=0)
+        xp('ore-no-smelt', 'allow', 'iron_ore', (0, 0))
+        xp('sculk', 'allow', 'sculk', (1, 1), tool='DIAMOND_HOE')
+        xp('sculk-sensor', 'allow', 'sculk_sensor', (5, 5), tool='DIAMOND_HOE')
+        xp('spawner-silk', 'silk', 'spawner', (15, 43), duration=1.12)
+        command(admin, '/gamerule doTileDrops false', 'is now set to: false')
+        xp('ore-rule', 'xpedit', 'diamond_ore', (3, 7), reward=0)
+        command(admin, '/gamerule doTileDrops true', 'is now set to: true')
         command(admin, '/gamemode creative ' + RUNNER, 'Creative')
         test('creative', order='IM', wear=0, creative=True)
+        xp('ore-creative', 'allow', 'diamond_ore', (0, 0), creative=True)
+        command(admin, '/gamemode survival ' + RUNNER, 'Survival')
+        xp('ore-save', 'xpedit', 'nether_quartz_ore', (2, 5), reward=17, hold=True)
+    path = out / 'world/experience-orbs.dat'
+    stored = saved_orbs(path.read_bytes())
+    check(stored and sum(r[1] * r[2] for r in stored) == 17 and
+          all(r[0] == 0 and r[4] == bytes(16) and r[5] == fp.offline_uuid(RUNNER) and r[-1] == 7
+              for r in stored), 'saved XP', stored)
+    with server(out, args, 'mining-restart', ADMIN, MCCHAJIAN_MOBS_DISABLE='1') as (admin, join):
+        fp.wait_initial_sync(admin)
+        miner = join(RUNNER)
+        fp.wait_initial_sync(miner)
+        payout(0, 17, 'ore-restart')
+        report['ore-restart'] = {'paid': 17, 'total': total}
+        print('PASS ore-restart', report['ore-restart'], flush=True)
     path = out / 'result.json'
     path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf8')
     print(f'PASS {len(report)} mining cases', path, flush=True)

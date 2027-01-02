@@ -2829,6 +2829,24 @@ static jint apply_command_batch(JNIEnv* env, jint dim, jlongArray rows, jint cou
     return mc_command_templates_apply(store, data.data(), count, payload.data(), size);
 }
 
+jboolean JNICALL mc_jni_worldBlockExperience(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+        jint amount, jlong most, jlong least) {
+    MC_JNI_GUARD_BEGIN
+    if (amount <= 0 || !mc_acceptor_do_tile_drops()) return JNI_TRUE;
+    // A block has no source entity. Keep the initiating player as the
+    // trigger, in the same network byte order used by entity UUIDs.
+    std::uint8_t actor[16];
+    for (int i = 0; i < 8; ++i) {
+        actor[i] = static_cast<std::uint8_t>(static_cast<std::uint64_t>(most) >> (56 - i * 8));
+        actor[8 + i] = static_cast<std::uint8_t>(static_cast<std::uint64_t>(least) >> (56 - i * 8));
+    }
+    mc::experience::RewardTicket ticket;
+    if (!ticket.reserve(dim, actor, x + .5, y + .5, z + .5)) return JNI_FALSE;
+    ticket.commit(amount, mc::experience::SpawnReason::block_break);
+    return JNI_TRUE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldBlockExperience", JNI_FALSE)
+}
+
 jint JNICALL mc_jni_worldApplyCommandBlocks(JNIEnv* env, jclass, jint dim,
         jlongArray rows, jint count, jboolean destroy) {
     MC_JNI_GUARD_BEGIN
@@ -5713,6 +5731,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                 if (env_->GetStaticMethodID(local,"worldPrecipitation","(IIII)I")) {
                     JNINativeMethod entry={const_cast<char*>("worldPrecipitation"),const_cast<char*>("(IIII)I"),
                                           to_jni_fn(&mc_jni_worldPrecipitation)};
+                    rc=env_->RegisterNatives(local,&entry,1);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldBlockExperience","(IIIIIJJ)Z")) {
+                    JNINativeMethod entry={const_cast<char*>("worldBlockExperience"),const_cast<char*>("(IIIIIJJ)Z"),
+                                           to_jni_fn(&mc_jni_worldBlockExperience)};
                     rc=env_->RegisterNatives(local,&entry,1);
                 } else env_->ExceptionClear();
             }
