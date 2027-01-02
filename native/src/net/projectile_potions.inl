@@ -3,9 +3,7 @@
 // any listener velocity edit; a veto of the splash consumes the bottle.
 bool potion_impact(Arrow& a, int target, double t, const projectiles::Impact& wall) {
     const double x = a.x, y = a.y, z = a.z;
-    a.x += t * a.vx;
-    a.y += t * a.vy;
-    a.z += t * a.vz;
+    (target ? BreakPoint(a,t) : BreakPoint(a,wall)).apply(a);
     HostActionCall call;
     int result = 1;
     if (call.env && call.jni.potion_impact) {

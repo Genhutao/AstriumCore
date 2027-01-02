@@ -54,6 +54,10 @@ public final class BottleProbe extends JavaPlugin implements Listener {
                 (pending == null || pending == bottle) && !bottle.isValid(), "launch");
         pending = bottle;
         if (mode.equals("cancel-launch")) event.setCancelled(true);
+        if (mode.equals("plane")) {
+            bottle.setGravity(false);
+            bottle.setVelocity(new Vector(0, 0, .6049));
+        }
         if (mode.equals("hold")) {
             bottle.setGravity(false);
             bottle.setVelocity(new Vector());
@@ -69,6 +73,7 @@ public final class BottleProbe extends JavaPlugin implements Listener {
     @EventHandler public void hit(ProjectileHitEvent event) {
         if (!(event.getEntity() instanceof ThrownExpBottle bottle)) return;
         ++collisions;
+        if (mode.equals("plane")) check(bottle.getLocation().getZ() == 4, "contact-plane");
         if (pending == null) pending = bottle;
         check(event.getClass() == ProjectileHitEvent.class && bottle == pending && bottle.isValid() &&
                 bottle.getWorld().getEntity(bottle.getUniqueId()) == bottle, "hit");

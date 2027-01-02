@@ -5,6 +5,11 @@
 
 namespace mc::collision {
 
+struct ContactPlane {
+    int face{-1};
+    double coordinate{};
+};
+
 // Finite collider ray. Match VoxelRay's ordering at corners, its inside
 // sample, and its open interval for hits at an endpoint.
 class Ray {
@@ -29,10 +34,14 @@ class Ray {
         void advance() noexcept { cell += step; next += stride; }
     };
 
-    static void plane(double& best, double t, double u, double v,
+    static bool plane(double& best, double t, double u, double v,
                       double u0, double u1, double v0, double v1) noexcept {
         if (0 < t && t < best && u0 - epsilon < u && u < u1 + epsilon &&
-            v0 - epsilon < v && v < v1 + epsilon) best = t;
+            v0 - epsilon < v && v < v1 + epsilon) {
+            best = t;
+            return true;
+        }
+        return false;
     }
 
 public:
@@ -57,7 +66,10 @@ public:
     }
 
     // Returns the first contact as a fraction of the segment, or 1 for a miss.
-    double clip(std::uint32_t state, int x, int y, int z) const noexcept {
+    // A surface contact retains the exact coordinate of its collision
+    // plane. Computing origin + velocity*t can round into the adjacent cell.
+    double clip(std::uint32_t state, int x, int y, int z, ContactPlane* hit = nullptr) const noexcept {
+        if (hit) *hit = {};
         if (!state || dx_ * dx_ + dy_ * dy_ + dz_ * dz_ < epsilon) return 1;
         const auto shape = bounds(state, x, y, z);
         const double nx = x_ + dx_ * inside - x;
@@ -67,18 +79,27 @@ public:
         for (unsigned i = 0; i < shape.size(); ++i) {
             const Box b = shape.local(i);
             if (nx >= b.x0 && nx < b.x1 && ny >= b.y0 && ny < b.y1 &&
-                nz >= b.z0 && nz < b.z1) return inside;
+                nz >= b.z0 && nz < b.z1) {
+                if (hit) *hit = {}; // Started inside the shape. Do not snap to a surface.
+                return inside;
+            }
             if (std::abs(dx_) > epsilon) {
-                const double t = (x + (dx_ > 0 ? b.x0 : b.x1) - x_) / dx_;
-                plane(best, t, y_ + t * dy_, z_ + t * dz_, y + b.y0, y + b.y1, z + b.z0, z + b.z1);
+                const double boundary = x + (dx_ > 0 ? b.x0 : b.x1);
+                const double t = (boundary - x_) / dx_;
+                if (plane(best, t, y_ + t * dy_, z_ + t * dz_, y + b.y0, y + b.y1, z + b.z0, z + b.z1) && hit)
+                    *hit = {dx_ > 0 ? 4 : 5, boundary};
             }
             if (std::abs(dy_) > epsilon) {
-                const double t = (y + (dy_ > 0 ? b.y0 : b.y1) - y_) / dy_;
-                plane(best, t, z_ + t * dz_, x_ + t * dx_, z + b.z0, z + b.z1, x + b.x0, x + b.x1);
+                const double boundary = y + (dy_ > 0 ? b.y0 : b.y1);
+                const double t = (boundary - y_) / dy_;
+                if (plane(best, t, z_ + t * dz_, x_ + t * dx_, z + b.z0, z + b.z1, x + b.x0, x + b.x1) && hit)
+                    *hit = {dy_ > 0 ? 0 : 1, boundary};
             }
             if (std::abs(dz_) > epsilon) {
-                const double t = (z + (dz_ > 0 ? b.z0 : b.z1) - z_) / dz_;
-                plane(best, t, x_ + t * dx_, y_ + t * dy_, x + b.x0, x + b.x1, y + b.y0, y + b.y1);
+                const double boundary = z + (dz_ > 0 ? b.z0 : b.z1);
+                const double t = (boundary - z_) / dz_;
+                if (plane(best, t, x_ + t * dx_, y_ + t * dy_, x + b.x0, x + b.x1, y + b.y0, y + b.y1) && hit)
+                    *hit = {dz_ > 0 ? 2 : 3, boundary};
             }
         }
         return best;

@@ -101,6 +101,15 @@ struct Arrow {
 struct Impact {
     double t{1};
     int x{}, y{}, z{}, face{-1}, state{};
+    double plane{};
+    bool on_surface{};
+
+    void align(double& px, double& py, double& pz) const noexcept {
+        if (!on_surface) return;
+        if (face < 2) py = plane;
+        else if (face < 4) pz = plane;
+        else px = plane;
+    }
 };
 
 // One reserve/finish pair covers the Bukkit event chain. Callbacks may launch

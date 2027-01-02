@@ -55,6 +55,10 @@ class Bottles(Pearls):
         assert not cooldowns(self.admin, start)
         if case == 'api':
             assert math.dist(velocity, (0, 0, 1.25)) < .001
+        elif case == 'plane':
+            # At tick six z + t*v rounds down to 3.9999999999999996.
+            # The actual north face, callback and both viewers must agree.
+            assert math.dist(velocity, (0, 0, .6049)) < .001
         elif case == 'hold':
             assert math.hypot(*velocity) < .001
         else:
@@ -140,7 +144,7 @@ def check_bottles(out, args):
         spectator = join('BottleViewer')
         change_dimension(admin, spectator, 'the_nether', 130)
         remote = len(spectator.packets)
-        for case in ('random', 'free', 'off', 'api', 'veto-block'):
+        for case in ('plane', 'random', 'free', 'off', 'api', 'veto-block'):
             shot.settle(case, victim)
         assert not arrow_spawns(spectator, remote, 48) and not splashes(spectator, remote) and not orb_values(spectator, remote)
         print('PASS 774 cast velocity, random XP, expiry-free repeat use, API launches, both hands and dimension visibility')

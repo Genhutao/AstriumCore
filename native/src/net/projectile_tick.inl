@@ -204,6 +204,9 @@ struct BreakPoint {
     double x, y, z;
     explicit BreakPoint(const Arrow& a, double t)
         : x(a.x + a.vx*t), y(a.y + a.vy*t), z(a.z + a.vz*t) {}
+    BreakPoint(const Arrow& a, const projectiles::Impact& wall) : BreakPoint(a,wall.t) {
+        wall.align(x,y,z);
+    }
     void apply(Arrow& a) const { a.x = x; a.y = y; a.z = z; }
 };
 
@@ -259,9 +262,7 @@ bool bottle_impact(Arrow& a, int target, double t, const projectiles::Impact& wa
     const std::array<double,3> incoming{-a.vx,-a.vy,-a.vz};
     const auto& direction = face >= 0 && face < 6 ? normals[face] : incoming;
     const double x = a.x, y = a.y, z = a.z;
-    a.x += t * a.vx;
-    a.y += t * a.vy;
-    a.z += t * a.vz;
+    (target ? BreakPoint(a,t) : BreakPoint(a,wall)).apply(a);
     HostActionCall call;
     if (!call.env || !call.jni.bottle_impact) {
         a.x = x; a.y = y; a.z = z;
@@ -561,7 +562,7 @@ void step(Arrow& a, const Slots& slots, MobTargets& mobs, PlayerIndex& players, 
             return;
         }
         if (a.breaks_on_impact()) {
-            const BreakPoint point(a,wall.t);
+            const BreakPoint point(a,wall);
             point.apply(a);
             (void)hit_event(a,0,wall);
             break_thrown(a,point,wall.face,mobs);

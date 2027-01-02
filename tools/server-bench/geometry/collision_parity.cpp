@@ -98,6 +98,41 @@ void support(Input& input) {
     std::printf("PASS native redstone conductors=%u face support tests=%u\n", states, count);
 }
 
+void contacts() {
+    // Exercise both signs of each axis, a fractional top and distant cells.
+    unsigned slab = 0;
+    for (unsigned id = 1; id < index::states; ++id) {
+        const auto shape = bounds(id, 0, 0, 0);
+        if (shape.size() != 1) continue;
+        const auto b = shape.local(0);
+        if (b.x0 == 0 && b.x1 == 1 && b.y0 == 0 && b.y1 == .5 && b.z0 == 0 && b.z1 == 1) {
+            slab = id;
+            break;
+        }
+    }
+    require(slab != 0, "half slab", slab, 0, 0, 0);
+    for (int x : {-29999800, -10, 0, 29999800}) {
+        const int y = -58, z = -x;
+        const double a = x + .5, b = y + .25, c = z + .5;
+        ContactPlane surface;
+        const auto check = [&](const Ray& ray, int face, double coordinate) {
+            double t = ray.clip(slab, x, y, z, &surface);
+            require(t < 1 && t == ray.clip(slab, x, y, z) &&
+                    surface.face == face && surface.coordinate == coordinate, "plane", slab, x, y, z);
+        };
+        check(Ray(a,b-1,c,a,b,c), 0, y);
+        check(Ray(a,b+1,c,a,b,c), 1, y+.5);
+        check(Ray(a,b,c-1,a,b,c), 2, z);
+        check(Ray(a,b,c+1,a,b,c), 3, z+1);
+        check(Ray(a-1,b,c,a,b,c), 4, x);
+        check(Ray(a+1,b,c,a,b,c), 5, x+1);
+        check(Ray(a,b,c,a+1,b,c), -1, 0);
+        require(Ray(a,b,c,a,b,c).clip(slab, x, y, z, &surface) == 1 && surface.face == -1,
+                "stationary", slab, x, y, z);
+    }
+    std::puts("PASS exact collider planes, interior and stationary contacts");
+}
+
 void rays(Input& input) {
     const unsigned count = input.word();
     if (count != 12 * index::states) throw std::runtime_error("Unexpected ray sample count");
@@ -121,13 +156,18 @@ void rays(Input& input) {
         ++total;
         const Ray ray(a, b, c, u, v, w);
         double t = 1;
+        ContactPlane surface;
         const bool clear = ray.clear(24, [&](int ix, int iy, int iz) {
-            if (x == ix && y == iy && z == iz) t = ray.clip(id, x, y, z);
+            if (x == ix && y == iy && z == iz) t = ray.clip(id, x, y, z, &surface);
             return t == 1;
         });
         require(clear == !hit && hit == (t < 1), "ray hit", id, x, y, z);
         if (!hit) continue;
         ++hits;
+        if (surface.face >= 0) {
+            const double axis = surface.face < 2 ? py : surface.face < 4 ? pz : px;
+            require(std::abs(axis - surface.coordinate) < 1e-7, "plane axis", id, x, y, z);
+        }
         require(a + (u - a) * t == px && b + (v - b) * t == py && c + (w - c) * t == pz,
                 "ray coordinates", id, x, y, z);
     }
@@ -141,6 +181,7 @@ int main(int argc, char** argv) {
     if (argc != 4) return 2;
     try {
         Input oracle(argv[1]), samples(argv[2]);
+        contacts();
         cells(oracle);
         rays(samples);
         Input faces(argv[3]);

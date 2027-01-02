@@ -430,8 +430,15 @@ bool sweep(const Arrow& a, const mc_chunk_store* store, Impact& hit) {
             last_cz = cz;
         }
         const auto state = mc_store_get(store, x, y, z);
-        const double t = ray.clip(state, x, y, z);
+        collision::ContactPlane surface;
+        const double t = ray.clip(state, x, y, z, &surface);
         if (t >= 1) return true;
+        if (surface.face >= 0) {
+            hit = {t,x,y,z,surface.face,static_cast<int>(state),surface.coordinate,true};
+            return false;
+        }
+        // A segment beginning inside a shape did not cross a face. Retain
+        // nearest-face inference for event direction only.
         hit = {t,x,y,z,1,static_cast<int>(state)};
         const double hx = a.x + t * a.vx - x;
         const double hy = a.y + t * a.vy - y;
