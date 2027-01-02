@@ -3309,6 +3309,11 @@ public final class Bootstrap {
                 player.applyHandAction(action, expires)), entityId, "HAND_ACTION");
     }
 
+    /** Return the committed local slot, or -1 when the sender needs an authoritative correction. */
+    public static int networkEditBook(int entityId, byte[] payload) {
+        return com.mcchajian.rt.bukkit.McPlayer.networkEditBook(entityId, payload);
+    }
+
     /** Begin use on the primary thread. Timed items finish in networkPlayerSurvivalTick. */
     public static String networkPlayerUseItem(final int entityId) {
         return networkPlayerUseItem(entityId, 0);

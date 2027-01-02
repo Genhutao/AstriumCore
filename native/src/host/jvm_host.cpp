@@ -4770,6 +4770,12 @@ jint JNICALL mc_jni_sendPlayPacket(JNIEnv* env, jclass, jint target, jint packet
     });
 }
 
+jint JNICALL mc_jni_openBookPreview(JNIEnv* env, jclass, jint target, jint item, jbyteArray patch) {
+    return send_play_payload(env, patch, [=](const std::uint8_t* data, std::size_t length) {
+        return mc::net::play_open_book_preview(target, item, data, length);
+    });
+}
+
 jint JNICALL mc_jni_sendPlayPacketInDimension(JNIEnv* env, jclass, jint target, jint dimension,
                                               jint packet_id, jbyteArray payload) {
     if (target <= 0 || dimension < 0 || dimension > 2) return -1;
@@ -5897,6 +5903,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("mobTrackers"), const_cast<char*>("(II)[I"), to_jni_fn(&mc_jni_mobTrackers)},
             };
             rc = env_->RegisterNatives(local, mobs, static_cast<jint>(std::size(mobs)));
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local, "openBookPreview", "(II[B)I")) {
+                    JNINativeMethod preview = {const_cast<char*>("openBookPreview"),
+                            const_cast<char*>("(II[B)I"), to_jni_fn(&mc_jni_openBookPreview)};
+                    rc = env_->RegisterNatives(local, &preview, 1);
+                } else env_->ExceptionClear();
+            }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
                 if (env_->GetStaticMethodID(local,"fireworkBoost","(IIIII)I")) {
                     JNINativeMethod rocket = {const_cast<char*>("fireworkBoost"),

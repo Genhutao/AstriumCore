@@ -184,6 +184,7 @@ final class PlayerItemUse {
 
     String beginNetwork(EquipmentSlot hand, float yaw, float pitch) {
         requireHost();
+        owner.books.close();
         if (usingTargetedItem || active != null || PlayerTeleports.transferring(owner) || owner.getHealth() <= 0) {
             return "UNAVAILABLE";
         }
@@ -246,6 +247,8 @@ final class PlayerItemUse {
         var item = inv.combatItem(hand == EquipmentSlot.HAND ? -1 : InventoryLayout.SLOT_OFFHAND);
         if (item == null) return "EMPTY";
         if (cooldown(group(item.before())) > 0) return "COOLDOWN";
+        if (item.before().getType() == Material.WRITABLE_BOOK || item.before().getType() == Material.WRITTEN_BOOK)
+            return owner.books.begin(hand);
         if (item.before().getType() == Material.FIREWORK_ROCKET) {
             completing = true;
             try {

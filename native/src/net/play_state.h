@@ -487,6 +487,8 @@ inline constexpr std::int32_t kPlayServerboundChatCommand = 0x06;
 inline constexpr std::int32_t kPlayServerboundChat = 0x08;
 inline constexpr std::int32_t kPlayServerboundPlayerAction = 0x28;
 inline constexpr std::int32_t kPlayServerboundUseItemOn = 0x3F;
+inline constexpr std::int32_t kPlayServerboundEditBook = 0x17;
+inline constexpr std::int32_t kPlayClientboundOpenBook = 0x38;
 // update_sign（0x3B，serverbound）—— 玩家完成告示牌编辑。
 //   payload（protocol.json play.toServer.types.packet_update_sign，字节级实测）：
 //     position location + bool isFrontText + String text1..text4

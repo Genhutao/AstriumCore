@@ -91,7 +91,9 @@ public sealed interface BookContents {
         if (net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson().serialize(page).length() > SIGNED_LENGTH) {
             throw new IllegalArgumentException("Written page exceeds " + SIGNED_LENGTH);
         }
-        return componentTag(page);
+        var tag = componentTag(page);
+        // Network component codecs expect a component root even for literal-only pages.
+        return tag instanceof StringTag str ? new CompoundTag().putString("text", str.value()) : tag;
     }
 
     default byte[] wire() {

@@ -338,6 +338,11 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private volatile float exhaustion;
     private final PlayerFood foodData = new PlayerFood();
     final PlayerItemUse itemUse = new PlayerItemUse(this);
+    final BookActions books = new BookActions(this);
+
+    public static int networkEditBook(int entity, byte[] bytes) {
+        return BookActions.handle(entity, bytes);
+    }
     private final PlayerHands hands = new PlayerHands(this);
 
     public boolean dropMenuStack(int local, org.bukkit.inventory.ItemStack expected, int amount,
@@ -363,7 +368,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     public void releaseUsingItem() { itemUse.release(); }
 
     /** Called on the connection thread. No plugin callbacks or packet writes here. */
-    public void invalidateActiveHand() { itemUse.invalidate(); }
+    public void invalidateActiveHand() { books.close(); itemUse.invalidate(); }
 
     private final PlayerEffectTicks effectTicks = new PlayerEffectTicks();
     private int survivalAge;
@@ -3117,8 +3122,18 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     @Override
-    public void openBook(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException("not implemented: openBook（缺网络连接层/发包通道：无真实会话与连接客户端）");
+    public void openBook(org.bukkit.inventory.ItemStack book) {
+        books.show(book);
+    }
+
+    @Override
+    public void openBook(net.kyori.adventure.inventory.Book book) {
+        books.show(book);
+    }
+
+    @Override
+    public void openBook(net.kyori.adventure.inventory.Book.Builder book) {
+        books.show(book.build());
     }
 
     @Override

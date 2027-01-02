@@ -992,6 +992,9 @@ public final class NativeBridge {
      */
     public static native int sendPlayPacket(int target, int packetId, byte[] payload);
 
+    /** Show a temporary signed book and restore the selected slot in the same outbound write. */
+    public static native int openBookPreview(int target, int registryId, byte[] patch);
+
     /** Single-target packet. Rechecks the dimension while enqueuing against respawn and travel. */
     public static native int sendPlayPacketInDimension(int target, int dimension, int packetId, byte[] payload);
 

@@ -9962,6 +9962,7 @@ struct ClientStateJni {
     jmethodID abilities_method = nullptr; // networkPlayerAbilities(II)[B
     jmethodID movement_method = nullptr; // networkPlayerInput(II)V
     jmethodID hand_action_method = nullptr; // networkPlayerHandAction(II)Ljava/lang/String;
+    jmethodID edit_book = nullptr;
     jmethodID use_aim_method = nullptr;    // networkPlayerUseItem(IIFF)Ljava/lang/String;
     jmethodID use_hand_method = nullptr;   // networkPlayerUseItem(II)Ljava/lang/String;
     jmethodID use_respawn_block = nullptr; // networkPlayerUseRespawnBlock(IIIIIIIZ)I
@@ -10410,6 +10411,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.movement_method = optional("networkPlayerInput", "(II)V");
     jni.hand_action_method = optional("networkPlayerHandAction", "(II)Ljava/lang/String;");
     jni.use_hand_method = optional("networkPlayerUseItem", "(II)Ljava/lang/String;");
+    jni.edit_book = optional("networkEditBook", "(I[B)I");
     jni.use_aim_method = optional("networkPlayerUseItem", "(IIFF)Ljava/lang/String;");
     jni.use_respawn_block = optional("networkPlayerUseRespawnBlock", "(IIIIIIIZ)I");
     jni.use_block_item = optional("networkPlayerUseBlockItem", "(IIIIIIIIFFF)I");
@@ -10607,6 +10609,34 @@ int play_use_block_item(int entity_id, int dimension, const mc::net::PlayUseItem
 }
 
 /** New runtimes route main hand, offhand and release through the same host-thread action. */
+// Copy the bounded edit once. Java decodes strict UTF-8 and rechecks the
+// editor and hand after any synchronous plugin callbacks, outside native locks.
+int submit_book_edit(std::int32_t entity_id, const mc::net::PacketView& packet) {
+    std::string why;
+    if (!client_state_actions_ensure(why)) return -1;
+    auto& jni = client_state_jni();
+    if (!jni.edit_book) return -1;
+    bool attached = false;
+    JNIEnv* env = client_state_attach(jni, attached);
+    if (!env) return -1;
+    // 100 UTF-8 pages of 1024 UTF-16 units, VarInts, and an optional title of 32 units.
+    constexpr std::size_t limit = 100 * (3 * 1024 + 5) + 5 + 5 + 1 + 5 + 32 * 3;
+    const auto size = static_cast<jsize>(packet.length <= limit ? packet.length : 0);
+    jbyteArray bytes = env->NewByteArray(size);
+    if (bytes && size) env->SetByteArrayRegion(bytes, 0, size, reinterpret_cast<const jbyte*>(packet.payload));
+    int result = -1;
+    if (bytes && !env->ExceptionCheck()) {
+        result = env->CallStaticIntMethod(jni.bootstrap_cls, jni.edit_book, static_cast<jint>(entity_id), bytes);
+    }
+    if (env->ExceptionCheck()) {
+        client_state_note_exception(env, "Bootstrap.networkEditBook");
+        result = -1;
+    }
+    if (bytes) env->DeleteLocalRef(bytes);
+    client_state_detach(jni, attached);
+    return result;
+}
+
 bool play_use_item_via_bridge(std::int32_t entity_id, int hand, std::string& out_text,
                               std::string& why, bool inventory_action = false,
                               const mc::net::PlayUseItem* aim = nullptr) {
@@ -15086,6 +15116,11 @@ bool handle_play_abilities(std::uint64_t conn_index,
 //  release, a hand change or a cancelled event can stop it without consuming.
 //  The immediate reply below is retained for older Java runtimes.
 // ---------------------------------------------------------------------------
+void append_open_book(WriteBuffer& frame, int hand) {
+    const auto value = static_cast<std::uint8_t>(hand);
+    packet_append(frame, kPlayClientboundOpenBook, &value, 1);
+}
+
 bool handle_play_use_item(std::uint64_t conn_index,
                           const mc::net::PacketView& packet,
                           PlayRuntime& runtime, std::string& why) {
@@ -15107,6 +15142,15 @@ bool handle_play_use_item(std::uint64_t conn_index,
     std::string result;
     std::string java_why;
     const bool java_ok = play_use_item_via_bridge(runtime.slot->entity_id, use.hand, result, java_why, false, &use);
+    if (java_ok && (result == "READ_BOOK" || result == "EDIT_BOOK")) {
+        if (result == "READ_BOOK") {
+            WriteBuffer frame;
+            append_open_book(frame, use.hand);
+            (void)play_slot_send_frame(runtime.slot, frame);
+        }
+        ++runtime.use_item_applied;
+        return true;
+    }
     if (java_ok && (result == "SHIELD" || result == "CONSUMING" || result == "BUCKET" || result == "DRAWING" || result == "THROWN")) {
         ++runtime.use_item_applied;
         return true;
@@ -19605,6 +19649,17 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
         return true;
     }
 
+    if (packet.id == kPlayServerboundEditBook) {
+        if (!runtime.slot || !runtime.player_java_registered) return true;
+        int slot = submit_book_edit(runtime.slot->entity_id, packet);
+        if (slot >= 0) {
+            (void)inventory_sync_slot_to_player(runtime.slot->entity_id, slot, "edit book");
+        } else {
+            (void)inventory_send_container_sync(runtime.slot, conn_index, "book editor rejected");
+        }
+        return true;
+    }
+
     // Decode on the connection, then revalidate the one-shot editor and
     // compare the immutable sign identity on the authoritative world tick.
     if (packet.id == mc::net::kPlayServerboundUpdateSign) {
@@ -21013,6 +21068,26 @@ static std::uint64_t send_encoded_packet_impl(std::int32_t target_entity_id, int
         }
     }
     return sent;
+}
+
+std::uint64_t play_open_book_preview(std::int32_t entity, std::int32_t item,
+                                    const std::uint8_t* patch, std::size_t length) {
+    if (entity <= 0 || item <= 0 || !patch || length < 2 || length > 1024 * 1024) return 0;
+    PlayInventoryItem preview{1, item, std::vector<std::uint8_t>(patch, patch + length)};
+    for (const auto& slot : play_slots_snapshot_all()) {
+        if (!slot || slot->entity_id != entity) continue;
+        const InventoryEntityScope scope(entity);
+        std::lock_guard lock(slot->inventory_sync_mutex);
+        int held = -1;
+        PlayInventoryItem actual;
+        if (!inventory_read_slot(inventory_frame::selected, held, actual)) return 0;
+        WriteBuffer frame;
+        append_play_set_player_inventory_for(entity, frame, held, preview);
+        append_open_book(frame, 0);
+        append_play_set_player_inventory_for(entity, frame, held, actual);
+        return play_slot_send_frame(slot, frame) ? 1U : 0U;
+    }
+    return 0;
 }
 
 std::uint64_t play_send_encoded_packet(std::int32_t target_entity_id,

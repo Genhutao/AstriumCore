@@ -229,6 +229,10 @@ std::uint64_t play_send_encoded_packet(std::int32_t target_entity_id,
                                        const std::uint8_t* payload,
                                        std::size_t payload_len);
 
+// Publish a temporary written book and the actual selected slot as one ordered write.
+std::uint64_t play_open_book_preview(std::int32_t entity, std::int32_t item,
+                                    const std::uint8_t* patch, std::size_t length);
+
 // Single-recipient effects must still belong to the command world at enqueue.
 std::uint64_t play_send_targeted_dimension_packet(std::int32_t target_entity_id,
                                                   int dimension, std::int32_t packet_id,
