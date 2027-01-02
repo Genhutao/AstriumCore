@@ -235,8 +235,13 @@ public final class PlayerTeleports {
         if (player != null && from != to) ARRIVALS.add(new Arrival(player, from, to));
     }
 
-    /** Host-thread drain. Do not retain references or complete futures across a disconnect. */
-    public static void tick() {
+    /**
+     * The connection publishes its arrival before processing the first input
+     * packet in the new dimension. Drain after polling that input on the host,
+     * even if the regular teleport tick has not run yet. Do not run new
+     * teleport jobs or advance timeouts as a side effect of a packet.
+     */
+    public static void drainArrivals() {
         Arrival arrived;
         while ((arrived = ARRIVALS.poll()) != null) {
             var player = arrived.player;
@@ -250,6 +255,11 @@ public final class PlayerTeleports {
                 transfer.future.complete(current && transfer.dimension == arrived.to);
             }
         }
+    }
+
+    /** Host-thread drain. Do not retain references or complete futures across a disconnect. */
+    public static void tick() {
+        drainArrivals();
         if (!TRANSFERS.isEmpty()) {
             long now = Bootstrap.playerTick();
             ArrayList<CompletableFuture<Boolean>> failed = null;

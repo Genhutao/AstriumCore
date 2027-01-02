@@ -209,6 +209,7 @@ public final class PlayerEventDispatcher {
      */
     public static void beforeNetworkAction() {
         if (!LIFECYCLE.isEmpty()) pump(boundManager);
+        com.mcchajian.rt.bukkit.PlayerTeleports.drainArrivals();
     }
 
     public static void finishPending() {

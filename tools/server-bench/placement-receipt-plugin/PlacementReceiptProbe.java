@@ -15,7 +15,9 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerItemHeldEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -26,6 +28,20 @@ public final class PlacementReceiptProbe extends JavaPlugin implements Listener 
     private String mode = "none", error = "-";
     private int interacts, placements, breaks, vetoes, restored, first, last;
     private Player actor, mirror;
+    private int arrived, selected;
+    private boolean heldAfterWorld;
+
+    @EventHandler public void arrival(PlayerChangedWorldEvent event) {
+        if (event.getPlayer().getName().equals("ReceiptMirror")) ++arrived;
+    }
+
+    @EventHandler public void held(PlayerItemHeldEvent event) {
+        if (event.getPlayer().getName().equals("ReceiptMirror") && event.getNewSlot() == 8) {
+            ++selected;
+            heldAfterWorld = arrived == 1 && Bukkit.isPrimaryThread();
+        }
+    }
+
     private int otherPlacements, otherVetoes, suppressions, slowMillis;
     private boolean breakTrial() {
         return mode.equals("slowcancel") || mode.equals("suppressrepeat") || mode.equals("suppressedrestore");
@@ -255,6 +271,8 @@ public final class PlacementReceiptProbe extends JavaPlugin implements Listener 
                 mirror = mode.startsWith("mirror") ? Bukkit.getPlayerExact("ReceiptMirror") : null;
                 otherPlacements = otherVetoes = suppressions = slowMillis = 0;
                 if (mirror != null) {
+                    check(arrived == 1 && selected == 1 && heldAfterWorld &&
+                            mirror.getInventory().getHeldItemSlot() == 8, "arrival-before-first-input");
                     check(actor.getWorld() != mirror.getWorld(), "world-isolation");
                     var world = mirror.getWorld();
                     world.getBlockAt(X, Y - 1, Z).setType(Material.STONE, false);

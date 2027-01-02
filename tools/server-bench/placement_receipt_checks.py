@@ -584,14 +584,19 @@ def run_regular(args, out, modes, rows):
                 nether = '/execute in minecraft:the_nether run '
                 command(admin, nether + 'tp ReceiptMirror 23.5 90 -40.5', 'Teleported')
                 check(mirror.wait_packet(lambda p: p[0] == 0x50, timeout=10, start=mark), 'no dimension switch')
+                # Send while the batch is still in flight. The very first input
+                # after Respawn must reach Bukkit after PlayerChangedWorldEvent.
+                mirror.send(0x34, struct.pack('>h', 8))
                 check(mirror.wait_packet(lambda p: p[0] == 0x2c and p[1][:8] == struct.pack('>ii', 1, -3),
                                          timeout=15, start=mark), 'no Nether worksite')
                 # Force a known floor and clear work area even if terrain was solid at this seed.
                 command(admin, nether + 'fill 22 89 -44 24 92 -40 gold_block', 'Successfully filled')
                 command(admin, nether + 'fill 22 90 -44 24 92 -40 air', 'Successfully filled')
                 mirror.move(23.5, 90., -40.5)
+                # Acknowledge the end of this connection's transfer before
+                # asking the independent administrator to switch its game mode.
+                command(mirror, '/list', ADMIN)
                 command(admin, '/gamemode survival ReceiptMirror', 'Survival')
-                select(mirror, 8)
             if mode.startswith('queued'):
                 rows[mode] = queued_break(admin, bot, mode, 800 + 20 * i)
             elif mode == 'menurefund':
