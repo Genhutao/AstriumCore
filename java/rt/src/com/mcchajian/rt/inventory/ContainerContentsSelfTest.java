@@ -43,6 +43,7 @@ public final class ContainerContentsSelfTest {
         var wire = patch(stack);
         var copy = new ItemStack(stack.getType());
         check(copy.setItemMeta(ItemComponentCodec.decodePatch(wire)), "cannot set patch");
+        check(MobHeadSlot.decode(MobHeadSlot.encode(stack)).equals(stack), "equipment slot round trip");
         check(copy.equals(stack) && copy.hashCode() == stack.hashCode(), "wire metadata");
         check(Arrays.equals(patch(copy), wire), "wire drift");
         check(ItemStack.deserializeBytes(stack.serializeAsBytes()).equals(stack), "bytes");

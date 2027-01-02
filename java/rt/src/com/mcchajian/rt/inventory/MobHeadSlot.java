@@ -54,7 +54,7 @@ public final class MobHeadSlot {
             Material material = InventoryBridge.placementMaterial(ItemComponentCodec.readVarInt(in));
             if (material == null || count < 1 || count > 99) throw new IllegalArgumentException("Invalid mob helmet");
             var stack = new ItemStack(material, count);
-            var meta = ItemComponentCodec.readPatch(in, false);
+            var meta = ItemComponentCodec.readPatch(in, ItemComponentCodec.Scope.ROOT);
             if (meta.getDamage() < 0 || !stack.setItemMeta(meta)) {
                 throw new IllegalArgumentException("Invalid mob helmet patch");
             }
