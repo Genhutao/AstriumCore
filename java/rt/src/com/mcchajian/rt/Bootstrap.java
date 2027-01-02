@@ -2097,6 +2097,10 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
     }
 
+    public static void networkShulkerEffect(int dimension, int wire, int target) {
+        com.mcchajian.rt.bukkit.FireballEvents.levitate(dimension, wire, target);
+    }
+
     public static long networkRosePlayerSize(int player) {
         return com.mcchajian.rt.bukkit.WitherRoses.playerSize(player);
     }
@@ -2481,7 +2485,7 @@ public final class Bootstrap {
             if (type != 0) return null;
             attacker = com.mcchajian.rt.bukkit.SkeletonArrows.source(victim.getWorld(), actorId);
         } else if (byMob && actorSlot == -2) {
-            attacker = com.mcchajian.rt.bukkit.FireballEvents.source(victim.getWorld(), actorId);
+            attacker = com.mcchajian.rt.bukkit.FireballEvents.projectile(victim.getWorld(), actorId);
         } else if (byMob && actorSlot == -1 && (type == 9 || type == 35)) {
             attacker = com.mcchajian.rt.bukkit.DragonEvents.crystal(victim.getWorld(), actorId);
         } else {

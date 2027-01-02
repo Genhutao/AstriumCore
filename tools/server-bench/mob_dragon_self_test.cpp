@@ -23,6 +23,10 @@
 #include "projectiles.h"
 #include "dragon_parts.h"
 #include "mob_spawn_fixture.h"
+#include "shulker.h"
+#include "large_fireball.h"
+#include "structure_starts.h"
+#include "nbt.h"
 #include "end_battle.h"
 #include "gameplay_rules.h"
 #include "store.h"
@@ -534,6 +538,7 @@ void restart(const char* dir) {
     CHECK(mc_mobs_load(dir)==0 && end::state().defeated && !end::enter(nullptr));
     mc_entity_despawn(attacker);
 }
+#include "shulker_self_test.inl"
 } // namespace
 
 extern "C" mc_chunk_store* mc_store_current() { return worlds; }
@@ -552,12 +557,15 @@ extern "C" int mc_store_load_chunk(mc_chunk_store*,int,int,char*,std::size_t) { 
 extern "C" const std::uint16_t* mc_store_section_ptr(const mc_chunk_store* s,int,int z,int section) {
     return s && s->wall && !z && section==8 ? divider.data() : nullptr;
 }
-extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s,int,int y,int z) {
+extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s,int x,int y,int z) {
+    if (s==&worlds[2] && mob_fixture::end_city)
+        for (auto p : mc::mobs::shulker::sites)
+            if (x==p.x && z==p.z && y==p.y-1) return 2;
     return s && s->wall && z==0 && y>=64 && y<80 ? 1u : 0u;
 }
-extern "C" std::uint32_t mc_reg_state_count() { return 2; }
+extern "C" std::uint32_t mc_reg_state_count() { return 3; }
 extern "C" std::uint32_t mc_reg_block_of_state(std::uint32_t state) { return state; }
-extern "C" const char* mc_reg_block_name(std::uint32_t block) { return block ? "stone" : "air"; }
+extern "C" const char* mc_reg_block_name(std::uint32_t block) { return block==2 ? "purpur_block" : block ? "stone" : "air"; }
 extern "C" std::uint32_t mc_reg_flags(std::uint32_t block) { return block ? MC_REG_FLAG_SOLID : 0u; }
 int mc::rules::get(Id) noexcept { return 1; }
 extern "C" void mc_itemdrop_ensure_init() { hot::g_itemdrop_block.header.magic = MC_ITEMDROP_MAGIC; }
@@ -576,6 +584,7 @@ int main(int argc, char** argv) {
     flight(argv[1]);
     restart(argv[1]);
     storage(argv[1]);
+    city_test::run(argv[1]);
     mc_mobs_shutdown();
     std::printf("PASS dragon parts checks=%u\n",checks);
 }

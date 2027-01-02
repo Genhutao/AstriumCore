@@ -3,6 +3,7 @@
 // Lightweight store hooks for the three standalone mob executables. No real
 // regions are opened; the worldgen and NBT probes exercise the storage path.
 #include "chunk_extras.h"
+#include "mcchajian/registry/state.h"
 #include "store.h"
 #include "worldgen.h"
 #include <string_view>
@@ -11,6 +12,7 @@ namespace mob_fixture {
 inline bool warped = false;
 inline std::shared_ptr<const mc::chunkdata::Spawners> cages;
 inline unsigned writes = 0;
+inline std::shared_ptr<const mc::chunkdata::Bytes> end_city;
 }
 
 extern "C" int mc_worldgen_biome_wire_id(const char* key) {
@@ -19,7 +21,18 @@ extern "C" int mc_worldgen_biome_wire_id(const char* key) {
 extern "C" int mc_worldgen_biome_at_store(const mc_chunk_store*, int, int, int) {
     return mob_fixture::warped ? 37 : 0;
 }
+extern "C" std::uint32_t mc_reg_block_count() { return 0; }
+extern "C" std::uint32_t mc_reg_block_of_state_exact(std::uint32_t value) { return value; }
+extern "C" std::uint32_t mc_reg_state_props(std::uint32_t, const char**, const char**, std::uint32_t) {
+    return 0;
+}
 namespace mc::chunkdata {
+bool read(const mc_chunk_store* store, int x, int z, Snapshot& out) {
+    if (!store || !mob_fixture::end_city || x != 6 || z != 6 || !mc_store_chunk_is_loaded(store,x,z))
+        return false;
+    out.structures = mob_fixture::end_city;
+    return true;
+}
 bool has_spawners(const mc_chunk_store* s) noexcept {
     return s && mob_fixture::cages;
 }

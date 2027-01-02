@@ -8563,6 +8563,12 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
                 append_play_sound_effect(changed,450,v.x,v.y,v.z,1.f,.5f,kPlaySoundSourceHostile);
             if (v.flags & MC_MOB_FLAG_DETONATE) detonate=true;
         }
+        if (!created && v.net_type == mc::mobs::shulker::type &&
+            ((tr.flags ^ v.flags) & MC_MOB_SHULKER_OPEN)) {
+            mob_views::append_shulker(changed,v);
+            append_play_sound_effect(changed, v.flags & MC_MOB_SHULKER_OPEN ? 1411 : 1407,
+                v.x,v.y,v.z,1.f,1.f,kPlaySoundSourceHostile);
+        }
         if (!created && v.net_type == mc::mobs::kGhastType &&
             ((tr.flags ^ v.flags) & MC_MOB_FLAG_CHARGING)) {
             const bool charging = (v.flags & MC_MOB_FLAG_CHARGING) != 0;
@@ -10001,7 +10007,7 @@ struct ClientStateJni {
     jmethodID wither_heal = nullptr;
     jmethodID wither_target = nullptr;
     jmethodID wither_break = nullptr;
-    jmethodID wither_effect = nullptr;
+    jmethodID wither_effect = nullptr, shulker_effect = nullptr;
     jmethodID rose_contact = nullptr;
     jmethodID rose_size = nullptr;
     jmethodID villager_career = nullptr;
@@ -10467,6 +10473,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.wither_effect = optional("networkWitherEffect","(IIII)V");
     jni.rose_contact = optional("networkWitherRose","(IIIII)V");
     jni.rose_size = optional("networkRosePlayerSize","(I)J");
+    jni.shulker_effect = optional("networkShulkerEffect","(III)V");
     jni.villager_career = optional("networkVillagerCareer","(III)I");
     jni.villager_work = optional("networkVillagerWork","(IIZ)V");
     jni.animal_love = optional("networkAnimalLove", "(IIII)I");
@@ -22841,11 +22848,23 @@ bool creeper_action(int dimension,int wire,int op,int value,int revision) {
     return mc::mobs::creeper::action(dimension,wire,op,value,revision);
 }
 
+bool shulker_flight(int wire, double (&out)[6]) {
+    const auto* ball=fireball_tick::find(wire);
+    if (!ball || !ball->homing.enabled) return false;
+    const auto& guidance=ball->homing;
+    out[0]=guidance.target;
+    out[1]=guidance.delta.x; out[2]=guidance.delta.y; out[3]=guidance.delta.z;
+    out[4]=guidance.direction; out[5]=guidance.steps;
+    return true;
+}
+
 bool fireball_action(int wire, int operation, const double* values, int count) {
     auto* b=fireball_tick::find(wire);
     if (!b) return false;
     auto edited=*b;
     if (!edited.edit(operation,values,count)) return false;
+    if (operation==5 && edited.homing.target &&
+        !fireball_tick::track_target(edited.homing.target,edited.dimension,nullptr)) return false;
     if (operation==3 && edited.owner) {
         if (edited.player) {
             const auto p=play_slot_by_entity(edited.owner);

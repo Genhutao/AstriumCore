@@ -1,5 +1,6 @@
 #include "mob_storage.h"
 #include "mob_breeding.h"
+#include "shulker.h"
 
 #include <algorithm>
 #include <bit>
@@ -41,6 +42,9 @@ constexpr char kTrial[] = "MCMOB14\n";
 // V16 stores Wither charge and portal policy. Ephemeral entity numbers and
 // attack targets are never saved. The V15 house ledger can coexist with it.
 constexpr char kWither[] = "MCMOB16\n";
+// V17 appends a non-empty bit mask of occupied or exhausted city sites to
+// the V16 payload. Persist deaths and plugin vetoes in the same transaction.
+constexpr char kEndCity[] = "MCMOB17\n";
 constexpr char kVillagers[] = "MCMOB15\n";
 constexpr char kPotions[] = "MCMOB12\n";
 constexpr char kHead[] = "MCMOB11\n";
@@ -58,7 +62,7 @@ constexpr std::size_t kMagicBytes = 8;
 constexpr std::size_t kNameLimit = 4096;
 constexpr std::size_t kMaxSize = 128 + (kNameLimit + 164 + 7 * PotionTimers::count + max_head_bytes) * kCapacity + 26 * end::kMaxCrystals + 56 * end::kMaxBreaths;
 
-constexpr std::size_t kMaxVillageSize = kMaxSize + 12 + villager::max_sites * 9 +
+constexpr std::size_t kMaxVillageSize = kMaxSize + 14 + villager::max_sites * 9 +
         kCapacity * (villager::max_book + 64);
 
 struct Reader {
@@ -99,7 +103,9 @@ bool valid(const Record& record) {
         s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
         s.fire_ticks >= 0 && s.head.valid() && s.tipped.valid() && s.explosive.valid() && (!s.explosive.changed() || record.name=="creeper") &&
         s.growth_ticks <= breeding::growth && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
-        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::build_wither &&
+        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::end_city &&
+        (s.origin != Origin::end_city || (record.name=="shulker" && record.net_type==shulker::type &&
+            !s.hatched && !s.cooldown && !s.love_ticks && s.health<=shulker::max_health)) &&
         (s.origin != Origin::build_wither || (record.name=="wither" && record.net_type==wither::type &&
             !s.hatched && !s.cooldown && !s.love_ticks && s.health<=wither::max_health)) &&
         (s.origin != Origin::village || (record.name == "villager" && record.net_type == villager::type &&
@@ -287,13 +293,15 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     if (size > kMaxSize) {
         char magic[kMagicBytes];
         if (!input.read(magic,kMagicBytes) ||
-            (std::memcmp(magic,kVillagers,kMagicBytes) && std::memcmp(magic,kWither,kMagicBytes))) return false;
+            (std::memcmp(magic,kVillagers,kMagicBytes) && std::memcmp(magic,kWither,kMagicBytes) &&
+             std::memcmp(magic,kEndCity,kMagicBytes))) return false;
         input.seekg(0);
     }
     Bytes bytes(static_cast<std::size_t>(size));
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool bosses = !std::memcmp(bytes.data(), kWither, kMagicBytes);
+    const bool city = !std::memcmp(bytes.data(), kEndCity, kMagicBytes);
+    const bool bosses = city || !std::memcmp(bytes.data(), kWither, kMagicBytes);
     const bool village = bosses || !std::memcmp(bytes.data(), kVillagers, kMagicBytes);
     const bool trial = village || !std::memcmp(bytes.data(), kTrial, kMagicBytes);
     const bool commands = trial || !std::memcmp(bytes.data(), kCommands, kMagicBytes);
@@ -336,6 +344,7 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
         if (!village && staged.back().state.origin == Origin::village) return false;
         if (village && !read_villager(reader,staged.back())) return false;
         auto& row=staged.back();
+        if (!city && row.state.origin==Origin::end_city) return false;
         if (!bosses && row.state.origin==Origin::build_wither) return false;
         if (row.name=="wither") {
             if (row.net_type!=wither::type || row.state.health>wither::max_health) return false;
@@ -353,6 +362,14 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     if (village && (!settlements || !read_houses(reader,houses) || !valid_villagers(staged,dimension,houses))) return false;
     end::Arena staged_arena;
     if (extended && !decode_arena(reader, staged_arena)) return false;
+    std::uint16_t city_sites{};
+    if (city) {
+        const auto live = std::count_if(staged.begin(), staged.end(), [](const Record& row) {
+            return row.state.origin == Origin::end_city;
+        });
+        if (!arena || !reader.next(city_sites) || !city_sites ||
+            !shulker::ledger_ok(city_sites, dimension, static_cast<unsigned>(live))) return false;
+    }
     if (reader.remaining) return false;
     const auto bound = std::count_if(staged.begin(), staged.end(), [](const Record& r) {
         return r.state.origin == Origin::end_battle;
@@ -370,6 +387,7 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
             arena->previous = killed != 0;
         }
     }
+    if (arena) arena->city_sites = city_sites;
     if (defeated) *defeated = killed != 0;
     if (settlements) *settlements = std::move(houses);
     records.swap(staged);
@@ -387,10 +405,15 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     if (extended) {
         if (bound > 1 || !arena->valid(dimension, defeated, bound != 0)) return false;
     } else if (battle && (dimension != 2 || bound != (defeated ? 0 : 1))) return false;
-    if (!battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
+    const auto city_sites = arena ? arena->city_sites : std::uint16_t{};
+    const auto inhabitants = std::count_if(records.begin(),records.end(),[](const Record& row) {
+        return row.state.origin == Origin::end_city;
+    });
+    if (!shulker::ledger_ok(city_sites,dimension,static_cast<unsigned>(inhabitants))) return false;
+    if (!city_sites && !battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool bosses=std::any_of(records.begin(), records.end(), [](const Record& row) {
+    const bool bosses=city_sites || std::any_of(records.begin(), records.end(), [](const Record& row) {
         return row.state.boss && (row.state.origin==Origin::build_wither ||
                row.state.boss->meta.ticks || row.state.boss->portal);
     });
@@ -426,7 +449,7 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = bosses ? kWither : village ? kVillagers : trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = city_sites ? kEndCity : bosses ? kWither : village ? kVillagers : trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
     if (combat) append(bytes,static_cast<std::uint8_t>(extended ? 7 : battle ? 6 : 5));
@@ -496,6 +519,7 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     }
     if (village) write_houses(bytes,*settlements);
     if (extended) encode_arena(bytes,*arena);
+    if (city_sites) append(bytes,city_sites);
     append(bytes, static_cast<std::uint32_t>(mz_crc32(MZ_CRC32_INIT, bytes.data(), bytes.size())));
     std::filesystem::create_directories(path.parent_path());
     auto tmp = path;

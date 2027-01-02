@@ -44,6 +44,10 @@ public final class FireballEvents {
     }
 
     public static Fireball source(World world, int wire) {
+        return projectile(world, wire) instanceof Fireball fire ? fire : null;
+    }
+
+    public static org.bukkit.entity.Projectile projectile(World world, int wire) {
         return world instanceof McWorld level && wire > 0 ? FireballView.byId(level, wire) : null;
     }
 
@@ -53,7 +57,7 @@ public final class FireballEvents {
     }
 
     public static boolean launch(int dimension, int wire) {
-        var shot = source(level(dimension), wire);
+        var shot = projectile(level(dimension), wire);
         if (shot == null) return false;
         var event = new ProjectileLaunchEvent(shot);
         call(event);
@@ -62,7 +66,7 @@ public final class FireballEvents {
 
     public static boolean hit(int dimension, int wire, int target, int x, int y, int z, BlockFace face) {
         var world = level(dimension);
-        var shot = source(world, wire);
+        var shot = projectile(world, wire);
         if (shot == null || target < 0) return false;
         Entity victim = null;
         Block block = null;
@@ -105,6 +109,20 @@ public final class FireballEvents {
                 org.bukkit.event.entity.EntityPotionEffectEvent.Cause.ATTACK);
     }
 
+    public static void levitate(int dimension, int wire, int target) {
+        var world = level(dimension);
+        if (world == null || target <= 0 ||
+                !(projectile(world, wire) instanceof org.bukkit.entity.ShulkerBullet)) return;
+        LivingEntity victim = PlayerRegistry.get(target);
+        if (victim == null) victim = MobViews.byWire(world, target);
+        if (victim == null || !victim.isValid() || victim.isDead() || victim.getWorld() != world) return;
+        var next = new org.bukkit.potion.PotionEffect(org.bukkit.potion.PotionEffectType.LEVITATION, 200, 0);
+        var current = victim.getPotionEffect(next.getType());
+        if (current != null && (current.getAmplifier() > 0 || !current.isShorterThan(next))) return;
+        com.mcchajian.rt.entity.MobPotionEffects.give(victim, next,
+                org.bukkit.event.entity.EntityPotionEffectEvent.Cause.ATTACK);
+    }
+
     private static boolean canDeflect(McPlayer player, McWorld world) {
         return player != null && player.isOnline() && !player.isDead() && player.getWorld() == world &&
                 player.getGameMode() != GameMode.SPECTATOR && !PlayerTeleports.transferring(player);
@@ -114,8 +132,8 @@ public final class FireballEvents {
         var world = level(dimension);
         var player = PlayerRegistry.get(actor);
         if (!canDeflect(player, world)) return false;
-        var shot = source(world, wire);
-        if (!(shot instanceof LargeFireball)) return false;
+        var shot = projectile(world, wire);
+        if (!(shot instanceof LargeFireball || shot instanceof org.bukkit.entity.ShulkerBullet)) return false;
         var source = DamageSource.builder(DamageType.PLAYER_ATTACK)
                 .withDirectEntity(player).withCausingEntity(player).build();
         var event = new EntityDamageByEntityEvent(player, shot, DamageCause.ENTITY_ATTACK, source, 1.);
@@ -153,6 +171,7 @@ public final class FireballEvents {
             case 27, 127 -> DamageType.MAGIC;
             case 48 -> DamageType.WITHER;
             case 49 -> DamageType.WITHER_SKULL;
+            case 30 -> DamageType.MOB_PROJECTILE;
             case 31 -> DamageType.ON_FIRE;
             case 14 -> DamageType.FIREBALL;
             case 46 -> DamageType.UNATTRIBUTED_FIREBALL;
@@ -164,7 +183,7 @@ public final class FireballEvents {
         var world = level(dimension);
         if (world == null) return -1;
         Entity direct = type == 0 ? SkeletonArrows.source(world, wire) :
-                type == 23 ? PotionImpacts.source(world, wire) : source(world, wire);
+                type == 23 ? PotionImpacts.source(world, wire) : projectile(world, wire);
         if (direct == null && (type == 9 || type == 35)) direct = DragonEvents.crystal(world, wire);
         if (direct == null && type == 9) direct = CreeperActions.source(world, wire);
         if (direct == null && type == 9) direct = explosionSource(world, wire, 11);

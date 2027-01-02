@@ -890,6 +890,8 @@ public final class NativeBridge {
     public static native double[] worldFireballs(int dimension, int entityId);
     /** Operations remove, velocity xyz, power + incendiary flag, and owner ID + player flag. */
     public static native boolean worldFireballAction(int entityId, int operation, double[] values);
+    /** Host thread only. Target wire id, target velocity xyz, movement direction, remaining steps. */
+    public static native double[] worldShulkerFlight(int entityId);
     public static native int[] worldFireballTrackers(int dimension, int entityId);
     /** Powered, maximum fuse, elapsed fuse, blast radius, ignited, igniter, swell direction and revision. */
     public static native int[] creeperState(int dimension, int entityId);

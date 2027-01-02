@@ -45,7 +45,7 @@ public final class CombatMob implements InvocationHandler {
     private long motionTick = Long.MIN_VALUE;
     private int age, targetId, glowTicks, growthTicks, hatchVariant;
     private int spawnOrigin, cooldown, loveTicks;
-    private boolean pendingSpawn, charging, aggressive, screaming, stared;
+    private boolean pendingSpawn, charging, aggressive, screaming, stared, shellOpen;
     private int drawTicks;
     private org.bukkit.inventory.EntityEquipment equipment;
     private float yaw, pitch;
@@ -152,6 +152,7 @@ public final class CombatMob implements InvocationHandler {
         drawTicks = (int)(traits >>> 50) & 31;
         screaming = (traits & (1L << 55)) != 0;
         stared = (traits & (1L << 56)) != 0;
+        shellOpen = (traits & (1L << 58)) != 0;
         loveTicks = ((int)traits) >>> 22;
         double scale = type == EntityType.SLIME && spawnOrigin == 7 ? 2 : growthTicks == 0 ? 1 : .5;
         width = spec.width() * scale;
@@ -391,6 +392,19 @@ public final class CombatMob implements InvocationHandler {
             case "getExplosionPower" -> {
                 if (type != EntityType.GHAST) throw new UnsupportedOperationException(type + ".getExplosionPower");
                 yield 1;
+            }
+            case "getPeek" -> {
+                if (type != EntityType.SHULKER) throw new UnsupportedOperationException(type + ".getPeek");
+                refresh();
+                yield shellOpen ? 1f : 0f;
+            }
+            case "getAttachedFace" -> {
+                if (type != EntityType.SHULKER) throw new UnsupportedOperationException(type + ".getAttachedFace");
+                yield org.bukkit.block.BlockFace.DOWN;
+            }
+            case "getColor" -> {
+                if (type != EntityType.SHULKER) throw new UnsupportedOperationException(type + ".getColor");
+                yield null;
             }
             case "isCharging" -> {
                 if (type != EntityType.GHAST) throw new UnsupportedOperationException(type + ".isCharging");

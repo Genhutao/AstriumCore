@@ -44,8 +44,10 @@ void crystal_tracking_players(int dimension, int wire, std::vector<std::int32_t>
 void crystal_snapshots(int dimension, int wire, std::vector<std::int32_t>& out);
 int dragon_breath(int actor, int expected);
 void publish_end_gateway(int dim, int x, int y, int z);
+void publish_beacon(int dim, int x, int y, int z);
 void publish_spawner(int dim, int x, int y, int z);
 void fireball_snapshots(int dimension, int wire, std::vector<double>& out);
+bool shulker_flight(int wire, double (&out)[6]);
 void fireball_trackers(int dimension, int wire, std::vector<std::int32_t>& out);
 int player_portal_cooldown(int player,int value);
 void enable_block_receipts();

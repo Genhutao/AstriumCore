@@ -59,6 +59,7 @@ enum {
     // Type-specific bits 8..15 do not overlap on the same entity.
     MC_MOB_DRAGON_PHASE_SHIFT = 8,
     MC_MOB_SLIME_MEDIUM = 1u << 8,
+    MC_MOB_SHULKER_OPEN = 1u << 8,
     MC_MOB_FLAG_CHARGING = 1u << 16, // Ghast or blaze preparing a fireball
     MC_MOB_FLAG_BURNING = 1u << 17,
     MC_MOB_FLAG_SWELLING = 1u << 18,

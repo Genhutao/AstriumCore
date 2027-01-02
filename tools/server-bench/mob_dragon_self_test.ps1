@@ -13,6 +13,7 @@ $sources = @(
     "$PSScriptRoot/mob_dragon_self_test.cpp"
     "$root/src/world/mobs.cpp"
     "$root/src/world/mob_storage.cpp"
+    "$root/src/bridge/nbt.cpp"
     "$root/src/world/projectiles.cpp"
     "$root/src/net/buffer.cpp"
     "$root/src/net/varint.cpp"
@@ -21,10 +22,12 @@ $sources = @(
     "$root/gen/mob_types.gen.cpp"
     "$root/gen/furnace_data.gen.cpp"
     "$miniz/miniz.c"
+    "$miniz/miniz_tdef.c"
+    "$miniz/miniz_tinfl.c"
 )
 $flags = @(
     '/nologo','/std:c++20','/O2','/Gy','/Gw','/EHsc','/W4','/utf-8'
-    '/D_CRT_SECURE_NO_WARNINGS','/DMINIZ_NO_ZLIB_APIS','/DMINIZ_NO_ARCHIVE_APIS'
+    '/D_CRT_SECURE_NO_WARNINGS','/DMINIZ_NO_ZLIB_COMPATIBLE_NAMES','/DMINIZ_NO_ARCHIVE_APIS'
     "/I$root/include","/I$root/src/world","/I$root/src/bridge","/I$miniz","/I$jni","/I$jni/win32"
 )
 Push-Location -LiteralPath $directory

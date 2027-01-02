@@ -100,6 +100,9 @@ struct Arena {
     bool podium = false, open = false, seeded = false;
     bool check_ritual = false;
     std::uint8_t gateways = 0;
+    // City generation is independent of the dragon ritual. mob_storage
+    // writes this ledger even before the central arena is initialized.
+    std::uint16_t city_sites = 0;
     Phase phase = None;
     std::uint16_t elapsed = 0;
     Death death;

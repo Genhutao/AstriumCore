@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdint>
 #include <numbers>
+#include "shulker.h"
+#include "shulker_bullet.h"
 
 // Ghast fireballs, blaze fireballs and Wither skulls are separate from throwable inventory items. They have a
 // mob or player owner and fly along an accelerating, drag-limited direction.
@@ -42,7 +44,10 @@ struct Ball {
     unsigned generation{};
     std::uint64_t last_deflection{};
     bool small{}, skull{}, charged{}, charge_dirty{};
-    int type() const noexcept { return skull ? kSkull : small ? kSmall : kType; }
+    mc::mobs::shulker::Guidance<Vec> homing{};
+    int type() const noexcept {
+        return homing.enabled ? mc::mobs::shulker::bullet_type : skull ? kSkull : small ? kSmall : kType;
+    }
     bool valid() const {
         return wire>0 && owner>=0 && (!player || owner) && dimension>=0 && dimension<=2 && age>=0 && age<kMaxAge &&
                std::abs(position.x)<30000000. && std::abs(position.z)<30000000. &&
@@ -56,6 +61,7 @@ struct Ball {
             return true;
         }
         if (!args) return false;
+        if (homing.enabled && op>=5) return homing.edit(op,args,count);
         if (op==1 && count==3) {
             const Vec v{args[0],args[1],args[2]};
             if (!(v.length2()<=64.)) return false;
@@ -64,7 +70,7 @@ struct Ball {
             return true;
         }
         if (op==2 && count==2 && args[0]>=0 && args[0]<=kMaxPower && (args[1]==0 || args[1]==1)) {
-            if (small && args[0]!=0.) return false;
+            if (homing.enabled || (small && args[0]!=0.)) return false;
             power=args[0];
             fire=args[1]!=0;
             return true;
@@ -84,7 +90,7 @@ struct Ball {
         return false;
     }
     void reflect(int actor, double yaw, double pitch, std::uint64_t now) {
-        if (small || skull) return;
+        if (small || skull || homing.enabled) return;
         velocity=look(yaw,pitch);
         player=true;
         owner=actor;
@@ -93,11 +99,20 @@ struct Ball {
     }
     void advance(bool water) {
         position=position+velocity;
-        velocity=(velocity+velocity.unit()*.1)*(water?.8:charged?.73:.95);
+        if (!homing.enabled) velocity=(velocity+velocity.unit()*.1)*(water?.8:charged?.73:.95);
         ++age;
         if (!valid()) removed=true;
     }
 };
+inline Ball launch_bullet(int wire,int dim,int owner,int target,Vec origin) {
+    Ball shot{wire,dim,owner,false,origin+Vec{0,.5,0},{}};
+    shot.homing.enabled=true;
+    shot.homing.target=target;
+    shot.homing.direction=1; // exclude the vertical axis for a horizontal launch
+    shot.power=0.;
+    shot.fire=false;
+    return shot;
+}
 inline Ball launch_skull(int wire,int dim,int owner,Vec origin,Vec target,bool charged) {
     Ball shot{wire,dim,owner,false,origin,(target-origin).unit()*.1};
     shot.skull=true;

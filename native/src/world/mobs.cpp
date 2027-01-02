@@ -35,6 +35,7 @@
 #include "trial_potions.h"
 #include "ghast.h"
 #include "blaze.h"
+#include "shulker.h"
 #include "skeleton.h"
 #include "fortress_spawn.h"
 #include "gameplay_sky.h"
@@ -102,6 +103,7 @@ struct Mob : mc::mobs::State {
     std::shared_ptr<mc::mobs::dragon::Pose> dragon_parts;
     std::shared_ptr<mc::mobs::ghast::Flight> flight;
     mc::mobs::blaze::Volley volley;
+    mc::mobs::shulker::Attack shell;
     mc::mobs::skeleton::Bow bow;
     mc::mobs::creeper::Fuse fuse;
     bool charging() const noexcept { return volley.charging() || (flight && flight->charging()); }
@@ -133,6 +135,7 @@ struct MobWorld {
     mc::mobs::end::Arena arena;
     mc::mobs::villager::Settlements settlements;
     mc::mobs::villager::District district;
+    mc::mobs::shulker::Scan city;
     std::vector<mc::mobs::wither::Event> wither_events;
 };
 
@@ -496,6 +499,7 @@ constexpr DropDef kDrops[] = {
     {"cave_spider", 948, 1, 2},
     {"spider", 1122, 0, 1},        // spider_eye
     {"blaze", 1116, 0, 1},         // blaze_rod
+    {"shulker", mc::mobs::shulker::shell, 0, 1},
     {"ghast", 1117, 0, 1},         // ghast_tear
     {"ghast", 950, 0, 2},          // gunpowder
     {"zombified_piglin", 1114, 0, 1},
@@ -546,7 +550,9 @@ void spawn_drops_for(MobWorld& world, Mob& m, int looting, int smelts_loot) {
     for (const DropDef& d : kDrops) {
         if (std::strcmp(d.mob, m.def->name) != 0) continue;
         int count = d.min_count;
-        if (d.max_count > d.min_count) {
+        if (d.item_id == mc::mobs::shulker::shell) {
+            count = mc::mobs::shulker::shell_roll(static_cast<std::uint32_t>(rng_next(world)),looting) ? 1 : 0;
+        } else if (d.max_count > d.min_count) {
             count += static_cast<int>(rng_next(world) % static_cast<std::uint64_t>(d.max_count - d.min_count + 1));
         }
         if (count <= 0) continue;
@@ -690,6 +696,7 @@ int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs
 
 #include "villager_houses.inl"
 #include "villager_ai.inl"
+#include "shulker_sites.inl"
 
 // Java 1.21.11 biome spawn_costs. Warped forests charge endermen 1.0
 // with a 0.12 budget. Charged mobs across a soul-sand valley boundary
@@ -1156,6 +1163,7 @@ void mc_mobs_shutdown(void) {
         world.pending.clear();
         world.settlements = {};
         world.district = {};
+        world.city = {};
         world.wither_events.clear();
         world.births.clear();
         world.breeding = {};
@@ -2155,6 +2163,7 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     if (mob->head.item) out.flags |= MC_MOB_FLAG_HEAD;
     if (mob->head.burns(out.net_type)) out.flags |= MC_MOB_FLAG_SUN_SENSITIVE;
     if (mob->charging()) out.flags |= MC_MOB_FLAG_CHARGING;
+    if (mob->shell.opened()) out.flags |= MC_MOB_SHULKER_OPEN;
     if (mob->focus.screaming) out.flags |= MC_MOB_FLAG_SCREAMING;
     if (mob->focus.stared) out.flags |= MC_MOB_FLAG_STARED;
     return true;
@@ -2198,7 +2207,7 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
             const auto extra=(m.charging() ? 1u<<16 : 0u) | (m.bow.seen ? 1u<<17 : 0u) |
                     (static_cast<std::uint32_t>(m.bow.draw)<<18) |
                     (m.focus.screaming ? 1u<<23 : 0u) | (m.focus.stared ? 1u<<24 : 0u) |
-                    (static_cast<unsigned>(m.origin)>=8 ? 1u<<25 : 0u);
+                    (static_cast<unsigned>(m.origin)>=8 ? 1u<<25 : 0u) | (m.shell.opened() ? 1u<<26 : 0u);
             rows.push_back(pair(extra | m.cooldown, status));
         }
     };
@@ -2461,6 +2470,7 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.tipped.has(PotionTimers::invisibility)) v.flags |= MC_MOB_FLAG_INVISIBLE;
         if (m.growth_ticks) v.flags |= MC_MOB_FLAG_BABY;
         if (m.origin == Origin::potion && v.net_type == trials::slime) v.flags |= MC_MOB_SLIME_MEDIUM;
+        if (m.shell.opened()) v.flags |= MC_MOB_SHULKER_OPEN;
         if (m.hatched == 2) v.flags |= MC_MOB_FLAG_COLD_CHICKEN;
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
         if (m.charging()) v.flags |= MC_MOB_FLAG_CHARGING;
@@ -2532,6 +2542,8 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
 
     if (!peaceful && dimension == 1) tick_spawners(world,players,player_count,gate);
     if (dimension == 0 && g_natural_spawning) residents::discover(world,players,player_count,tick_index,gate);
+    if (dimension == 2 && g_natural_spawning && !peaceful)
+        city_residents::discover(world,players,player_count,tick_index,gate);
     // 1) 自然刷怪（受上限约束；默认 20 tick 一次；fast 模式每 tick）。
     const bool surface=dimension==0 && !g_spawn_fast && sky.light;
     if (g_natural_spawning && players && player_count > 0 && world.count < kTotalCap &&
@@ -2602,6 +2614,10 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             m.tipped.advance(m.wire_id,m.pool_slot,m.age_ticks,m.poison_hit,m.regen_hit,world.potions);
         }
 
+        if (m.def && m.def->id == shulker::type) {
+            city_residents::tick_shell(world,m,players,player_count,targets,peaceful);
+            continue;
+        }
         if (m.boss) {
             wither::step(world,m,players,player_count,targets,difficulty);
             pool_write_position(m.pool_slot,m.x,m.y,m.z);

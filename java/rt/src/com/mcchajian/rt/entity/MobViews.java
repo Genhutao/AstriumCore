@@ -173,7 +173,7 @@ public final class MobViews {
             case 5 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT; // initial End dragon
             case 6 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.SPAWNER;
             case 7 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.POTION_EFFECT;
-            case 8 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN;
+            case 8, 10 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN;
             case 9 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.BUILD_WITHER;
             default -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
         };
@@ -292,6 +292,7 @@ public final class MobViews {
         if (reason == 7 && type.entity != EntityType.SILVERFISH && type.entity != EntityType.SLIME) return false;
         if (reason == 8 && (dimension != 0 || type.entity != EntityType.VILLAGER)) return false;
         if (reason == 9 && type.entity != EntityType.WITHER) return false;
+        if (reason == 10 && (dimension != 2 || type.entity != EntityType.SHULKER)) return false;
         CombatMob mob = CombatMob.resolve(world,wire,(int)row[0],type.name,type.maxHealth);
         if (mob == null) return false;
         var entity = mob.update(row,0,NativeBridge.unsafeTicks(),type);

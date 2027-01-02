@@ -145,6 +145,13 @@ final class MobDeath {
         }
         if (entity.getType() == org.bukkit.entity.EntityType.WITHER_SKELETON)
             return WitherSkeletonRules.fallback(playerKill, context & 255);
+        if (entity.getType() == org.bukkit.entity.EntityType.SHULKER) {
+            var shells = new ArrayList<ItemStack>();
+            int chance = 8 + (playerKill ? Math.min(context & 255, 8) : 0);
+            if (java.util.concurrent.ThreadLocalRandom.current().nextInt(16) < chance)
+                shells.add(new ItemStack(Material.SHULKER_SHELL));
+            return shells;
+        }
         var result = new ArrayList<ItemStack>();
         if (fallback == null) return result;
         for (int i = 0; i + 2 < fallback.length; i += 3) {

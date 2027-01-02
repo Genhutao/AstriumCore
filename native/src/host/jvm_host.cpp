@@ -4412,6 +4412,17 @@ jdoubleArray JNICALL mc_jni_worldFireballs(JNIEnv* env, jclass, jint dim, jint w
     MC_JNI_GUARD_END(env, "mc_jni_worldFireballs", nullptr)
 }
 
+jdoubleArray JNICALL mc_jni_worldShulkerFlight(JNIEnv* env, jclass, jint wire) {
+    MC_JNI_GUARD_BEGIN
+    double values[6]{};
+    if (!world_data_for_java(env,"worldShulkerFlight") || wire<=0 || !mc::net::shulker_flight(wire,values))
+        return nullptr;
+    auto result=env->NewDoubleArray(6);
+    if (result) env->SetDoubleArrayRegion(result,0,6,values);
+    return result;
+    MC_JNI_GUARD_END(env,"mc_jni_worldShulkerFlight",nullptr)
+}
+
 jboolean JNICALL mc_jni_worldFireballAction(JNIEnv* env, jclass, jint wire, jint op, jdoubleArray values) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env,"worldFireballAction") || wire <= 0) return JNI_FALSE;
@@ -5915,6 +5926,8 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_worldFireballs)},
                         {const_cast<char*>("worldFireballAction"),const_cast<char*>("(II[D)Z"),
                             to_jni_fn(&mc_jni_worldFireballAction)},
+                        {const_cast<char*>("worldShulkerFlight"),const_cast<char*>("(I)[D"),
+                            to_jni_fn(&mc_jni_worldShulkerFlight)},
                         {const_cast<char*>("worldFireballTrackers"),const_cast<char*>("(II)[I"),
                             to_jni_fn(&mc_jni_crystalRead<mc::net::fireball_trackers>)}
                     };

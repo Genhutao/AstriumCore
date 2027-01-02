@@ -52,6 +52,16 @@ inline bool contains(const Membership& ids, std::int32_t id) {
 
 using mc::mobs::mob_entity_uuid;
 
+inline void append_shulker(WriteBuffer& frame,const mc_mob_view& mob) {
+    WriteBuffer payload;
+    payload.append_varint(static_cast<int>(mob.wire_id));
+    payload.append_u8(17); // Shulker.DATA_PEEK_ID, vanilla byte interpolated by the client
+    payload.append_varint(0);
+    payload.append_u8(mob.flags & MC_MOB_SHULKER_OPEN ? 100 : 0);
+    payload.append_u8(0xff);
+    packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
+}
+
 inline void append_ghast_charging(WriteBuffer& frame, std::int32_t wire, bool charging) {
     // This type's slot 16 has the same Boolean serializer as AgeableMob.
     append_play_mob_age(frame,wire,charging);
@@ -207,6 +217,7 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
         if (v.flags & bow_flags) append_bow_pose(frame,v);
     }
     if (v.net_type == mc::mobs::creeper::type && (v.flags & creeper_flags)) append_creeper(frame,v);
+    if (v.net_type == 112 && (v.flags & MC_MOB_SHULKER_OPEN)) append_shulker(frame,v);
     if (v.net_type == 57 && (v.flags & MC_MOB_FLAG_CHARGING))
         append_ghast_charging(frame,static_cast<int>(v.wire_id),true);
     if (v.net_type == mc::mobs::blaze::type && (v.flags & MC_MOB_FLAG_CHARGING))

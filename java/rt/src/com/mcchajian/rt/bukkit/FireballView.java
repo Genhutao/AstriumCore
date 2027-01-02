@@ -23,7 +23,8 @@ import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LargeFireball;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
-import org.bukkit.entity.Fireball;
+import org.bukkit.entity.Projectile;
+import org.bukkit.entity.ShulkerBullet;
 import org.bukkit.entity.WitherSkull;
 import org.bukkit.entity.SmallFireball;
 import org.bukkit.inventory.ItemStack;
@@ -32,7 +33,7 @@ import org.bukkit.util.Vector;
 
 /** Fireballs belong to the host. A deflection changes the owner but keeps this identity. */
 final class FireballView implements InvocationHandler {
-    private static final int LEGACY = 13, STRIDE = 14, LARGE = 52, SMALL = 118, SKULL = 147;
+    private static final int LEGACY = 13, STRIDE = 14, LARGE = 52, SMALL = 118, SKULL = 147, BULLET = 113;
     private static final double SMALL_SIZE = .3125;
     private static final WeakHashMap<UUID, WeakReference<FireballView>> VIEWS = new WeakHashMap<>();
     private static boolean supported = true;
@@ -40,7 +41,7 @@ final class FireballView implements InvocationHandler {
     private final McWorld world;
     private final int wire;
     private final UUID uuid;
-    private final Fireball handle;
+    private final Projectile handle;
     private final EntityType type;
     private final double size;
     private final double[] row = new double[LEGACY];
@@ -54,15 +55,17 @@ final class FireballView implements InvocationHandler {
         type = switch (kind) {
             case SMALL -> EntityType.SMALL_FIREBALL;
             case SKULL -> EntityType.WITHER_SKULL;
+            case BULLET -> EntityType.SHULKER_BULLET;
             default -> EntityType.FIREBALL;
         };
         size = kind == LARGE ? 1 : SMALL_SIZE;
-        Class<? extends Fireball> api = switch (kind) {
+        Class<? extends Projectile> api = switch (kind) {
             case SMALL -> SmallFireball.class;
             case SKULL -> WitherSkull.class;
+            case BULLET -> ShulkerBullet.class;
             default -> LargeFireball.class;
         };
-        handle = (Fireball) Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, this);
+        handle = (Projectile) Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, this);
     }
 
     private static double[] query(McWorld world, int wire) {
@@ -97,7 +100,8 @@ final class FireballView implements InvocationHandler {
 
     private static boolean valid(double[] row, int i, int dimension, int stride) {
         if (stride == 0 || i < 0 || i > row.length - stride || i % stride != 0 ||
-                (stride == STRIDE && row[i+13] != LARGE && row[i+13] != SMALL && row[i+13] != SKULL) ||
+                (stride == STRIDE && row[i+13] != LARGE && row[i+13] != SMALL && row[i+13] != SKULL && row[i+13] != BULLET) ||
+                (stride == STRIDE && row[i+13] == BULLET && (row[i+10] != 0 || row[i+12] != 0)) ||
                 dimension < 0 || dimension > 2 ||
                 row[i+1] != dimension || row[i] != (int)row[i] || row[i] <= 0 ||
                 row[i+2] != (int)row[i+2] || row[i+2] < 0 || row[i+3] != 0 && row[i+3] != 1 ||
@@ -115,10 +119,11 @@ final class FireballView implements InvocationHandler {
     }
 
     private int kind() {
+        if (type == EntityType.SHULKER_BULLET) return BULLET;
         return type == EntityType.WITHER_SKULL ? SKULL : type == EntityType.SMALL_FIREBALL ? SMALL : LARGE;
     }
 
-    private static Fireball restore(McWorld world, double[] source, int first, int stride) {
+    private static Projectile restore(McWorld world, double[] source, int first, int stride) {
         int wire = (int)source[first];
         int kind = stride == STRIDE ? (int)source[first+13] : LARGE;
         UUID uuid = WireEntityUuid.FIREBALL.encode(wire);
@@ -133,18 +138,18 @@ final class FireballView implements InvocationHandler {
         return view.handle;
     }
 
-    static Fireball byId(McWorld world, int wire) {
+    static Projectile byId(McWorld world, int wire) {
         if (wire <= 0) return null;
         var row = query(world, wire);
         return valid(row, 0, world.dimensionId()) && row.length <= STRIDE && row[0] == wire
                 ? restore(world, row, 0, row.length) : null;
     }
 
-    static List<Fireball> snapshot(McWorld world, BoundingBox box, boolean anchors) {
+    static List<Projectile> snapshot(McWorld world, BoundingBox box, boolean anchors) {
         var source = query(world, 0);
         int width = stride(source, world.dimensionId());
         if (width == 0) return List.of();
-        var result = new ArrayList<Fireball>();
+        var result = new ArrayList<Projectile>();
         for (int i = 0; i < source.length; i += width) {
             if (!valid(source, i, world.dimensionId(), width)) continue;
             if (box != null) {
@@ -265,6 +270,10 @@ final class FireballView implements InvocationHandler {
         if (exposure != null) {
             return refresh(false) && exposure.test(world, row[4], row[5], row[6],
                     size, size, com.mcchajian.rt.entity.EntityDefaults.forType(type).eyeHeight());
+        }
+        if (type == EntityType.SHULKER_BULLET && ShulkerFlight.accepts(name)) {
+            if (!refresh(true)) throw new IllegalStateException("Shulker bullet has expired");
+            return ShulkerFlight.invoke(world, wire, name, args);
         }
         switch (name) {
             case "getEntityId": return wire;

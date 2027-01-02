@@ -21,6 +21,8 @@ bool known(const PlaySlotPtr& player, int dim, int wire) {
     return std::find(ids.begin(),ids.end(),wire)!=ids.end();
 }
 
+#include "shulker_bullet.inl"
+
 void launch(const mc_mob_attack_event& ev, int dim, const PlaySlotPtr& target) {
     if (balls.size()>=mc::fireballs::kLimit || !available_for_combat(target) ||
         !target->player_ready || combat_has_pending_teleport(target->entity_id) ||
@@ -28,17 +30,19 @@ void launch(const mc_mob_attack_event& ev, int dim, const PlaySlotPtr& target) {
     mc_mob_view actor{};
     int world=-1;
     if (!mc::mobs::lookup(ev.wire_id,world,actor) || world!=dim ||
-        (actor.net_type!=mc::mobs::kGhastType && actor.net_type!=mc::mobs::blaze::type) ||
+        (actor.net_type!=mc::mobs::kGhastType && actor.net_type!=mc::mobs::blaze::type &&
+         actor.net_type!=mc::mobs::shulker::type) ||
         actor.pool_slot!=ev.pool_slot ||
         actor.health<=0 || actor.pool_slot<0) return;
     const auto p=play_slot_position(target);
     const Vec origin{actor.x,actor.y,actor.z}, feet{p.x,p.y,p.z};
     const bool small=actor.net_type==mc::mobs::blaze::type;
+    const bool homing=actor.net_type==mc::mobs::shulker::type;
     const auto distance_sq=(feet-origin).length2();
     if (small ? distance_sq<mc::mobs::blaze::melee_sq || distance_sq>=mc::mobs::blaze::range_sq
-              : distance_sq>=4096.) return;
+              : distance_sq>=(homing ? mc::mobs::shulker::range_sq : 4096.)) return;
     auto* store=mc_store_dimension_store(dim);
-    const mc::collision::Ray sight(actor.x,actor.y+(small ? mc::mobs::blaze::eye : 2.6),actor.z,
+    const mc::collision::Ray sight(actor.x,actor.y+(homing ? .5 : small ? mc::mobs::blaze::eye : 2.6),actor.z,
                                    p.x,p.y+p.eye_height,p.z);
     if (!store || !sight.clear(128,[&](int x,int y,int z) {
         return mc_store_chunk_is_loaded(store,x>>4,z>>4) &&
@@ -46,7 +50,8 @@ void launch(const mc_mob_attack_event& ev, int dim, const PlaySlotPtr& target) {
     })) return;
     const int wire=static_cast<int>(mc_entity_alloc_id()), owner=static_cast<int>(ev.wire_id);
     const Vec aim{p.x,p.y+p.eye_height*(.9/1.62),p.z};
-    auto row=small ? mc::fireballs::launch_small(wire,dim,owner,origin,aim,blast_blocks::random_unit,aim.y-p.y)
+    auto row=homing ? mc::fireballs::launch_bullet(wire,dim,owner,target->entity_id,origin)
+                 : small ? mc::fireballs::launch_small(wire,dim,owner,origin,aim,blast_blocks::random_unit,aim.y-p.y)
                    : mc::fireballs::launch(wire,dim,owner,origin,aim);
     if (!row.valid()) return;
     if (!balls.capacity()) balls.reserve(mc::fireballs::kLimit);
@@ -60,6 +65,12 @@ void launch(const mc_mob_attack_event& ev, int dim, const PlaySlotPtr& target) {
             b.removed=true;
             return;
         }
+    }
+    if (homing) {
+        WriteBuffer frame;
+        append_play_sound_effect(frame,1412,actor.x,actor.y,actor.z,2.f,1.f,kPlaySoundSourceHostile);
+        (void)broadcast_visible_mob(frame,dim,owner);
+        return;
     }
     end_world::effect({static_cast<int>(std::floor(actor.x)),static_cast<int>(std::floor(actor.y)),
                        static_cast<int>(std::floor(actor.z))},small ? 1018 : 1016,0,dim);
@@ -77,8 +88,9 @@ bool deflect(const PlaySlotPtr& player, int wire) {
             !known(player,b->dimension,b->wire) || !available_for_combat(player) ||
             combat_has_pending_teleport(actor)) return false;
         const auto p=play_slot_position(player);
+        const auto size=b->homing.enabled ? .3125 : 1.;
         return mc::combat::player_melee_in_reach(mc_store_dimension_store(b->dimension),
-            p.x,p.y,p.z,p.eye_height,b->position.x,b->position.y,b->position.z,1.,1.,kPlayerAttackMaxDistanceSq);
+            p.x,p.y,p.z,p.eye_height,b->position.x,b->position.y,b->position.z,size,size,kPlayerAttackMaxDistanceSq);
     };
     if (!valid()) return true;
     HostActionCall call;
@@ -88,7 +100,10 @@ bool deflect(const PlaySlotPtr& player, int wire) {
         if (call.failed("networkFireballDeflect") || !ok || !valid()) return true;
     }
     const auto p=play_slot_position(player);
-    b->reflect(actor,p.yaw,p.pitch,tick);
+    if (b->homing.enabled) {
+        bullet_sound(*b,1406);
+        b->removed=true;
+    } else b->reflect(actor,p.yaw,p.pitch,tick);
     return true;
 }
 
@@ -152,7 +167,7 @@ struct Cause {
     int owner;
     bool player;
     bool valid() const {
-        if (kind==1 || kind==3 || kind==12) return active(wire);
+        if (kind==1 || kind==3 || kind==12 || kind==13) return active(wire);
         if (kind==4) return mc::mobs::creeper::active(dimension,wire);
         if (kind==11) return mc::mobs::wither::active(dimension,wire);
         if (kind==5 || kind==7 || kind==8 || kind==10) return wire==0;
@@ -483,6 +498,10 @@ void step(Ball& b,const Slots& players,const MobList& mobs) {
     if (!b.valid()) { b.removed=true; return; }
     if (b.fresh) { b.fresh=false; return; }
     auto* store=mc_store_dimension_store(b.dimension);
+    if (b.homing.enabled) {
+        if (!play_difficulty_state().difficulty) { b.removed=true; return; }
+        guide_bullet(b,store);
+    }
     projectiles::Arrow ray{};
     ray.id=b.wire;
     ray.dimension=b.dimension;
@@ -530,7 +549,28 @@ void step(Ball& b,const Slots& players,const MobList& mobs) {
         if (call.failed("networkFireballHit") || !ok || b.removed) { b.removed=true; return; }
         if (before!=b.generation) return; // The plugin redirected a live projectile.
     }
-    const Cause cause{b.dimension,b.wire,b.skull ? 12 : b.small ? 3 : 1,b.owner,b.player};
+    const Cause cause{b.dimension,b.wire,b.homing.enabled ? 13 : b.skull ? 12 : b.small ? 3 : 1,b.owner,b.player};
+    if (b.homing.enabled) {
+        bool levitate=false;
+        if (victim && available_for_combat(victim) && victim->dimension==b.dimension &&
+            victim->gamemode!=1 && !combat_has_pending_teleport(target) && arrow_player_contact(ray,victim)<wall.t) {
+            const int slot=host_player_slot(target);
+            levitate=slot>=0 && end_world::hurt(victim,30,b.wire,b.player ? 4. : scale_hostile_damage(4.),
+                "shulker_bullet") && host_player_slot(target)==slot && mc_entity_health(slot)>0;
+        } else if (mob) {
+            levitate=damage_mob(cause,*mob,30,4.,0.,b.velocity)==1;
+        }
+        if (b.removed || before!=b.generation) return;
+        if (levitate && call.env && call.jni.shulker_effect) {
+            call.env->CallStaticVoidMethod(call.jni.bootstrap_cls,call.jni.shulker_effect,b.dimension,b.wire,target);
+            (void)call.failed("networkShulkerEffect");
+        }
+        if (!b.removed && before==b.generation) {
+            bullet_sound(b,1405);
+            b.removed=true;
+        }
+        return;
+    }
     const bool attributed=cause.pool()>=0;
     const int type=b.skull ? 49 : attributed ? 14 : 46;
     int skull_hit=0;

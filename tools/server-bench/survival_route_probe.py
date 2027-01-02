@@ -204,14 +204,23 @@ class Menu:
         check(not self.window and self.cursor == EMPTY and 9 <= source < 36 and 36 <= dest < 45,
               'unexpected swap', self.window, source, button)
         left, right = self.slots[source], self.slots[dest]
-        start = len(self.bot.packets)
-        click_raw(self.bot, 0, self.state, source, button, 2)
-        reply = self.bot.wait_packet(lambda p: p[0] == 0x5e or
-                                     (p[0] == 0x12 and fp.read_vi(p[1])[0] == 0), 6, start)
-        check(reply and (reply[0] == 0x12 or reply[1] == b'\0'), 'missing inventory swap', reply)
-        self.refresh()
-        check(self.slots[source] == right and self.slots[dest] == left and self.cursor == EMPTY,
-              'hotbar swap', source, left, right, self.slots)
+        for attempt in range(3):
+            start, sent = len(self.bot.packets), self.state
+            click_raw(self.bot, 0, sent, source, button, 2)
+            reply = self.bot.wait_packet(lambda p: p[0] == 0x5e or
+                                         (p[0] == 0x12 and fp.read_vi(p[1])[0] == 0), 6, start)
+            check(reply and (reply[0] == 0x12 or reply[1] == b'\0'), 'missing inventory swap', reply)
+            self.refresh()
+            now = self.slots[source], self.slots[dest]
+            if now == (right, left) and self.cursor == EMPTY:
+                return
+            # An unrelated pickup may invalidate this exact click. A swap is
+            # its own inverse, so never retry without a newer full correction
+            # certifying that neither input moved, including its components.
+            if (reply[0] != 0x12 or now != (left, right) or self.cursor != EMPTY or
+                    not 0 < ((self.state - sent) & 0x7fff) < 0x4000 or attempt == 2):
+                break
+        check(False, 'hotbar swap', source, left, right, self.slots, sent, self.state)
 
     def refresh(self):
         """Apply real server deltas and full menus to the same 36 storage slots."""

@@ -1,0 +1,11 @@
+name: CityShulkerProbe
+version: "1.0"
+main: probe.CityShulkerProbe
+api-version: "1.21"
+commands:
+  shellprobe:
+    description: Verify End-city residents and hostile projectile callbacks
+    permission: shellprobe.admin
+permissions:
+  shellprobe.admin:
+    default: op

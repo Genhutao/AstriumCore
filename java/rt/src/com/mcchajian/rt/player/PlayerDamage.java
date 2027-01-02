@@ -121,6 +121,7 @@ public final class PlayerDamage {
             case 24 -> DamageType.LAVA;
             case 27 -> DamageType.MAGIC;
             case 28 -> DamageType.MOB_ATTACK;
+            case 30 -> DamageType.MOB_PROJECTILE;
             case 31 -> DamageType.ON_FIRE;
             case 32 -> DamageType.OUT_OF_WORLD;
             case 34 -> DamageType.PLAYER_ATTACK;

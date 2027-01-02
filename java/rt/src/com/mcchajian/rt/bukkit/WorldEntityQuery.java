@@ -35,6 +35,7 @@ final class WorldEntityQuery {
                 || ExperienceOrb.class.isAssignableFrom(type)) result |= ORBS;
         if (type.isAssignableFrom(org.bukkit.entity.LargeFireball.class) ||
                 type.isAssignableFrom(org.bukkit.entity.SmallFireball.class) ||
+                type.isAssignableFrom(org.bukkit.entity.ShulkerBullet.class) ||
                 type.isAssignableFrom(org.bukkit.entity.WitherSkull.class) || type.isAssignableFrom(Proxy.class))
             result |= FIREBALLS;
         if (type.isAssignableFrom(org.bukkit.entity.FishHook.class) ||

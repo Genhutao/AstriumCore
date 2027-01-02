@@ -94,6 +94,7 @@ public final class PlayerProtection {
         double armorPoints = victim != null ? attribute(victim, Attribute.ARMOR) : switch (target.getType().name()) {
             case "ZOMBIE", "HUSK", "ZOMBIE_VILLAGER", "ZOMBIFIED_PIGLIN", "DROWNED" -> 2;
             case "WITHER" -> 4;
+            case "SHULKER" -> target instanceof org.bukkit.entity.Shulker shell && shell.getPeek() == 0 ? 20 : 0;
             default -> 0;
         };
         double toughness = victim != null ? attribute(victim, Attribute.ARMOR_TOUGHNESS) : 0;
