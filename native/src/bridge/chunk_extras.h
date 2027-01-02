@@ -35,6 +35,16 @@ struct Sign {
 };
 using Signs = std::vector<Sign>;
 
+// A beacon's instance is fixed until the block is replaced. Changes to its
+// level or powers publish a new immutable document under that same instance.
+struct Beacon {
+    int x = 0, y = 0, z = 0, levels = 0;
+    std::uint64_t instance = 0;
+    std::shared_ptr<const Bytes> data, display;
+    bool changed = false;
+};
+using Beacons = std::vector<Beacon>;
+
 // Spawner timers are mutable during play. Keep the full source row immutable
 // so advancing a countdown never re-encodes NBT or loses custom fields.
 struct Spawner {
@@ -55,6 +65,7 @@ struct Snapshot {
     std::shared_ptr<const Gateways> gateways;
     std::shared_ptr<const Spawners> spawners;
     std::shared_ptr<const Signs> signs;
+    std::shared_ptr<const Beacons> beacons;
     std::int64_t inhabited = 0;
     bool invalid_values = false;
     bool invalid_time = false;
@@ -66,11 +77,13 @@ struct Snapshot {
     bool replace_gateways = false;
     bool invalid_spawners = false;
     bool replace_spawners = false;
+    bool invalid_beacons = false;
+    bool replace_beacons = false;
     bool invalid_signs = false;
     bool replace_signs = false;
     bool changed() const noexcept {
         return replace_values || replace_time || replace_structures || replace_gateways ||
-               replace_spawners || replace_signs;
+               replace_spawners || replace_signs || replace_beacons;
     }
 };
 
@@ -86,7 +99,8 @@ struct TimeUpdate {
 
 // Server tick only. Resident simulated chunks count a tick once, independently
 // of the number of overlapping players. Loading a chunk never enqueues a save.
-void advance(mc_chunk_store* store, std::span<const PlayerPoint> players, int simulation_distance);
+void advance(mc_chunk_store* store, std::span<const PlayerPoint> players, int simulation_distance,
+             Beacons* active_beacons = nullptr);
 bool has_activity(const mc_chunk_store* store);
 std::vector<TimeUpdate> capture_activity(const mc_chunk_store* store);
 void acknowledge_activity(mc_chunk_store* store, std::span<const TimeUpdate> saved);

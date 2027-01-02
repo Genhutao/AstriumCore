@@ -67,6 +67,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../bridge/chunk_extras.h"
 #include "../world/end_gateway.h"
 #include "../world/blaze_spawner.h"
+#include "../world/beacon.h"
 #include "../world/nether_portal.h"
 #include "structure_starts.h"
 #include "../net/play_chunk_scope.h"
@@ -4465,6 +4466,39 @@ static bool read_tile_bytes(JNIEnv* env, jbyteArray input, mc::chunkdata::Bytes&
     return !env->ExceptionCheck();
 }
 
+jbyteArray JNICALL mc_jni_worldBeacon(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    auto* store=locate_store(world_data_for_java(env,"worldBeacon"),dim);
+    mc::chunkdata::Beacon row;
+    if (!mc::beacons::read(store,{x,y,z},row)) return nullptr;
+    return tile_bytes(env,*row.data);
+    MC_JNI_GUARD_END(env, "mc_jni_worldBeacon", nullptr)
+}
+
+jlong JNICALL mc_jni_worldBeaconInstance(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                        jboolean validate_level) {
+    MC_JNI_GUARD_BEGIN
+    auto* store=locate_store(world_data_for_java(env,"worldBeaconInstance"),dim);
+    mc::chunkdata::Beacon row;
+    if (!mc::beacons::read(store,{x,y,z},row) ||
+        (validate_level && row.levels!=mc::beacons::measure(store,{x,y,z}))) return 0;
+    return static_cast<jlong>(row.instance);
+    MC_JNI_GUARD_END(env, "mc_jni_worldBeaconInstance", 0)
+}
+
+jboolean JNICALL mc_jni_worldWriteBeacon(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                       jlong instance, jbyteArray expected, jbyteArray proposal) {
+    MC_JNI_GUARD_BEGIN
+    auto* store=locate_store(world_data_for_java(env,"worldWriteBeacon"),dim);
+    mc::chunkdata::Bytes before, after;
+    if (!store || !read_tile_bytes(env,expected,before,mc::beacons::kLimit) ||
+        !read_tile_bytes(env,proposal,after,mc::beacons::kLimit) ||
+        !mc::beacons::write(store,{x,y,z},static_cast<std::uint64_t>(instance),before,after)) return JNI_FALSE;
+    mc::net::publish_beacon(dim,x,y,z);
+    return JNI_TRUE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldWriteBeacon", JNI_FALSE)
+}
+
 jbyteArray JNICALL mc_jni_worldEndGateway(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z) {
     MC_JNI_GUARD_BEGIN
     auto* store = locate_store(world_data_for_java(env, "worldEndGateway"), dim);
@@ -5947,6 +5981,19 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_crystalRead<mc::net::fireball_trackers>)}
                     };
                     rc = env_->RegisterNatives(local,fireballs,3);
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldBeacon","(IIII)[B")) {
+                    JNINativeMethod beacon[] = {
+                        {const_cast<char*>("worldBeacon"),const_cast<char*>("(IIII)[B"),
+                            to_jni_fn(&mc_jni_worldBeacon)},
+                        {const_cast<char*>("worldBeaconInstance"),const_cast<char*>("(IIIIZ)J"),
+                            to_jni_fn(&mc_jni_worldBeaconInstance)},
+                        {const_cast<char*>("worldWriteBeacon"),const_cast<char*>("(IIIIJ[B[B)Z"),
+                            to_jni_fn(&mc_jni_worldWriteBeacon)}
+                    };
+                    rc = env_->RegisterNatives(local,beacon,3);
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

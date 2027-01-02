@@ -872,6 +872,11 @@ public final class NativeBridge {
     public static native int[] worldPortalFrame(int dimension, int x, int y, int z);
     /** Under one store lock, compare the entire frame and publish the interior only if unchanged. */
     public static native boolean worldIgnitePortal(int dimension, int[] frame);
+    /** Read the named disk document. An instance survives edits but not replacement at the same cell. */
+    public static native byte[] worldBeacon(int dimension, int x, int y, int z);
+    public static native long worldBeaconInstance(int dimension, int x, int y, int z, boolean validateLevel);
+    public static native boolean worldWriteBeacon(int dimension, int x, int y, int z, long instance,
+                                                   byte[] expected, byte[] proposal);
     /** Complete named NBT of a loaded End gateway, or null. No implicit chunk load. */
     public static native byte[] worldEndGateway(int dimension, int x, int y, int z);
     /** Compares the original document and writes the entire replacement under the same store lock. */

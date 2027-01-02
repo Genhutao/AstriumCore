@@ -37,6 +37,7 @@ public abstract class ContainerState extends McBlockState implements Container {
 
     public static BlockState capture(McWorld world, int x, int y, int z, int state, boolean snapshot) {
         Material material = BukkitBridge.materialOfState(state);
+        if (material == Material.BEACON) return BeaconState.CODEC.capture(world, x, y, z, state, snapshot);
         if (material == Material.END_GATEWAY) return EndGatewayState.CODEC.capture(world, x, y, z, state, snapshot);
         if (material == Material.SPAWNER) return CreatureSpawnerState.CODEC.capture(world, x, y, z, state, snapshot);
         var kind = TileImage.type(material);
@@ -254,16 +255,17 @@ public abstract class ContainerState extends McBlockState implements Container {
         changed(LOCK);
     }
     @Override public void setLockItem(ItemStack item) {
-        if (StorageInventory.empty(item)) lock = null;
-        else {
-            var id = item.isModItem() ? item.getModItemId() : "minecraft:" + item.getType().name().toLowerCase(Locale.ROOT);
-            var predicate = new CompoundTag().putString("items", id);
-            byte[] payload = ContainerStackCodec.encodeDiskStack(item);
-            if (payload.length != 0 && fromNamedBytes(payload) instanceof CompoundTag root &&
-                    root.get("components") != null) predicate.put("components", root.get("components"));
-            lock = predicate;
-        }
+        lock = itemKey(item);
         changed(LOCK);
+    }
+    static CompoundTag itemKey(ItemStack item) {
+        if (StorageInventory.empty(item)) return null;
+        var id = item.isModItem() ? item.getModItemId() : "minecraft:" + item.getType().name().toLowerCase(Locale.ROOT);
+        var predicate = new CompoundTag().putString("items", id);
+        byte[] payload = ContainerStackCodec.encodeDiskStack(item);
+        if (payload.length != 0 && fromNamedBytes(payload) instanceof CompoundTag root &&
+                root.get("components") != null) predicate.put("components", root.get("components"));
+        return predicate;
     }
 
     static UnsupportedOperationException unavailable(String operation) {

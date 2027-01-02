@@ -2088,6 +2088,11 @@ public final class Bootstrap {
         return com.mcchajian.rt.entity.MobViews.approveSpawn(dimension,wire,origin);
     }
 
+    public static void networkBeaconTick(int dimension, int x, int y, int z, int before, int levels,
+                                         long instance, boolean pulse) {
+        com.mcchajian.rt.inventory.BeaconState.tick(dimension, x, y, z, before, levels, instance, pulse);
+    }
+
     public static boolean networkSpawnerSpawn(int dimension, int wire, int x, int y, int z) {
         return com.mcchajian.rt.entity.MobViews.approveSpawnerSpawn(dimension, wire, x, y, z);
     }

@@ -19,17 +19,29 @@ import static com.mcchajian.rt.inventory.Nbt.*;
 abstract class NbtTileState extends McBlockState implements TileState {
     interface Reader { byte[] read(int dim, int x, int y, int z); }
     interface Writer { boolean write(int dim, int x, int y, int z, byte[] old, byte[] next); }
+    interface Instance { long read(int dim, int x, int y, int z); }
+    interface GuardedWriter {
+        boolean write(int dim, int x, int y, int z, long instance, byte[] old, byte[] next);
+    }
     interface Factory {
         NbtTileState create(World world, int x, int y, int z, int state, boolean snapshot, byte[] raw, CompoundTag doc);
     }
 
-    record Codec(String type, Reader reader, Writer writer,
+    record Codec(String type, Reader reader, Instance instance, GuardedWriter writer,
                  java.util.function.Predicate<CompoundTag> valid, Factory factory) {
+        Codec(String type, Reader reader, Writer writer,
+              java.util.function.Predicate<CompoundTag> valid, Factory factory) {
+            this(type, reader, null, (dim,x,y,z,ignored,old,next) -> writer.write(dim,x,y,z,old,next), valid, factory);
+        }
         NbtTileState capture(McWorld world, int x, int y, int z, int state, boolean snapshot) {
             try {
+                long owner = instance == null ? 0 : instance.read(world.dimensionId(), x, y, z);
+                if (instance != null && owner == 0) return null;
                 byte[] raw = reader.read(world.dimensionId(), x, y, z);
                 var doc = document(raw, x, y, z);
-                return doc == null ? null : factory.create(world, x, y, z, state, snapshot, raw, doc);
+                if (doc == null) return null;
+                var tile = factory.create(world, x, y, z, state, snapshot, raw, doc);
+                return tile.instance == owner ? tile : null;
             } catch (UnsatisfiedLinkError oldHost) {
                 return null;
             }
@@ -56,6 +68,7 @@ abstract class NbtTileState extends McBlockState implements TileState {
     private final Codec codec;
     private final boolean snapshot;
     private final int original;
+    final long instance;
     private byte[] expected;
     private CompoundTag root;
     private McPersistentDataContainer data;
@@ -66,6 +79,8 @@ abstract class NbtTileState extends McBlockState implements TileState {
         super(world, x, y, z, state);
         this.codec = codec;
         this.original = state;
+        instance = codec.instance == null || !(world instanceof McWorld mc) ? 0 :
+                codec.instance.read(mc.dimensionId(), x, y, z);
         this.snapshot = snapshot;
         attach(raw, doc);
     }
@@ -84,7 +99,10 @@ abstract class NbtTileState extends McBlockState implements TileState {
 
     final CompoundTag current() {
         if (!snapshot) {
-            byte[] raw = codec.reader.read(((McWorld) getWorld()).dimensionId(), getX(), getY(), getZ());
+            int dim = ((McWorld) getWorld()).dimensionId();
+            if (codec.instance != null && codec.instance.read(dim, getX(), getY(), getZ()) != instance)
+                throw new IllegalStateException("Tile has been replaced");
+            byte[] raw = codec.reader.read(dim, getX(), getY(), getZ());
             if (!Arrays.equals(raw, expected)) {
                 var doc = codec.document(raw, getX(), getY(), getZ());
                 if (doc == null) throw new IllegalStateException("Tile no longer present");
@@ -95,20 +113,29 @@ abstract class NbtTileState extends McBlockState implements TileState {
     }
 
     final void change(String key, Tag value) {
+        change(key, value, null);
+    }
+
+    final void change(String key, Tag value, String obsoleteKey) {
         // Existing components are privately owned. Only replace the edited field.
         var next = new CompoundTag();
         next.entries().putAll(root.entries());
+        if (obsoleteKey != null) next.entries().remove(obsoleteKey);
         if (value == null) next.entries().remove(key);
         else next.put(key, value);
         if (!snapshot && !commit(next)) throw new IllegalStateException("Stale tile state");
         root = next;
     }
 
+    final boolean matchesDocument(int dim) {
+        return expected != null && Arrays.equals(expected, codec.reader.read(dim, getX(), getY(), getZ()));
+    }
+
     private boolean commit(CompoundTag next) {
         if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Off-thread tile update");
         if (getStateId() != original || !(getWorld() instanceof McWorld world) || expected == null) return false;
         byte[] proposal = McPersistentDataContainer.encodeStored(next, "");
-        if (!codec.writer.write(world.dimensionId(), getX(), getY(), getZ(), expected, proposal))
+        if (!codec.writer.write(world.dimensionId(), getX(), getY(), getZ(), instance, expected, proposal))
             return false;
         expected = proposal;
         return true;

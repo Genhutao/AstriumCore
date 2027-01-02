@@ -139,6 +139,7 @@
 #include "../world/dragon_egg.h"
 #include "../world/end_gateway.h"
 #include "../world/blaze_spawner.h"
+#include "../world/beacon.h"
 #include "../world/sign_text.h"
 #include "../world/nether_portal.h"
 #include "../world/large_fireball.h"
@@ -9895,6 +9896,7 @@ struct ClientStateJni {
     jmethodID dragon_phase = nullptr;
     jmethodID dragon_heal = nullptr;
     jmethodID crystal_hit = nullptr;
+    jmethodID beacon_tick = nullptr;
     jmethodID end_gateway = nullptr;
     jmethodID player_portal = nullptr, portal_create = nullptr, portal_exit = nullptr;
     jmethodID end_portal = nullptr;
@@ -10361,6 +10363,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.fireball_death_applied = optional("networkFireballDeathApplied","(IIIZ)V");
     jni.blast_ignite = optional("networkBlastIgnite","(IIIIII)Z");
     jni.block_explosion = optional("networkBlockExplosion","(IIIDDDF[I)[I");
+    jni.beacon_tick = optional("networkBeaconTick","(IIIIIIJZ)V");
     jni.end_gateway = optional("networkEndGateway","(IIIIIDDD)[D");
     jni.player_portal = optional("networkPlayerPortal","(IIIDDD)[D");
     jni.end_portal = optional("networkEndPortal","(IIZDDD)[D");
@@ -22799,6 +22802,8 @@ void fireball_trackers(int dim, int wire, std::vector<std::int32_t>& out) {
         if (fireball_tick::known(p,dim,wire)) out.push_back(p->entity_id);
 }
 
+#include "beacon_tick.inl"
+
 void publish_spawner(int dim, int x, int y, int z) {
     auto* store = mc_store_dimension_store(dim);
     if (!store || mc_store_get(store,x,y,z)!=mc::spawners::state()) return;
@@ -23066,7 +23071,11 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
         for (int dim = 0; dim < static_cast<int>(players.size()); ++dim) {
             if (players[dim].empty()) continue;
             auto* store = dim == 0 ? mc_store_current() : mc_store_dimension_store(dim);
-            mc::chunkdata::advance(store, players[dim], simulation);
+            const auto tick=mc_worldtime_ticks(world_time);
+            thread_local mc::chunkdata::Beacons beacons;
+            beacons.clear();
+            mc::chunkdata::advance(store, players[dim], simulation, tick%20==0 ? &beacons : nullptr);
+            if (!beacons.empty()) beacon_tick::update(store,dim,beacons,tick%80==0);
         }
         mc_redstone_set_entities(xs, ys, zs, n);
     }

@@ -56,6 +56,7 @@
 #include "../world/classic_754.h"
 #include "end_gateway.h"
 #include "blaze_spawner.h"
+#include "beacon.h"
 #include "sign_text.h"
 #include "worldgen.h"  // P0：生成区块的群系（worldgen → 0x2C biome cells）
 // 区块 NBT（biomes / block_entities）：store 只保存方块状态，群系/方块实体只能
@@ -703,6 +704,9 @@ bool extract_block_entities(mc_nbt_tag* root, int cx, int cz, ChunkSideData& out
             continue; // 没有 id 无法确定线缆 type：不伪造，跳过
         }
         const std::uint32_t type_id = block_entity_type_id(id);
+        // Always project beacons from the resident public document below.
+        // A malformed or stale disk row must never reveal a lock or plugin data.
+        if (type_id == mc::beacons::kType) continue;
         if (type_id == kNoBlockEntityTypeId) {
             warn_once(g_warn_unknown_be,
                       "block_entities: unknown entity id (not in BLOCK_ENTITY_TYPE); skipped");
@@ -1130,7 +1134,7 @@ bool build_gateway_overlay(const mc_chunk_store* s, int cx, int cz, const ChunkS
     mc::chunkdata::Snapshot snapshot;
     if (!mc::chunkdata::read(s, cx, cz, snapshot)) return false;
     const auto& rows = snapshot.gateways;
-    if (!rows && !snapshot.spawners && !snapshot.signs && mc_store_dimension(s) != 2) return false;
+    if (!rows && !snapshot.spawners && !snapshot.signs && !snapshot.beacons && mc_store_dimension(s) != 2) return false;
     std::vector<BlockEntityWire> merged;
     bool active = false;
     auto put = [&](mc::gateways::Pos p, const mc::chunkdata::Bytes& bytes) {
@@ -1163,6 +1167,16 @@ bool build_gateway_overlay(const mc_chunk_store* s, int cx, int cz, const ChunkS
             auto wire = mc::spawners::wire(row);
             if (!wire.empty()) merged.push_back({xz, static_cast<std::int16_t>(row.y),
                                                  mc::spawners::kType, std::move(wire)});
+        }
+    }
+    if (!snapshot.invalid_beacons && snapshot.beacons) {
+        for (const auto& row : *snapshot.beacons) {
+            if ((row.x >> 4)!=cx || (row.z >> 4)!=cz || !row.display ||
+                mc_store_get(s,row.x,row.y,row.z)!=mc::beacons::state()) continue;
+            if (!active && side) merged=side->block_entities;
+            active=true;
+            const auto xz=static_cast<std::uint8_t>(((row.x&15)<<4)|(row.z&15));
+            merged.push_back({xz,static_cast<std::int16_t>(row.y),mc::beacons::kType,*row.display});
         }
     }
     if (!snapshot.invalid_signs && snapshot.signs) {

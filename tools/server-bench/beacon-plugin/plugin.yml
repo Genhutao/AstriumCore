@@ -1,0 +1,11 @@
+name: BeaconProbe
+version: "1.0"
+main: probe.BeaconProbe
+api-version: "1.21"
+commands:
+  beacons:
+    description: Check beacon snapshots and real pulse callbacks
+    permission: beacons.admin
+permissions:
+  beacons.admin:
+    default: op

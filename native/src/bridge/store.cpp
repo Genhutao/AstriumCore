@@ -75,6 +75,8 @@
 #include "wither_rose.h"
 #include "end_gateway.h"
 #include "blaze_spawner.h"
+#include "beacon.h"
+#include "../../gen/light_data.gen.h"
 #include "sign_text.h"
 #include "nether_fortress.h"
 #include "nether_portal.h"
@@ -267,6 +269,7 @@ struct mc_chunk_store {
     std::int64_t            worldgen_seed = mc::worldgen::kDefaultSeed;
     std::atomic<bool>       has_dragon_eggs{false};
     mc::roses::Index<store_chunk> roses;
+    mc::chunkdata::Beacons broken_beacons; // guarded by metadata.mutex
     std::atomic<bool>       has_spawners{false};
     // B2：维度（0=overworld / 1=nether / 2=end）；装载前由 mc_store_set_dimension 设置。
     int                     dimension = 0;
@@ -302,6 +305,7 @@ void store_clear(mc_chunk_store* s) noexcept {
         return;
     }
     s->roses.clear();
+    s->broken_beacons.clear();
     mc::dragon_egg::forget(s);
     mc::nether_portal::forget(s);
     s->has_dragon_eggs.store(false, std::memory_order_relaxed);
@@ -368,6 +372,7 @@ struct load_ctx {
     std::uint32_t  egg_sections    = 0;
     std::uint32_t  portal_sections = 0;
     std::uint32_t  rose_sections = 0;
+    std::uint32_t  beacon_sections = 0;
 };
 
 std::uint16_t rose_state() noexcept {
@@ -409,6 +414,8 @@ void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry
             ctx->portal_sections |= 1u << (y >> kChunkShift);
         if (state == rose_state() && static_cast<unsigned>(y) < 384u)
             ctx->rose_sections |= 1u << (y >> kChunkShift);
+        if (state == mc::beacons::state() && static_cast<unsigned>(y) < 384u)
+            ctx->beacon_sections |= 1u << (y >> kChunkShift);
     }
     if (state == 0 || state > 0xFFFFU) {
         return; // air（或不可表示）不写入
@@ -440,6 +447,41 @@ void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry
     if (ctx->blocks_written != nullptr) {
         ++(*ctx->blocks_written);
     }
+}
+
+// Some worlds contain block-only beacons. Scan just the sections whose
+// decoded palette contained one and do not dirty a chunk on a read.
+void load_beacons(store_chunk& chunk, int cx, int cz, std::uint32_t sections) {
+    using namespace mc::beacons;
+    auto& extra = chunk.extras;
+    if (extra.invalid_beacons) return;
+    auto rows = std::make_shared<Beacons>();
+    if (extra.beacons) {
+        *rows = *extra.beacons;
+        for (const auto& row : *rows) {
+            if ((row.x >> 4) != cx || (row.z >> 4) != cz) {
+                extra.invalid_beacons = true;
+                return;
+            }
+        }
+    }
+    while (sections) {
+        const int sy = std::countr_zero(sections);
+        sections &= sections - 1;
+        const auto* blocks = chunk.sections[sy].load(std::memory_order_relaxed);
+        if (!blocks) continue;
+        for (int i = 0; i < static_cast<int>(kBlocksPerSec); ++i) {
+            if (blocks[i] != state()) continue;
+            const Pos pos{cx*16+(i&15),sy*16-64+(i>>8),cz*16+((i>>4)&15)};
+            if (locate(*rows,pos)!=rows->end()) continue;
+            if (rows->size() >= kMaxRows || !initial(pos,rows->emplace_back())) {
+                extra.invalid_beacons = true;
+                return;
+            }
+            rows->back().changed = false;
+        }
+    }
+    if (!rows->empty()) extra.beacons=std::move(rows);
 }
 
 // Callers publishing terrain can request flat completion. Read-only lighting
@@ -642,6 +684,7 @@ void store_load_one_chunk(void* user, int index) {
         // 模组方块侧车：已注册的运行时方块还原进区块；未注册的留待注册后应用。
         modblocks_apply_chunk(t->s, cx, cz, ctx.chunk);
     }
+    if (ctx.chunk && ctx.beacon_sections) load_beacons(*ctx.chunk,cx,cz,ctx.beacon_sections);
     if (ctx.chunk && ctx.rose_sections)
         t->s->roses.loaded(*ctx.chunk, ctx.rose_sections);
     t->s->grid[li] = ctx.chunk;
@@ -697,8 +740,10 @@ bool mc::classic754::enabled(const mc_chunk_store* store) noexcept {
 }
 
 static bool store_y_valid(const mc_chunk_store* s, int y) noexcept {
-    if (s->classic_754) return static_cast<unsigned>(y) < mc::classic754::kHeight;
-    return y >= kMinY && y <= kMaxY;
+    // The common vertical range is valid in every terrain profile. Consult
+    // the dedicated classic profile only for extended-height coordinates.
+    if (static_cast<unsigned>(y) < mc::classic754::kHeight) return true;
+    return y >= kMinY && y <= kMaxY && !s->classic_754;
 }
 
 extern "C" void mc_store_destroy(mc_chunk_store* s) {
@@ -1184,6 +1229,29 @@ inline bool portal_support(std::uint32_t before) noexcept {
     return before==obsidian || portal_block(before);
 }
 
+// Most edits have no associated side tables. Check two bits before doing
+// registry lookups or touching chunk-specific metadata. Include the complete
+// loaded state range for multi-state portals and signs.
+bool special_cells(std::uint32_t before, std::uint32_t after) noexcept {
+    static const auto special=[] {
+        std::array<std::uint64_t,1024> bits{};
+        auto mark=[&](std::uint32_t s) {
+            if (s && s<=UINT16_MAX) bits[s>>6] |= std::uint64_t{1}<<(s&63);
+        };
+        mark(rose_state());
+        mark(mc::beacons::state());
+        mark(mc::gateways::state());
+        mark(mc::spawners::state());
+        mark(mc::dragon_egg::state());
+        const auto count=std::min<std::size_t>(65536,mc_reg_state_table_len());
+        for (std::uint32_t s=1;s<count;++s)
+            if (portal_support(s) || mc::signs::ordinary(s)) mark(s);
+        return bits;
+    }();
+    return (before | after)>UINT16_MAX ||
+           ((special[before>>6]>>(before&63) | special[after>>6]>>(after&63)) & 1) != 0;
+}
+
 bool publish_sign(mc::chunkdata::Snapshot& extra, mc::chunkdata::Sign sign) {
     if (extra.invalid_signs) return false;
     auto next = std::make_shared<mc::chunkdata::Signs>();
@@ -1215,8 +1283,35 @@ void note_sign_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, i
         extra.replace_signs = true;
 }
 
+void note_beacon_change(mc_chunk_store* store, store_chunk* chunk, mc::beacons::Pos p,
+                        std::uint32_t after) {
+    using namespace mc::beacons;
+    Beacon row;
+    row.x=p.x; row.y=p.y; row.z=p.z; row.changed=true;
+    if (after == state() && !initial(p,row)) return;
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.invalid_beacons || store_get_impl(store,p.x,p.y,p.z)!=after) return;
+    auto rows = std::make_shared<Beacons>();
+    if (extra.beacons) *rows=*extra.beacons;
+    auto it = locate(*rows,p);
+    if (it == rows->end()) {
+        if (rows->size() >= kMaxRows) return;
+        rows->push_back(std::move(row));
+    } else {
+        if (!row.data && it->data && it->levels > 0 && store->broken_beacons.size() < kMaxRows) {
+            auto& removed=store->broken_beacons.emplace_back();
+            removed.x=p.x; removed.y=p.y; removed.z=p.z; removed.levels=it->levels;
+        }
+        *it=std::move(row);
+    }
+    extra.beacons=std::move(rows);
+    extra.replace_beacons=true;
+}
+
 void note_special_cell_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, int z,
                      std::uint32_t before, std::uint32_t after) {
+    if (!special_cells(before,after) && !chunk->egg_sections.load(std::memory_order_relaxed)) return;
     const auto flower = rose_state();
     if (before == flower || after == flower) {
         const int offset = ((y & 15)*16 + (z & 15))*16 + (x & 15);
@@ -1225,6 +1320,8 @@ void note_special_cell_change(mc_chunk_store* store, store_chunk* chunk, int x, 
     if (portal_block(after))
         chunk->portal_sections.fetch_or(1u << ((y + 64) >> kChunkShift), std::memory_order_release);
     if (portal_support(before)) mc::nether_portal::changed(store,{x,y,z});
+    if (before != after && (before == mc::beacons::state() || after == mc::beacons::state()))
+        note_beacon_change(store,chunk,{x,y,z},after);
     if (before == mc::gateways::state() || after == mc::gateways::state())
         note_gateway_change(store, chunk, x, y, z, after);
     if (mc::signs::ordinary(before) || mc::signs::ordinary(after))
@@ -1991,13 +2088,8 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
         // Java's direct store view publishes the cell before this ring entry,
         // bypassing store_apply_block_ex. Include support edits even when
         // the event ring is full. No chunk lookup in an egg-free store.
-        static const auto egg = mc::dragon_egg::state();
         if (old_state != new_state && store_y_valid(s, yi) &&
-            (portal_support(old_state) || portal_block(new_state) || new_state == mc::gateways::state() || old_state == mc::gateways::state() ||
-             old_state == mc::spawners::state() || new_state == egg || old_state == egg ||
-             old_state == rose_state() || new_state == rose_state() ||
-             mc::signs::ordinary(old_state) || mc::signs::ordinary(new_state) ||
-             s->has_dragon_eggs.load(std::memory_order_relaxed))) {
+            (special_cells(old_state,new_state) || s->has_dragon_eggs.load(std::memory_order_relaxed))) {
             if (auto* ch = lookup_chunk(s, xi >> kChunkShift, zi >> kChunkShift))
                 note_special_cell_change(s, ch, xi, yi, zi, old_state, new_state);
         }
@@ -2081,11 +2173,15 @@ void mc::lighting::revisions(const mc_chunk_store* store, int cx, int cz, Revisi
 }
 
 void mc::chunkdata::advance(mc_chunk_store* store, std::span<const PlayerPoint> players,
-                            int simulation_distance) {
+                            int simulation_distance, Beacons* active_beacons) {
     if (!store || players.empty()) return;
     const int radius = std::clamp(simulation_distance, 0, 8);
     std::unique_lock guard(store->metadata.mutex);
     const auto step = ++store->inhabited_step;
+    if (active_beacons && !store->broken_beacons.empty()) {
+        active_beacons->insert(active_beacons->end(),store->broken_beacons.begin(),store->broken_beacons.end());
+        store->broken_beacons.clear();
+    }
     for (const auto& p : players) {
         if (!(std::abs(p.x) <= 30000000 && std::abs(p.z) <= 30000000)) continue;
         const int pcx = static_cast<int>(std::floor(p.x / 16.0));
@@ -2099,6 +2195,11 @@ void mc::chunkdata::advance(mc_chunk_store* store, std::span<const PlayerPoint> 
                 if (!chunk || chunk->last_inhabited_step == step) continue;
                 chunk->last_inhabited_step = step;
                 auto& extra = chunk->extras;
+                if (active_beacons && extra.beacons && !extra.invalid_beacons) {
+                    for (const auto& row : *extra.beacons)
+                        if (row.data && (row.x >> 4)==cx && (row.z >> 4)==cz)
+                            active_beacons->push_back(row);
+                }
                 if (extra.invalid_time || extra.inhabited == INT64_MAX) continue;
                 if (!chunk->activity_pending) {
                     store->active_changes.emplace_back(cx, cz);
@@ -2301,6 +2402,8 @@ bool mc::spawners::write(mc_chunk_store* store, Pos p, const Bytes& expected, co
     extra.replace_spawners = true;
     return true;
 }
+
+#include "beacon_store.inl"
 
 bool mc::chunkdata::has_spawners(const mc_chunk_store* store) noexcept {
     return store && store->has_spawners.load(std::memory_order_relaxed);
@@ -2540,6 +2643,7 @@ static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
         s->has_dragon_eggs.store(true, std::memory_order_relaxed);
         ctx.chunk->egg_sections.store(ctx.egg_sections, std::memory_order_relaxed);
     }
+    if (ctx.beacon_sections) load_beacons(*ctx.chunk,cx,cz,ctx.beacon_sections);
     if (ctx.chunk->extras.spawners && !ctx.chunk->extras.invalid_spawners) {
         ctx.chunk->has_spawners = true;
         s->has_spawners.store(true, std::memory_order_relaxed);
