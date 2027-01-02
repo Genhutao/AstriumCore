@@ -157,7 +157,9 @@ def wind(admin,runner,rows):
                      '-1 151 -1 candle[lit=true]']:
             command(admin,'/setblock '+item,'Changed the block')
         paper(admin,'mode '+mode)
-        command(admin,'/summon cow .5 151 .5','Summoned new')
+        # Make the offset observed on a moving cow deterministic in one case.
+        origin = '.84 151 .62' if mode == 'windedit' else '.5 151 .5'
+        command(admin, '/summon cow ' + origin, 'Summoned new')
         target='@e[type=cow,x=.5,y=151,z=.5,distance=..2,limit=1]'
         give(admin,target,'wind_charged 60')
         rs,ad=len(runner.packets),len(admin.packets)
@@ -166,7 +168,11 @@ def wind(admin,runner,rows):
         result=wind_frame(runner,rs)
         point,radius,blocks,push=result
         other=wind_frame(admin,ad)
-        check(other[:3]==result[:3] and abs(point[0]-.5)<.3 and 151<point[1]<152,'burst',point,other)
+        # The cow is free to move between summon and damage. Measure from
+        # its position at death, including both horizontal axes and half-height.
+        x, y, z = map(float, row['point'].split(','))
+        check(other[:3] == result[:3] and abs(point[0]-x) < 1e-6 and abs(point[2]-z) < 1e-6
+              and abs(point[1]-(y+.7)) < 1e-6, 'burst', point, other, row['point'])
         count=int(mode!='wall')
         expect(row,blasts=1,impact='COW',hits=1,knocks=count,bukkit=count,levers=1,direct=count,pushed=count)
         if mode=='pig':

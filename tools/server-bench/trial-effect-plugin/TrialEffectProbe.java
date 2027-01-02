@@ -33,6 +33,7 @@ public final class TrialEffectProbe extends JavaPlugin implements Listener {
     private final List<Integer> released = new ArrayList<>();
     private String mode = "-", origin = "-", actor = "-", hitter = "-";
     private int slimes, fish, deaths, hits, attempts;
+    private org.bukkit.Location deathPoint;
     private double hp, y;
     private int blasts, knocks, bukkit, levers, targets, blocks;
     private String impact = "-";
@@ -166,6 +167,8 @@ public final class TrialEffectProbe extends JavaPlugin implements Listener {
 
     @EventHandler public void death(EntityDeathEvent event) {
         ++deaths;
+        if (event.getEntity().getType() == org.bukkit.entity.EntityType.COW)
+            deathPoint = event.getEntity().getLocation().clone();
         var cause = event.getDamageSource().getCausingEntity();
         hitter = cause == null ? "-" : cause.getName();
         if (mode.equals("revive")) {
@@ -199,7 +202,9 @@ public final class TrialEffectProbe extends JavaPlugin implements Listener {
             if (block.getType() == Material.COBWEB) ++web;
             if (block.getType() == Material.GOLD_BLOCK) ++gold;
         }
-        return "TE mode=" + mode + " origin=" + origin + " actor=" + actor + " killer=" + hitter +
+        String point = deathPoint == null ? "-" :
+                deathPoint.getX() + "," + deathPoint.getY() + "," + deathPoint.getZ();
+        return "TE point=" + point + " mode=" + mode + " origin=" + origin + " actor=" + actor + " killer=" + hitter +
                 " slimes=" + slimes + " fish=" + fish + " vetoed=" + vetoed.size() + " alive=" + alive +
                 " remote=" + remote + " moving=" + moving + " y=" + y +
                 " impact=" + impact + " blasts=" + blasts + " knocks=" + knocks + " bukkit=" + bukkit +
@@ -220,6 +225,7 @@ public final class TrialEffectProbe extends JavaPlugin implements Listener {
                     mode = args[1];
                     origin = actor = hitter = "-";
                     slimes = fish = hits = attempts = deaths = 0;
+                    deathPoint = null;
                     hp = y = 0;
                     impact = "-";
                     pig = null;
