@@ -1204,7 +1204,7 @@ std::uint16_t* store_section_alloc(mc_chunk_store* s, store_chunk* ch, int si,
 }
 
 std::shared_ptr<const mc::chunkdata::Gateways> update_gateways(
-        const mc::chunkdata::Snapshot&, mc::gateways::Pos, mc::chunkdata::Bytes);
+        const mc::chunkdata::Snapshot&, mc::gateways::Pos, mc::chunkdata::Bytes, std::uint64_t);
 
 void note_gateway_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, int z,
                          std::uint32_t after) {
@@ -1214,7 +1214,7 @@ void note_gateway_change(mc_chunk_store* store, store_chunk* chunk, int x, int y
     mc::chunkdata::Bytes bytes;
     if (after == mc::gateways::state() &&
         !mc::gateways::initial(mc_store_dimension(store), {x, y, z}, bytes)) return;
-    extra.gateways = update_gateways(extra, {x, y, z}, std::move(bytes));
+    extra.gateways = update_gateways(extra, {x, y, z}, std::move(bytes), mc::chunkdata::next_tile_instance());
     extra.replace_gateways = true;
 }
 
@@ -2283,8 +2283,18 @@ bool gateway_snapshot(int dim, mc::gateways::Pos p, const mc::chunkdata::Snapsho
     return mc::gateways::initial(dim, p, bytes);
 }
 
+std::uint64_t gateway_owner(const mc::chunkdata::Snapshot& extra, mc::gateways::Pos p) {
+    if (extra.invalid_gateways) return 0;
+    if (const auto& rows = extra.gateways) {
+        const auto it = mc::gateways::locate(*rows, p);
+        if (it != rows->end()) return it->nbt.empty() ? 0 : it->instance;
+    }
+    return 1; // Block-only gateway with implicit initial NBT.
+}
+
 std::shared_ptr<const mc::chunkdata::Gateways> update_gateways(
-        const mc::chunkdata::Snapshot& extra, mc::gateways::Pos p, mc::chunkdata::Bytes bytes) {
+        const mc::chunkdata::Snapshot& extra, mc::gateways::Pos p, mc::chunkdata::Bytes bytes,
+        std::uint64_t instance) {
     using namespace mc::chunkdata;
     auto rows = std::make_shared<Gateways>();
     if (extra.gateways) *rows = *extra.gateways;
@@ -2292,7 +2302,8 @@ std::shared_ptr<const mc::chunkdata::Gateways> update_gateways(
     if (iter != rows->end()) {
         iter->nbt = std::move(bytes);
         iter->changed = true;
-    } else rows->push_back({p.x, p.y, p.z, std::move(bytes), true});
+        iter->instance = instance;
+    } else rows->push_back({p.x, p.y, p.z, std::move(bytes), true, instance});
     return rows;
 }
 }
@@ -2306,8 +2317,25 @@ bool mc::gateways::read(const mc_chunk_store* store, Pos at, Bytes& result) {
     return decode(result, at, decoded);
 }
 
+std::uint64_t mc::chunkdata::tile_instance(const mc_chunk_store* store, int x, int y, int z) {
+    const auto* chunk = store ? lookup_chunk(store, x >> 4, z >> 4) : nullptr;
+    if (!chunk) return 0;
+    std::shared_lock guard(store->metadata.mutex);
+    const auto& extra = chunk->extras;
+    const auto state = mc_store_get(store, x, y, z);
+    if (state == gateways::state()) return gateway_owner(extra, {x, y, z});
+    if (state != spawners::state() || extra.invalid_spawners || !extra.spawners) return 0;
+    const auto it = spawners::locate(*extra.spawners, {x, y, z});
+    return it != extra.spawners->end() && it->delay >= -1 && it->data ? it->instance : 0;
+}
+
 bool mc::chunkdata::set_gateway(mc_chunk_store* store, int x, int y, int z, const Bytes& expected,
                                 Bytes proposal) {
+    return set_gateway(store, x, y, z, 0, expected, std::move(proposal));
+}
+
+bool mc::chunkdata::set_gateway(mc_chunk_store* store, int x, int y, int z, std::uint64_t instance,
+                                const Bytes& expected, Bytes proposal) {
     const gateways::Pos p{x, y, z};
     auto* chunk = store ? lookup_chunk(store, x >> 4, z >> 4) : nullptr;
     gateways::Target decoded;
@@ -2316,10 +2344,11 @@ bool mc::chunkdata::set_gateway(mc_chunk_store* store, int x, int y, int z, cons
     std::unique_lock guard(store->metadata.mutex);
     auto& extra = chunk->extras;
     Bytes before;
-    if (mc_store_get(store, x, y, z) != gateways::state() ||
+    const auto owner = gateway_owner(extra, p);
+    if (!owner || (instance && instance != owner) || mc_store_get(store, x, y, z) != gateways::state() ||
         !gateway_snapshot(dim, p, extra, before) || before != expected) return false;
     if (proposal == before) return true;
-    auto replacement = update_gateways(extra, p, std::move(proposal));
+    auto replacement = update_gateways(extra, p, std::move(proposal), owner);
     std::size_t total = 32;
     for (const auto& row : *replacement) {
         total += row.nbt.size();
@@ -2384,6 +2413,11 @@ bool mc::spawners::read(const mc_chunk_store* store, Pos p, Bytes& out) {
 }
 
 bool mc::spawners::write(mc_chunk_store* store, Pos p, const Bytes& expected, const Bytes& proposal) {
+    return write(store, p, 0, expected, proposal);
+}
+
+bool mc::spawners::write(mc_chunk_store* store, Pos p, std::uint64_t instance,
+                         const Bytes& expected, const Bytes& proposal) {
     if (!store || !valid(p) || expected.empty() || proposal.empty()) return false;
     auto* chunk = lookup_chunk(store,p.x>>4,p.z>>4);
     if (!chunk) return false;
@@ -2392,7 +2426,8 @@ bool mc::spawners::write(mc_chunk_store* store, Pos p, const Bytes& expected, co
     if (extra.invalid_spawners || !extra.spawners || mc_store_get(store,p.x,p.y,p.z) != state()) return false;
     const auto it = locate(*extra.spawners,p);
     Bytes before;
-    if (it == extra.spawners->end() || it->delay < -1 || !bytes(*it,before) || expected != before) return false;
+    if (it == extra.spawners->end() || it->delay < -1 || (instance && instance != it->instance) ||
+        !bytes(*it,before) || expected != before) return false;
     if (proposal == before) return true;
     auto next = std::make_shared<Spawners>(*extra.spawners);
     if (!put(*next,p,proposal)) return false;

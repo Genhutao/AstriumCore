@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -14,12 +15,21 @@ inline constexpr char kTime[] = "InhabitedTime";
 inline constexpr std::size_t kMaxBytes = 2U * 1024U * 1024U;
 using Bytes = std::vector<std::uint8_t>;
 
+// Process-local identity follows a tile across document updates, not across
+// physical removal. No identifier is written to Anvil or exposed on PLAY.
+// 0 = unavailable, 1 = implicit gateway in an older block-only chunk.
+inline std::uint64_t next_tile_instance() noexcept {
+    static std::atomic<std::uint64_t> sequence{2};
+    return sequence.fetch_add(1, std::memory_order_relaxed);
+}
+
 // A nullptr list costs no per-cell storage. Empty nbt on a changed row
 // removes exactly one block entity while preserving unrelated list entries.
 struct Gateway {
     int x, y, z;
     Bytes nbt;
     bool changed = false;
+    std::uint64_t instance = next_tile_instance();
 };
 using Gateways = std::vector<Gateway>;
 
@@ -55,6 +65,7 @@ struct Spawner {
     int min_delay = 200, max_delay = 800, count = 4;
     int limit = 6, activation = 16, range = 4;
     bool changed = false;
+    std::uint64_t instance = next_tile_instance();
 };
 using Spawners = std::vector<Spawner>;
 
@@ -110,6 +121,9 @@ bool read(const mc_chunk_store* store, int cx, int cz, Snapshot& result);
 bool set_values(mc_chunk_store* store, int cx, int cz, Bytes bytes);
 bool set_structure_data(mc_chunk_store* store, int cx, int cz, const char* key, bool generated,
                         bool add_reference, std::span<const std::uint8_t> values);
+std::uint64_t tile_instance(const mc_chunk_store* store, int x, int y, int z);
+bool set_gateway(mc_chunk_store* store, int x, int y, int z, std::uint64_t instance,
+                 const Bytes& expected, Bytes proposal);
 bool set_gateway(mc_chunk_store* store, int x, int y, int z, const Bytes& expected, Bytes proposal);
 bool set_spawner_delay(mc_chunk_store* store, const Spawner& expected, int delay);
 bool has_spawners(const mc_chunk_store* store) noexcept;

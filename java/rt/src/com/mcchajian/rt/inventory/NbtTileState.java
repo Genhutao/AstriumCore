@@ -1,5 +1,6 @@
 package com.mcchajian.rt.inventory;
 
+import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.bukkit.McBlockState;
 import com.mcchajian.rt.bukkit.McWorld;
 import java.util.Arrays;
@@ -13,8 +14,10 @@ import org.bukkit.persistence.PersistentDataContainer;
 import static com.mcchajian.rt.inventory.Nbt.*;
 
 /**
- * A loaded tile owns a complete document. Writes compare the original bytes
- * under the store lock, including fields which this API does not interpret.
+ * A loaded tile owns a complete document. Writes compare the instance and
+ * original bytes under the store lock, including fields this API does not
+ * interpret. Breaking and replacing even a byte-identical tile invalidates
+ * previous snapshots and live handles.
  */
 abstract class NbtTileState extends McBlockState implements TileState {
     interface Reader { byte[] read(int dim, int x, int y, int z); }
@@ -27,16 +30,32 @@ abstract class NbtTileState extends McBlockState implements TileState {
         NbtTileState create(World world, int x, int y, int z, int state, boolean snapshot, byte[] raw, CompoundTag doc);
     }
 
+    // Older hosts support document comparison alone. Missing or invalid
+    // tiles on a current host return 0 and must never take that fallback.
+    private static volatile boolean legacyHost;
+    private static long owner(int dim, int x, int y, int z) {
+        if (!legacyHost) {
+            try {
+                return NativeBridge.worldTileInstance(dim, x, y, z);
+            } catch (UnsatisfiedLinkError olderHost) {
+                legacyHost = true;
+            }
+        }
+        return -1;
+    }
+
     record Codec(String type, Reader reader, Instance instance, GuardedWriter writer,
                  java.util.function.Predicate<CompoundTag> valid, Factory factory) {
         Codec(String type, Reader reader, Writer writer,
               java.util.function.Predicate<CompoundTag> valid, Factory factory) {
-            this(type, reader, null, (dim,x,y,z,ignored,old,next) -> writer.write(dim,x,y,z,old,next), valid, factory);
+            this(type, reader, NbtTileState::owner, (dim,x,y,z,instance,old,next) -> instance == -1
+                    ? writer.write(dim,x,y,z,old,next)
+                    : NativeBridge.worldWritePhysicalTile(dim,x,y,z,instance,old,next), valid, factory);
         }
         NbtTileState capture(McWorld world, int x, int y, int z, int state, boolean snapshot) {
             try {
-                long owner = instance == null ? 0 : instance.read(world.dimensionId(), x, y, z);
-                if (instance != null && owner == 0) return null;
+                long owner = instance.read(world.dimensionId(), x, y, z);
+                if (owner == 0) return null;
                 byte[] raw = reader.read(world.dimensionId(), x, y, z);
                 var doc = document(raw, x, y, z);
                 if (doc == null) return null;
@@ -79,7 +98,7 @@ abstract class NbtTileState extends McBlockState implements TileState {
         super(world, x, y, z, state);
         this.codec = codec;
         this.original = state;
-        instance = codec.instance == null || !(world instanceof McWorld mc) ? 0 :
+        instance = !(world instanceof McWorld mc) ? 0 :
                 codec.instance.read(mc.dimensionId(), x, y, z);
         this.snapshot = snapshot;
         attach(raw, doc);
@@ -100,7 +119,7 @@ abstract class NbtTileState extends McBlockState implements TileState {
     final CompoundTag current() {
         if (!snapshot) {
             int dim = ((McWorld) getWorld()).dimensionId();
-            if (codec.instance != null && codec.instance.read(dim, getX(), getY(), getZ()) != instance)
+            if (codec.instance.read(dim, getX(), getY(), getZ()) != instance)
                 throw new IllegalStateException("Tile has been replaced");
             byte[] raw = codec.reader.read(dim, getX(), getY(), getZ());
             if (!Arrays.equals(raw, expected)) {
@@ -159,13 +178,18 @@ abstract class NbtTileState extends McBlockState implements TileState {
         Objects.requireNonNull(dest, "location");
         int x = dest.getBlockX(), y = dest.getBlockY(), z = dest.getBlockZ();
         byte[] raw = null;
+        long owner = 0;
         if (dest.getWorld() != null) {
             if (!(dest.getWorld() instanceof McWorld target))
                 throw new IllegalArgumentException("Expected a tile world");
+            owner = codec.instance.read(target.dimensionId(), x, y, z);
+            if (owner == 0) throw new IllegalArgumentException("Expected a destination tile");
             raw = codec.reader.read(target.dimensionId(), x, y, z);
             if (codec.document(raw, x, y, z) == null) throw new IllegalArgumentException("Expected a destination tile");
         }
         var next = copyCompound(current()).putInt("x", x).putInt("y", y).putInt("z", z);
-        return codec.factory.create(dest.getWorld(), x, y, z, getStateId(), true, raw, next);
+        var result = codec.factory.create(dest.getWorld(), x, y, z, getStateId(), true, raw, next);
+        if (owner != result.instance) throw new IllegalStateException("Destination tile was replaced");
+        return result;
     }
 }

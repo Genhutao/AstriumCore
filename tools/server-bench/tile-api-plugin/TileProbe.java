@@ -250,6 +250,36 @@ public final class TileProbe extends JavaPlugin {
         block.setType(Material.END_GATEWAY,false);
         check(!loaded.update(false,false),"gateway stale");
         emptyGateway(block);
+        // Physical replacement with identical NBT used to defeat document-only CAS.
+        var stale=(EndGateway)block.getState();
+        var live=(EndGateway)block.getState(false);
+        var pdc=live.getPersistentDataContainer();
+        var copy=(EndGateway)loaded.copy(block.getLocation());
+        block.setType(Material.AIR,false);
+        block.setType(Material.END_GATEWAY,false);
+        check(!stale.update(false,false),"identical gateway no-op");
+        stale.setAge(444);
+        check(!stale.update(true,false),"identical gateway forced update");
+        check(!copy.update(true,false),"identical gateway copy destination");
+        try {
+            live.setExactTeleport(true);
+            check(false,"detached gateway live setter");
+        } catch (IllegalStateException expected) { checks++; }
+        try {
+            pdc.set(NOTE,PersistentDataType.STRING,"stale");
+            check(false,"detached gateway retained PDC");
+        } catch (IllegalStateException expected) { checks++; }
+        try {
+            live.getAge();
+            check(false,"detached gateway live read");
+        } catch (IllegalStateException expected) { checks++; }
+        emptyGateway(block);
+        var present=(EndGateway)block.getState(false);
+        var written=(EndGateway)block.getState();
+        written.setAge(49);
+        check(written.update() && present.getAge()==49,"live gateway lost during edit");
+        present.setAge(0);
+        emptyGateway(block);
     }
     private void emptyGateway(Block block) {
         var fresh=(EndGateway)block.getState();

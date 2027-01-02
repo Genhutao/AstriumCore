@@ -877,6 +877,11 @@ public final class NativeBridge {
     public static native long worldBeaconInstance(int dimension, int x, int y, int z, boolean validateLevel);
     public static native boolean worldWriteBeacon(int dimension, int x, int y, int z, long instance,
                                                    byte[] expected, byte[] proposal);
+    /** Physical End gateway or spawner identity. Zero if no supported tile is loaded. */
+    public static native long worldTileInstance(int dimension, int x, int y, int z);
+    /** Match both the original instance and named NBT in the same transaction. */
+    public static native boolean worldWritePhysicalTile(int dimension, int x, int y, int z, long instance,
+                                                        byte[] expected, byte[] proposal);
     /** Complete named NBT of a loaded End gateway, or null. No implicit chunk load. */
     public static native byte[] worldEndGateway(int dimension, int x, int y, int z);
     /** Compares the original document and writes the entire replacement under the same store lock. */

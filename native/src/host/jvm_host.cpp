@@ -4543,6 +4543,37 @@ jboolean JNICALL mc_jni_worldWriteSpawner(JNIEnv* env, jclass, jint dim, jint x,
     MC_JNI_GUARD_END(env, "mc_jni_worldWriteSpawner", JNI_FALSE)
 }
 
+jlong JNICALL mc_jni_worldTileInstance(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldTileInstance"), dim);
+    return static_cast<jlong>(mc::chunkdata::tile_instance(store, x, y, z));
+    MC_JNI_GUARD_END(env, "mc_jni_worldTileInstance", 0)
+}
+
+jboolean JNICALL mc_jni_worldWritePhysicalTile(JNIEnv* env, jclass, jint dim, jint x, jint y, jint z,
+                                               jlong instance, jbyteArray expected, jbyteArray proposal) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = locate_store(world_data_for_java(env, "worldWritePhysicalTile"), dim);
+    if (!store || instance <= 0) return JNI_FALSE;
+    const auto state = mc_store_get(store, x, y, z);
+    const bool gateway = state == mc::gateways::state();
+    if (!gateway && state != mc::spawners::state()) return JNI_FALSE;
+    const auto limit = gateway ? mc::gateways::kLimit : mc::chunkdata::kMaxBytes;
+    mc::chunkdata::Bytes before, after;
+    if (!read_tile_bytes(env, expected, before, limit) ||
+        !read_tile_bytes(env, proposal, after, limit)) return JNI_FALSE;
+    const auto owner = static_cast<std::uint64_t>(instance);
+    if (gateway) {
+        if (!mc::chunkdata::set_gateway(store, x, y, z, owner, before, std::move(after))) return JNI_FALSE;
+        mc::net::publish_end_gateway(dim, x, y, z);
+    } else {
+        if (!mc::spawners::write(store, {x, y, z}, owner, before, after)) return JNI_FALSE;
+        mc::net::publish_spawner(dim, x, y, z);
+    }
+    return JNI_TRUE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldWritePhysicalTile", JNI_FALSE)
+}
+
 jint JNICALL mc_jni_dragonBreath(JNIEnv* env, jclass, jint actor, jint expected) {
     MC_JNI_GUARD_BEGIN
     if (!world_data_for_java(env,"dragonBreath")) return -1;
@@ -6022,6 +6053,17 @@ bool JvmHost::bind_bridge(std::string& error) {
                             to_jni_fn(&mc_jni_worldWriteSpawner)}
                     };
                     rc = env_->RegisterNatives(local, spawner, static_cast<jint>(std::size(spawner)));
+                } else env_->ExceptionClear();
+            }
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"worldTileInstance","(IIII)J")) {
+                    JNINativeMethod physical[] = {
+                        {const_cast<char*>("worldTileInstance"),const_cast<char*>("(IIII)J"),
+                            to_jni_fn(&mc_jni_worldTileInstance)},
+                        {const_cast<char*>("worldWritePhysicalTile"),const_cast<char*>("(IIIIJ[B[B)Z"),
+                            to_jni_fn(&mc_jni_worldWritePhysicalTile)}
+                    };
+                    rc = env_->RegisterNatives(local, physical, static_cast<jint>(std::size(physical)));
                 } else env_->ExceptionClear();
             }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {

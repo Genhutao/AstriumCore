@@ -25,6 +25,7 @@ inline constexpr char kList[] = "block_entities";
 
 bool read(const mc_chunk_store*, Pos, Bytes&);
 bool write(mc_chunk_store*, Pos, const Bytes& expected, const Bytes& proposal);
+bool write(mc_chunk_store*, Pos, std::uint64_t instance, const Bytes& expected, const Bytes& proposal);
 
 inline std::uint32_t state() noexcept {
     static const auto block = mc_reg_find_block("spawner");
@@ -107,8 +108,10 @@ inline bool put(Spawners& rows, Pos p, const Bytes& proposal) {
     entry.data = std::make_shared<const Bytes>(proposal);
     entry.changed = true;
     const auto found = locate(rows,p);
-    if (found != rows.end()) *found = std::move(entry);
-    else rows.push_back(std::move(entry));
+    if (found != rows.end()) {
+        if (found->data) entry.instance = found->instance;
+        *found = std::move(entry);
+    } else rows.push_back(std::move(entry));
     return true;
 }
 inline bool spawn_data(mc_nbt_tag* root) {

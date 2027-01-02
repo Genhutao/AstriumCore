@@ -92,7 +92,10 @@ public final class SpawnerProbe extends JavaPlugin implements Listener {
         first.setRequiredPlayerRange(13);
         first.setSpawnRange(3);
         first.getPersistentDataContainer().set(MARK, PersistentDataType.STRING, "fortress");
+        var originalLive = (CreatureSpawner) block.getState(false);
         check(first.update(false, false), "write");
+        check(originalLive.getSpawnRange() == 3 && originalLive.getDelay() == 10000 &&
+                "fortress".equals(mark(originalLive)), "live-after-edit");
         stale.setSpawnCount(8);
         check(!stale.update(true, false) && state(block).getSpawnCount() == 1, "stale");
         var live = (CreatureSpawner) block.getState(false);
@@ -114,6 +117,7 @@ public final class SpawnerProbe extends JavaPlugin implements Listener {
             check(false, "unhandled-type");
         } catch (UnsupportedOperationException expected) { }
         check(state(block).getSpawnedType() == EntityType.BLAZE, "type-changed");
+        check(originalLive.getDelay() == 10000 && originalLive.getSpawnRange() == 4, "live-after-timer");
     }
 
     private void arm(String op) {
