@@ -44,7 +44,7 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
  * legacy CustomItemTagContainer、本地化名、附魔冲突判定（exclusive_set 数据未接入）、
  * custom_model_data 的 flags/strings/colors 列表（只支持 legacy int）。
  */
-public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments, StewMeta, CrossbowMetaImpl, PotionMetaImpl {
+public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments, StewMeta, CrossbowMetaImpl, PotionMetaImpl, ShulkerMeta {
 
     /** {@code custom_name}（显示名）。 */
     Component customName;
@@ -72,6 +72,8 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
     boolean intangibleProjectile;
     ChargedShots chargedShots;
     ContainerContents containerContents;
+    ShulkerData boxValues;
+    ShulkerData boxLock;
     BasePotionContents potionContents;
     StewEffects stewEffects;
     /** {@code trim}（盔甲纹饰；null = 无）。 */
@@ -90,6 +92,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
 
     /** 深拷贝（{@code getItemMeta()}/{@code clone()} 都用它，保证副本语义）。 */
     public ItemMetaImpl copy() {
+        if (this instanceof ShulkerMeta box) return copyInto(new ShulkerMeta(box.material));
         if (this instanceof CrossbowMetaImpl) return copyInto(new CrossbowMetaImpl());
         if (this instanceof StewMeta) return copyInto(new StewMeta());
         if (this instanceof PotionMetaImpl) return copyInto(new PotionMetaImpl());
@@ -97,12 +100,21 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
     }
 
     public static ItemMetaImpl forType(final org.bukkit.Material type) {
+        if (ContainerContents.isShulker(type)) return new ShulkerMeta(type);
         if (type == org.bukkit.Material.CROSSBOW) return new CrossbowMetaImpl();
         if (type == org.bukkit.Material.SUSPICIOUS_STEW) return new StewMeta();
         if (type == org.bukkit.Material.POTION || type == org.bukkit.Material.SPLASH_POTION
                 || type == org.bukkit.Material.LINGERING_POTION || type == org.bukkit.Material.TIPPED_ARROW)
             return new PotionMetaImpl();
         return type == org.bukkit.Material.ENCHANTED_BOOK ? new BookEnchantments() : new ItemMetaImpl();
+    }
+
+    public void restoreSerializedBoxData(byte[] values, byte[] lock) {
+        if (!(this instanceof ShulkerMeta)) throw new IllegalArgumentException("Expected shulker metadata");
+        var nextValues = values == null ? null : ShulkerData.fromDisk(ItemComponentCodec.BLOCK_ENTITY_DATA, values);
+        var nextLock = lock == null ? null : ShulkerData.fromDisk(ItemComponentCodec.LOCK, lock);
+        boxValues = nextValues;
+        boxLock = nextLock;
     }
 
     public ItemMetaImpl copyFor(final org.bukkit.Material type) {
@@ -126,6 +138,8 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         copy.intangibleProjectile = intangibleProjectile;
         copy.chargedShots = chargedShots;
         copy.containerContents = containerContents;
+        copy.boxValues = boxValues;
+        copy.boxLock = boxLock;
         copy.potionContents = potionContents;
         copy.stewEffects = stewEffects;
         copy.trim = trim;
@@ -140,7 +154,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 && storedEnchantments == null
                 && damage == null && !unbreakable && glider == null
                 && customModelData == null && maxStackSize == null
-                && !intangibleProjectile && chargedShots == null && containerContents == null
+                && !intangibleProjectile && chargedShots == null && containerContents == null && boxValues == null && boxLock == null
                 && repairCost == null && glintOverride == null && potionContents == null
                 && stewEffects == null && trim == null
                 && (customData == null || customData.isEmpty());
@@ -986,6 +1000,8 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         if (intangibleProjectile) result.put("intangible-projectile", Boolean.TRUE);
         if (chargedShots != null) result.put("charged-projectiles", chargedShots.projectiles());
         if (containerContents != null) result.put("container", containerContents.contents());
+        if (boxValues != null) result.put("block-entity-data", Nbt.toBytes(boxValues.disk()));
+        if (boxLock != null) result.put("block-lock", Nbt.toBytes(boxLock.disk()));
         if (customModelData != null) {
             result.put("custom-model-data", customModelData);
         }
@@ -1028,6 +1044,8 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 && intangibleProjectile == other.intangibleProjectile
                 && java.util.Objects.equals(chargedShots, other.chargedShots)
                 && java.util.Objects.equals(containerContents, other.containerContents)
+                && java.util.Objects.equals(boxValues, other.boxValues)
+                && java.util.Objects.equals(boxLock, other.boxLock)
                 && java.util.Objects.equals(potionContents, other.potionContents)
                 && java.util.Objects.equals(stewEffects, other.stewEffects)
                 && java.util.Objects.equals(trim, other.trim)
@@ -1103,6 +1121,8 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         hash = 31 * hash + (intangibleProjectile ? 1 : 0);
         hash = 31 * hash + java.util.Objects.hashCode(chargedShots);
         hash = 31 * hash + java.util.Objects.hashCode(containerContents);
+        hash = 31 * hash + java.util.Objects.hashCode(boxValues);
+        hash = 31 * hash + java.util.Objects.hashCode(boxLock);
         hash = 31 * hash + java.util.Objects.hashCode(potionContents);
         hash = 31 * hash + java.util.Objects.hashCode(stewEffects);
         hash = 31 * hash + java.util.Objects.hashCode(trim);

@@ -63,7 +63,9 @@ public final class ItemComponentCodec {
     static final int GLIDER = 34;
     static final int STORED_ENCHANTMENTS = 41;
     static final int CHARGED_PROJECTILES = 47;
+    static final int BLOCK_ENTITY_DATA = 58;
     static final int CONTAINER = 73;
+    static final int LOCK = 76;
     static final int POTION_CONTENTS = 49;
     static final int SUSPICIOUS_STEW_EFFECTS = 51;
     static final int TRIM = 54;
@@ -231,7 +233,9 @@ public final class ItemComponentCodec {
         if (Boolean.TRUE.equals(meta.glider)) ++count;
         if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) ++count;
         if (meta.chargedShots != null) ++count;
+        if (meta.boxValues != null) ++count;
         if (meta.containerContents != null) ++count;
+        if (meta.boxLock != null) ++count;
         if (meta.potionContents != null) ++count;
         if (meta.stewEffects != null) ++count;
         if (meta.trim != null) ++count;
@@ -312,9 +316,17 @@ public final class ItemComponentCodec {
             writeVarInt(out, TRIM);
             append(out, meta.trim.wire());
         }
+        if (meta.boxValues != null) {
+            writeVarInt(out, BLOCK_ENTITY_DATA);
+            meta.boxValues.write(out);
+        }
         if (meta.containerContents != null) {
             writeVarInt(out, CONTAINER);
             append(out, meta.containerContents.wire());
+        }
+        if (meta.boxLock != null) {
+            writeVarInt(out, LOCK);
+            meta.boxLock.write(out);
         }
         if (removeGlider) writeVarInt(out, GLIDER);
         return out.toByteArray();
@@ -357,7 +369,7 @@ public final class ItemComponentCodec {
             if (added < 0 || added > in.available() || removed < 0 || removed > 1) {
                 throw new IllegalStateException("Invalid or unsupported component counts " + added + "/" + removed);
             }
-            // Container (73) is checked separately. Reject duplicate fields
+            // Components above ID 63 are checked separately. Reject duplicate fields
             // before reading or allocating the next value.
             long seen = 0;
             for (int i = 0; i < added; ++i) {
@@ -372,6 +384,15 @@ public final class ItemComponentCodec {
                         break;
                     case TRIM:
                         meta.runtimeSetDataComponent(TRIM, ArmorTrimValue.read(in));
+                        break;
+                    case BLOCK_ENTITY_DATA:
+                        if (scope != Scope.ROOT) throw new java.io.IOException("Nested block data");
+                        meta.boxValues = ShulkerData.read(id, in);
+                        break;
+                    case LOCK:
+                        if (scope != Scope.ROOT || meta.boxLock != null)
+                            throw new java.io.IOException("Nested or duplicate box lock");
+                        meta.boxLock = ShulkerData.read(id, in);
                         break;
                     case CONTAINER:
                         if (scope != Scope.ROOT || meta.containerContents != null)
@@ -604,7 +625,9 @@ public final class ItemComponentCodec {
         if (meta.potionContents != null) root.put("minecraft:potion_contents", meta.potionContents.disk());
         if (meta.stewEffects != null) root.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
         if (meta.trim != null) root.put("minecraft:trim", meta.trim.disk());
+        if (meta.boxValues != null) root.put("minecraft:block_entity_data", meta.boxValues.disk());
         if (meta.containerContents != null) root.put("minecraft:container", meta.containerContents.disk());
+        if (meta.boxLock != null) root.put("minecraft:lock", meta.boxLock.disk());
         return toSnbt(root);
     }
 

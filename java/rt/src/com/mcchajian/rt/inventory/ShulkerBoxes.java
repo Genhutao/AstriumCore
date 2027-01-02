@@ -19,7 +19,8 @@ public final class ShulkerBoxes {
 
     private static final String[] FACES = {"down", "up", "north", "south", "west", "east"};
     private static final Set<String> FIELDS = Set.of(
-            "id", "x", "y", "z", "Items", "components", "CustomName", "keepPacked");
+            "id", "x", "y", "z", "Items", "components", "CustomName", "keepPacked",
+            "Lock", "lock", TileImage.DATA);
 
     static int orientation(int block, int state, int face) {
         if (face < 0 || face >= FACES.length) return PlacementStateTable.NOT_PLACEABLE;
@@ -51,6 +52,10 @@ public final class ShulkerBoxes {
         // Keep the name live in the block state. Other supported item patches
         // stay in the block's components compound, separate from its inventory.
         if (meta.customName != null) body.put("CustomName", TileImage.text(meta.customName));
+        if (meta.boxLock != null) body.put("lock", meta.boxLock.value());
+        if (meta.boxValues != null) body.put(TileImage.DATA, meta.boxValues.value());
+        meta.boxLock = null;
+        meta.boxValues = null;
         meta.containerContents = null;
         meta.customName = null;
         if (!meta.isEmpty()) {
@@ -60,6 +65,13 @@ public final class ShulkerBoxes {
             if (payload.length > 0) body.put("components", ((CompoundTag) fromNamedBytes(payload)).get("components"));
         }
         return toNamedBytes(body, "");
+    }
+
+    static ContainerContents contents(ItemStack[] slots) {
+        var items = new ArrayList<ItemStack>(slots.length);
+        for (var item : slots) items.add(item == null ? ItemStack.empty() : item);
+        var contents = ContainerContents.of(items);
+        return contents == ContainerContents.EMPTY ? null : contents;
     }
 
     static ItemStack pack(Material type, CompoundTag tile, Component name, ItemStack[] slots) {
@@ -79,12 +91,28 @@ public final class ShulkerBoxes {
             if (tile.get("components") != null) throw new IllegalArgumentException("Invalid box components");
             result = new ItemStack(type);
         }
-        var items = new ArrayList<ItemStack>(slots.length);
-        for (var item : slots) items.add(item == null ? ItemStack.empty() : item);
-        var contents = ContainerContents.of(items);
         var meta = (ItemMetaImpl) result.getItemMeta();
+        if (meta.boxValues != null || meta.boxLock != null || meta.customName != null)
+            throw new IllegalArgumentException("Ambiguous box metadata");
+        if (tile.get(TileImage.DATA) != null) {
+            if (!(tile.get(TileImage.DATA) instanceof CompoundTag values))
+                throw new IllegalArgumentException("Invalid block persistent data");
+            meta.boxValues = ShulkerData.values(values);
+        }
+        if (tile.get("lock") != null) {
+            if (!(tile.get("lock") instanceof CompoundTag value) || tile.get("Lock") != null)
+                throw new IllegalArgumentException("Invalid container lock");
+            meta.boxLock = ShulkerData.lock(value);
+        } else if (tile.get("Lock") != null) {
+            if (!(tile.get("Lock") instanceof StringTag legacy))
+                throw new IllegalArgumentException("Invalid legacy lock");
+            if (!legacy.value().isEmpty())
+                meta.boxLock = ShulkerData.lock(ContainerState.namedKey(
+                        net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection()
+                                .deserialize(legacy.value())));
+        }
         meta.customName = name;
-        meta.containerContents = contents == ContainerContents.EMPTY ? null : contents;
+        meta.containerContents = contents(slots);
         if (!result.setItemMeta(meta)) throw new IllegalArgumentException("Cannot pack shulker metadata");
         return result;
     }

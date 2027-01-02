@@ -139,8 +139,23 @@ public abstract class ContainerState extends McBlockState implements Container {
 
     @Override public java.util.Collection<ItemStack> getDrops(ItemStack tool, org.bukkit.entity.Entity entity) {
         if (!snapshot || type != InventoryType.SHULKER_BOX || !isPlaced()) return super.getDrops(tool, entity);
-        return java.util.List.of(ShulkerBoxes.pack(getType(), image.first.nbt(), name,
-                stored == null ? image.copy() : stored.slots));
+        var shell = ShulkerBoxes.pack(getType(), image.first.nbt(), name, stored == null ? image.copy() : stored.slots);
+        var meta = (ShulkerMeta) shell.getItemMeta();
+        meta.boxLock = ShulkerData.lock(lock);
+        meta.boxValues = ShulkerData.values(data.root());
+        shell.setItemMeta(meta);
+        return java.util.List.of(shell);
+    }
+
+    final void copyToItem(ShulkerMeta destination) {
+        var slots = getSnapshotInventory().getContents();
+        var contents = ShulkerBoxes.contents(slots);
+        var values = ShulkerData.values(data.root());
+        var key = ShulkerData.lock(lock);
+        destination.containerContents = contents;
+        destination.customName = name;
+        destination.boxValues = values;
+        destination.boxLock = key;
     }
 
     @Override public Inventory getInventory() { return placed(false); }
@@ -222,7 +237,7 @@ public abstract class ContainerState extends McBlockState implements Container {
     @Override public String getCustomName() { return name == null ? null : LEGACY.serialize(name); }
     @Override public void setCustomName(String value) { customName(value == null ? null : LEGACY.deserialize(value)); }
 
-    private static CompoundTag namedKey(Component name) {
+    static CompoundTag namedKey(Component name) {
         return new CompoundTag().put("components", new CompoundTag().put("minecraft:custom_name", text(name)));
     }
 

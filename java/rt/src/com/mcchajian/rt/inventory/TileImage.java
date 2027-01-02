@@ -90,6 +90,10 @@ final class TileImage {
         this.second = second;
     }
 
+    static TileImage detached(Part part) {
+        return new TileImage(null, false, part, null);
+    }
+
     static TileImage read(McWorld world, int x, int y, int z, boolean joined) {
         return access(world, x, y, z, joined, null, null);
     }

@@ -1,0 +1,11 @@
+name: ShulkerStateProbe
+version: "1.0"
+main: probe.ShulkerStateProbe
+api-version: "1.21"
+commands:
+  boxstate:
+    description: Inspect detached shulker states and locks
+    permission: boxstate.admin
+permissions:
+  boxstate.admin:
+    default: op

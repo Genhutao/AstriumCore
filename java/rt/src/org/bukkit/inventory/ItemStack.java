@@ -219,7 +219,7 @@ public class ItemStack implements Cloneable,
     }
 
     public void setType(final Material type) {
-        if (meta != null && (this.type == Material.ENCHANTED_BOOK) != (type == Material.ENCHANTED_BOOK)) {
+        if (meta != null && this.type != type) {
             meta = meta.copyFor(type);
         }
         this.type = type;
@@ -727,6 +727,8 @@ public class ItemStack implements Cloneable,
         }
         if (data.get("glider") instanceof Boolean value) m.runtimeSetDataComponent(34, value);
         if (Boolean.TRUE.equals(data.get("intangible-projectile"))) m.runtimeSetDataComponent(22, Boolean.TRUE);
+        if (data.containsKey("block-entity-data") || data.containsKey("block-lock"))
+            m.restoreSerializedBoxData((byte[]) data.get("block-entity-data"), (byte[]) data.get("block-lock"));
         if (data.get("container") instanceof java.util.List<?> contents)
             m.runtimeSetDataComponent(73, com.mcchajian.rt.inventory.ContainerContents.deserialize(contents));
         if (data.get("charged-projectiles") instanceof java.util.List<?> shots)

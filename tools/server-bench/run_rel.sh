@@ -328,7 +328,7 @@ else
                 bucket cauldron ender_chest craft_batch shulker_craft drop_keys menu_api merchant tile_api oven_api breeding natural_dimension
                 dragon_battle eye_of_ender end_crystal dragon_interactions dragon_collision end_gateway ghast_fireball
                 difficulty spawner_lifecycle)
-  INTERACTION_CHECKS=(mining_tool natural_break shulker field_tool nether_portal portal_travel portal_cooldown spawner blaze_fireball
+  INTERACTION_CHECKS=(mining_tool natural_break shulker shulker_state field_tool nether_portal portal_travel portal_cooldown spawner blaze_fireball
                       creeper skeleton enderman daylight sunlight placement_receipt entity_exposure end_return
                       natural_light fishing teleport_order tracking_stream potion mob_effect trial_effect villager villager_trade wither wither_combat wither_fortress wither_rose)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then

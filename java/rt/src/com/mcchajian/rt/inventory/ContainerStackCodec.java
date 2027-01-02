@@ -219,6 +219,8 @@ public final class ContainerStackCodec {
                 || meta.intangibleProjectile != restored.intangibleProjectile
                 || !Objects.equals(meta.chargedShots, restored.chargedShots)
                 || !Objects.equals(meta.containerContents, restored.containerContents)
+                || !Objects.equals(meta.boxValues, restored.boxValues)
+                || !Objects.equals(meta.boxLock, restored.boxLock)
                 || !Objects.equals(meta.potionContents, restored.potionContents)
                 || !Objects.equals(meta.stewEffects, restored.stewEffects)
                 || !Objects.equals(meta.trim, restored.trim)
@@ -294,7 +296,9 @@ public final class ContainerStackCodec {
             putInt(components, "minecraft:repair_cost", meta.repairCost);
             if (meta.intangibleProjectile) components.put("minecraft:intangible_projectile", new CompoundTag());
             if (meta.chargedShots != null) components.put("minecraft:charged_projectiles", meta.chargedShots.disk());
+            if (meta.boxValues != null) components.put("minecraft:block_entity_data", meta.boxValues.disk());
             if (meta.containerContents != null) components.put("minecraft:container", meta.containerContents.disk());
+            if (meta.boxLock != null) components.put("minecraft:lock", meta.boxLock.disk());
             if (meta.potionContents != null) {
                 components.put("minecraft:potion_contents", meta.potionContents.disk());
             }
@@ -455,6 +459,7 @@ public final class ContainerStackCodec {
                         case ENCHANTMENT_GLINT_OVERRIDE -> wire = boolValue(bool(value));
                         case CHARGED_PROJECTILES -> wire = chargedShots(nbt, value).wire();
                         case CONTAINER -> wire = containerContents(nbt, value).wire();
+                        case BLOCK_ENTITY_DATA, LOCK -> wire = ShulkerData.fromDisk(type, nbt.networkTag(value)).wire();
                         case POTION_CONTENTS -> wire = potionContents(value).wire();
                         case SUSPICIOUS_STEW_EFFECTS -> wire = stewEffects(value).wire();
                         case TRIM -> wire = trimValue(value).wire();
@@ -517,7 +522,8 @@ public final class ContainerStackCodec {
         if (patch != null) {
             for (var name : patch.compound().keySet()) {
                 var key = vanillaPath(name.startsWith("!") ? name.substring(1) : name);
-                if (key.equals("container") || (projectile && key.equals("charged_projectiles")))
+                if (key.equals("container") || key.equals("block_entity_data") || key.equals("lock") ||
+                        (projectile && key.equals("charged_projectiles")))
                     throw invalid("nested storage or projectile");
             }
             var root = new CompoundTag().put("components", Nbt.fromBytes(nbt.networkTag(patch)));
