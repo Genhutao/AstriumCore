@@ -113,7 +113,7 @@ def trial(admin, bot, mode):
         check(0<int(row['left'])<=ticks,'missing effect',row)
     if mode=='normal':
         row=poll(admin,lambda r:int(r['decay'])>0)
-        check(float(row['hp'])<20.-raw,'wither did not tick',row)
+        check(math.isclose(float(row['hp']),20.-raw-int(row['decay'])),'wither pulse damage',row)
     return row
 
 
@@ -125,6 +125,9 @@ def run(args):
            'normal','easy','hard','wall','bluecancelwall','bluenogriefwall','bluewall','bodynogrief','body')
     with server(out,args,'combat',ADMIN,properties={'difficulty':'peaceful'},MCCHAJIAN_MOBS_DISABLE='1') as (admin,join):
         runner=prepare(admin,join)
+        # Repeated trials can enter a fresh saturation-healing interval. Keep
+        # skull damage and the first Wither pulse independently measurable.
+        command(admin, '/gamerule naturalRegeneration false', 'is now set to: false')
         for mode in args.cases.split(',') if args.cases else modes:
             report[mode]=trial(admin,runner,mode)
             print('PASS',mode,flush=True)
