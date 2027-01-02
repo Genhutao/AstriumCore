@@ -931,7 +931,18 @@ struct PlaySlot : PlayOutbox {
     std::atomic<std::shared_ptr<const SignEditor>> sign_editor{};
     std::weak_ptr<PlayRuntime> runtime; // Assigned before publishing the slot.
     std::shared_ptr<PlayWriterPool> writers;
-    std::int32_t entity_id = 0;            // Join Game 的 entity_id（广播 Teleport 用）
+    // Frequently read together for every visible player pair. Keep these
+    // away from the connection's movement timestamps and mutable inventory.
+    std::int32_t entity_id = 0;
+    std::atomic<std::uint32_t> player_epoch{1};
+    // Publish the player's profile before allowing observer pairings.
+    std::atomic<bool> player_ready{false};
+    std::atomic<bool> respawning{false};
+    // ---- B2：维度与传送门（0=overworld / 1=the_nether / 2=the_end）----
+    // dimension 由连接线程写（进服/切维度），tick 线程读（生存/传送门/追踪过滤）。
+    std::atomic<std::int32_t> dimension{0};
+    // 传送门/跨维度传送请求：tick 线程（或 Java /execute in）写目标，连接线程消费。
+    std::atomic<bool> portal_travel_pending{false};
     std::uint64_t conn_index = 0;          // 连接序号（仅日志/诊断用）
     // /setidletimeout：最近一次"玩家动作"入站包时间（steady ms；0 = 未初始化）。
     std::atomic<std::int64_t> last_action_ms{0};
@@ -945,7 +956,6 @@ struct PlaySlot : PlayOutbox {
     // PERFORM_RESPAWN。death_event_reported：本命 0x42 是否已写出（保证 0x42 先于 0x50）。
     std::atomic<bool> auto_respawn_pending{false};
     std::atomic<bool> death_event_reported{false};
-    std::atomic<bool> respawning{false};
     std::atomic<bool> keep_on_respawn{false};
     bool restored_dead = false;
     PlayerDeathContext death;
@@ -993,11 +1003,6 @@ struct PlaySlot : PlayOutbox {
     std::uint32_t item_epoch = ~0u;
     std::uint64_t item_generation = 0;
     item_views::Membership visible_items;
-    // ---- B2：维度与传送门（0=overworld / 1=the_nether / 2=the_end）----
-    // dimension 由连接线程写（进服/切维度），tick 线程读（生存/传送门/追踪过滤）。
-    std::atomic<std::int32_t> dimension{0};
-    // 传送门/跨维度传送请求：tick 线程（或 Java /execute in）写目标，连接线程消费。
-    std::atomic<bool> portal_travel_pending{false};
     // Publish a complete position and rotation together. Clearing the pending flag before
     // copying the fields allowed the next tick to replace coordinates during consumption.
     std::mutex portal_target_mutex;
@@ -1103,13 +1108,10 @@ struct PlaySlot : PlayOutbox {
     std::int32_t next_inventory_state_id = mc::net::kPlayInventorySyncStateId + 3;
     std::uint64_t inventory_resyncs = 0;          // 已发出的 0x14 重同步次数（诊断）
     std::uint64_t inventory_resync_slots = 0;     // 累计重同步槽数（诊断）
-    // Player profiles precede pairings, including when multiple peers join concurrently.
-    std::atomic<bool> player_ready{false};
     std::atomic<bool> player_leaving{false};
     // Profiles of connections that joined while we were still applying
     // our initial visibility. Weak references never prolong a departing slot.
     std::vector<std::weak_ptr<PlaySlot>> deferred_profiles;
-    std::atomic<std::uint32_t> player_epoch{1};
     std::atomic<std::uint8_t> active_hand{0};
     player_views::Observer player_view; // receiving connection's mob_publish_mutex
     // The following equipment and position snapshots are host-thread only.
@@ -7387,20 +7389,25 @@ void entity_tracking_net_tick() {
     using Kind = RelativeMoveBatch::Kind;
     RelativeMoveBatch moves;
     const auto flush_moves = [&] {
+        const RelativeMoveBatch::PairIndex changed(moves, [&](std::size_t index) {
+            return slots[index]->entity_id;
+        });
         tick_bytes += moves.flush([&](std::size_t i, auto build) {
             const auto& viewer = slots[i];
             if (!viewer || viewer->closed || !viewer->player_ready) return;
             std::lock_guard publish(viewer->mob_publish_mutex);
             if (viewer->respawning || viewer->portal_travel_pending || viewer->player_view.players.empty()) return;
+            RelativeMoveBatch::Selection selection;
+            const bool indexed = changed.select(viewer->player_view.players, selection);
             std::size_t cursor = 0;
             build([&](std::size_t index, std::uint32_t epoch) {
                 const auto& actor = *slots[index];
-                return viewer->player_view.pairing(actor.entity_id, epoch, cursor) != 0 &&
+                return (indexed || viewer->player_view.pairing(actor.entity_id, epoch, cursor) != 0) &&
                        player_tracking_ready_locked(*viewer, actor) &&
                        actor.player_epoch.load(std::memory_order_acquire) == epoch;
             }, [&](RelativeMoveBatch::Bytes bytes) {
                 return play_slot_send(viewer, bytes.data(), bytes.size());
-            });
+            }, indexed ? &selection : nullptr);
         }, [&](std::size_t i, const RelativeMoveBatch::Update& u) {
             auto& player = *slots[i];
             if (u.kind == Kind::move || u.kind == Kind::move_look) {
@@ -7425,7 +7432,10 @@ void entity_tracking_net_tick() {
             ++tick_packets;
         });
     };
-    // 特殊帧与首批诊断帧仍立即发送，先提交排在它们前面的普通位移。
+    // Diagnostic frames stay immediate in small sessions. For a crowd, log
+    // aggregate tracking stats instead of forcing one write per player pair.
+    const bool log_initial_moves = slots.size() < 32;
+    // 特殊帧仍立即发送，先提交排在它们前面的普通位移。
     const auto send_now = [&](const PlaySlotPtr& subject, const WriteBuffer& frame) {
         flush_moves();
         return track_fanout(slots, subject, false, frame, &tick_bytes);
@@ -7444,7 +7454,8 @@ void entity_tracking_net_tick() {
         const std::int8_t yaw_packed = mc::net::play_pack_degrees(position.yaw);
         const std::int8_t pitch_packed = mc::net::play_pack_degrees(position.pitch);
         const auto enqueue = [&](const WriteBuffer& frame, Kind kind) {
-            if (!batch_moves || subject->track_packets < kPlayTrackLogPacketCount) return false;
+            if (!batch_moves || (log_initial_moves && subject->track_packets < kPlayTrackLogPacketCount))
+                return false;
             if (moves.full()) flush_moves();
             return moves.append(index, slots.size(),
                     {{position.x, position.y, position.z}, epoch, yaw_packed, pitch_packed, kind},

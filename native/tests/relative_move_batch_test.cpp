@@ -39,7 +39,77 @@ static void overlapping_views() {
     std::printf("PASS %zu checks of streaming views, additions, removals and overlap\n", checked);
 }
 
+static void indexed_views() {
+    struct Pair {
+        std::int32_t id;
+        std::uint32_t epoch;
+        std::uint64_t pairing;
+    };
+    constexpr std::size_t peers = 1025;
+    // Deliberately collide every eighth ID and reuse actors for head turns.
+    const auto id = [](std::size_t i) { return static_cast<std::int32_t>(3 + i * 128); };
+    for (const std::size_t count : {1u, 15u, 16u, 63u, 64u, 65u, 511u, 512u}) {
+        Batch b;
+        std::vector<std::size_t> actors;
+        std::vector<std::uint32_t> expected_commits, commits;
+        std::vector<bool> delivered(count);
+        for (std::size_t j = 0; j < count; ++j) {
+            const auto subject = (j / 2 * 157 + 7) % peers;
+            actors.push_back(subject);
+            const auto epoch = static_cast<std::uint32_t>(1 + subject % 5);
+            const auto kind = j % 2 ? Batch::Kind::head : Batch::Kind::move;
+            const Batch::Update move{{static_cast<double>(j), 0, 0}, epoch, 0, 0, kind};
+            const Bytes bytes{static_cast<std::uint8_t>(j), static_cast<std::uint8_t>(j >> 8)};
+            assert(b.append(subject, peers, move, bytes));
+        }
+        const Batch::PairIndex changed(b, id);
+        std::size_t accepted = 0;
+        const auto total = b.flush([&](std::size_t i, auto build) {
+            if (i % 17 == 0) return;
+            const std::size_t until = i % 3 == 0 ? peers : i % 237;
+            const auto stale = [i](std::size_t j) { return (i + 3 * j) % 13 == 0; };
+            const auto hidden = [i](std::size_t j) { return (i ^ j) % 7 == 0; };
+            const auto left = [i](std::size_t j) { return (i + j) % 11 == 0; };
+            std::vector<Pair> pairs;
+            for (std::size_t k = 0; k < until; ++k)
+                pairs.push_back({id(k), static_cast<std::uint32_t>(1 + k % 5 + stale(k)),
+                                 hidden(k) ? 0u : 1u});
+            Batch::Selection selected;
+            const bool indexed = changed.select(pairs, selected);
+            assert(indexed == (count >= 16 && until <= count * 2));
+            Bytes expected;
+            for (std::size_t j = 0; j < count; ++j) {
+                const auto k = actors[j];
+                if (k == i || k >= until || hidden(k) || stale(k) || left(k)) continue;
+                expected.push_back(static_cast<std::uint8_t>(j));
+                expected.push_back(static_cast<std::uint8_t>(j >> 8));
+                if (i % 5) delivered[j] = true;
+            }
+            const auto eligible = [&](std::size_t k, std::uint32_t epoch) {
+                assert(epoch == 1 + k % 5);
+                return !left(k) && (indexed || (k < until && !hidden(k) && !stale(k)));
+            };
+            bool sent = false;
+            build(eligible, [&](Batch::Bytes data) {
+                assert(!sent && Bytes(data.begin(), data.end()) == expected);
+                sent = true;
+                if (i % 5 == 0) return false;
+                accepted += data.size();
+                return true;
+            }, indexed ? &selected : nullptr);
+            assert(sent == !expected.empty());
+        }, [&](std::size_t, const auto& update) {
+            commits.push_back(static_cast<std::uint32_t>(update.position.x));
+        });
+        for (std::uint32_t j = 0; j < count; ++j)
+            if (delivered[j]) expected_commits.push_back(j);
+        assert(total == accepted && commits == expected_commits);
+    }
+    std::puts("PASS indexed movement: colliding IDs, sparse viewers, epoch changes and paired head turns");
+}
+
 int main() {
+    indexed_views();
     overlapping_views();
     Batch b;
     constexpr Batch::Position p{0, 0, 0};

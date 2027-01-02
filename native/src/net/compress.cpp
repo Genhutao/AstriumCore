@@ -247,6 +247,21 @@ bool PacketCompressor::encode(const std::uint8_t* frames, std::size_t frames_len
 
     std::size_t offset = 0;
     while (offset < frames_len) {
+        // A batch of relative moves usually consists entirely of sub-threshold
+        // frames with one-byte lengths. Both prefixes still fit in one byte
+        // through 126. Login negotiation and malformed lengths take the normal path.
+        const auto n = frames[offset];
+        if (n && n < 127 && n < threshold_ && pending_ < 0 &&
+            static_cast<std::size_t>(n) < frames_len - offset) {
+            out.push_back(static_cast<std::uint8_t>(n + 1));
+            out.push_back(0);
+            out.insert(out.end(), frames + offset + 1, frames + offset + 1 + n);
+            stats_.frames += 1;
+            stats_.raw_bytes += n;
+            stats_.wire_bytes += n + 1u;
+            offset += n + 1u;
+            continue;
+        }
         std::size_t body_offset = 0;
         std::size_t body_len = 0;
         if (!frame_peek_body(frames + offset, frames_len - offset, body_offset, body_len) ||

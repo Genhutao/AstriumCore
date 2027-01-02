@@ -51,6 +51,48 @@ Bytes send(PacketCompressor& codec, const Bytes& body, bool verify = true) {
     return encoded;
 }
 
+void tiny_frames() {
+    for (const auto threshold : {0, 1, 9, 10, 11, 126, 127, 128, 256, 65535}) {
+        PacketCompressor codec;
+        codec.set_threshold(256);
+        codec.enable_after_next_frame(threshold);
+        Bytes batch = frame({3, 42});  // Login negotiation remains uncompressed.
+        Bytes encoded;
+        std::vector<Bytes> bodies;
+        std::string error;
+        std::size_t raw = 2, compressed = 0;
+        for (std::size_t len = 1; len <= 130; ++len) {
+            Bytes body(len, static_cast<std::uint8_t>(len));
+            body[0] = 0x33;
+            const auto part = frame(body);
+            batch.insert(batch.end(), part.begin(), part.end());
+            bodies.push_back(std::move(body));
+            raw += len;
+            if (len >= static_cast<unsigned>(threshold)) ++compressed;
+        }
+        check(codec.encode(batch.data(), batch.size(), encoded, error), "short frame batch");
+        check(encoded.size() > 3 && encoded[0] == 2 && encoded[1] == 3 && encoded[2] == 42,
+              "negotiation bytes");
+        check(codec.stats().frames == 131 && codec.stats().raw_bytes == raw &&
+              codec.stats().compressed_frames == compressed, "short frame counters");
+        Reader reader(encoded.data() + 3, encoded.size() - 3);
+        ZlibDecompressor inflater;
+        Bytes scratch;
+        for (const auto& body : bodies) {
+            PacketView view{};
+            check(packet_next_compressed(reader, view, inflater, scratch, threshold) == FrameStatus::ok,
+                  "short frame parse");
+            check(view.id == 0x33 && view.length == body.size() - 1 &&
+                  (!view.length || std::memcmp(view.payload, body.data() + 1, view.length) == 0),
+                  "short frame bytes");
+        }
+        check(reader.empty(), "batch trailing bytes");
+        for (const Bytes& bad : {Bytes{0}, Bytes{1}, Bytes{11, 0x33, 1}, Bytes{1, 3, 2, 3}, Bytes{128}})
+            check(!codec.encode(bad.data(), bad.size(), encoded, error), "truncated short frame");
+    }
+    std::puts("PASS 1300 mixed frames at ten thresholds, pending negotiation and truncation");
+}
+
 void contents() {
     const auto cache = std::make_shared<ChunkCompressionCache>(16U << 20);
     PacketCompressor a, b, plain;
@@ -145,6 +187,7 @@ void parallel() {
 
 int main() {
     try {
+        tiny_frames();
         contents();
         parallel();
         std::puts("PASS chunk compression parity, invalidation, bypass, eviction and 12 clients");
