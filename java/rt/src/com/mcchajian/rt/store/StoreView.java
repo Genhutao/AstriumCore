@@ -539,18 +539,34 @@ public final class StoreView {
      */
     private static final boolean LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
-    private static boolean managedContainer(final int state) {
-        final Material material = BlockRegistry.materialOfState(state);
-        return material == Material.CHEST || material == Material.TRAPPED_CHEST
-                || material == Material.FURNACE || material == Material.BLAST_FURNACE
-                || material == Material.SMOKER
-                // Beacon payment validates the physical tile inside the same
-                // callback. An AIR/BEACON edit cannot wait for ring drain.
-                || material == Material.BEACON;
+    // Lazy so the standalone v1 view still works without native registries.
+    // Compute once per block type, including all of its property variants.
+    // Ordinary writes still use one registry read and no JNI transition.
+    private static final class Synchronous {
+        static final boolean[] BLOCKS = classify();
+
+        private static boolean[] classify() {
+            boolean[] result = new boolean[BlockRegistry.BLOCK_COUNT];
+            for (int i = 0; i < result.length; ++i) {
+                Material material = BlockRegistry.materialOf(i);
+                String name = material.name();
+                result[i] = switch (material) {
+                    case CHEST, TRAPPED_CHEST, BARREL, HOPPER, DISPENSER, DROPPER, BREWING_STAND,
+                            FURNACE, BLAST_FURNACE, SMOKER, SHULKER_BOX, BEACON, END_GATEWAY, SPAWNER -> true;
+                    default -> name.endsWith("_SHULKER_BOX") ||
+                            name.endsWith("_SIGN") && !name.endsWith("_HANGING_SIGN");
+                };
+            }
+            return result;
+        }
+    }
+
+    private static boolean synchronous(final int state) {
+        return Synchronous.BLOCKS[BlockRegistry.blockOfState(state)];
     }
 
     private static int setStateV2(final int x, final int y, final int z, final int state) {
-        if ((state & ~0xFFFF) != 0 || managedContainer(state)) {
+        if ((state & ~0xFFFF) != 0 || synchronous(state)) {
             NativeBridge.noteCmdFallback();
             return NativeBridge.storeSet(x, y, z, state);
         }
@@ -622,7 +638,7 @@ public final class StoreView {
         return 1;
     }
 
-    /** -1 requires the synchronous container path. -2 requests a retry. */
+    /** -1 routes the tile and its state through one synchronous write. -2 requests a retry. */
     private static int compareAndWriteOrdinary(final long address, final int state) {
         // Segment bases are aligned. The containing 32-bit word stays within the
         // segment even for its last cell. CAS preserves the adjacent block state.
@@ -634,7 +650,7 @@ public final class StoreView {
         // The requested ordinary state is already present. Keep the notification
         // semantics and avoid a physical write that could replace a newer block.
         if (old == state) return old;
-        if (managedContainer(old)) return -1;
+        if (synchronous(old)) return -1;
         final int updated = (word & ~(0xFFFF << shift)) | (state << shift);
         return UnsafeAccess.compareAndSwapInt(wordAddress, word, updated) ? old : -2;
     }

@@ -180,12 +180,93 @@ public final class TileProbe extends JavaPlugin {
                 .getBlockX() == 6, "split");
     }
 
+    // All calls in a round must execute before the host drains any queued
+    // ordinary writes. No commands or scheduler turns between mutations.
+    private void replace(Block block, Material kind, Material next) {
+        block.setType(kind,false);
+        check(block.getState() instanceof Container, "new "+kind+" has no container");
+        var seed=(Container)block.getState();
+        seed.getPersistentDataContainer().set(NOTE,PersistentDataType.STRING,kind.name());
+        int slot = kind==Material.BREWING_STAND ? 3 : 0;
+        Material input = slot==3 ? Material.NETHER_WART : Material.DIAMOND;
+        Material output = slot==3 ? Material.NETHER_WART : Material.EMERALD;
+        seed.getSnapshotInventory().setItem(slot,new ItemStack(input));
+        check(seed.update(false,false), "cannot seed "+kind);
+        var old=(Container)block.getState();
+        var live=old.getInventory();
+        item(live.getItem(slot),input,1);
+        old.getSnapshotInventory().setItem(slot,new ItemStack(input,4));
+        if (next==kind) block.setType(Material.AIR,false);
+        block.setType(next,false);
+        check(block.getType()==next && block.getState() instanceof Container,"replacement "+kind);
+        var replacement=(Container)block.getState();
+        check(!replacement.getPersistentDataContainer().has(NOTE),"inherited metadata "+kind);
+        check(replacement.getSnapshotInventory().isEmpty(), "inherited slots "+kind);
+        check(!old.update(true,false),"expired snapshot "+kind);
+        try {
+            live.setItem(slot,new ItemStack(input,4));
+            throw new AssertionError("expired inventory "+kind);
+        } catch (IllegalStateException expected) {}
+        var current=(Container)block.getState();
+        current.getPersistentDataContainer().set(NOTE,PersistentDataType.STRING,next.name());
+        current.getSnapshotInventory().setItem(slot,new ItemStack(output));
+        check(current.update(false,false),"new owner "+next);
+        item(((Container)block.getState()).getInventory().getItem(slot),output,1);
+    }
+
+    private void allContainers(Block block) {
+        for (var type : List.of(Material.CHEST,Material.TRAPPED_CHEST,Material.BARREL,Material.FURNACE,
+                Material.SMOKER,Material.BLAST_FURNACE,Material.DISPENSER,Material.DROPPER,
+                Material.BREWING_STAND,Material.HOPPER,Material.SHULKER_BOX)) {
+            replace(block,type,type);
+            block.setType(Material.AIR,false);
+        }
+        for (var color : DyeColor.values()) {
+            var type=Material.valueOf(color.name()+"_SHULKER_BOX");
+            replace(block,type,type);
+            block.setType(Material.AIR,false);
+        }
+        replace(block,Material.RED_SHULKER_BOX,Material.BLUE_SHULKER_BOX);
+    }
+
+    private void verifyReplacement(Block block) {
+        check(block.getType()==Material.BLUE_SHULKER_BOX,"final color");
+        var box=(ShulkerBox)block.getState();
+        check(block.getType().name().equals(box.getPersistentDataContainer().get(NOTE,PersistentDataType.STRING)),
+                "new marker");
+        item(box.getInventory().getItem(0), Material.EMERALD,1);
+    }
+
+    private void gateway(Block block) {
+        block.setType(Material.END_GATEWAY,false);
+        var original=(EndGateway)block.getState();
+        original.setExitLocation(block.getRelative(6,0,0).getLocation());
+        original.setAge(71);
+        original.getPersistentDataContainer().set(NOTE,PersistentDataType.STRING,"old");
+        check(original.update(false,false),"gateway init");
+        var loaded=(EndGateway)block.getState();
+        check(loaded.getAge()==71 && loaded.getExitLocation()!=null,"gateway write");
+        block.setType(Material.AIR,false);
+        block.setType(Material.END_GATEWAY,false);
+        check(!loaded.update(false,false),"gateway stale");
+        emptyGateway(block);
+    }
+    private void emptyGateway(Block block) {
+        var fresh=(EndGateway)block.getState();
+        check(fresh.getExitLocation()==null && fresh.getAge()==0 &&
+                !fresh.getPersistentDataContainer().has(NOTE),"gateway inherited old data");
+    }
+
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         try {
             var p = (Player) sender;
             var block = p.getWorld().getBlockAt(Integer.parseInt(args[1]), 221, 2);
             checks = 0;
             switch (args[0]) {
+                case "replace" -> allContainers(block);
+                case "replaced" -> verifyReplacement(block);
+                case "gateway" -> gateway(block);
+                case "gatewayread" -> emptyGateway(block);
                 case "single" -> single(block);
                 case "read" -> inspect((Chest) block.getState(), true);
                 case "clear" -> {

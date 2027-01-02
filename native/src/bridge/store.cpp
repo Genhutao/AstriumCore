@@ -1630,7 +1630,11 @@ int apply_store_write(mc_chunk_store* s, int x, int y, int z, std::uint32_t desi
         const auto before = mc::containers::kind_of_state(old);
         // A plugin can change the lit property without replacing the furnace.
         // Notify the repository so an idle cached furnace revalidates that bit.
-        if (before == after && (old == desired || !has_furnace_timer(after))) {
+        // Rotation or waterlogging preserves the tile. A different shulker
+        // color shares the same storage layout but has a new identity.
+        const bool recolored = before == mc::containers::Kind::shulker_box && before == after &&
+            old != desired && mc_reg_block_of_state_exact(old) != mc_reg_block_of_state_exact(desired);
+        if (before == after && !recolored && (old == desired || !has_furnace_timer(after))) {
             if (mc::store_detail::compare_exchange(s, x, y, z, old, desired)) {
                 old_out = old;
                 container_transition = false;
@@ -1642,7 +1646,7 @@ int apply_store_write(mc_chunk_store* s, int x, int y, int z, std::uint32_t desi
         const auto result = mc::containers::apply_block(s, {x, y, z}, old, desired);
         if (result == mc::containers::Status::ok) {
             old_out = old;
-            container_transition = before != after;
+            container_transition = before != after || recolored;
             return 1;
         }
         if (result != mc::containers::Status::stale || mc_store_get(s, x, y, z) == old) return 0;

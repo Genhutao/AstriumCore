@@ -92,6 +92,10 @@ def main():
     with server(out, args, 'write', OWNER) as (bot, join):
         fp.wait_initial_sync(bot)
         command(bot, f'/tp {OWNER} 4.5 221 4.5', 'Teleported')
+        count += request(bot, 'replace 10')
+        count += request(bot, 'replaced 10')
+        count += request(bot, 'gateway 12')
+        count += request(bot, 'gatewayread 12')
         place(bot, 2, 'chest')
         count += request(bot, 'single 2')
         place(bot, 5, 'chest')
@@ -121,6 +125,8 @@ def main():
     disk(out, True)
     with server(out, args, 'reopen', OWNER) as (bot, _):
         fp.wait_initial_sync(bot)
+        count += request(bot, 'replaced 10')
+        count += request(bot, 'gatewayread 12')
         count += request(bot, 'read 2')
         count += request(bot, 'reopen 6')
         command(bot, f'/tp {OWNER} 4.5 221 4.5', 'Teleported')
