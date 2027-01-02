@@ -1,0 +1,11 @@
+name: WitherRoseContactProbe
+version: "1.0"
+main: probe.WitherRoseContactProbe
+api-version: "1.21"
+commands:
+  touchrose:
+    description: Observe rose contacts, cancelled potion changes and damage
+    permission: touchrose.admin
+permissions:
+  touchrose.admin:
+    default: op

@@ -124,11 +124,17 @@ public final class MobPotionEffects {
     }
 
     public static boolean give(LivingEntity target, PotionEffect next, Cause cause) {
+        return give(target, next, cause, null);
+    }
+
+    /** A block-sourced effect must still be applicable after plugin callbacks. */
+    public static boolean give(LivingEntity target, PotionEffect next, Cause cause,
+                               java.util.function.BooleanSupplier stillApplicable) {
         Objects.requireNonNull(next, "effect");
         var type = Objects.requireNonNull(next.getType(), "effect type");
         if (target instanceof Player player) {
             if (EntityPotionEffectEvent.getHandlerList().getRegisteredListeners().length == 0)
-                return player.addPotionEffect(next, true);
+                return (stillApplicable == null || stillApplicable.getAsBoolean()) && player.addPotionEffect(next, true);
         } else {
             if (!live(target) || pack(next) < 0) return false;
             if ((type == PotionEffectType.POISON || type == PotionEffectType.REGENERATION)
@@ -147,7 +153,8 @@ public final class MobPotionEffects {
         var event = new EntityPotionEffectEvent(target, current, next, cause,
                 current == null ? Action.ADDED : Action.CHANGED, upgrade);
         call(event);
-        if (event.isCancelled() || (current != null && !event.isOverride())) return false;
+        if (event.isCancelled() || (current != null && !event.isOverride()) ||
+                stillApplicable != null && !stillApplicable.getAsBoolean()) return false;
         if (target instanceof Player player) {
             return player.isOnline() && Objects.equals(current, player.getPotionEffect(type)) &&
                     player.addPotionEffect(next, true);

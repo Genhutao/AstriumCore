@@ -133,6 +133,7 @@
 #include "../world/melee_reach.h"
 #include "../world/mob_worlds.h"
 #include "../world/wither.h"
+#include "../world/wither_rose.h"
 #include "../world/end_battle.h"
 #include "../world/end_layout.h"
 #include "../world/dragon_egg.h"
@@ -7642,6 +7643,9 @@ bool apply(const mc_worldtime& clock, mc_chunk_store* store, std::span<const mc_
            std::uint64_t now);
 }
 void settle_withers(int dimension);
+namespace rose_tick {
+bool mobs(mc_chunk_store* store,int dimension,std::span<const mc_mob_view> rows);
+}
 void wither_regain(int dim,int wire,int reason,double amount);
 void publish_wither_bars();
 namespace enderman_tick { void settle(int dim); }
@@ -8498,6 +8502,9 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
     static mc_mob_view buffer[mc::mobs::kCapacity+1];
     int vn = mc::mobs::snapshot(dimension, buffer, mc::mobs::kCapacity);
+    if (vn > 0 && mc::roses::active(store) &&
+        rose_tick::mobs(store,dimension,{buffer,static_cast<std::size_t>(vn)}))
+        vn=mc::mobs::snapshot(dimension,buffer,mc::mobs::kCapacity);
     const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
     if (dimension==0 && world_time &&
         sunlight::apply(*world_time,store,{buffer,static_cast<std::size_t>(vn)},now))
@@ -9995,6 +10002,8 @@ struct ClientStateJni {
     jmethodID wither_target = nullptr;
     jmethodID wither_break = nullptr;
     jmethodID wither_effect = nullptr;
+    jmethodID rose_contact = nullptr;
+    jmethodID rose_size = nullptr;
     jmethodID villager_career = nullptr;
     jmethodID villager_work = nullptr;
     jmethodID animal_love = nullptr;
@@ -10456,6 +10465,8 @@ bool client_state_actions_ensure(std::string& why) {
     jni.wither_target = optional("networkWitherTarget","(IIIZ)I");
     jni.wither_break = optional("networkWitherBreak","(IIIII)Z");
     jni.wither_effect = optional("networkWitherEffect","(IIII)V");
+    jni.rose_contact = optional("networkWitherRose","(IIIII)V");
+    jni.rose_size = optional("networkRosePlayerSize","(I)J");
     jni.villager_career = optional("networkVillagerCareer","(III)I");
     jni.villager_work = optional("networkVillagerWork","(IIZ)V");
     jni.animal_love = optional("networkAnimalLove", "(IIII)I");
@@ -21525,11 +21536,13 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
     // cancelled hits and fully blocked shots without arming a new timer.
     // A ghast blast is a separate area effect with its own plugin veto
     // and knockback, independent of the preceding projectile contact.
-    const bool ranged = ranged_source > 0 && (dtype==0 || dtype==14 || dtype==46 || dtype==49);
+    // Standing on a rose refreshes Wither I to 40 ticks. Repeated first
+    // pulses still use the living entity cooldown, as ordinary shots do.
+    const bool timed = dtype==48 || (ranged_source > 0 && (dtype==0 || dtype==14 || dtype==46 || dtype==49));
     auto& status=mcchajian::bridge::hot::combat_state()->slots[pool_slot];
     const auto now=mcchajian::bridge::hot::host_tick(mc_bridge_current());
-    const bool stronger=ranged && status.hurt_until_tick>now;
-    if (ranged && (status.invulnerable || (stronger && !(amount>status.last_damage)))) return false;
+    const bool stronger=timed && status.hurt_until_tick>now;
+    if (timed && (status.invulnerable || (stronger && !(amount>status.last_damage)))) return false;
     double dmg = stronger ? amount-status.last_damage : amount;
     double impulse = 0;
     bool synchronous = false;
@@ -21544,7 +21557,7 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
         play_shield_feedback(shield,pos.x,pos.y,pos.z,slot->dimension);
         return false;
     }
-    if (ranged) {
+    if (timed) {
         if (!stronger) status.hurt_until_tick=now+MC_COMBAT_HURT_TICKS;
         status.last_damage=amount;
     }
@@ -21579,6 +21592,8 @@ bool survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount
     return true;
 }
 
+#include "wither_rose_tick.inl"
+
 void survival_tick() {
     const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
     if (slots.empty()) {
@@ -21589,6 +21604,7 @@ void survival_tick() {
     mc_ext_state* const ext = mcchajian::bridge::hot::ext_state();
     mc_chunk_store* const store = mc_store_current();
     auto& tracks = survival_tracks();
+    std::array<int,3> flowers{-1,-1,-1};
     // One host attachment and one primitive JNI call per player, replacing
     // the previous game-mode poll plus periodic stats string allocation.
     HostActionCall bridge;
@@ -21719,6 +21735,18 @@ void survival_tick() {
         mc_chunk_store* pstore = mc_store_dimension_store(pdim);
         if (pstore == nullptr && pdim == 0) pstore = store;
         if (!pstore) continue; // never sample another dimension's water or hazards
+        if (gm != 3 && static_cast<unsigned>(pdim) < flowers.size()) {
+            auto& enabled = flowers[pdim];
+            if (enabled < 0) enabled = mc::roses::active(pstore);
+            if (enabled && mc::roses::near_player(pstore,pos.x,pos.y,pos.z) &&
+                rose_tick::player(bridge,pstore,pdim,entity_id,pos)) {
+                if (slot->closed || host_player_slot(entity_id) != pool_slot ||
+                    slot->dimension != pdim || slot->gamemode != gm || combat_has_pending_teleport(entity_id))
+                    continue;
+                health = mc_entity_health(pool_slot);
+                if (!(health > 0.)) continue;
+            }
+        }
         // 维度切换后重置位置基准/摔落/传送门/环境状态（否则跨维度坐标差会误算成摔落）。
         {
             const std::uint32_t epoch = slot->dimension_epoch.load(std::memory_order_acquire);

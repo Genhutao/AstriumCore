@@ -71,6 +71,8 @@
 #include <filesystem>
 #include "worldsave.h"
 #include "dragon_egg.h"
+#include "rose_index.h"
+#include "wither_rose.h"
 #include "end_gateway.h"
 #include "blaze_spawner.h"
 #include "sign_text.h"
@@ -161,6 +163,7 @@ struct store_chunk {
     // chunk that has never contained a dragon egg.
     std::atomic<std::uint32_t> egg_sections{0};
     std::atomic<std::uint32_t> portal_sections{0};
+    std::atomic<std::uint32_t> rose_sections{0};
     std::atomic<mc::flat::Completion> flat_completion{mc::flat::Completion::none};
     // P0：该区块是否由 worldgen 生成（仅生成区块为 true；发布前写、发布后只读）。
     // chunk_packet 的群系钩子据此只在生成区块上写真实群系，存档区块字节不变。
@@ -263,6 +266,7 @@ struct mc_chunk_store {
     bool                    worldgen_enabled = false;
     std::int64_t            worldgen_seed = mc::worldgen::kDefaultSeed;
     std::atomic<bool>       has_dragon_eggs{false};
+    mc::roses::Index<store_chunk> roses;
     std::atomic<bool>       has_spawners{false};
     // B2：维度（0=overworld / 1=nether / 2=end）；装载前由 mc_store_set_dimension 设置。
     int                     dimension = 0;
@@ -297,6 +301,7 @@ void store_clear(mc_chunk_store* s) noexcept {
     if (s == nullptr) {
         return;
     }
+    s->roses.clear();
     mc::dragon_egg::forget(s);
     mc::nether_portal::forget(s);
     s->has_dragon_eggs.store(false, std::memory_order_relaxed);
@@ -362,7 +367,17 @@ struct load_ctx {
     std::uint32_t  section_mask    = 0;
     std::uint32_t  egg_sections    = 0;
     std::uint32_t  portal_sections = 0;
+    std::uint32_t  rose_sections = 0;
 };
+
+std::uint16_t rose_state() noexcept {
+    static const auto state = []() -> std::uint16_t {
+        const int id = mc_reg_find_block("wither_rose");
+        return id < 0 ? UINT16_MAX :
+            static_cast<std::uint16_t>(mc_reg_block_default_state(static_cast<unsigned>(id)));
+    }();
+    return state;
+}
 
 // 每个方块回调：把非 air 状态写入对应段（段按需分配）。
 void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry) {
@@ -392,6 +407,8 @@ void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry
         static const auto gate = static_cast<unsigned>(mc_reg_find_block("nether_portal"));
         if (block_index == gate && static_cast<unsigned>(y) < 384u)
             ctx->portal_sections |= 1u << (y >> kChunkShift);
+        if (state == rose_state() && static_cast<unsigned>(y) < 384u)
+            ctx->rose_sections |= 1u << (y >> kChunkShift);
     }
     if (state == 0 || state > 0xFFFFU) {
         return; // air（或不可表示）不写入
@@ -625,6 +642,8 @@ void store_load_one_chunk(void* user, int index) {
         // 模组方块侧车：已注册的运行时方块还原进区块；未注册的留待注册后应用。
         modblocks_apply_chunk(t->s, cx, cz, ctx.chunk);
     }
+    if (ctx.chunk && ctx.rose_sections)
+        t->s->roses.loaded(*ctx.chunk, ctx.rose_sections);
     t->s->grid[li] = ctx.chunk;
     if (ctx.chunk && ctx.chunk->extras.spawners && !ctx.chunk->extras.invalid_spawners) {
         ctx.chunk->has_spawners = true;
@@ -952,6 +971,19 @@ MC_HOT std::uint32_t store_get_impl(const mc_chunk_store* s, int x, int y, int z
 }
 } // namespace
 
+bool mc::roses::active(mc_chunk_store* store) {
+    return store && store->roses.active(rose_state());
+}
+
+std::uint32_t mc::roses::sections(const mc_chunk_store* store, int cx, int cz) noexcept {
+    const auto* chunk = lookup_chunk(store,cx,cz);
+    return chunk ? chunk->rose_sections.load(std::memory_order_acquire) : 0u;
+}
+
+bool mc::roses::present(const mc_chunk_store* store, int x, int y, int z) noexcept {
+    return store_get_impl(store,x,y,z) == rose_state();
+}
+
 extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s, int x, int y, int z) {
     return store_get_impl(s, x, y, z);
 }
@@ -1185,6 +1217,11 @@ void note_sign_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, i
 
 void note_special_cell_change(mc_chunk_store* store, store_chunk* chunk, int x, int y, int z,
                      std::uint32_t before, std::uint32_t after) {
+    const auto flower = rose_state();
+    if (before == flower || after == flower) {
+        const int offset = ((y & 15)*16 + (z & 15))*16 + (x & 15);
+        store->roses.update(*chunk,(y+64)>>4,offset,flower);
+    }
     if (portal_block(after))
         chunk->portal_sections.fetch_or(1u << ((y + 64) >> kChunkShift), std::memory_order_release);
     if (portal_support(before)) mc::nether_portal::changed(store,{x,y,z});
@@ -1958,6 +1995,7 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
         if (old_state != new_state && store_y_valid(s, yi) &&
             (portal_support(old_state) || portal_block(new_state) || new_state == mc::gateways::state() || old_state == mc::gateways::state() ||
              old_state == mc::spawners::state() || new_state == egg || old_state == egg ||
+             old_state == rose_state() || new_state == rose_state() ||
              mc::signs::ordinary(old_state) || mc::signs::ordinary(new_state) ||
              s->has_dragon_eggs.load(std::memory_order_relaxed))) {
             if (auto* ch = lookup_chunk(s, xi >> kChunkShift, zi >> kChunkShift))
@@ -2507,11 +2545,17 @@ static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
         s->has_spawners.store(true, std::memory_order_relaxed);
     }
     if (ctx.chunk->flat_completion.load(std::memory_order_relaxed) != mc::flat::Completion::none) {
-        struct Publication { std::atomic<lazy_chunk*>& bucket; lazy_chunk* node; } publication{bucket, node};
+        struct Publication {
+            std::atomic<lazy_chunk*>& bucket;
+            lazy_chunk* node;
+            mc_chunk_store* store;
+            std::uint32_t flowers;
+        } publication{bucket, node, s, ctx.rose_sections};
         try {
             // A dirty flush must see both the mark and the resident chunk.
             mc::worldsave::publish_dirty_chunk(cx, cz, &publication, [](void* context) noexcept {
                 const auto& p = *static_cast<Publication*>(context);
+                if (p.flowers) p.store->roses.loaded(*p.node->chunk,p.flowers);
                 p.bucket.store(p.node, std::memory_order_release);
             });
         } catch (const std::bad_alloc&) {
@@ -2520,6 +2564,7 @@ static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
             return fail("out of memory tracking flat chunk completion");
         }
     } else {
+        if (ctx.rose_sections) s->roses.loaded(*ctx.chunk,ctx.rose_sections);
         bucket.store(node, std::memory_order_release);
     }
     reservation.store = nullptr;

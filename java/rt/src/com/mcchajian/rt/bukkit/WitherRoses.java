@@ -3,17 +3,70 @@ package com.mcchajian.rt.bukkit;
 import com.mcchajian.rt.BlockRegistry;
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.entity.McItem;
+import com.mcchajian.rt.entity.MobPotionEffects;
+import com.mcchajian.rt.entity.MobViews;
+import com.mcchajian.rt.player.PlayerRegistry;
+import io.papermc.paper.event.entity.EntityInsideBlockEvent;
+import org.bukkit.Difficulty;
+import org.bukkit.GameMode;
 import org.bukkit.GameRule;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.event.block.EntityBlockFormEvent;
 import org.bukkit.event.entity.EntityDropItemEvent;
+import org.bukkit.event.entity.EntityPotionEffectEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 
 /** A Wither kill produces one rose after death settlement, independently of the loot table. */
 public final class WitherRoses {
     private WitherRoses() {}
+
+    public static long playerSize(int wire) {
+        var player = PlayerRegistry.get(wire);
+        if (player == null || !player.isOnline() || player.isDead() || PlayerTeleports.transferring(player)) return 0;
+        return (long) Float.floatToIntBits((float) player.getWidth()) << 32 |
+                Integer.toUnsignedLong(Float.floatToIntBits((float) player.getHeight()));
+    }
+
+    private static boolean touching(LivingEntity actor, McWorld world, int x, int y, int z) {
+        if (actor.getWorld() != world || actor.isDead() || !actor.isValid() ||
+                actor instanceof McPlayer p && (p.getGameMode() == GameMode.SPECTATOR ||
+                        PlayerTeleports.transferring(p)) ||
+                world.stateAt(x,y,z) != BukkitBridge.stateOfMaterial(Material.WITHER_ROSE)) return false;
+        var box = actor.getBoundingBox();
+        return box.getMinX() < x + 1. - 1.e-5 && box.getMaxX() > x + 1.e-5 &&
+                box.getMinY() < y + 1. - 1.e-5 && box.getMaxY() > y + 1.e-5 &&
+                box.getMinZ() < z + 1. - 1.e-5 && box.getMaxZ() > z + 1.e-5;
+    }
+
+    private static boolean vulnerable(LivingEntity actor, McWorld world, int x, int y, int z) {
+        return touching(actor,world,x,y,z) && world.getDifficulty() != Difficulty.PEACEFUL &&
+                (!(actor instanceof McPlayer p) || p.getGameMode() != GameMode.CREATIVE && !p.isInvulnerable());
+    }
+
+    public static void contact(int dimension, int wire, int x, int y, int z) {
+        McWorld.requireEntityThread();
+        var world = BukkitBridge.world(dimension);
+        if (world == null || wire <= 0) return;
+        var player = PlayerRegistry.get(wire);
+        LivingEntity actor = player != null ? player : MobViews.byWire(world, wire);
+        if (actor == null || !touching(actor,world,x,y,z)) return;
+        var manager = BukkitBridge.pluginManager();
+        if (manager != null) {
+            var event = new EntityInsideBlockEvent(actor, world.getBlockAt(x,y,z));
+            manager.call(event);
+            if (event.isCancelled()) return;
+        }
+        if (!vulnerable(actor,world,x,y,z)) return;
+        var next = new PotionEffect(PotionEffectType.WITHER,40,0);
+        var active = actor.getPotionEffect(next.getType());
+        if (active != null && (active.getAmplifier() > 0 || !active.isShorterThan(next))) return;
+        MobPotionEffects.give(actor,next,EntityPotionEffectEvent.Cause.WITHER_ROSE,
+                () -> vulnerable(actor,world,x,y,z));
+    }
 
     public static void publish(LivingEntity victim, Location at) {
         if (!(at.getWorld() instanceof McWorld world)) return;

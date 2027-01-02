@@ -2097,6 +2097,14 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
     }
 
+    public static long networkRosePlayerSize(int player) {
+        return com.mcchajian.rt.bukkit.WitherRoses.playerSize(player);
+    }
+
+    public static void networkWitherRose(int dimension, int wire, int x, int y, int z) {
+        com.mcchajian.rt.bukkit.WitherRoses.contact(dimension, wire, x, y, z);
+    }
+
     public static void networkWitherEffect(int dimension, int wire, int target, int ticks) {
         com.mcchajian.rt.bukkit.FireballEvents.witherEffect(dimension, wire, target, ticks);
     }
