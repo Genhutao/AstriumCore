@@ -227,8 +227,12 @@ public final class PlayerProtection {
                     player.getWorld() != world || inventory(player) != inventory) return;
             if (inventory.commitMiningWear(capture, tool, next) && next == null) broken(player, tool);
         } finally {
-            // Correct client prediction for Unbreaking, vetoes and slot changes too.
-            if (player.isOnline()) player.updateInventory();
+            // Send the authoritative contents even for Unbreaking or a veto.
+            // A newer client hotbar selection may still be queued behind this break.
+            if (player.isOnline()) {
+                if (inventory(player) == inventory) player.requestMiningSync(tool.index());
+                else player.updateInventory();
+            }
         }
     }
 

@@ -88,7 +88,7 @@ def run(args):
             amount = int('W' in order) if amount is None else amount
             row = paper(admin, order=order, clicks=1, breaks=int('M' in order), broken=int('B' in order),
                         wear=int('W' in order), amount=amount, requested=amount, damage=value, spare=initial,
-                        slot=int(mode == 'slot'), block=block.split('[')[0].upper() if 'M' in order else '-',
+                        slot=int(mode in ('slot', 'wearslot')), block=block.split('[')[0].upper() if 'M' in order else '-',
                         mark='dig' if value >= 0 else '-')
             if 'W' in order or mode in ('slot', 'swap', 'clickswap'):
                 def matches():
@@ -100,6 +100,10 @@ def run(args):
                             0 in pair[0][2])
 
                 check(wait_until(matches, 4), 'wire durability', name, value, hands(miner, start))
+            if mode in ('slot', 'wearslot', 'wearrefresh'):
+                held = [fp.read_vi(body)[0] for pid, body, _ in miner.packets[start:] if pid == 0x67]
+                check(held and held[-1] == int(mode != 'wearrefresh'), 'missing plugin selection', mode, held)
+                row['held_corrections'] = held
             if drop is not None:
                 def dropped():
                     return any(d.get('item_id') == fp.item_id(drop)
@@ -142,6 +146,12 @@ def run(args):
                 pair = hands(miner, start)
                 check(pair and (pair[0][0] == 0 if damage < 0 else pair[0][2].get(3, 0) == damage),
                       'old hotbar slot not corrected', mode, pair)
+            if not swap:
+                # The client's most recent selection is slot 1. Any correction
+                # back to slot 0 overrides it even when the server saved slot 1.
+                held = [fp.read_vi(body)[0] for pid, body, _ in miner.packets[start:] if pid == 0x67]
+                check(all(value == 1 for value in held), 'stale held slot after mining', mode, held)
+                row['held_corrections'] = held
             if mode == 'rapid-silk':
                 check(wait_until(lambda: any(d.get('item_id') == fp.item_id('STONE') for d in
                       _collect_drops(miner, start, POINT[0], POINT[2])[1]), 4),
@@ -168,8 +178,9 @@ def run(args):
         test('break-veto', 'cancel', 'IM', cancelled=True, wear=0)
         for mode in ('clickswap', 'swap', 'slot'):
             test(mode, mode, 'IM', wear=0)
-        for mode in ('wearcancel', 'wearswap', 'zero'):
+        for mode in ('wearcancel', 'wearswap', 'wearslot', 'zero'):
             test(mode, mode, wear=0)
+        test('plugin-refresh', 'wearrefresh')
         test('edited', 'double', wear=2)
         test('unbreakable', 'unbreakable', 'IM', wear=0)
         test('sword', tool='IRON_SWORD', duration=.99, wear=2, amount=2)

@@ -6014,12 +6014,12 @@ bool inventory_read_snapshot(mc::net::PlayInventoryItem* out, int* selected = nu
 }
 
 bool inventory_build_sync_frames(InventoryImage& snapshot,
-                                 mc::net::WriteBuffer& held_frame,
+                                 mc::net::WriteBuffer* held_frame,
                                  mc::net::WriteBuffer& content_frame,
                                  std::int32_t state_id = mc::net::kPlayInventorySyncStateId,
                                  const mc::net::PlayerGridView* grid = nullptr) {
     if (!inventory_read_snapshot(snapshot.items, &snapshot.held, &snapshot.revision)) return false;
-    mc::net::append_play_set_held_slot(held_frame, std::max(snapshot.held, 0));
+    if (held_frame) mc::net::append_play_set_held_slot(*held_frame, std::max(snapshot.held, 0));
     if (grid) {
         grid->append(t_inventory_entity_id, content_frame, state_id, snapshot.items);
     } else {
@@ -6038,7 +6038,7 @@ bool inventory_send_initial(socket_type client, std::uint64_t conn_index, NetCod
     }
     mc::net::WriteBuffer held_frame;
     mc::net::WriteBuffer content_frame;
-    if (!inventory_build_sync_frames(snapshot, held_frame, content_frame)) return false;
+    if (!inventory_build_sync_frames(snapshot, &held_frame, content_frame)) return false;
     const auto& offhand_item = snapshot.items[mc::net::play_inventory_menu_slot(40)];
     mc::net::WriteBuffer slot_frames[2];
     constexpr int offhand = 40;
@@ -6077,7 +6077,7 @@ bool inventory_send_initial(socket_type client, std::uint64_t conn_index, NetCod
 
 /** 已登记 PLAY 槽后：整包背包同步（破块掉落/调试用）。 */
 bool inventory_send_container_sync_locked(const PlaySlotPtr& slot, std::uint64_t conn_index,
-                                          const char* reason) {
+                                          const char* reason, bool sync_held = true) {
     // L-P2-04：本函数也会在**宿主 tick 线程**（掉落物拾取）调用，thread_local 里没有
     // 连接身份 —— 必须按 slot->entity_id 显式路由，否则同步的是"最近登记"的背包。
     const InventoryEntityScope scope(slot->entity_id);
@@ -6086,14 +6086,21 @@ bool inventory_send_container_sync_locked(const PlaySlotPtr& slot, std::uint64_t
     const auto state_id = slot->next_inventory_state_id & 0x7FFF;
     const auto grid = slot->player_grid.load(std::memory_order_acquire);
     InventoryImage snapshot;
-    if (!inventory_build_sync_frames(snapshot, held_frame, content_frame, state_id, grid.get())) {
+    if (!inventory_build_sync_frames(snapshot, sync_held ? &held_frame : nullptr, content_frame, state_id, grid.get())) {
         return false;
     }
-    const bool sent = play_slot_send_frame(slot, held_frame) &&
+    const bool sent = (!sync_held || play_slot_send_frame(slot, held_frame)) &&
                       play_slot_send_frame(slot, content_frame);
     if (sent) {
         slot->next_inventory_state_id = state_id + 1;
         inventory_acknowledge(slot, snapshot.items, snapshot.revision);
+    }
+    if (!sync_held) {
+        log_net_hot("play conn=%llu inventory sync (%s): Container Set Content(0x%X) stacks=%zu -> %s",
+            static_cast<unsigned long long>(conn_index), reason,
+            static_cast<unsigned>(mc::net::kPlayClientboundContainerSetContent),
+            mc::net::kPlayInventorySyncSlots, sent ? "sent" : "send failed");
+        return sent;
     }
     log_net_hot("play conn=%llu inventory sync (%s): Set Held Slot(0x%X) slot=%d + "
             "Container Set Content(0x%X) stacks=%zu -> %s",
@@ -6106,10 +6113,10 @@ bool inventory_send_container_sync_locked(const PlaySlotPtr& slot, std::uint64_t
 }
 
 bool inventory_send_container_sync(const PlaySlotPtr& slot, std::uint64_t conn_index,
-                                   const char* reason) {
+                                   const char* reason, bool sync_held = true) {
     if (!slot) return false;
     std::lock_guard<std::mutex> sync_guard(slot->inventory_sync_mutex);
-    return inventory_send_container_sync_locked(slot, conn_index, reason);
+    return inventory_send_container_sync_locked(slot, conn_index, reason, sync_held);
 }
 
 bool inventory_read_slot(int request, int& local, mc::net::PlayInventoryItem& item) {
@@ -21526,7 +21533,11 @@ void survival_tick() {
             gm = response & 3;
             const int consumed = response & 0x180; // bit 7 food, bit 8 drink
             if ((response & 0x20) != 0) {
-                (void)inventory_send_container_sync(slot, slot->conn_index, "Bukkit updateInventory");
+                // A hotbar change sent immediately after STOP may still be
+                // waiting for the break event. Wear must not reselect the tool.
+                const bool sync_held = (response & 0x200000) == 0;
+                (void)inventory_send_container_sync(slot, slot->conn_index,
+                    sync_held ? "Bukkit updateInventory" : "mining wear", sync_held);
             } else if (consumed != 0) {
                 (void)inventory_send_held_slot_sync(slot, slot->conn_index,
                     consumed == 0x100 ? "use_item: drink consumed" : "use_item: food consumed",

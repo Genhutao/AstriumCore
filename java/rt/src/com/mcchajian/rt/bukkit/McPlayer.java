@@ -386,6 +386,14 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
             requestedInventorySync = false;
             result |= 0x20;
         }
+        if (miningSyncSlot >= 0) {
+            // Bit 21 restricts a wear-only refresh to the contents. Explicit
+            // updateInventory calls and plugin selection changes take priority.
+            if ((result & 0x20) == 0 && getInventory().getHeldItemSlot() == miningSyncSlot)
+                result |= 0x200000;
+            miningSyncSlot = -1;
+            result |= 0x20;
+        }
         // The host requests this only near powder snow, keeping ordinary ticks lock-free.
         return (flags & 0x10) != 0 && inventory instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl live
                 && live.hasFreezeProtection() ? result | 0x08 : result;
@@ -427,6 +435,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private double potionAbsorption;
     private long absorptionExpiry;
     private volatile boolean requestedInventorySync;
+    // Both mining commits and the survival tick run on the host thread.
+    private int miningSyncSlot = -1;
+
+    void requestMiningSync(int slot) {
+        if (miningSyncSlot < 0) miningSyncSlot = slot;
+    }
     // P22（combat-sidecar-v1）：lastDamage / noDamageTicks 的真值已搬入 C++ 战斗侧车
     // （combat.h 的 last_damage / hurt_until_tick），Java 不再持有副本；
     // getter/setter 走 McEntity 的 0-JNI 委托（见下）。

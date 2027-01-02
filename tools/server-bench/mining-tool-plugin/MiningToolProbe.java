@@ -124,6 +124,8 @@ public final class MiningToolProbe extends JavaPlugin implements Listener {
         check(e.getItem().getType() == material && "dig".equals(mark(e.getItem())), "wear");
         if (mode.equals("wearcancel")) e.setCancelled(true);
         if (mode.equals("wearswap")) swap(e.getPlayer());
+        if (mode.equals("wearslot")) e.getPlayer().getInventory().setHeldItemSlot(1);
+        if (mode.equals("wearrefresh")) e.getPlayer().updateInventory();
         if (mode.equals("double")) e.setDamage(2);
         if (mode.equals("zero")) e.setDamage(0);
     }
