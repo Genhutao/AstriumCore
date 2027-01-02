@@ -1581,7 +1581,9 @@ public final class McWorld implements org.bukkit.World {
     @Override public int getLogicalHeight() {
         return dimension == 1 ? 128 : getMaxHeight() - getMinHeight();
     }
-    @Override public int getMaxHeight() { return dimension == 0 ? 320 : 256; }
+    // Fixed by the native host before JVM startup, for the dedicated 1.16 store.
+    private static final boolean CLASSIC_HEIGHT = com.mcchajian.rt.store.StoreView.CLASSIC_HEIGHT;
+    @Override public int getMaxHeight() { return dimension == 0 && !CLASSIC_HEIGHT ? 320 : 256; }
     @Override public java.util.List<org.bukkit.metadata.MetadataValue> getMetadata(java.lang.String p0) {
         // 真实实现：世界级元数据表（纯 Java 状态，与 McEntity 同实现口径）。
         // 无该 key 时返回空列表 = Bukkit Metadatable 的正确语义，不是静默假值。
@@ -1592,7 +1594,7 @@ public final class McWorld implements org.bukkit.World {
             : new java.util.ArrayList<>(values);
         }
     }
-    @Override public int getMinHeight() { return dimension == 0 ? -64 : 0; }
+    @Override public int getMinHeight() { return dimension == 0 && !CLASSIC_HEIGHT ? -64 : 0; }
     @Override public int getMonsterSpawnLimit() {
         throw new UnsupportedOperationException("not implemented: getMonsterSpawnLimit（缺刷怪配置源：server.properties 未解析，native 无刷怪限流子系统）");
     }

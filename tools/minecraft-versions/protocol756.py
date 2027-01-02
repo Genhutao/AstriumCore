@@ -72,19 +72,22 @@ BIOMES = {
 }
 
 
-def biome_slots(directory, names, backend):
+def biome_slots(directory, names, backend, protocol=756):
     rows = (directory / 'registry/biome-slots.txt').read_text('ascii').splitlines()
     ids = [int(row.split()[0]) for row in rows]
-    require(ids == sorted(BIOME_IDS) and
+    expected = BIOME_IDS - {174, 175} if protocol == 754 else BIOME_IDS
+    require(ids == sorted(expected) and
             [row.split()[1] for row in rows] == names, 'wrong 1.17 biome slots')
     # Integers mark unused IDs in the sparse 1.17 registry. These cannot
     # equal a resource name, so no 774 biome can ever map to an empty slot.
-    slots = list(range(176))
+    slots = list(range(max(expected) + 1))
     for index, name in zip(ids, names, strict=True):
         bare = name.removeprefix('minecraft:')
         slots[index] = 'minecraft:' + BIOMES.get(bare, bare)
     absent = ('cherry_grove', 'deep_dark', 'frozen_peaks', 'grove', 'jagged_peaks', 'mangrove_swamp',
               'meadow', 'pale_garden', 'snowy_slopes', 'stony_peaks')
+    if protocol == 754:
+        absent += ('dripstone_caves', 'lush_caves')
     require(set(backend) - set(slots) == {'minecraft:' + key for key in absent} and
             len(set(slots)) == len(slots), 'unexpected 1.17 biome transformation')
     return slots

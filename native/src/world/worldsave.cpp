@@ -13,6 +13,7 @@
 #include "worldsave.h"
 #include "world_values.h"
 #include "save_file.h"
+#include "classic_754.h"
 #include "worldgen.h"
 #include "biome_palette.h"
 #include "../bridge/biome_overrides.h"
@@ -21,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
@@ -40,8 +42,10 @@
 
 #ifdef _WIN32
 #include <io.h>
+#include <share.h>
 #include <windows.h>
 #else
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -806,7 +810,7 @@ bool invalidate_saved_light(mc_nbt_tag* chunk) {
     return w_set_child(chunk, mc_nbt_new_byte("isLightOn", 0));
 }
 
-bool full_chunk_at(mc_nbt_tag* chunk, int cx, int cz, int data_version) {
+bool full_chunk_at(mc_nbt_tag* chunk, int cx, int cz, int data_version, int minimum = kMinSectionY) {
     const auto matches_int = [chunk](const char* name, int value) {
         const auto* tag = w_find(chunk, name);
         return mc_nbt_type(tag) == MC_NBT_INT && mc_nbt_get_int(tag, 0) == value;
@@ -814,7 +818,34 @@ bool full_chunk_at(mc_nbt_tag* chunk, int cx, int cz, int data_version) {
     const char* status = mc_nbt_get_string(w_find(chunk, "Status"));
     return status != nullptr && std::strcmp(status, "minecraft:full") == 0 &&
            matches_int("DataVersion", data_version) && matches_int("xPos", cx) &&
-           matches_int("zPos", cz) && matches_int("yPos", kMinSectionY);
+           matches_int("zPos", cz) && matches_int("yPos", minimum);
+}
+
+// A classic world is identified by its own format at both level and chunk
+// scope. Rejecting alien or out-of-bounds records is safer than adopting a
+// modern region and discarding sections on the way to the old wire.
+bool classic_chunk(mc_nbt_tag* chunk, int cx, int cz) {
+    using namespace mc::classic754;
+    const auto* profile = mc_nbt_get_string(w_find(chunk, kProfileTag));
+    if (!profile || std::strcmp(profile, kProfile) != 0 ||
+        !full_chunk_at(chunk, cx, cz, MC_WS_DEFAULT_DATA_VERSION, 0)) return false;
+    auto* sections = w_find(chunk, "sections");
+    if (mc_nbt_type(sections) != MC_NBT_LIST || w_count(sections) != mc::classic754::kSections) return false;
+    for (int i = 0; i < mc::classic754::kSections; ++i) {
+        auto* section = mc_nbt_at(sections, i);
+        if (mc_nbt_get_int(w_find(section, "Y"), -1) != i ||
+            mc_nbt_type(w_find(section, "block_states")) != MC_NBT_COMPOUND ||
+            mc_nbt_type(w_find(section, "biomes")) != MC_NBT_COMPOUND) return false;
+    }
+    for (const char* name : {"block_entities", "block_ticks", "fluid_ticks"}) {
+        auto* list = w_find(chunk, name);
+        if (mc_nbt_type(list) != MC_NBT_LIST) return false;
+        for (std::size_t i = 0; i < w_count(list); ++i) {
+            const auto y = mc_nbt_get_int(w_find(mc_nbt_at(list, i), "y"), -1);
+            if (y < 0 || y >= kHeight) return false;
+        }
+    }
+    return true;
 }
 
 bool possibly_authoritative_light(mc_nbt_tag* chunk, int cx, int cz) {
@@ -950,7 +981,7 @@ bool add_generated_biomes(mc_nbt_tag* section, const std::uint8_t* cells) {
 // Standalone blank/flat chunks retain their default plains palette.
 int build_new_chunk_node(int cx, int cz, const std::uint16_t* states, std::size_t state_count,
                          std::int32_t data_version, mc_nbt_tag** root, std::string& err,
-                         const mc_chunk_store* generated = nullptr) {
+                         const mc_chunk_store* generated = nullptr, bool classic = false) {
     *root = nullptr;
     std::uint8_t base[mc::biomeoverrides::kCellsPerChunk];
     if (generated && !mc_worldgen_store_chunk_biomes(generated, cx, cz, base)) {
@@ -977,9 +1008,12 @@ int build_new_chunk_node(int cx, int cz, const std::uint16_t* states, std::size_
         err = "cannot build DataVersion";
         return MC_WS_ERR_DATA;
     }
-    if (!w_add(cap.t, mc_nbt_new_int("xPos", cx)) ||
+    const int first = classic ? mc::classic754::kSectionBase : 0;
+    const int count = classic ? mc::classic754::kSections : kSections;
+    if ((classic && !w_add(cap.t, mc_nbt_new_string(mc::classic754::kProfileTag, mc::classic754::kProfile))) ||
+        !w_add(cap.t, mc_nbt_new_int("xPos", cx)) ||
         !w_add(cap.t, mc_nbt_new_int("zPos", cz)) ||
-        !w_add(cap.t, mc_nbt_new_int("yPos", kMinSectionY))) {
+        !w_add(cap.t, mc_nbt_new_int("yPos", first + kMinSectionY))) {
         err = "cannot build chunk position";
         return MC_WS_ERR_DATA;
     }
@@ -1006,7 +1040,7 @@ int build_new_chunk_node(int cx, int cz, const std::uint16_t* states, std::size_
         err = "cannot build PostProcessing";
         return MC_WS_ERR_DATA;
     }
-    for (int sy = 0; sy < kSections; ++sy) {
+    for (int sy = 0; sy < count; ++sy) {
         if (!w_add(post.t, mc_nbt_new_list(nullptr, MC_NBT_SHORT))) {
             err = "cannot build PostProcessing";
             return MC_WS_ERR_DATA;
@@ -1034,7 +1068,7 @@ int build_new_chunk_node(int cx, int cz, const std::uint16_t* states, std::size_
         err = "cannot build sections";
         return MC_WS_ERR_DATA;
     }
-    for (int sy = 0; sy < kSections; ++sy) {
+    for (int sy = first; sy < first + count; ++sy) {
         TagOwner section(mc_nbt_new_compound(nullptr));
         if (section.t == nullptr) {
             err = "cannot build section";
@@ -1151,6 +1185,16 @@ int rewrite_chunk_node(const mc_chunk_store* store, int cx, int cz, const ChunkS
         return MC_WS_ERR_DATA;
     }
     const bool generated = mc_store_chunk_source(store, cx, cz) == 2;
+    const bool classic = mc::classic754::enabled(store);
+    if (classic) {
+        for (std::size_t sy = 0; sy < block_states.size(); ++sy) {
+            if ((sy < mc::classic754::kSectionBase ||
+                 sy >= mc::classic754::kSectionBase + mc::classic754::kSections) && block_states[sy]) {
+                err = "classic world has blocks outside 0..255";
+                return MC_WS_ERR_DATA;
+            }
+        }
+    }
     // Generation can occupy a previously empty slot in an existing region.
     // Never replace a populated slot or treat malformed source data as empty.
     if (!src_exists || (empty_slot && (generated || completion == mc::flat::Completion::missing))) {
@@ -1166,7 +1210,7 @@ int rewrite_chunk_node(const mc_chunk_store* store, int cx, int cz, const ChunkS
         const auto data_version = completion == mc::flat::Completion::missing
             ? preset.data_version : MC_WS_DEFAULT_DATA_VERSION;
         const int rc = build_new_chunk_node(cx, cz, states.data(), states.size(),
-                                           data_version, &created.t, err, generated ? store : nullptr);
+                                           data_version, &created.t, err, generated ? store : nullptr, classic);
         if (rc != MC_WS_OK) return rc;
         if (!mc::containers::apply_chunk(container_updates, created.t, err)) return MC_WS_ERR_DATA;
         *root = created.release();
@@ -1181,8 +1225,12 @@ int rewrite_chunk_node(const mc_chunk_store* store, int cx, int cz, const ChunkS
     if (owned.t == nullptr) {
         return MC_WS_ERR_CORRUPT;
     }
+    if (classic && !classic_chunk(owned.t, cx, cz)) {
+        err = "refusing a foreign chunk in a classic world";
+        return MC_WS_ERR_DATA;
+    }
     const bool completed_output = copied_to_output && completion != mc::flat::Completion::none &&
-        full_chunk_at(owned.t, cx, cz, preset.data_version);
+        full_chunk_at(owned.t, cx, cz, preset.data_version, classic ? 0 : kMinSectionY);
     const bool finish_flat = completion == mc::flat::Completion::existing && !completed_output;
     if ((finish_flat && !mc::flat::can_complete(owned.t, cx, cz, preset)) ||
         (completion == mc::flat::Completion::missing && !completed_output)) {
@@ -1898,6 +1946,8 @@ int collect_loaded_chunks(mc_chunk_store* s, int rx, int rz,
 }  // namespace
 
 // ============================================================================
+#include "classic_754.inl"
+
 // 低层 region API
 // ============================================================================
 extern "C" mc_ws_region* mc_ws_region_open(const char* path, int compression,
@@ -2696,7 +2746,10 @@ bool ld_patch_advance_time(mc_nbt_tag* data, bool advance, std::int32_t& tags_ad
         if (child.t == nullptr || !mc_nbt_append(data, child.t)) {
             return false;
         }
-        rules = child.release();
+        // append moves the tag into the parent and deletes the input.
+        (void)child.release();
+        rules = w_find(data, "game_rules");
+        if (!rules) return false;
         ++tags_added;
     }
     TagOwner value(mc_nbt_new_byte(kAdvanceTime, advance ? 1 : 0));
@@ -2735,7 +2788,9 @@ bool ld_set_rule(mc_nbt_tag* data, const char* key, bool as_int, std::int64_t va
         if (child.t == nullptr || !mc_nbt_append(data, child.t)) {
             return false;
         }
-        rules = child.release();
+        (void)child.release();
+        rules = w_find(data, "game_rules");
+        if (!rules) return false;
         ++tags_added;
     } else if (mc_nbt_type(rules) != MC_NBT_COMPOUND) {
         return false;
@@ -3179,11 +3234,13 @@ int mc::worlddata::save(const char* level_dat_path, const mc_ws_leveldat_patch* 
                          preserved, retained);
             return MC_WS_ERR_VERIFY;
         }
-        if (!ld_patch_values_ok(cdata, fields, n_fields) || !ld_advance_time_ok(cdata, *patch) ||
-            !ld_gamerules_ok(cdata, *patch, extra) || !ld_spawn_ok(cdata, spawn_patch) ||
-            !same_values(cdata, changes)) {
-            ld_set_error(out, MC_WS_ERR_VERIFY,
-                         "patched field value self-check failed");
+        const char* mismatch = !ld_patch_values_ok(cdata, fields, n_fields) ? "fields" :
+            !ld_advance_time_ok(cdata, *patch) ? "advance_time" :
+            !ld_gamerules_ok(cdata, *patch, extra) ? "game_rules" :
+            !ld_spawn_ok(cdata, spawn_patch) ? "spawn" :
+            !same_values(cdata, changes) ? "custom fields" : nullptr;
+        if (mismatch) {
+            ld_set_error(out, MC_WS_ERR_VERIFY, "patched field value self-check failed: %s", mismatch);
             return MC_WS_ERR_VERIFY;
         }
         if (static_cast<std::int32_t>(w_count(cdata)) != retained + tags_added) {

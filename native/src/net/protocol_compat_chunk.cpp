@@ -215,8 +215,14 @@ bool sections(Reader& input, WriteBuffer& out, const Tables& tables, bool includ
         ++count;
     }
     if (heights) {
-        out.append_varint(mask ? 1 : 0);
-        if (mask) out.append_i64(mask);
+        if (tables.format().classic_world()) {
+            if (count != 16) return false;
+            out.append_u8(1);  // full chunk, biome array present
+            out.append_varint(static_cast<int>(mask));
+        } else {
+            out.append_varint(mask ? 1 : 0);
+            if (mask) out.append_i64(mask);
+        }
         out.append(heights->data(), heights->size());
         out.append_varint(static_cast<int>(count * kQuarts));
         out.append(biome_ids.data(), biome_ids.size());

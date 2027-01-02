@@ -25,6 +25,7 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
+    constexpr bool classic_world() const noexcept { return protocol == 754; }
     constexpr bool split_chunk_light() const noexcept { return protocol < 757; }
     constexpr bool menu_state() const noexcept { return protocol >= 756; }
     constexpr bool pre_1_19() const noexcept { return protocol < 759; }
@@ -53,6 +54,7 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{754, "--compat-754", "1.16.5", "1.16.4/1.16.5", 2, 83, 0x20},
     Format{755, "--compat-755", "1.17", "1.17", 2, 85, 0x22},
     Format{756, "--compat-756", "1.17.1", "1.17.1", 2, 85, 0x22},
     Format{757, "--compat-757", "1.18.1", "1.18/1.18.1", 2, 65, 0x22},
@@ -163,6 +165,7 @@ bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& e
 // number is reserved on the network. It passes the final backend state
 // through the same ordered mapper and compressor as Block Update.
 inline constexpr int kInternalBreakResult = 0x100;
+inline constexpr int kInternalContainerAck = 0x101;
 void append_break_result(WriteBuffer& frames, int x, int y, int z, std::uint32_t state,
                          int action, bool accepted);
 
@@ -178,6 +181,8 @@ public:
                   float yaw = std::numeric_limits<float>::quiet_NaN(),
                   float pitch = std::numeric_limits<float>::quiet_NaN());
     bool outgoing(const std::uint8_t*& data, std::size_t& length, std::string& why);
+    // Called by the connection owner only after the authoritative click.
+    void confirm_classic_click(WriteBuffer& frames, bool committed);
 
 private:
     std::shared_ptr<const Tables> tables_;
@@ -189,6 +194,11 @@ private:
     // publishes the last accepted snapshot for the player inventory and
     // the open menu. The owner consumes it once, after parsing a click.
     std::array<std::atomic<int>, 2> menu_117_{-1, -1};
+    // Owner only. A rejected 1.16 action requires the matching receipt
+    // before another transaction can spend a published menu revision.
+    int action_754_ = -1;
+    int rejected_754_ = -1;
+    std::array<int, 2> previous_754_{-1, -1};
     // Only the ordered writer observes dimension changes. Until 1.21.9
     // the stock End dimension has no sky light engine.
     bool omit_end_sky_ = false;

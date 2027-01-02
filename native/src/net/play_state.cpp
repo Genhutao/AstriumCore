@@ -35,6 +35,7 @@
 
 #include "blockentity.h"
 #include "store.h"
+#include "../world/classic_754.h"
 #include "itemdrop.h"
 #include "wire_replay.h"
 #include "blockupdates.h"  // P1-13：方块变更 -> tick 线程 notify 方块刻引擎
@@ -741,6 +742,10 @@ bool append_play_chunk_data(WriteBuffer& out, mc_chunk_store* store, int cx, int
     }
     if (timing) timing->load_ns += elapsed();
     const bool stored = load_rc == MC_STORE_CHUNK_LOADED;
+    if (!stored && mc::classic754::enabled(store)) {
+        err = "play: dedicated 754 terrain could not be generated";
+        return false;
+    }
     // B2：维度布局由 store 的 dimension 决定（nether/end = 16 段，仅 nether 无天空光）。
     int dimension = store != nullptr ? mc_store_dimension(store) : 0;
     if (dimension < 0 || dimension > 2) dimension = 0;
@@ -3012,6 +3017,10 @@ PlayBlockTargetResult play_validate_block_target(const PlayPosition& position,
                                                  int z) {
     PlayBlockTargetResult result;
     // 1) 世界高度域：store 段覆盖 y ∈ [-64,319]（24 段 × 16）。
+    if (mc::classic754::enabled(store) && (y < 0 || y >= mc::classic754::kHeight)) {
+        result.reason = "y=" + std::to_string(y) + " outside dedicated world height [0,255]";
+        return result;
+    }
     if (y < -64 || y > 319) {
         result.reason = "y=" + std::to_string(y) + " outside world height [-64,319]";
         return result;
@@ -5658,6 +5667,17 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
         ++rt.stats.failed;
     }
     LightPendingRing& ring = light_ring();
+    // The propagation cache keeps the shared 26 slices. The classic save
+    // owns exactly -1..16 light slices, just like the side dimensions.
+    const auto encode_current_light = [classic = mc::classic754::enabled(store)](
+            mc_light_chunk* light, int x, int z, std::uint32_t sky, std::uint32_t block,
+            std::uint8_t* data, std::size_t capacity, std::size_t* size) {
+        if (!classic) return mc_net_encode_light_update(light, x, z, sky, block, data, capacity, size);
+        constexpr auto mask = (1U << (mc::classic754::kSections + 2)) - 1U;
+        constexpr auto base = mc::classic754::kSectionBase;
+        return mc_net_encode_side_light_update(light, x, z, (sky >> base) & mask, (block >> base) & mask,
+                                                data, capacity, size);
+    };
 
     static thread_local LightPendingChange batch[kLightPendingMax];
     std::size_t n = 0;
@@ -5986,7 +6006,7 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
             // entire light layers so the client can clear stale data from any 0x2C.
             std::size_t len = 0;
             const auto enc0 = std::chrono::steady_clock::now();
-            const int crc = mc_net_encode_light_update(rt.lc, job.cx, job.cz, sky_sections,
+            const int crc = encode_current_light(rt.lc, job.cx, job.cz, sky_sections,
                                                       block_sections, rt.encode_buf.data(),
                                                       rt.encode_buf.size(), &len);
             encode_ns_last = elapsed_ns(enc0);
@@ -6064,7 +6084,7 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
         }
         std::size_t len = 0;
         const auto enc0 = std::chrono::steady_clock::now();
-        const int crc = mc_net_encode_light_update(rt.lc, job.cx, job.cz, sky_sections,
+        const int crc = encode_current_light(rt.lc, job.cx, job.cz, sky_sections,
                                                   block_sections, rt.encode_buf.data(),
                                                   rt.encode_buf.size(), &len);
         encode_ns_last = elapsed_ns(enc0);

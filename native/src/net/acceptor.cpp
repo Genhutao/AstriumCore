@@ -117,6 +117,7 @@
 #include "play_state.h"
 #include "status.h"
 #include "store.h"
+#include "../world/classic_754.h"
 #include "chunk_extras.h"
 #include "../world/bans.h"       // L-P1-04：封禁 / IP 封禁 / 白名单（登录拦截，纯内存查表）
 #include "../world/playerdata.h"  // L-P1-04：玩家存档（进服读 / 退服写）
@@ -16391,6 +16392,15 @@ bool handle_play_window_click(std::uint64_t conn_index,
             }
         }
     }
+    // The 1.16/1.17.0 adapter consumes its published revision once per
+    // click. A cursor-only reply cannot publish the next one. Echo the
+    // authoritative slot even when swapping two identical stacks.
+    if (per_slot_ok && runtime.slot->codec && runtime.slot->codec->compatibility &&
+        runtime.slot->codec->compatibility->protocol() <= 755 &&
+        std::none_of(dirty.begin(), dirty.end(), [](bool value) { return value; })) {
+        if (click.slot >= 0 && click.slot < slot_count) dirty[click.slot] = true;
+        else per_slot_ok = false; // outside-window clicks need a complete snapshot
+    }
     std::int32_t set_slot_count = 0;
     if (per_slot_ok) {
         for (std::int32_t slot = 0; slot < slot_count; ++slot) {
@@ -19796,6 +19806,8 @@ bool play_change_world_difficulty(std::int32_t difficulty) {
 }
 
 bool play_change_world_spawn(PlayWorldSpawn spawn) {
+    if (mc::classic754::enabled(mc_store_dimension_store(0)) &&
+        static_cast<unsigned>(spawn.y) >= mc::classic754::kHeight) return false;
     // Level.isInSpawnableBounds and LevelData.RespawnData.of (1.21.11).
     if (spawn.x < -30000000 || spawn.x >= 30000000 ||
         spawn.z < -30000000 || spawn.z >= 30000000 ||
@@ -23733,10 +23745,30 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             // 在 PLAY 重发，必须在首批区块之前保存本连接最近一次有效设置。
             bool ok = true;
             if (state == ConnectionState::play) {
-                ok = (!codec->compatibility || codec->compatibility->incoming(
-                          packet, why, play_runtime.slot ? play_runtime.slot->entity_id : -1,
-                          play_runtime.position.yaw, play_runtime.position.pitch)) &&
-                     handle_play_packet(index, packet, out, play_runtime, why);
+                auto* adapter = codec->compatibility.get();
+                ok = !adapter || adapter->incoming(packet, why,
+                    play_runtime.slot ? play_runtime.slot->entity_id : -1,
+                    play_runtime.position.yaw, play_runtime.position.pitch);
+                const bool classic = adapter && adapter->protocol() == 754;
+                if (ok && classic && packet.id == mc::net::kPlayServerboundWindowClick) {
+                    const auto before = play_runtime.window_click_set_slots;
+                    const auto rejected = play_runtime.window_click_rejected;
+                    ok = handle_play_packet(index, packet, out, play_runtime, why);
+                    if (ok && play_runtime.slot) {
+                        // Only a committed, visible change is acknowledged positively.
+                        // The authoritative menu and cursor arrive on the same queue.
+                        WriteBuffer receipt;
+                        adapter->confirm_classic_click(receipt,
+                            play_runtime.window_click_set_slots != before &&
+                            play_runtime.window_click_rejected == rejected);
+                        if (receipt.empty() || !play_slot_send_frame(play_runtime.slot, receipt)) {
+                            ok = false;
+                            why = "failed to acknowledge 1.16 container transaction";
+                        }
+                    }
+                } else if (ok && (!classic || packet.id != protocol_compat::kInternalContainerAck)) {
+                    ok = handle_play_packet(index, packet, out, play_runtime, why);
+                }
             } else if ((state == ConnectionState::configuration ||
                         state == ConnectionState::configuration_await_finish) &&
                        packet.id == kConfigServerboundClientInformation) {
@@ -24724,7 +24756,10 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                     ? legacy_players_.load(std::memory_order_relaxed)
                     : g_admitted_players.load(std::memory_order_acquire);
                 StatusConfig status = status_;
-                if (legacy_world_ && legacy340::for_protocol(legacy_world_, offered_protocol)) {
+            if (const auto dedicated = adapter_for(754)) {
+                status.protocol = 754;
+                status.version_name = dedicated->format().display;
+            } else if (legacy_world_ && legacy340::for_protocol(legacy_world_, offered_protocol)) {
                     status.protocol = offered_protocol;
                     status.version_name = legacy340::version_name(offered_protocol);
                 } else if (adapter && supports_vanilla_adapter()) {
@@ -24758,6 +24793,11 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
             return false;
         }
         case ConnectionState::login: {
+            if (!adapter && adapter_for(754)) {
+                append_login_disconnect(out, "This dedicated world accepts Minecraft 1.16.4/1.16.5 (754) only.");
+                close_after = true;
+                return true;
+            }
             if (adapter && !supports_vanilla_adapter()) {
                 append_login_disconnect(out, "Protocol compatibility requires vanilla registries and tags.");
                 close_after = true;

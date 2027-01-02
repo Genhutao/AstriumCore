@@ -109,6 +109,31 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 - `--full` 追加工作台和共享箱实测、各协议的启动拒绝、三轮世界读写与三人同时在线。`--replay` 不启动宿主，只读取已完成的 PLAY 转录和存档，复核原始 JAR 的包编解码。每个适配发行版独立读取对应原版类库，普通 774 对照使用协议脚本复核。现场拒绝启动用例只在实机阶段执行。
 - 如使用不同构建目录，可增加 `--deps-cp <依赖清单>`，并替换示例中的宿主、Java 类目录和未改动测试世界。切勿把先前运行的 `server/world` 副本用作下一次的输入。
 
+## 1.16.4 和 1.16.5 的专用 256 格世界
+
+协议 754 的原版主世界只有 16 节，无法无损表示普通 774 主世界的 24 节。专用入口另建可写的四层平坦世界，方块范围是 Y=0 到 255，出生点为 (8.5, 4, 8.5)。它使用 AstriumCore 自有的带标记存档格式，既不读取现有原版 1.16 存档，也不裁掉现代世界的任何一节。它不参与上面的普通世界混合矩阵。
+
+将 1.16.4、1.16.5、1.21.11 的本地原版服务端 JAR 放到 `$refs/<版本>/server.jar`，用 JDK 21 生成固定表并跑完整验收。表目录和测试输出目录都应使用新路径。
+
+```powershell
+python tools/minecraft-versions/generate_native773.py --protocol 754 --references $refs --java $java21 --out $tables754
+python tools/minecraft-versions/run_classic754.py --host $hostExe --classes $classes --demo $demo --deps-cp $deps --tables $tables754 --references $refs --java $java21 --out $result
+python tools/minecraft-versions/run_classic754.py --host $hostExe --classes $classes --demo $demo --deps-cp $deps --tables $tables754 --references $refs --java $java21 --events --out $resultWithPlugin
+```
+
+手工启动时使用 `--net-port 25565 --bind-ip 127.0.0.1 --hold-seconds 300 --compat-754 <表目录> --new-world-754 <新目录>`。再次启动只需把 `--new-world-754` 改为 `--open-world-754` 并使用同一路径。监听器只接受本地离线的 754 连接，不能同时打开普通世界、其他协议、模组或替换注册表的数据包。普通 Paper 插件使用现有 `--plugins` 参数。启动时会独占 `.astrium-flat-754`，检查 level.dat、区块坐标、16 节的编号、方块实体和计划刻高度。标记缺失或存档结构不符会拒绝启动。
+
+两份原版 JAR 的包分发表和注册表一致。固定表覆盖 17,112 个可逆方块状态、83 个动态注册表条目、147 个标签和 859 条配方。未映射的物品或世界状态仍可导致拒绝，不能据此推断所有命令、插件、生存流程及其他维度都已适配。
+
+2027-01-02 在本地实测，两个版本同时进服，重启后互换版本登录。测试核对了区块和光照、传送确认、移动、心跳、方块放置破坏、交换相同堆栈后连续换位、16 位交易号回绕、重复交易拒绝、跨端箱子读写和冷启动后的物品数量。Y=0、255 可写，Y=-1、256 越界编辑被拒。两位玩家分别在 Y=-1 与 270 保存位置，冷启后保留原坐标并回到出生点。插件场景另核对了 Java 高度、方块和群系更新、拒绝越界事件与出生点改写。每次运行都验证 12 种错误启动、2 次并发占用拒绝和 4 次非 754 登录拒绝。
+
+| 运行 | 真实会话 | 1.16.4 原版读回帧 | 1.16.5 原版读回帧 | 区块 |
+| --- | ---: | ---: | ---: | ---: |
+| 无插件 | 4 | 397 | 354 | 196 |
+| Paper 高度探针 | 4 | 404 | 365 | 198 |
+
+客户端是回环协议机器人。重放检查两个对应发行版的原版服务端编解码器，并按其原始数据检查区块状态、标签成员、命令树和进度条件。1.16 服务端不含客户端专用区块节读取器，节调色板由测试按原版方块注册表逐格核对。复验报告位于测试输出目录的 `report.json`，本机两次验收和独立 755/774/778 普通世界回归摘要保存在 `build/tmp/continuation/versions/acceptance-754/`。
+
 ## 1.17 至 1.21.10 原生接入可写的 1.21.11 世界
 
 | 普通宿主参数 | 可接入版本 | 动态注册表 | 主要差异 |

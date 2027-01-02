@@ -184,7 +184,7 @@ def extra_tables(directories, protocol):
     require(len(parsers) == (44 if protocol <= 757 else 46) and parsers == sorted(set(parsers)),
             'wrong command argument names')
     living = identical('living.bin')
-    require(len(living) == 113 and set(living) == {0, 1}, 'wrong entity spawn kinds')
+    require(len(living) == (108 if protocol == 754 else 113) and set(living) == {0, 1}, 'wrong entity spawn kinds')
     tags = bytearray(living)
     for name in ('overworld', 'the_nether', 'the_end'):
         tag = identical(name + '.bin')

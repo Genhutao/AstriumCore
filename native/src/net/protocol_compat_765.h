@@ -239,7 +239,8 @@ inline bool attributes(const Tables& tables, Reader& in, WriteBuffer& out) {
     }
     if (!in.empty()) return false;
     out.append_varint(entity);
-    out.append_varint(written);
+    if (tables.format().classic_world()) out.append_i32(written);
+    else out.append_varint(written);
     if (!entries.empty()) out.append(entries.data(), entries.size());
     return true;
 }

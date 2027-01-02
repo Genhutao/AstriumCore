@@ -154,6 +154,11 @@ public final class StoreView {
     static final int MIN_Y = -64;
     /** 世界 y 上界（不含）：-64 + 24*16 = 320。 */
     static final int MAX_Y_EXCL = MIN_Y + SECTIONS * 16;
+    // The shared memory layout always starts at -64. In a dedicated
+    // 1.16 world the four padding sections at each end are inaccessible.
+    public static final boolean CLASSIC_HEIGHT = "1".equals(System.getenv("MCCHAJIAN_INTERNAL_WORLD_754"));
+    private static final int FIRST_Y = CLASSIC_HEIGHT ? 0 : MIN_Y;
+    private static final int LIMIT_Y = CLASSIC_HEIGHT ? 256 : MAX_Y_EXCL;
 
     /** 镜像是否已挂载（magic/abi 校验通过）。 */
     private static volatile boolean attached = false;
@@ -360,7 +365,7 @@ public final class StoreView {
         if (!attached) {
             return -1L;
         }
-        if (y < MIN_Y || y >= MAX_Y_EXCL) {
+        if (y < FIRST_Y || y >= LIMIT_Y) {
             return -1L;
         }
         final long cxl = (long) (x >> 4) - (long) originCx;
@@ -403,7 +408,7 @@ public final class StoreView {
         if (!attached || abi != ABI_V2) {
             return 0L;
         }
-        if (y < MIN_Y || y >= MAX_Y_EXCL) {
+        if (y < FIRST_Y || y >= LIMIT_Y) {
             return 0L;
         }
         final long cxl = (long) (x >> 4) - (long) originCx;
@@ -464,7 +469,7 @@ public final class StoreView {
      * <p>{@code epochAddr == 0} = 旧视图（代际协议未启用）：回退旧的直读路径（保留一版）。
      */
     private static int getStateOutsideView(final int x, final int y, final int z) {
-        return attached && y >= MIN_Y && y < MAX_Y_EXCL ? NativeBridge.storeGet(x, y, z) : 0;
+        return attached && y >= FIRST_Y && y < LIMIT_Y ? NativeBridge.storeGet(x, y, z) : 0;
     }
 
     private static int getStateV2(final int x, final int y, final int z) {
@@ -512,6 +517,7 @@ public final class StoreView {
      * @return {@code 1} 已写入/已入队；{@code 0} 未挂载或越界/被拒绝
      */
     public static int setState(final int x, final int y, final int z, final int state) {
+        if (CLASSIC_HEIGHT && (y < FIRST_Y || y >= LIMIT_Y)) return 0;
         if (abi == ABI_V2) {
             return setStateV2(x, y, z, state);
         }

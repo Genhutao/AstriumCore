@@ -53,6 +53,7 @@
 #include "anvil.h"
 #include "light.h"
 #include "store.h"
+#include "../world/classic_754.h"
 #include "end_gateway.h"
 #include "blaze_spawner.h"
 #include "sign_text.h"
@@ -1676,7 +1677,7 @@ int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, in
         dim = (s != nullptr) ? mc_store_dimension(s) : 0;
     }
     if (dim < 0 || dim > 2) dim = 0;
-    const bool dim_side = (dim == 1 || dim == 2);
+    const bool dim_side = dim == 1 || dim == 2 || mc::classic754::enabled(s);
     const int sec_base = dim_side ? 4 : 0;
     const int sec_count = dim_side ? 16 : kSections;
     const bool has_sky = dim != 1;

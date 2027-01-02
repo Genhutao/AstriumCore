@@ -161,6 +161,7 @@ struct Preset {
     std::array<std::uint16_t, kHeight> layers{};
     std::int32_t data_version = 0; // zero when this generator cannot be reproduced
     bool structures_disabled = false;
+    bool classic_754 = false;
 };
 
 Preset load_preset(const char* region_dir);

@@ -32,11 +32,13 @@ STARS = {755: 959, 756: 959, 757: 959, 758: 959, 759: 1002, 760: 1002, 761: 1036
          770: 1172, 771: 1190, 772: 1190, 773: 1236, 774: 1240,
          775: 1241, 776: 1270, 777: 1391, 778: 1416}  # minecraft:nether_star
 STAR_NAME = b'minecraft:nether_star'
-TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items()} |
+# The 256-high 1.16 profile has an exclusive listener and its own world.
+# Keep it out of both the tall-world matrix and the mixed-version hosts.
+TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items() if p != 754} |
           {p: (v.filename, v.digest) for p, v in PROFILES.items()})
-TARGET = {p: versions[-1] for p, versions in PATCHES.items()} | {p: v.version for p, v in PROFILES.items()}
-RELEASE_PROTOCOL = PER_VERSION | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
-EXTRA_RELEASES = {p: names[:-1] for p, names in PATCHES.items() if p != 773} | {775: ('26.1', '26.1.1')}
+TARGET = {p: versions[-1] for p, versions in PATCHES.items() if p in TABLES} | {p: v.version for p, v in PROFILES.items()}
+RELEASE_PROTOCOL = {v: p for v, p in PER_VERSION.items() if p != 754} | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
+EXTRA_RELEASES = {p: names[:-1] for p, names in PATCHES.items() if p not in (754, 773)} | {775: ('26.1', '26.1.1')}
 NEIGHBOURS = {755: (754, 756, 773), 756: (755, 757, 773), 757: (756, 758, 773), 758: (757, 759, 773), 759: (758, 760, 773), 760: (759, 761, 773), 761: (760, 762, 773), 762: (761, 763, 773), 763: (762, 764, 773),
               764: (763, 765, 773), 765: (764, 766, 773),
               766: (765, 767, 773), 767: (766, 768, 773),
@@ -69,8 +71,8 @@ def pack_for(profile, role, index):
 
 
 def profile_for(directory, release):
-    require(release in RELEASE_PROTOCOL, 'unsupported test version')
-    protocol = RELEASE_PROTOCOL[release]
+    protocol = RELEASE_PROTOCOL.get(release, PER_VERSION.get(release))
+    require(protocol is not None, 'unsupported test version')
     path = directory / f'packets-{protocol}.json'
     digest = PROFILES[protocol].packets if protocol in PROFILES else PACKET_DIGESTS[protocol]
     require(sha256_file(path) == digest, f'unverified packet table for {release}')

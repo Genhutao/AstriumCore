@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "store.h"
+#include "../world/classic_754.h"
 #include "../net/play_state.h"
 
 namespace mc::biomeoverrides {
@@ -314,13 +315,14 @@ FillStatus fill(mc_chunk_store* store, int x0, int y0, int z0, int x1, int y1, i
         return kPersistFailed;
     }
     const int dim = mc_store_dimension(store);
+    const bool short_world = dim != 0 || mc::classic754::enabled(store);
     const auto valid = [](int id) { return id >= 0 && id < kBiomeCount; };
     if (!targets || count < 1 || count > kBiomeCount || filters < 0 || filters > kBiomeCount
             || !std::all_of(targets, targets + count, valid)
             || (filters && (!filter || !std::all_of(filter, filter + filters, valid)))
             || ((x0 | x1 | y0 | y1 | z0 | z1) & 3) != 0
-            || x0 > x1 || y0 > y1 || z0 > z1 || y0 < (dim ? 0 : kMinY)
-            || y1 > (dim ? 255 : kMaxY) || x0 < -(1 << 20) || x1 >= (1 << 20)
+            || x0 > x1 || y0 > y1 || z0 > z1 || y0 < (short_world ? 0 : kMinY)
+            || y1 > (short_world ? 255 : kMaxY) || x0 < -(1 << 20) || x1 >= (1 << 20)
             || z0 < -(1 << 20) || z1 >= (1 << 20)) return kInvalid;
     // A store holds at most 4096 chunks. Never loop through a larger, impossible box.
     const int cx0 = x0 >> 4, cx1 = x1 >> 4, cz0 = z0 >> 4, cz1 = z1 >> 4;

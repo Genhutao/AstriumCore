@@ -21,6 +21,7 @@
 
 #include "mcchajian/registry/api.h"
 #include "worldsave.h"
+#include "classic_754.h"
 #include "miniz.h"
 #include "nbt.h"  // bridge/nbt.h（通用 NBT 树；编译期由 CMake 的 src/bridge include 目录解析）
 
@@ -323,7 +324,8 @@ mc::flat::Preset parse_flat_preset(mc_nbt_tag* data) {
     if (gen == nullptr) gen = mc_nbt_find(data, "world_gen_settings");
     auto* overworld = mc_nbt_find(mc_nbt_find(gen, "dimensions"), "minecraft:overworld");
     auto* generator = mc_nbt_find(overworld, "generator");
-    if (!string_is(mc_nbt_find(overworld, "type"), "minecraft:overworld") ||
+    const bool classic = string_is(mc_nbt_find(data, mc::classic754::kProfileTag), mc::classic754::kProfile);
+    if (!string_is(mc_nbt_find(overworld, "type"), classic ? mc::classic754::kProfile : "minecraft:overworld") ||
         !string_is(mc_nbt_find(generator, "type"), "minecraft:flat")) return {};
     auto* settings = mc_nbt_find(generator, "settings");
     if (!string_is(mc_nbt_find(settings, "biome"), "minecraft:plains")) return {};
@@ -352,6 +354,16 @@ mc::flat::Preset parse_flat_preset(mc_nbt_tag* data) {
         if (state == 0 || state > UINT16_MAX) return {};
         std::fill_n(preset.layers.begin() + y, static_cast<int>(height), static_cast<std::uint16_t>(state));
         y += static_cast<int>(height);
+    }
+    if (classic) {
+        if (y != 4 || mc_nbt_count(layers) != 3 || !flag_is_off(mc_nbt_find(gen, "generate_features"))) return {};
+        constexpr const char* blocks[]{"minecraft:bedrock", "minecraft:dirt", "minecraft:grass_block"};
+        for (std::size_t i = 0; i < 3; ++i) {
+            auto* layer = mc_nbt_at(layers, i);
+            if (!string_is(mc_nbt_find(layer, "block"), blocks[i]) ||
+                mc_nbt_get_int(mc_nbt_find(layer, "height"), -1) != (i == 1 ? 2 : 1)) return {};
+        }
+        preset.classic_754 = true;
     }
     preset.data_version = MC_WS_DEFAULT_DATA_VERSION;
     // With an absent override list, vanilla can generate registry structures
@@ -396,7 +408,7 @@ mc::flat::Preset mc::flat::load_preset(const char* region_dir) {
 }
 
 bool mc::flat::can_complete(mc_nbt_tag* root, int cx, int cz, const Preset& preset) {
-    if (preset.data_version == 0 ||
+    if (preset.data_version == 0 || preset.classic_754 ||
         mc_nbt_get_int(mc_nbt_find(root, "DataVersion"), 0) != preset.data_version ||
         mc_nbt_get_int(mc_nbt_find(root, "xPos"), INT64_MIN) != cx ||
         mc_nbt_get_int(mc_nbt_find(root, "zPos"), INT64_MIN) != cz ||

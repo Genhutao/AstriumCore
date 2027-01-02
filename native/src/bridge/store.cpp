@@ -67,6 +67,8 @@
 
 #include "anvil.h"
 #include "leveldat.h"
+#include "classic_754.h"
+#include <filesystem>
 #include "worldsave.h"
 #include "dragon_egg.h"
 #include "end_gateway.h"
@@ -253,6 +255,7 @@ struct mc_chunk_store {
     std::unordered_map<std::uint64_t, std::vector<mc::modblocks::Entry>> modblocks;
     mc::flat::Preset        flat_preset;
     bool                    flat_overworld = false;
+    bool                    classic_754 = false; // explicitly set before loading, as for dimension
 
     // P0 动态世界生成：装载时解析一次（env 开关 / overworld / flat / seed）。
     // worldgen_active() = worldgen_enabled && flat_preset.data_version == 0；
@@ -443,8 +446,10 @@ int decode_chunk(const char* region_dir, int cx, int cz, load_ctx& ctx, mc_anvil
             ctx.chunk->extras = std::move(extras);
         }
         if (finish) {
-            for (int y = 0; y < mc::flat::kHeight && preset->layers[y] != 0; ++y) {
-                const int sy = y >> kChunkShift;
+            const int height = preset->classic_754 ? mc::classic754::kHeight : mc::flat::kHeight;
+            const int first = preset->classic_754 ? mc::classic754::kSectionBase : 0;
+            for (int y = 0; y < height && preset->layers[y] != 0; ++y) {
+                const int sy = first + (y >> kChunkShift);
                 auto* section = ctx.chunk->sections[sy].load(std::memory_order_relaxed);
                 if (section == nullptr) {
                     section = new std::uint16_t[kBlocksPerSec]();
@@ -664,6 +669,19 @@ extern "C" mc_chunk_store* mc_store_create(void) {
     return new (std::nothrow) mc_chunk_store();
 }
 
+void mc::classic754::use_store(mc_chunk_store* store) noexcept {
+    if (store && !store->grid) store->classic_754 = true;
+}
+
+bool mc::classic754::enabled(const mc_chunk_store* store) noexcept {
+    return store && store->classic_754;
+}
+
+static bool store_y_valid(const mc_chunk_store* s, int y) noexcept {
+    if (s->classic_754) return static_cast<unsigned>(y) < mc::classic754::kHeight;
+    return y >= kMinY && y <= kMaxY;
+}
+
 extern "C" void mc_store_destroy(mc_chunk_store* s) {
     if (s == nullptr) {
         return;
@@ -721,6 +739,16 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
     try {
         s->source_dir = region_dir;
         s->flat_preset = mc::flat::load_preset(region_dir);
+        auto path = std::filesystem::path(region_dir).lexically_normal();
+        if (!path.has_filename()) path = path.parent_path();
+        auto root = path.parent_path();
+        if (root.filename() == "DIM-1" || root.filename() == "DIM1") root = root.parent_path();
+        const bool dedicated = std::filesystem::exists(root / mc::classic754::kMarker);
+        if (dedicated != s->classic_754 ||
+            (s->dimension == 0 && s->flat_preset.classic_754 != s->classic_754)) {
+            set_error(out, "dedicated 754 store and world profile disagree");
+            return 1;
+        }
         // P0 动态世界生成：开关/种子只在装载时解析一次。flat 世界（含 fixture
         // world-20261209）永不生成；非-flat 真实存档默认开启。详见 worldgen.h。
         const auto wg = mc::worldgen::resolve_config(
@@ -897,7 +925,7 @@ MC_HOT std::uint32_t store_get_impl(const mc_chunk_store* s, int x, int y, int z
         return 0;
     }
     // y 域检查：[-64,319]，一次无符号比较。
-    if (static_cast<unsigned>(y - kMinY) > static_cast<unsigned>(kMaxY - kMinY)) {
+    if (!store_y_valid(s, y)) {
         return 0;
     }
 
@@ -949,8 +977,9 @@ extern "C" std::uint64_t mc_store_resident_count(const mc_chunk_store* s) {
 
 extern "C" int mc_store_surface_y(const mc_chunk_store* s, int x, int z) {
     if (!s) return kMinY;
-    const int floor_y = s->dimension == 0 ? kMinY : 0;
-    const int ceiling_y = s->dimension == 0 ? kMaxY : 255;
+    const bool tall = s->dimension == 0 && !s->classic_754;
+    const int floor_y = tall ? kMinY : 0;
+    const int ceiling_y = tall ? kMaxY : 255;
     const auto* chunk = lookup_chunk(s, x >> 4, z >> 4);
     if (!chunk) return floor_y;
     const auto column = ((z & 15) << 4) | (x & 15);
@@ -975,9 +1004,10 @@ extern "C" int mc_store_compare_blocks(const mc_chunk_store* s, int sx, int sy, 
     }
     const int dim = mc_store_dimension(s);
     if (dim < 0) return -3;
+    const bool tall = dim == 0 && !s->classic_754;
     const auto bounded = [&](int x, int y, int z) {
         return x >= -30000000 && x <= 30000000 - nx && z >= -30000000 && z <= 30000000 - nz &&
-               y >= (dim == 0 ? -64 : 0) && y <= (dim == 0 ? 320 : 256) - ny;
+               y >= (tall ? -64 : 0) && y <= (tall ? 320 : 256) - ny;
     };
     if (!bounded(sx, sy, sz) || !bounded(dx, dy, dz)) return -2;
     const auto loaded = [&](int x, int z) {
@@ -1198,7 +1228,7 @@ int store_apply_block_ex(mc_chunk_store* s, int x, int y, int z, std::uint32_t s
         return 0;
     }
     // y 域检查：[-64,319]，一次无符号比较。
-    if (static_cast<unsigned>(y - kMinY) > static_cast<unsigned>(kMaxY - kMinY)) {
+    if (!store_y_valid(s, y)) {
         return 0;
     }
 
@@ -1287,7 +1317,7 @@ bool modblocks_write_entry(mc_chunk_store* s, store_chunk*& ch, const mc::modblo
         return false;
     }
     if (e.x < -1048576 || e.x >= 1048576 || e.z < -1048576 || e.z >= 1048576 ||
-        e.y < kMinY || e.y > kMaxY) {
+        !store_y_valid(s, e.y)) {
         return true; // 域外条目：丢弃（不保留）
     }
     const int sy = (e.y + 64) >> kChunkShift;
@@ -1407,7 +1437,7 @@ extern "C" int mc_store_set(mc_chunk_store* s, int x, int y, int z,
         return 0;
     }
     // y 域检查：[-64,319]，一次无符号比较。
-    if (static_cast<unsigned>(y - kMinY) > static_cast<unsigned>(kMaxY - kMinY)) {
+    if (!store_y_valid(s, y)) {
         return 0;
     }
     // x,z 的区块索引范围检查（与 get 一致）：越界 / 未装载区块 -> 不写。
@@ -1554,7 +1584,7 @@ void mc::store_detail::announce_block(mc_chunk_store* store, int x, int y, int z
 }
 
 int mc::store_detail::write_now(mc_chunk_store* s, int x, int y, int z, std::uint32_t state) {
-    if (s == nullptr || state > 0xFFFFU || y < kMinY || y > kMaxY ||
+    if (s == nullptr || state > 0xFFFFU || !store_y_valid(s, y) ||
         store_find_chunk(s, x >> kChunkShift, z >> kChunkShift) == nullptr) {
         return 0;
     }
@@ -1925,7 +1955,7 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
         // bypassing store_apply_block_ex. Include support edits even when
         // the event ring is full. No chunk lookup in an egg-free store.
         static const auto egg = mc::dragon_egg::state();
-        if (old_state != new_state && yi >= kMinY && yi <= kMaxY &&
+        if (old_state != new_state && store_y_valid(s, yi) &&
             (portal_support(old_state) || portal_block(new_state) || new_state == mc::gateways::state() || old_state == mc::gateways::state() ||
              old_state == mc::spawners::state() || new_state == egg || old_state == egg ||
              mc::signs::ordinary(old_state) || mc::signs::ordinary(new_state) ||

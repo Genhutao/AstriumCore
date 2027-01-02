@@ -18,6 +18,29 @@ namespace mc::net::protocol_compat {
 namespace {
 constexpr auto ok = CodecError::none;
 
+// 1.16.4/5 multiplex border, title and combat messages. The discriminants
+// follow the enum codecs in the official qt, rl and qh packets.
+struct Group754 { int id = -1; std::uint8_t action = 0; };
+constexpr Group754 group754(int type) {
+    switch (type) {
+    case 0x58: return {0x3d, 0};
+    case 0x57: return {0x3d, 1};
+    case 0x56: return {0x3d, 2};
+    case 0x2a: return {0x3d, 3};
+    case 0x59: return {0x3d, 4};
+    case 0x5a: return {0x3d, 5};
+    case 0x70: return {0x4f, 0};
+    case 0x6e: return {0x4f, 1};
+    case 0x55: return {0x4f, 2};
+    case 0x71: return {0x4f, 3};
+    case 0x0e: return {0x4f, 4};
+    case 0x41: return {0x31, 0};
+    case 0x40: return {0x31, 1};
+    case 0x42: return {0x31, 2};
+    default: return {};
+    }
+}
+
 // Reads one bounded PLAY payload and replaces registry references only.
 // The original backend packet and cached world data remain immutable.
 class Payload {
@@ -593,18 +616,25 @@ class Payload {
                 else if (index == 10 && serializer == 16) index = 11;
                 else if (index != 8 || serializer != 3) return false;
             }
-            out_.append_u8(index);
+            // 1.17 introduced frozen ticks at base entity index 7.
+            if (tables_.format().classic_world() && index == 7) {
+                std::int32_t frozen{};
+                if (serializer != 1 || in_.read_varint(frozen) != ok || frozen < 0) return false;
+                continue;
+            }
+            out_.append_u8(tables_.format().classic_world() && index > 7
+                ? static_cast<std::uint8_t>(index - 1) : index);
             // Registry order, independent of metadata slot numbers. 761
             // has one optional state at 14 (0 = absent), then NBT at 15,
             // particle at 16, optional integer at 18 and pose at 19.
             int wire_type = serializer;
             if (tables_.format().pre_1_19_4()) {
                 if (serializer == 14 || serializer == 15) return false;
-                if (serializer == 19 || serializer == 20) --wire_type;
+                if (serializer >= 18 && serializer <= 20) --wire_type;
                 // 1.19.1/2 registers no LONG after the integer serializer.
                 if (tables_.format().pre_1_19_3() && serializer > 2) --wire_type;
             } else if (tables_.protocol() < 773 && (serializer == 16 ||
-                       ((serializer == 19 || serializer == 20) && tables_.protocol() >= 766))) {
+                       (serializer >= 18 && serializer <= 20 && tables_.protocol() >= 766))) {
                 ++wire_type;
             }
             out_.append_varint(wire_type);
@@ -630,6 +660,13 @@ class Payload {
                 if (tables_.protocol() <= 765 && tracked != 3) return false;
                 if (!(full_tables_ ? field(Registry::particle, 0, &particle) : number(particle)) ||
                     particle != 8 || !breath_power()) return false;
+                break;
+            }
+            case 18: {
+                // Villager type, profession and level are plain VarInts.
+                std::int32_t type{}, profession{}, level{};
+                if (index != 18 || !number(type, 6) || !number(profession, 14) ||
+                    !number(level, 5) || level == 0) return false;
                 break;
             }
             default: return false;
@@ -1366,7 +1403,7 @@ class Payload {
         if (!bytes(8) || in_.read_i32(flags) != ok || (flags & ~255) || !in_.empty()) return false;
         out_.append_u8(static_cast<std::uint8_t>(flags & 31));
         out_.append_varint(teleport);
-        if (tables_.format().pre_1_19_4()) out_.append_u8(0);  // no forced dismount
+        if (tables_.format().pre_1_19_4() && !tables_.format().classic_world()) out_.append_u8(0);
         return true;
     }
 
@@ -1436,6 +1473,11 @@ class Payload {
             if (in_.read_varint(words) != ok || words < 0 || words > 1 ||
                 (words && in_.read_i64(bits) != ok) || bits < 0 || bits >= (1LL << 26)) return false;
             const auto mask = masks[pos] = static_cast<unsigned>(bits);
+            if (tables_.format().classic_world()) {
+                if (mask >> 18) return false;
+                out_.append_varint(omit_end_sky_ && (pos == 0 || pos == 2) ? 0 : static_cast<int>(mask));
+                continue;
+            }
             // data/minecraft/dimension_type/the_end.json changed from
             // has_skylight=false to true at 1.21.9. Strip only sky and
             // empty-sky on an older End wire. Validate all source masks.
@@ -1457,7 +1499,7 @@ class Payload {
             std::int32_t count{}, size{};
             const bool omit = omit_end_sky_ && !band;
             if (in_.read_varint(count) != ok || count != std::popcount(masks[band])) return false;
-            out_.append_varint(omit ? 0 : count);
+            if (!tables_.format().classic_world()) out_.append_varint(omit ? 0 : count);
             for (int i = 0; i < count; ++i) {
                 if (in_.read_varint(size) != ok || size != 2048) return false;
                 if (omit) {
@@ -1500,6 +1542,7 @@ class Payload {
         if (in_.read_string(dimension, 64) != ok ||
             (dimension != "minecraft:overworld" && dimension != "minecraft:the_nether" &&
              dimension != "minecraft:the_end")) return false;
+        if (tables_.format().classic_world()) return bytes(8) && in_.advance(8) && in_.empty();
         return bytes(12) && in_.advance(4) && in_.empty();
     }
 
@@ -1832,6 +1875,18 @@ public:
 
     bool omit_end_sky() const noexcept { return omit_end_sky_; }
 
+    bool classic_click(std::uint16_t& action) {
+        std::int32_t mode{};
+        WriteBuffer predicted;
+        if (!window() || !bytes(3) || in_.read_u16(action) != ok || !number(mode, 6) ||
+            !nbt765::read_item(tables_, in_, predicted, false) || !in_.empty()) return false;
+        // 1.16 carries one predicted return value, not the later changed
+        // slots and carried stack. Never import a prediction as inventory.
+        out_.append_varint(0);
+        out_.append_u8(0);
+        return true;
+    }
+
     bool menu_117(bool content, WriteBuffer& frames, std::array<int, 2>& revisions) {
         const int slot_id = tables_.client(Registry::clientbound, 0x14);
         const int content_id = tables_.client(Registry::clientbound, 0x12);
@@ -2070,6 +2125,7 @@ public:
                 switch (id) {
                 case 0x0d:  // Client Information, no particle setting
                     if (in_.remaining() > 95 || !tail()) return false;
+                    if (tables_.format().classic_world()) out_.append_u8(0); // no text filtering setting
                     if (tables_.format().split_chunk_light()) out_.append_u8(1); // 1.17 has no listing field
                     out_.append_u8(0);
                     return true;
@@ -2321,6 +2377,20 @@ public:
 }  // namespace
 
 bool Client::incoming(PacketView& packet, std::string& why, int own_entity, float yaw, float pitch) {
+    if (protocol() == 754 && packet.id == 0x07) {
+        Reader ack(packet.payload, packet.length);
+        std::uint8_t window{}, accepted{};
+        std::uint16_t action{};
+        if (ack.read_u8(window) != ok || ack.read_u16(action) != ok ||
+            ack.read_u8(accepted) != ok || accepted != 1 || !ack.empty() ||
+            rejected_754_ != ((window << 16) | action)) {
+            why = "unexpected 1.16 container rejection receipt";
+            return false;
+        }
+        rejected_754_ = -1;
+        packet.id = kInternalContainerAck;
+        return true;
+    }
     bool changed{};
     int id = packet.id;
     if (tables_->format().fixed_velocity()) id = tables_->backend(Registry::serverbound, packet.id);
@@ -2334,7 +2404,18 @@ bool Client::incoming(PacketView& packet, std::string& why, int own_entity, floa
     const unsigned menu = legacy_click && packet.payload[0] != 0 ? 1U : 0U;
     int snapshot = legacy_click ? menu_117_[menu].load() : -1;
     bool valid;
-    if (tables_->format().pre_1_19() && id == 0x08) {
+    if (legacy_click && protocol() == 754) {
+        std::uint16_t action{};
+        changed = true;
+        valid = payload.classic_click(action);
+        if (valid) {
+            action_754_ = (packet.payload[0] << 16) | action;
+            const int last = previous_754_[menu];
+            if (rejected_754_ >= 0 || ((last >> 16) == packet.payload[0] &&
+                static_cast<std::uint16_t>(last + 1) != action)) snapshot = -1;
+            else previous_754_[menu] = action_754_;
+        }
+    } else if (tables_->format().pre_1_19() && id == 0x08) {
         changed = true;
         valid = payload.chat_118(id);
     } else if (protocol() < 767 && id == 0x40) {
@@ -2369,6 +2450,8 @@ bool Client::incoming(PacketView& packet, std::string& why, int own_entity, floa
         bytes.insert(bytes.begin() + 1, encoded.raw().begin(), encoded.raw().end());
     } else if (!tables_->format().menu_state() && id == 0x12) {
         menu_117_[1].store(-1);
+        previous_754_[1] = -1;
+        if (rejected_754_ >= 65536) rejected_754_ = -1;
     }
     packet.id = id;
     if (changed) {
@@ -2415,6 +2498,17 @@ bool Client::classic_entity(const PacketView& frame, int& tracked) {
     return true;
 }
 
+void Client::confirm_classic_click(WriteBuffer& frames, bool committed) {
+    if (protocol() != 754 || action_754_ < 0) return;
+    WriteBuffer body;
+    body.append_u8(static_cast<std::uint8_t>(action_754_ >> 16));
+    body.append_u16(static_cast<std::uint16_t>(action_754_));
+    body.append_u8(committed ? 1 : 0);
+    packet_append(frames, kInternalContainerAck, body.raw());
+    if (!committed) rejected_754_ = action_754_;
+    action_754_ = -1;
+}
+
 bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::string& why) {
     Reader input(data, length);
     bool omit_end_sky = omit_end_sky_;
@@ -2427,6 +2521,16 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
         if (packet_next(input, frame) != FrameStatus::ok) {
             why = "invalid internal PLAY frame before protocol conversion";
             return false;
+        }
+        if (protocol() == 754 && frame.id == kInternalContainerAck) {
+            if (frame.length != 4 || frame.payload[0] > 127 || frame.payload[3] > 1) {
+                why = "invalid internal 1.16 transaction response";
+                return false;
+            }
+            if (offset != copied) outgoing_.append(data + copied, offset - copied);
+            packet_append(outgoing_, 0x11, frame.payload, frame.length);
+            copied = input.position();
+            continue;
         }
         bool changed{};
         int type = frame.id;
@@ -2459,7 +2563,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
         if (tables_->format().pre_1_19()) {
             if (!tables_->format().menu_state()) {
                 if (frame.id == 0x11 || frame.id == 0x39 || frame.id == 0x50) revisions[1] = -1;
-                if (frame.id == 0x12 || frame.id == 0x14 || frame.id == 0x4b) {
+                if (frame.id == 0x12 || frame.id == 0x14 || (frame.id == 0x4b && protocol() == 755)) {
                     if (offset != copied) outgoing_.append(data + copied, offset - copied);
                     if (frame.id == 0x4b ? !payload.remove_117(outgoing_) :
                         !payload.menu_117(frame.id == 0x12, outgoing_, revisions)) {
@@ -2557,8 +2661,10 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             if (frame.id == 0x5e || frame.id == 0x6a) type = 0x14;
             if (frame.id == 0x49 || frame.id == 0x4a) type = 0x48;
         }
-        const int id = tables_->format().pre_1_19() && (type == 0x3f || type == 0x77) ? 0x0f :
-                       tables_->format().pre_1_19() && type == kInternalBreakResult ? 0x08 :
+        const auto group = protocol() == 754 ? group754(type) : Group754{};
+        const int id = group.id >= 0 ? group.id :
+                       tables_->format().pre_1_19() && (type == 0x3f || type == 0x77) ? (protocol() == 754 ? 0x0e : 0x0f) :
+                       tables_->format().pre_1_19() && type == kInternalBreakResult ? (protocol() == 754 ? 0x07 : 0x08) :
                        tables_->format().full_tables() ? tables_->client(Registry::clientbound, type) : type;
         if (tables_->format().json_components()) {
             // A thrown pearl was silent on arrival in 1.20.2. Only the
@@ -2606,6 +2712,23 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             why = "unsupported 774 clientbound PLAY packet or value for " + std::to_string(protocol()) +
                   ": " + std::to_string(frame.id);
             return false;
+        }
+        if (group.id >= 0) {
+            if (type == 0x0e) {
+                if (frame.length != 1 || frame.payload[0] > 1) {
+                    why = "invalid 1.16 title reset flag";
+                    return false;
+                }
+                payload_.append_varint(group.action + frame.payload[0]);
+            } else {
+                if (!changed && frame.length) payload_.append(frame.payload, frame.length);
+                if (payload_.size() + 2 > kMaxPacketLength) {
+                    why = "oversized 1.16 grouped packet";
+                    return false;
+                }
+                payload_.raw().insert(payload_.raw().begin(), group.action);
+            }
+            changed = true;
         }
         omit_end_sky = payload.omit_end_sky();
         if (changed && payload_.empty() &&

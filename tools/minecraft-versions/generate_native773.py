@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate optional 1.17–1.21.10 direct PLAY tables from pinned local stock JARs."""
+"""Generate optional 1.16.4–1.21.10 direct PLAY tables from pinned local stock JARs."""
 import argparse
 import hashlib
 import json
@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 
+import protocol754
 import protocol756
 import protocol758
 import protocol765
@@ -30,6 +31,7 @@ TABLES = ('item', 'entity_type', 'sound_event', 'data_component_type', 'custom_s
 FILENAME = 'protocol-773.bin'
 DIGEST = 'accb5feb99b4b87977848dbc4046bc86e127c18c1dd9560c883736b4336840a5'
 PACKET_DIGESTS = {
+    754: '70160d96e10036168949662f3cb0881b438a16f9638ff29318657eea9444fd2a',
     755: '417c059631967e3fc40dfa733da5f4e0aa88803aa5b0ffff158e973f0d5e76cf',
     756: '7b8213c0a47aac7fbf8e7a34be0a8d1d696fd30a69035e6a11d188a217047e7c',
     757: '6666dc84412974e273bbf6dbdd35cd73dfe492395069b38183b8e5f65dffeddf',
@@ -51,15 +53,16 @@ PACKET_DIGESTS = {
     773: '27c63f68e35f7a2662fd633b7f50ae7d321824f64d07f4fb2b2b7e1d3c63cbf8',
     774: '53db6f160d5546bf7dd7a2a121ed21cbf56164665d01353789c670b9e974baf3',
 }
-PATCHES = {755: ('1.17',), 756: ('1.17.1',), 757: ('1.18', '1.18.1'), 758: ('1.18.2',), 759: ('1.19',), 760: ('1.19.1', '1.19.2'), 761: ('1.19.3',), 762: ('1.19.4',), 763: ('1.20', '1.20.1'), 764: ('1.20.2',),
+PATCHES = {754: ('1.16.4', '1.16.5'), 755: ('1.17',), 756: ('1.17.1',), 757: ('1.18', '1.18.1'), 758: ('1.18.2',), 759: ('1.19',), 760: ('1.19.1', '1.19.2'), 761: ('1.19.3',), 762: ('1.19.4',), 763: ('1.20', '1.20.1'), 764: ('1.20.2',),
            765: ('1.20.3', '1.20.4'), 766: ('1.20.5', '1.20.6'),
            767: ('1.21', '1.21.1'), 768: ('1.21.2', '1.21.3'),
            769: ('1.21.4',), 770: ('1.21.5',),
            771: ('1.21.6',), 772: ('1.21.7', '1.21.8'), 773: OLD}
 PER_VERSION = {release: p for p, group in PATCHES.items() for release in group} | {'1.21.11': 774}
-NAMED_RECIPES = {755: (1058, 1000), 756: (1058, 1000), 757: (1058, 1000), 758: (1058, 1000), 759: (1089, 1031), 760: (1089, 1031), 761: (1089, 1031), 762: (1089, 1031), 763: (1174, 1160), 764: (1174, 1160),
+NAMED_RECIPES = {754: (859, 785), 755: (1058, 1000), 756: (1058, 1000), 757: (1058, 1000), 758: (1058, 1000), 759: (1089, 1031), 760: (1089, 1031), 761: (1089, 1031), 762: (1089, 1031), 763: (1174, 1160), 764: (1174, 1160),
                  765: (1174, 1160), 766: (1175, 1161), 767: (1290, 1276)}
 DIGESTS = {
+    754: 'ad5c4818b8d52fa6ed854c39306e881deea6a558e61ed9e37c3dda93f363e6f3',
     755: 'e42852d45037f4bab06d2f94929623bde7da8dc794e71532e8d2cd3a7961d165',
     756: '531d2b616fc00b7ec6c4c0d6e20838fd59f9764a340c596540a5ae375794fbee',
     757: 'c7570b358e8fa569b8e2ed755b50c6ceb1e5333650feafa3b76c3cdfa76fa8f0',
@@ -474,6 +477,12 @@ def stock_source_759(path, work):
 
 
 def stock_source(path, protocol, work, release=None):
+    if protocol == 754:
+        require(release in PATCHES[754], 'wrong 1.16.x release')
+        parent = stock_source(path, 755, work, '1.17')
+        source = protocol754.registry_source if path == SOURCE else protocol754.replay_source
+        parent.write_text(source(parent.read_text('utf8')), encoding='utf8')
+        return parent
     if protocol in (755, 756):
         require(release in PATCHES[protocol], 'wrong 1.17.x release')
         parent = stock_source(path, 757, work, '1.18.1')
@@ -625,8 +634,10 @@ def canonical_tags(encoded, packet_id=13):
     require(packet.varint() == packet_id, 'expected Update Tags')
     tables = {}
     total = members = 0
-    for _ in range(bounded(packet, 128, 'tag registries')):
-        key = packet.string()
+    # 1.16 has exactly four positional groups, in block/item/fluid/entity order.
+    fixed = packet_id == 0x5b
+    for index in range(4 if fixed else bounded(packet, 128, 'tag registries')):
+        key = index if fixed else packet.string()
         require(key not in tables, 'duplicate tag registry')
         tags = tables[key] = {}
         for _ in range(bounded(packet, 4096, 'tags')):
@@ -637,9 +648,9 @@ def canonical_tags(encoded, packet_id=13):
             tags[name] = encode_varint(len(array)) + b''.join(encode_varint(n) for n in array)
         total += len(tags)
     packet.finish()
-    payload = bytearray(encode_varint(packet_id) + encode_varint(len(tables)))
+    payload = bytearray(encode_varint(packet_id) + (b'' if fixed else encode_varint(len(tables))))
     for key, tags in sorted(tables.items()):
-        payload += encode_string(key) + encode_varint(len(tags))
+        payload += (b'' if fixed else encode_string(key)) + encode_varint(len(tags))
         for name, array in sorted(tags.items()):
             payload += encode_string(name) + array
     return encode_varint(len(payload)) + payload, [len(tables), total, members]
@@ -749,7 +760,7 @@ def named_recipes(directories, protocol=767):
     names = identical('recipes.txt').decode('ascii').splitlines()
     stream = Payload(packet)
     count, mapped = NAMED_RECIPES[protocol]
-    require(stream.varint() == ({755: 0x65, 756: 0x65, 757: 0x66, 758: 0x66, 759: 0x67, 760: 0x6a, 761: 0x69, 762: 0x6d, 763: 0x6d, 764: 0x6f, 765: 0x73}.get(protocol, 0x77)) and
+    require(stream.varint() == ({754: 0x5a, 755: 0x65, 756: 0x65, 757: 0x66, 758: 0x66, 759: 0x67, 760: 0x6a, 761: 0x69, 762: 0x6d, 763: 0x6d, 764: 0x6f, 765: 0x73}.get(protocol, 0x77)) and
             stream.varint() == len(names) == count and names == sorted(set(names)),
             f'invalid {protocol} recipe catalog')
     require(sha256_file(DISPLAY_CAPTURE) == '2ebf414f6b9c36414a84450bc7df6eeaab76f41099e27789b463abd027722099',
@@ -795,7 +806,7 @@ def assemble_earlier(directories, protocol):
         elif protocol <= 765:
             blobs = [encode_varint(len(blob)) + blob for blob in blobs]
         if name == 'tags':
-            packet = {755: 0x66, 756: 0x66, 757: 0x67, 758: 0x67, 759: 0x68, 760: 0x6b, 761: 0x6a, 762: 0x6e, 763: 0x6e, 764: 8, 765: 9}.get(protocol, 13)
+            packet = {754: 0x5b, 755: 0x66, 756: 0x66, 757: 0x67, 758: 0x67, 759: 0x68, 760: 0x6b, 761: 0x6a, 762: 0x6e, 763: 0x6e, 764: 8, 765: 9}.get(protocol, 13)
             normalized = [canonical_tags(blob, packet) for blob in blobs]
             blobs = [value[0] for value in normalized]
             tag_counts = normalized[0][1]
@@ -821,7 +832,7 @@ def assemble_earlier(directories, protocol):
     source = ROOT / 'tools/codegen/gen-tags/data/registries_774.json'
     backend = {t['key']: t['entries'] for t in json.loads(source.read_text('utf8'))['core_registries']}
     entries = sum(map(len, earlier.values()))
-    expected = {755: (2, 85), 756: (2, 85), 757: (2, 65), 758: (2, 65), 759: (3, 75), 760: (3, 74), 761: (3, 74), 762: (6, 116), 763: (6, 145), 764: (6, 145), 765: (6, 145), 766: (8, 196),
+    expected = {754: (2, 83), 755: (2, 85), 756: (2, 85), 757: (2, 65), 758: (2, 65), 759: (3, 75), 760: (3, 74), 761: (3, 74), 762: (6, 116), 763: (6, 145), 764: (6, 145), 765: (6, 145), 766: (8, 196),
                 767: (11, 313), 768: (12, 323), 769: (12, 325),
                 770: (20, 357), 771: (21, 361), 772: (21, 363)}
     require((len(earlier), entries) == expected[protocol], 'wrong registry count')
@@ -844,7 +855,7 @@ def assemble_earlier(directories, protocol):
                 continue
             if name == 'minecraft:worldgen/biome':
                 if protocol <= 756:
-                    early_biomes = protocol756.biome_slots(directories[0], names, backend[name])
+                    early_biomes = protocol756.biome_slots(directories[0], names, backend[name], protocol)
                     continue
                 missing = {'minecraft:pale_garden', 'minecraft:cherry_grove'}
                 if protocol <= 758:
@@ -886,7 +897,7 @@ def assemble_earlier(directories, protocol):
     if protocol <= 766:
         # The raw reports include 1.21 experimental content. This listener
         # enables only vanilla, as confirmed with FeatureElement.isEnabled.
-        counts = {755: (0, 0, 0, 0), 756: (0, 0, 0, 0), 757: (0, 0, 0, 0), 758: (0, 0, 0, 0), 759: (0, 0, 0, 0), 760: (0, 0, 0, 0), 761: (30, 39, 1, 0), 762: (72, 65, 2, 0), 763: (0, 0, 0, 0), 764: (0, 0, 0, 0),
+        counts = {754: (0, 0, 0, 0), 755: (0, 0, 0, 0), 756: (0, 0, 0, 0), 757: (0, 0, 0, 0), 758: (0, 0, 0, 0), 759: (0, 0, 0, 0), 760: (0, 0, 0, 0), 761: (30, 39, 1, 0), 762: (72, 65, 2, 0), 763: (0, 0, 0, 0), 764: (0, 0, 0, 0),
                   765: (57, 55, 2, 0), 766: (72, 57, 5, 3)}[protocol]
         for name, count in zip(('item', 'block', 'entity_type', 'enchantment'), counts):
             keys = [(d / 'registry' / f'disabled-{name}.txt').read_text('ascii').splitlines()
@@ -927,7 +938,7 @@ def assemble_earlier(directories, protocol):
         require(a['minecraft:' + key]['entries'] == b['minecraft:' + key]['entries'],
                 f'unexpected {key} changes')
     result = bytearray(f'ASTR{protocol}\x01', 'ascii')
-    state_count = {755: 20342, 756: 20342, 757: 20342, 758: 20342, 759: 21448, 760: 21448, 761: 23232, 762: 23725, 763: 24135, 764: 24276, 765: 26644, 766: 26684, 767: 26684, 768: 27318,
+    state_count = {754: 17112, 755: 20342, 756: 20342, 757: 20342, 758: 20342, 759: 21448, 760: 21448, 761: 23232, 762: 23725, 763: 24135, 764: 24276, 765: 26644, 766: 26684, 767: 26684, 768: 27318,
                    769: 27866, 770: 27914}.get(protocol, 27946)
     details = {}
     if protocol <= 758:
@@ -941,6 +952,8 @@ def assemble_earlier(directories, protocol):
             # The iron chain was renamed when the copper chain was added.
             # Retain its exact axis and waterlogged properties, never a copper chain.
             right = [('minecraft:iron_chain' if k == 'minecraft:chain' else k, props) for k, props in right]
+            if protocol == 754:
+                right = [protocol754.state(k, props) for k, props in right]
             if protocol <= 764:
                 right = [('minecraft:short_grass' if key == 'minecraft:grass' else key, props)
                          for key, props in right]
@@ -963,7 +976,7 @@ def assemble_earlier(directories, protocol):
                 right = [(key, absent(key, props)) for key, props in right]
             if protocol <= 766:
                 disabled[table_name] = {state for state in right if state[0] in disabled['block']}
-                require(len(disabled[table_name]) == {755: 0, 756: 0, 757: 0, 758: 0, 759: 0, 760: 0, 761: 1434, 762: 1927, 763: 0, 764: 0, 765: 2368, 766: 2408}[protocol],
+                require(len(disabled[table_name]) == {754: 0, 755: 0, 756: 0, 757: 0, 758: 0, 759: 0, 760: 0, 761: 1434, 762: 1927, 763: 0, 764: 0, 765: 2368, 766: 2408}[protocol],
                         'wrong disabled state count')
         elif table_name in ('clientbound', 'serverbound'):
             left, right = [static_ids({'entries': p['play'][table_name]}) for p in packets]
@@ -1012,6 +1025,9 @@ def assemble_earlier(directories, protocol):
                 right[right.index('minecraft:scute')] = 'minecraft:turtle_scute'
             if protocol <= 767 and table_name == 'attribute':
                 right = [re.sub(r'^minecraft:(generic|player|zombie)\.', 'minecraft:', k) for k in right]
+        if protocol == 754:
+            renames = {'minecraft:grass_path': 'minecraft:dirt_path', 'minecraft:play_one_minute': 'minecraft:play_time'}
+            right = [renames.get(k, k) for k in right]
         missing = {'minecraft:debug_sample_subscription'} if table_name == 'serverbound' else set()
         if protocol == 770 and table_name == 'sound_event':
             # Earlier sounds with no matching 774 key stay unrepresentable.
@@ -1060,7 +1076,7 @@ def assemble_earlier(directories, protocol):
             if table_name == 'block_state':
                 expected_block = 'minecraft:trial_spawner' if protocol <= 765 else 'minecraft:creaking_heart'
                 missing = {state for state in right if state[0] == expected_block}
-                require(len(missing) == {755: 0, 756: 0, 757: 0, 758: 0, 759: 0, 760: 0, 761: 0, 762: 0, 763: 0, 764: 0, 765: 6, 766: 0, 767: 0, 768: 9, 769: 12}[protocol],
+                require(len(missing) == {754: 0, 755: 0, 756: 0, 757: 0, 758: 0, 759: 0, 760: 0, 761: 0, 762: 0, 763: 0, 764: 0, 765: 6, 766: 0, 767: 0, 768: 9, 769: 12}[protocol],
                         'unexpected block-state differences')
         if protocol == 762:
             if table_name == 'block_state':
@@ -1102,6 +1118,17 @@ def assemble_earlier(directories, protocol):
         if protocol <= 756 and table_name == 'worldgen/biome':
             # Older names and sparse slots are checked by biome_slots().
             missing = set(early_biomes) - set(backend[key])
+        if protocol == 754:
+            if table_name == 'clientbound':
+                missing.discard('minecraft:add_vibration_signal')
+                missing.update('minecraft:' + key for key in
+                               ('container_ack', 'player_combat', 'move_entity', 'world_border', 'set_titles'))
+            elif table_name == 'serverbound':
+                missing.add('minecraft:container_ack')
+            elif table_name == 'particle_type':
+                missing.discard('minecraft:light')
+            elif table_name == 'sound_event':
+                missing.add('minecraft:item.sweet_berries.pick_from_bush')
         require(set(right) - set(left) == missing, f'unrepresentable {table_name} in an older client')
         raw, info = pairing(left, right, disabled.get(table_name, frozenset()))
         if table_name in disabled:

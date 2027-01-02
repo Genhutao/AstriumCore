@@ -348,6 +348,8 @@ void check_effects(Client& client, int p, int update, int remove, int block) {
     convert(client, 0x4c, fields({513, 40}), -1);
 }
 
+void check_villager(Client& client, int protocol, int metadata);
+
 void check_end(int p, const std::filesystem::path& directory) {
     std::string error;
     auto tables = Tables::open(p, directory, error);
@@ -357,6 +359,7 @@ void check_end(int p, const std::filesystem::path& directory) {
     check_end_light(client, p, mapped(0x2f), mapped(0x50));
     if (p < 774) check_effects(client, p, mapped(0x82), mapped(0x4c), mapped(8));
     check_bobber(client, *tables, mapped(1), mapped(0x61));
+    check_villager(client, p, mapped(0x61));
     check_sign(client, p, mapped(0x06), p <= 756 ? 9 : p == 773 ? 7 : tables->client(Registry::block_entity, 7));
     if (p == 778) {
         const auto commands = [](bool modern, const std::string& registry) {
@@ -1395,6 +1398,86 @@ void compare_frames(Client& client, const WriteBuffer& input, const WriteBuffer&
     require(size == expected.size() && std::equal(expected.raw().begin(), expected.raw().end(), data), why);
 }
 
+void check_villager(Client& client, int protocol, int metadata) {
+    const auto wire = [&] (int index) { return index - (protocol == 754 ? 1 : 0); };
+    const int flag = protocol <= 760 ? 7 : 8;
+    const int data = protocol <= 760 ? 16 : protocol == 761 ? 17 : protocol >= 766 && protocol < 773 ? 19 : 18;
+    const Bytes body{72, 16,8,1, 17,1,40, 18,18,6,14,5, 255};
+    auto expected = fields({72,wire(16),flag,1,wire(17),1,40,wire(18),data,6,14,5});
+    expected.push_back(255);
+    require(convert(client, 0x61, body, metadata) == expected, "villager metadata, profession or level");
+    for (auto bad : {Bytes{72,17,18,0,0,1,255}, Bytes{72,18,18,7,0,1,255},
+                     Bytes{72,18,18,0,15,1,255}, Bytes{72,18,18,0,0,0,255},
+                     Bytes{72,18,18,0,0,6,255}, Bytes{72,18,18,0,0,1}}) convert(client, 0x61, bad, -1);
+}
+
+void check_classic(const std::filesystem::path& directory) {
+    std::string error;
+    auto tables = Tables::open(754, directory, error);
+    if (!tables) throw std::runtime_error(error);
+    Client client(tables);
+    check_villager(client, 754, 0x44);
+    const auto publish = [&](int window, int revision) {
+        require(convert(client, 0x14, join(fields({window,revision}), {0,9,0}), 0x15) ==
+                join(fields({window}), {0,9,0}), "1.16 slot snapshot");
+    };
+    const auto click = [&](int window, int action, int revision) {
+        const Bytes request{static_cast<std::uint8_t>(window), 0,9,0,
+                            static_cast<std::uint8_t>(action >> 8), static_cast<std::uint8_t>(action), 0,0};
+        inbound(client, 9, request, 0x11, join(fields({window,revision}), {0,9,0,0,0,0}));
+    };
+    const auto confirm = [&](int window, int action, bool accepted) {
+        WriteBuffer input, expected;
+        client.confirm_classic_click(input, accepted);
+        Bytes body{static_cast<std::uint8_t>(window), static_cast<std::uint8_t>(action >> 8),
+                   static_cast<std::uint8_t>(action), static_cast<std::uint8_t>(accepted)};
+        packet_append(expected, 0x11, body);
+        compare_frames(client, input, expected, "1.16 transaction reply");
+        WriteBuffer duplicate;
+        client.confirm_classic_click(duplicate, accepted);
+        require(duplicate.empty(), "duplicate reply");
+    };
+    publish(0, 17);
+    click(0, 65535, 17);
+    confirm(0, 65535, true);
+    publish(0, 18);
+    click(0, 0, 18);
+    confirm(0, 0, true);
+    publish(5, 12);
+    click(5, 9, 12);
+    confirm(5, 9, true);
+    publish(5, 13);
+    click(5, 9, -1);
+    confirm(5, 9, false);
+    inbound(client, 7, {5,0,10,1}, -1);
+    inbound(client, 7, {5,0,9,0}, -1);
+    inbound(client, 7, {5,0,9,1}, kInternalContainerAck, {5,0,9,1});
+    inbound(client, 7, {5,0,9,1}, -1);
+    publish(5, 14);
+    click(5, 10, 14);
+    confirm(5, 10, true);
+    inbound(client, 9, {5,0,9,0,0,11,7,0}, -1);
+    inbound(client, 9, {5,0,9,0,0,11,0,1,1,1,10,0,0,0}, -1);
+    const Bytes trailing{5,0,9,0,0,11,0,0,0};
+    PacketView invalid{9, trailing.data(), trailing.size()};
+    require(!client.incoming(invalid, error), "unexpected transaction trailer");
+    require(convert(client, 0x4b, fields({2,97,200}), 0x36) == fields({2,97,200}), "1.16 batched removal");
+    require(convert(client, 0x0e, {0}, 0x4f) == Bytes{4}, "1.16 title clear");
+    require(convert(client, 0x0e, {1}, 0x4f) == Bytes{5}, "1.16 title reset");
+    convert(client, 0x0e, {2}, -1);
+    require(convert(client, 0x41, {}, 0x31) == Bytes{0}, "1.16 combat enter");
+    require(convert(client, 0x40, {7}, 0x31) == Bytes{1,7,255,255,255,255}, "1.16 combat end");
+    require(convert(client, 0x59, {9}, 0x3d) == Bytes{4,9}, "1.16 border warning time");
+    require(convert(client, 0x5a, {7}, 0x3d) == Bytes{5,7}, "1.16 border warning distance");
+    require(convert(client, 0x61, {1,7,1,10,8,1,20,255}, 0x44) == Bytes{1,7,1,20,255},
+            "1.16 frozen tick stripping");
+    convert(client, 0x61, {1,7,8,1,255}, -1);
+    convert(client, kInternalContainerAck, {128,0,0,0}, -1);
+    convert(client, kInternalContainerAck, {0,0,0,2}, -1);
+    convert(client, kInternalContainerAck, {0,0,0}, -1);
+    std::cout << "754 dedicated transactions, grouped packets, metadata and guards OK\n";
+}
+
 void check_menu_117(Client& client) {
     // A 1.17 click has no stateId field. Bind each window to one committed
     // outbound state. Neither a short click nor a failed batch may replace it.
@@ -1973,6 +2056,10 @@ void test(const char* path, const char* recipes, const char* output) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--classic") {
+            check_classic(argv[2]);
+            return 0;
+        }
         if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--end") {
             const auto first = argc == 4 ? std::stoi(argv[3]) : 764;
             require(first >= 755 && first <= 773, "unsupported first End profile");

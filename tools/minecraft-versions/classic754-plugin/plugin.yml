@@ -1,0 +1,7 @@
+name: ClassicHeightProbe
+version: 1.0
+api-version: '1.21'
+main: probe.ClassicHeightProbe
+commands:
+  heightprobe:
+    description: Check height boundaries and persisted blocks

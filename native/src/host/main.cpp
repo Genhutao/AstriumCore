@@ -60,6 +60,8 @@
 #include "legacy340_session.h"
 #include "modern778_preview.h"
 #include "protocol_compat.h"
+#include "../world/classic_754.h"
+#include <filesystem>
 #include "jvm_host.h"
 #include "tick_control.h"   // /tick：冻结/单步/冲刺/目标速率（hold tick 循环）
 #include "lite.h"
@@ -357,6 +359,8 @@ struct Options {
     std::string modern_preview_build;
     std::string modern_preview_263;
     std::map<int, std::string> compatibility_directories;
+    std::string classic_world;
+    bool create_classic = false;
     // 持续运行模式：tick 跑完后保持进程存活 N 秒（真实服务端行为；也用于自动化测试）
     unsigned hold_seconds = 0;
     // Tier 1：datapack 目录（纯 C++ 扫描/解析）
@@ -555,6 +559,14 @@ bool parse_args(int argc, char** argv, Options& opt, std::string& error) {
                 return false;
             }
             opt.modern_roam_given = true;
+        } else if (std::strcmp(arg, "--new-world-754") == 0 || std::strcmp(arg, "--open-world-754") == 0) {
+            if (!opt.classic_world.empty() || i + 1 >= argc || !*argv[i + 1] ||
+                std::strncmp(argv[i + 1], "--", 2) == 0) {
+                error = "Use --new-world-754 or --open-world-754 with one dedicated directory";
+                return false;
+            }
+            opt.create_classic = std::strcmp(arg, "--new-world-754") == 0;
+            opt.classic_world = argv[++i];
         } else if (const auto* format = mc::net::protocol_compat::find_option(arg)) {
             auto& directory = opt.compatibility_directories[format->protocol];
             if (!directory.empty() || i + 1 >= argc || !*argv[i + 1] ||
@@ -1694,6 +1706,20 @@ int main(int argc, char** argv) {
         opt.modern_preview_sessions_given || opt.modern_preview_presence || !opt.modern_preview_build.empty() ||
         !opt.modern_preview_263.empty();
     std::vector<std::shared_ptr<const mc::net::protocol_compat::Tables>> compatibility;
+    const bool dedicated = opt.compatibility_directories.contains(754);
+    if (dedicated != !opt.classic_world.empty() ||
+        (dedicated && (opt.compatibility_directories.size() != 1 || !opt.store_attach.empty() ||
+            !opt.load_world.empty() || !opt.store_load.empty() || !opt.region_write_dir.empty() ||
+            !opt.astrium_plugins_dir.empty() || !opt.mods_dir.empty() ||
+            !opt.datapack_dir.empty() || opt.store_emit || opt.probe || opt.world_probe || opt.astrium_demo))) {
+        std::fprintf(stderr, "[754] --compat-754 requires exactly one --new-world-754 or --open-world-754 "
+                             "directory and cannot share a regular store, registry extension, or listener profile\n");
+        return 1;
+    }
+    std::shared_ptr<void> classic_lease;
+    // Share the selected store bounds with the embedded JVM. Override any
+    // inherited value so a normal world always keeps its native height.
+    env_set("MCCHAJIAN_INTERNAL_WORLD_754", dedicated ? "1" : "0");
     for (const auto& [protocol, directory] : opt.compatibility_directories) {
         if (modern_preview || !opt.legacy_world.empty() || opt.bind_ip != "127.0.0.1" ||
             opt.net_disabled || !opt.net_enabled || opt.net_port == 0 || opt.net_port > 65535) {
@@ -1711,8 +1737,25 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[%d] %s\n", protocol, why.c_str());
             return 1;
         }
-        std::printf("[%d] enabled local %s compatibility on the writable 774 world\n",
-                    protocol, tables->format().display);
+        if (tables->format().classic_world()) {
+            std::error_code err;
+            auto root = std::filesystem::absolute(opt.classic_world, err).lexically_normal();
+            if (err || root.empty()) {
+                std::fprintf(stderr, "[754] invalid world path\n");
+                return 1;
+            }
+            classic_lease = mc::classic754::open_world(root.string(), opt.create_classic, why);
+            if (!classic_lease) {
+                std::fprintf(stderr, "[754] %s\n", why.c_str());
+                return 1;
+            }
+            opt.no_probe = true;
+            opt.store_attach = (root / "region").string();
+            std::printf("[754] exclusive %s listener, dedicated flat world y=0..255\n", tables->format().display);
+        } else {
+            std::printf("[%d] enabled local %s compatibility on the writable 774 world\n",
+                        protocol, tables->format().display);
+        }
         compatibility.emplace_back(std::move(tables));
     }
     if (modern_preview) {
@@ -2221,6 +2264,7 @@ int main(int argc, char** argv) {
         ensure_pool();
         mc_chunk_store* st = mc_store_create();
         attached_store = st;  // 统一清理路径据此解绑 store->bridge（成功绑定后才非空）
+        if (dedicated) mc::classic754::use_store(st);
         mc_store_stats ss{};
         const int area = opt.store_area > 0 ? opt.store_area : 4;
         if (st == nullptr || mc_store_load_region(st, opt.store_attach.c_str(), 0, 0, area, area, &ss) != 0) {
@@ -2318,6 +2362,7 @@ int main(int argc, char** argv) {
                 mc_chunk_store* ds = mc_store_create();
                 if (ds == nullptr) continue;
                 mc_store_set_dimension(ds, spec.dim);
+                if (dedicated) mc::classic754::use_store(ds);
                 mc_store_stats dss{};
                 const int drc = mc_store_load_region(ds, dim_region.c_str(), 0, 0, area,
                                                      area, &dss);

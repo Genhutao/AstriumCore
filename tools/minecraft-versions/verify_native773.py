@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 
-from generate_native773 import VERSIONS, stock_source
+from generate_native773 import PATCHES, VERSIONS, stock_source
 from release_chest_storage import REGION, read_origin, saved_chests
 from release_chunks import require
 from release_containers import ChestSetup
@@ -22,14 +22,15 @@ from verify_legacy_preview import BUILD_STOCK, stock_classpath
 from viaproxy import check_java, loopback_java_hosts
 
 SOURCES = {p: ROOT / f'native/tests/protocol{773 if p <= 773 else 778}_mojang.java' for p in TABLES}
-for p in (755, 756, 757, 758, 759, 760, 761, 762, 763, 764, 765):
+for p in (754, 755, 756, 757, 758, 759, 760, 761, 762, 763, 764, 765):
     SOURCES[p] = ROOT / 'native/tests/protocol765_mojang.java'
 SOURCES[774] = SOURCES[773]  # 1.21.11 control, using its own published class names
 CLICK_SOURCE = ROOT / 'native/tests/protocol_compat_click.java'
 
 
 def official(java, directory, release, traces, out, *, expected=None, terrain=None):
-    protocol = RELEASE_PROTOCOL[release]
+    protocol = 754 if release in PATCHES[754] else RELEASE_PROTOCOL[release]
+    require(protocol != 754 or terrain is None, 'the dedicated world always has sixteen sections')
     jar = (directory / release / 'server.jar').resolve(strict=True)
     with jar.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha1').hexdigest()
@@ -77,7 +78,8 @@ def official(java, directory, release, traces, out, *, expected=None, terrain=No
             values['inventories'] >= len(traces) and values['recipes'] > 0,
             'incomplete stock results')
     if terrain is None:
-        require(values['sections'] == 24 * values['chunks'], 'incomplete stock terrain decoding')
+        height = 16 if protocol == 754 else 24
+        require(values['sections'] == height * values['chunks'], 'incomplete stock terrain decoding')
     else:
         require(values['chunks'] == len(terrain) and
                 values['sections'] == 16 * len(terrain) + 8 * terrain.count('O'),

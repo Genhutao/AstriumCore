@@ -172,6 +172,7 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
      * @return true = 事件未取消且写入被接受；false = 事件取消/越界/未装载/被拒绝
      */
     public boolean setBlockState(final int state, final boolean applyPhysics) {
+        if (StoreView.CLASSIC_HEIGHT && (y < 0 || y >= 256)) return false;
         if (state < 0 || (state & ~0xFFFF) != 0) {
             return false;
         }

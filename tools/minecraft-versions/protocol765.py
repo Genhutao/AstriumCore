@@ -4,6 +4,7 @@ The original ConnectionProtocol has no key strings. Its dispatch tables
 supply all numbers. Check each pinned server JAR's classes against its
 own symbols and the corresponding ViaVersion packet enums.
 """
+import protocol754
 from release_chunks import require
 
 
@@ -560,7 +561,7 @@ WIRE_KEYS_755 = {**WIRE_KEYS_756, 'rs': 'remove_entity'}
 
 
 def packet_report(path, protocol=765):
-    symbols = {755: WIRE_KEYS_755, 756: WIRE_KEYS_756, 757: WIRE_KEYS_757, 758: WIRE_KEYS_758,
+    symbols = {754: protocol754.WIRE_KEYS, 755: WIRE_KEYS_755, 756: WIRE_KEYS_756, 757: WIRE_KEYS_757, 758: WIRE_KEYS_758,
                759: WIRE_KEYS_759, 760: WIRE_KEYS_760, 761: WIRE_KEYS_761, 762: WIRE_KEYS_762, 763: WIRE_KEYS_763,
                764: WIRE_KEYS_764, 765: WIRE_KEYS}[protocol]
     report = {}
