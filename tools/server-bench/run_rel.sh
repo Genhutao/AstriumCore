@@ -330,7 +330,7 @@ else
                 difficulty spawner_lifecycle)
   INTERACTION_CHECKS=(mining_tool natural_break field_tool nether_portal portal_travel portal_cooldown spawner blaze_fireball
                       creeper skeleton enderman daylight sunlight placement_receipt entity_exposure end_return
-                      natural_light fishing teleport_order tracking_stream potion mob_effect trial_effect villager villager_trade wither wither_combat)
+                      natural_light fishing teleport_order tracking_stream potion mob_effect trial_effect villager villager_trade wither wither_combat wither_fortress)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \

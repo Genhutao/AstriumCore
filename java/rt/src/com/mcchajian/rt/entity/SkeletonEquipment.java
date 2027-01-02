@@ -11,7 +11,7 @@ import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 
-/** The head slot is mutable. The archers' fixed, non-dropping bows remain read-only. */
+/** The head slot is mutable. The fixed, non-dropping bows and stone swords are read-only. */
 final class SkeletonEquipment {
     private SkeletonEquipment() {}
 
@@ -62,13 +62,14 @@ final class SkeletonEquipment {
     }
 
     static EntityEquipment view(LivingEntity owner) {
-        boolean archer = supported(owner.getType());
+        Material weapon = supported(owner.getType()) ? Material.BOW :
+                owner.getType() == EntityType.WITHER_SKELETON ? Material.STONE_SWORD : Material.AIR;
         return (EntityEquipment) Proxy.newProxyInstance(EntityEquipment.class.getClassLoader(),
                 new Class<?>[] {EntityEquipment.class}, (self, method, args) -> switch (method.getName()) {
             case "getHolder" -> owner;
             case "getItem" -> args[0] == EquipmentSlot.HEAD ? helmet(owner) :
-                    item(archer && args[0] == EquipmentSlot.HAND && owner.isValid());
-            case "getItemInMainHand", "getItemInHand" -> item(archer && owner.isValid());
+                    new ItemStack(args[0] == EquipmentSlot.HAND && owner.isValid() ? weapon : Material.AIR);
+            case "getItemInMainHand", "getItemInHand" -> new ItemStack(owner.isValid() ? weapon : Material.AIR);
             case "getItemInOffHand", "getChestplate", "getLeggings", "getBoots" -> item(false);
             case "getHelmet" -> helmet(owner);
             case "getArmorContents" -> new ItemStack[] {item(false), item(false), item(false), helmet(owner)};

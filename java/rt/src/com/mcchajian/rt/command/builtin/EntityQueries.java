@@ -341,7 +341,10 @@ final class EntityQueries {
 
     private static void itemTags(Nbt.CompoundTag root, Item item, String key) {
         if (key == null || "Item".equals(key)) root.put("Item", stackTag(item.getItemStack()));
-        if (key == null || "Age".equals(key)) root.put("Age", new Nbt.ShortTag((short) item.getTicksLived()));
+        if (key == null || "Age".equals(key)) {
+            int age = item instanceof com.mcchajian.rt.entity.McItem live ? live.despawnAge() : item.getTicksLived();
+            root.put("Age", new Nbt.ShortTag((short) age));
+        }
         if (key == null || "PickupDelay".equals(key)) {
             root.put("PickupDelay", new Nbt.ShortTag((short) item.getPickupDelay()));
         }

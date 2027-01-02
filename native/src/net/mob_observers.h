@@ -196,7 +196,11 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
     }
     if (v.net_type==mc::mobs::enderman::type && (v.flags & enderman_flags))
         append_enderman(frame,v);
-    if (mc::mobs::skeleton::archer(v.net_type)) {
+    if (v.net_type==146) {
+        constexpr PlayEquipmentItem sword{0,-1,1,921}; // stone_sword, main hand, registry 774
+        const auto id=static_cast<std::int32_t>(v.wire_id);
+        append_play_set_equipment_for(id,frame,id,&sword,1);
+    } else if (mc::mobs::skeleton::archer(v.net_type)) {
         constexpr PlayEquipmentItem bow{0,-1,1,894}; // main hand, registry 774
         const auto id=static_cast<std::int32_t>(v.wire_id);
         append_play_set_equipment_for(id,frame,id,&bow,1);

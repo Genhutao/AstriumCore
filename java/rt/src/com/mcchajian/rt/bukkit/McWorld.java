@@ -424,7 +424,7 @@ public final class McWorld implements org.bukkit.World {
     }
 
     /** 自然掉落的确定性散布（±0.15 格，水平面；y 不变——tas 与 vanilla 同量级）。 */
-    private static org.bukkit.Location spreadLocation(final org.bukkit.Location location) {
+    static org.bukkit.Location spreadLocation(final org.bukkit.Location location) {
         if (location == null) {
             return null;
         }

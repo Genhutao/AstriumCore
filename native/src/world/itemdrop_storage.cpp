@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "miniz.h"
+#include "furnace_data.h"
 #include "../bridge/itemdrop.h"
 #include "../net/buffer.h"
 
@@ -30,7 +31,8 @@ constexpr std::int32_t kProtocol = 774;
 constexpr std::size_t kHeader = sizeof(kMagic) + 3 * 4;
 constexpr std::size_t kFixed = 8 * 4 + 8 * 8;
 constexpr std::uint32_t kFlags = MC_ITEMDROP_FLAG_ON_GROUND | MC_ITEMDROP_FLAG_UNLIMITED_LIFETIME |
-    MC_ITEMDROP_FLAG_NO_PLAYER_PICKUP | MC_ITEMDROP_FLAG_NO_MOB_PICKUP | MC_ITEMDROP_FLAG_NO_AGE;
+    MC_ITEMDROP_FLAG_NO_PLAYER_PICKUP | MC_ITEMDROP_FLAG_NO_MOB_PICKUP | MC_ITEMDROP_FLAG_NO_AGE |
+    MC_ITEMDROP_FLAG_WITHER_REWARD;
 bool may_save = false;
 bool had_drops = false;
 
@@ -85,7 +87,9 @@ bool valid(const SavedDrop& drop, bool named) {
         // legacy rows intact and reject unbounded counts even with a valid CRC.
         e.count <= 99 && (e.count <= 64 || e.nbt_len != 0) &&
         (e.flags & ~kFlags) == 0 &&
-        (e.age_ticks < MC_ITEMDROP_TIMEOUT_TICKS ||
+        (!(e.flags & MC_ITEMDROP_FLAG_WITHER_REWARD) ||
+         (!named && e.item_id == furnace_item_id_by_name("minecraft:nether_star"))) &&
+        (!itemdrop_expired(e,MC_ITEMDROP_TIMEOUT_TICKS) ||
          (e.flags & (MC_ITEMDROP_FLAG_UNLIMITED_LIFETIME | MC_ITEMDROP_FLAG_NO_AGE))) &&
         e.pickup_delay <= 0x7fffffffu && e.fire_ticks <= 0x7fffffffu &&
         std::abs(e.vx) <= 1024 && std::abs(e.vy) <= 1024 && std::abs(e.vz) <= 1024 &&

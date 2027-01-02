@@ -1,0 +1,11 @@
+name: WitherFortressProbe
+version: "1.0"
+main: probe.WitherFortressProbe
+api-version: "1.21"
+commands:
+  fortressprobe:
+    description: Nether fortress spawn and combat checks
+    permission: fortressprobe.admin
+permissions:
+  fortressprobe.admin:
+    default: op

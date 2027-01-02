@@ -191,7 +191,13 @@ public final class PlayerProtection {
             changed = (result & 1) != 0;
             if (fullyBlocked()) shieldFeedback = 0x10 | (result & 0x20);
         }
-        if (event.getFinalDamage() > 0) TrialEffects.hurt(victim);
+        if (event.getFinalDamage() > 0) {
+            TrialEffects.hurt(victim);
+            if (event instanceof EntityDamageByEntityEvent attack &&
+                    attack.getCause() == org.bukkit.event.entity.EntityDamageEvent.DamageCause.ENTITY_ATTACK &&
+                    attack.getDamager().getType() == org.bukkit.entity.EntityType.WITHER_SKELETON)
+                WitherSkeletonRules.onStrike(victim);
+        }
         double unblocked = event.getDamage() - blocked;
         if (!damageArmor || !(unblocked > 0)) return changed;
         int amount = Math.max(1, (int) (unblocked / 4));

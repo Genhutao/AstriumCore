@@ -52,7 +52,15 @@ public final class NaturalDimensionProbe extends JavaPlugin implements Listener 
                     ++ghasts;
                     check(mob.getWidth() == 4. && mob.getHeight() == 4. && mob.getHealth() == 10., "ghast-shape");
                 }
-                check(mob.getType() == EntityType.ZOMBIFIED_PIGLIN || mob.getType() == EntityType.BLAZE ||
+                // The old blaze admission check remains exclusive. Other
+                // fortress rolls must be on actual Nether bricks and are vetoed.
+                boolean fortress = switch (mob.getType()) {
+                    case WITHER_SKELETON, SKELETON, MAGMA_CUBE ->
+                        world.getBlockAt(location.getBlockX(), location.getBlockY()-1, location.getBlockZ())
+                                .getType() == org.bukkit.Material.NETHER_BRICKS;
+                    default -> false;
+                };
+                check(fortress || mob.getType() == EntityType.ZOMBIFIED_PIGLIN || mob.getType() == EntityType.BLAZE ||
                         mob.getType() == EntityType.GHAST || mob.getType() == EntityType.ENDERMAN,
                         "nether-" + mob.getType());
             }

@@ -200,7 +200,10 @@ enum {
     /** 禁止生物拾取（状态位；C++ 当前只有玩家拾取路径）。 */
     MC_ITEMDROP_FLAG_NO_MOB_PICKUP = 1u << 3,
     /** 禁用 aging（不参与 5 分钟回收；Java Item.setWillAge(false)）。 */
-    MC_ITEMDROP_FLAG_NO_AGE = 1u << 4
+    MC_ITEMDROP_FLAG_NO_AGE = 1u << 4,
+    // Only the star dropped by a Wither receives an extra 6000 ticks.
+    // age_ticks remains elapsed time for Bukkit and the C ABI.
+    MC_ITEMDROP_FLAG_WITHER_REWARD = 1u << 5
 };
 
 /* ---------------------------------------------------------------- 对外视图 */
@@ -716,6 +719,12 @@ inline unsigned itemdrop_fluid(const mc_chunk_store* s, const mc_itemdrop_core& 
 
 // Consecutive resting drops usually share a chunk and elevation. Resolve the
 // two horizontal slices once, but read both cells atomically for every drop.
+inline bool itemdrop_expired(const mc_itemdrop_extra& row,std::uint32_t timeout) noexcept {
+    if (row.age_ticks < timeout) return false;
+    return !(row.flags & MC_ITEMDROP_FLAG_WITHER_REWARD) ||
+           row.age_ticks - timeout >= MC_ITEMDROP_TIMEOUT_TICKS;
+}
+
 // Lifetime: one tick, one chunk, never retained over a plugin callback.
 struct ItemDropRestingRow {
     double y = MC_ITEMDROP_MIN_Y - 1;
@@ -779,7 +788,7 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot,
     }
     if ((e.flags & MC_ITEMDROP_FLAG_NO_AGE) == 0u) ++e.age_ticks;
     if ((e.flags & (MC_ITEMDROP_FLAG_UNLIMITED_LIFETIME | MC_ITEMDROP_FLAG_NO_AGE)) == 0u &&
-        e.age_ticks >= b.header.timeout_ticks) { /* 5 分钟超时消失 */
+        itemdrop_expired(e,b.header.timeout_ticks)) { /* 5 分钟超时消失 */
         if (itemdrop_events) {
             const auto id = c->id;
             row.invalidate();
@@ -788,9 +797,10 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot,
             if (std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_acquire) != id) return;
             if (!expire) {
                 e.age_ticks = 0;
+                e.flags &= ~static_cast<std::uint32_t>(MC_ITEMDROP_FLAG_WITHER_REWARD);
                 return;
             }
-            if (e.age_ticks < b.header.timeout_ticks ||
+            if (!itemdrop_expired(e,b.header.timeout_ticks) ||
                 (e.flags & (MC_ITEMDROP_FLAG_UNLIMITED_LIFETIME | MC_ITEMDROP_FLAG_NO_AGE))) return;
         }
         itemdrop_release_slot(static_cast<int>(slot));
@@ -903,7 +913,7 @@ __forceinline void itemdrop_merge_pass(const ItemDropMask& paused = {}) noexcept
     const auto eligible = [&](unsigned i) noexcept {
         const auto& row = b.extra[i];
         return row.count > 0 && row.count < max_count && row.pickup_delay != 32767u &&
-               !(row.flags & MC_ITEMDROP_FLAG_NO_AGE) && row.age_ticks < b.header.timeout_ticks &&
+               !(row.flags & MC_ITEMDROP_FLAG_NO_AGE) && !itemdrop_expired(row,b.header.timeout_ticks) &&
                row.count < limit(i);
     };
     const auto compatible = [&](unsigned i, unsigned j) noexcept {

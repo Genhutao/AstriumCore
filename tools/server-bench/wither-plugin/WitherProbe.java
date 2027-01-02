@@ -175,7 +175,23 @@ public final class WitherProbe extends JavaPlugin implements Listener {
                 }
                 case "watch" -> witness=world.getEntitiesByClass(Wither.class).iterator().next();
                 case "state" -> { }
-                case "duel" -> mode="duel";
+                case "duel" -> {
+                    mode="duel";
+                    player.setCanPickupItems(false);
+                }
+                case "star", "expire" -> {
+                    var drops=world.getEntitiesByClass(org.bukkit.entity.Item.class).stream()
+                            .filter(it->it.getItemStack().getType()==Material.NETHER_STAR).toList();
+                    check(drops.size()==1,"starCount");
+                    var reward=drops.getFirst();
+                    check(reward.getItemStack().getAmount()==1 && !reward.isUnlimitedLifetime() &&
+                            reward.willAge() && reward.getTicksLived()>=0,"lifetime");
+                    if (args[0].equals("expire")) reward.setTicksLived(5997);
+                    else reward.setPickupDelay(32767);
+                    sender.sendMessage("WB errors="+errors+" elapsed="+reward.getTicksLived()+
+                            " wire="+reward.getEntityId()+" end");
+                    return true;
+                }
                 case "arm" -> {
                     Player helper=Bukkit.getPlayerExact("WitherHelper");
                     helper.getInventory().setItemInMainHand(new ItemStack(Material.WITHER_SKELETON_SKULL,6));

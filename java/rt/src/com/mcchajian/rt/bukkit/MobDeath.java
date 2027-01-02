@@ -24,6 +24,7 @@ final class MobDeath {
     private final List<ItemStack> items = new ArrayList<>();
     private final byte[] result;
     private final int directReward;
+    private final boolean witherReward;
     private final McPlayer killer;
     private final TrialEffects.Result trial;
 
@@ -36,9 +37,10 @@ final class MobDeath {
         if (entity instanceof org.bukkit.entity.Ageable age && !age.isAdult()) loot = false;
         boolean onFire = loot && (hit.getDamageSource().getDamageType() == org.bukkit.damage.DamageType.ON_FIRE ||
                 entity.getFireTicks() > 0);
-        var drops = loot ? rolls(entity.getName(), killer != null, lootContext, onFire, fallback)
+        var drops = loot ? rolls(entity, killer != null, lootContext, onFire, fallback)
                 : new ArrayList<ItemStack>();
-        if (loot && entity.getType() == org.bukkit.entity.EntityType.WITHER &&
+        witherReward = loot && entity.getType() == org.bukkit.entity.EntityType.WITHER;
+        if (witherReward &&
                 drops.stream().noneMatch(stack -> stack.getType() == Material.NETHER_STAR)) {
             drops.add(new ItemStack(Material.NETHER_STAR));
         }
@@ -100,7 +102,13 @@ final class MobDeath {
         var spawned = new ArrayList<Item>(items.size());
         try {
             for (var stack : items) {
-                spawned.add(McWorld.dropForDimension(position.getWorld(), position, stack, dimension));
+                if (witherReward && !stack.isModItem() && stack.getType() == Material.NETHER_STAR &&
+                        position.getWorld() instanceof McWorld world) {
+                    spawned.add(com.mcchajian.rt.entity.McItem.spawnWitherReward(
+                            stack, McWorld.spreadLocation(position), world, dimension));
+                } else {
+                    spawned.add(McWorld.dropForDimension(position.getWorld(), position, stack, dimension));
+                }
             }
         } catch (RuntimeException | LinkageError failure) {
             for (var item : spawned) {
@@ -123,13 +131,16 @@ final class MobDeath {
         TrialEffects.publish(trial);
     }
 
-    private static List<ItemStack> rolls(String name, boolean playerKill, int context, boolean onFire, int[] fallback) {
+    private static List<ItemStack> rolls(LivingEntity entity, boolean playerKill, int context, boolean onFire, int[] fallback) {
+        String name = entity.getName();
         try {
             var rolled = LootTables.evaluateEntity(name, playerKill, context & 255, onFire, (context & 256) != 0);
             if (rolled != null) return new ArrayList<>(rolled);
         } catch (RuntimeException | LinkageError failure) {
             System.err.println("[mobs] loot table fallback for " + name + ": " + failure);
         }
+        if (entity.getType() == org.bukkit.entity.EntityType.WITHER_SKELETON)
+            return WitherSkeletonRules.fallback(playerKill, context & 255);
         var result = new ArrayList<ItemStack>();
         if (fallback == null) return result;
         for (int i = 0; i + 2 < fallback.length; i += 3) {

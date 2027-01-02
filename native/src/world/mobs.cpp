@@ -36,6 +36,7 @@
 #include "ghast.h"
 #include "blaze.h"
 #include "skeleton.h"
+#include "fortress_spawn.h"
 #include "gameplay_sky.h"
 #include "enderman.h"
 #include "mob_navigation.h"
@@ -648,7 +649,8 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
         m.dragon_parts = std::move(parts);
         ++active_dragons;
     }
-    m.attack_damage = medium_slime ? 2.f : runtime_attack_damage_for(def);
+    m.attack_damage = medium_slime ? 2.f : def->id==mc::mobs::fortress::swordsman ?
+            mc::mobs::fortress::sword_damage : runtime_attack_damage_for(def);
     m.x = x;
     m.y = y;
     m.z = z;
@@ -727,7 +729,8 @@ bool natural_space(const MobWorld& world, mc_chunk_store* store, const mc_mob_ty
 
 // In a cavern the highest surface is often the roof. Inspect nearby floors
 // in distance order, without loading chunks or accepting fluids as clearance.
-const char* cavern_spawn(MobWorld& world, mc_chunk_store* store, int x, int z, double player_y, int& feet) {
+const char* cavern_spawn(MobWorld& world, mc_chunk_store* store, int x, int z, double player_y, int& feet,
+                         const mc::mobs::fortress::Group** group=nullptr) {
     const int dimension = world.dimension;
     if (!std::isfinite(player_y) || player_y < -88 || player_y > 343) return nullptr;
     const int center = static_cast<int>(std::floor(player_y));
@@ -753,7 +756,12 @@ const char* cavern_spawn(MobWorld& world, mc_chunk_store* store, int x, int z, d
         if (shape.empty() || shape.surface(x + .49, z + .49, x + .51, z + .51, y + 1.) != y) continue;
         feet = y;
         if (dimension == 2) return "enderman";
-        if (base == "nether_bricks") return "blaze";
+        if (base == "nether_bricks") {
+            const auto& selection=mc::mobs::fortress::pick(rng_next(world));
+            if (selection.id==mc::mobs::fortress::swordsman && !air(y+2)) continue;
+            if (group) *group=&selection;
+            return selection.name;
+        }
         // The live biome cell also covers reloaded worlds and /fillbiome.
         // A 2.9-block enderman must not appear under a low ceiling.
         if (warped_id() >= 0 && mc_worldgen_biome_at_store(store,x,y,z) == warped_id()) {
@@ -835,6 +843,48 @@ int warped_pack(MobWorld& world, mc_chunk_store* store, const mc_mob_player& pla
                 !natural_space(world,store,type,x,y,z)) continue;
         const int wire = summon_impl(world,next,x+.5,y,z+.5,true);
         if (wire <= 0 || authorize_spawn(world,wire,mc::mobs::Origin::natural,gate) <= 0) break;
+        ++nearby;
+        ++accepted;
+    }
+    return accepted;
+}
+
+// A successful fortress selection samples the group size only once.
+// Neighbour attempts never roll another species or leak across the edge of
+// the deck. Honour callback cancellation and the same player caps as the lead.
+int fortress_pack(MobWorld& world,mc_chunk_store* store,const mc_mob_player& player,bool fast,
+                  int x,int y,int z,const mc::mobs::fortress::Group& group,const mc_mob_type_def& type,
+                  int& nearby,mc::mobs::SpawnGate gate,const mc_mob_player* players,int player_count) {
+    const int size=group.minimum+static_cast<int>(rng_next(world)%(group.maximum+1-group.minimum));
+    const auto offset=[&] {
+        const int a=static_cast<int>(rng_next(world)%6u);
+        return a-static_cast<int>(rng_next(world)%6u);
+    };
+    auto name=[&](int px,int py,int pz)->std::string_view {
+        auto state=mc_store_get(store,px,py,pz);
+        if (!state) return "air";
+        if (state>=mc_reg_state_count()) return {};
+        const auto* value=mc_reg_block_name(mc_reg_block_of_state(state));
+        return value ? value : "";
+    };
+    int accepted=1;
+    for (int i=1;i<size;++i) {
+        if (!g_natural_spawning || !mc::rules::enabled(mc::rules::Id::SpawnMonsters) ||
+            nearby>=(fast ? 6 : kHostileCapPerPlayer) || world.count>=kTotalCap) break;
+        x+=offset(); z+=offset();
+        const double dx=x+.5-player.x,dz=z+.5-player.z,d2=dx*dx+dz*dz;
+        if ((fast ? d2<9. : !mc::spawning::outside_players(players,player_count,x,y,z)) ||
+            d2>(fast ? 49. : 1600.) || !mc_store_chunk_is_loaded(store,x>>4,z>>4) ||
+            name(x,y-1,z)!="nether_bricks") continue;
+        bool clear=true;
+        const int height=group.id==mc::mobs::fortress::swordsman ? 3 : 2;
+        for (int j=0;j<height;++j) {
+            const auto block=name(x,y+j,z);
+            if (block!="air" && block!="cave_air" && block!="void_air") { clear=false; break; }
+        }
+        if (!clear || !natural_space(world,store,type,x,y,z)) continue;
+        const auto wire=summon_impl(world,group.name,x+.5,y,z+.5,true);
+        if (wire<=0 || authorize_spawn(world,wire,mc::mobs::Origin::natural,gate)<=0) break;
         ++nearby;
         ++accepted;
     }
@@ -961,6 +1011,7 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
         const int z = static_cast<int>(std::floor(p.z + std::sin(angle) * dist));
         if (!mc_store_has_chunk(store, x >> 4, z >> 4)) continue;
         int sy = 0;
+        const mc::mobs::fortress::Group* fortress=nullptr;
         const char* type = nullptr;
         bool hostile = true;
         if (world.dimension == 0) {
@@ -981,7 +1032,7 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
                 type = (hostile ? monsters : animals)[rng_next(world) % 4];
             }
         } else {
-            type = cavern_spawn(world, store, x, z, p.y, sy);
+            type = cavern_spawn(world, store, x, z, p.y, sy, &fortress);
             if (!type) continue;
         }
         if (!fast && !mc::spawning::outside_players(players,player_count,x,sy,z)) continue;
@@ -994,6 +1045,8 @@ int try_natural_spawn(MobWorld& world, mc_chunk_store* store, const mc_mob_playe
             if (hostile) ++(*hostile_near); else ++(*passive_near);
             if (world.dimension == 1 && def->id == 41)
                 return warped_pack(world,store,p,fast,x,sy,z,*def,*hostile_near,gate,players,player_count);
+            if (fortress && fortress->id==def->id)
+                return fortress_pack(world,store,p,fast,x,sy,z,*fortress,*def,*hostile_near,gate,players,player_count);
             return 1;
         }
     }

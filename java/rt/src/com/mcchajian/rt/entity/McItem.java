@@ -102,6 +102,8 @@ public class McItem implements Item {
     private static final int FLAG_NO_PLAYER_PICKUP = 1 << 2;
     private static final int FLAG_NO_MOB_PICKUP = 1 << 3;
     private static final int FLAG_NO_AGE = 1 << 4;
+    private static final int FLAG_WITHER_REWARD = 1 << 5;
+    private static final int WITHER_BONUS_TICKS = 6000;
     /** 桥内实体类型分类（entitypool.h：mc_entity_type_item = 2）。 */
     private static final int ENTITY_TYPE_ITEM = 2;
     /** vanilla ItemEntity 默认值（与 itemdrop.h 常量一致）。 */
@@ -476,6 +478,22 @@ public class McItem implements Item {
                                final int pickupDelay, final int dimension, final UUID owner,
                                final java.util.function.Predicate<McItem> prepare,
                                final java.util.function.BooleanSupplier commit) {
+        return spawnPrepared(stack, location, world, pickupDelay, dimension, owner, prepare, commit, 0);
+    }
+
+    /** Publish the extra lifetime before any player or hopper can claim the drop. */
+    public static McItem spawnWitherReward(ItemStack stack, Location position,
+                                          com.mcchajian.rt.bukkit.McWorld world, int dimension) {
+        if (stack == null || stack.isModItem() || stack.getType() != org.bukkit.Material.NETHER_STAR)
+            throw new IllegalArgumentException("Expected a Wither star");
+        return spawnPrepared(stack, position, world, 10, dimension, null, null, null, FLAG_WITHER_REWARD);
+    }
+
+    private static McItem spawnPrepared(final ItemStack stack, final Location location,
+                               final com.mcchajian.rt.bukkit.McWorld world,
+                               final int pickupDelay, final int dimension, final UUID owner,
+                               final java.util.function.Predicate<McItem> prepare,
+                               final java.util.function.BooleanSupplier commit, int initialFlags) {
         if (ITEM_BASE == 0L) {
             throw new IllegalStateException(ITEM_BASE_ERROR);
         }
@@ -530,7 +548,7 @@ public class McItem implements Item {
         UnsafeAccess.putLong(extra + OFF_VY, 0L);
         UnsafeAccess.putLong(extra + OFF_VZ, 0L);
         UnsafeAccess.putLong(extra + OFF_FALL, 0L);
-        UnsafeAccess.putInt(extra + OFF_FLAGS, 0);
+        UnsafeAccess.putInt(extra + OFF_FLAGS, initialFlags);
         UnsafeAccess.putInt(extra + OFF_FIRE, 0);
         UnsafeAccess.putInt(extra + OFF_THROWER, 0);
         writeSidecarPatch(slot, componentPatch);
@@ -1236,6 +1254,7 @@ public class McItem implements Item {
         final byte[] componentPatch = encodeSidecarPatch(stack);
         final int itemSlot = requireItemSlot();
         final long extra = extraAddress(itemSlot);
+        if (UnsafeAccess.getInt(extra + OFF_ITEM_ID) != itemId) clearWitherBonus(extra);
         UnsafeAccess.putInt(extra + OFF_ITEM_ID, itemId);
         UnsafeAccess.putInt(extra + OFF_COUNT, Math.max(1, stack.getAmount()));
         writeSidecarPatch(itemSlot, componentPatch);
@@ -2756,7 +2775,23 @@ public class McItem implements Item {
     @Override
     public void setTicksLived(int p0) {
         if (p0 < 1) throw new IllegalArgumentException("Ticks lived must be positive");
-        UnsafeAccess.putInt(extraAddress(requireItemSlot()) + OFF_AGE, p0);
+        final long extra = extraAddress(requireItemSlot());
+        clearWitherBonus(extra);
+        UnsafeAccess.putInt(extra + OFF_AGE, p0);
+    }
+
+    private static void clearWitherBonus(long extra) {
+        int flags = UnsafeAccess.getInt(extra + OFF_FLAGS);
+        if ((flags & FLAG_WITHER_REWARD) != 0)
+            UnsafeAccess.putInt(extra + OFF_FLAGS, flags & ~FLAG_WITHER_REWARD);
+    }
+
+    /** Item NBT tracks the despawn clock, distinct from the entity tick count. */
+    public int despawnAge() {
+        final long extra = extraAddress(requireItemSlot());
+        int flags = UnsafeAccess.getInt(extra + OFF_FLAGS);
+        if ((flags & FLAG_UNLIMITED_LIFETIME) != 0) return Short.MIN_VALUE;
+        return UnsafeAccess.getInt(extra + OFF_AGE) - ((flags & FLAG_WITHER_REWARD) != 0 ? WITHER_BONUS_TICKS : 0);
     }
 
     @Override

@@ -1,6 +1,7 @@
 """Protocol 774 wither: player-built rituals, atomic callbacks, native AI, metadata and lifecycle."""
 from __future__ import annotations
 import json
+import re
 from pathlib import Path
 import struct
 import time
@@ -189,6 +190,33 @@ def persist(admin,runner):
     return paper(admin,portal=True,hits=0,held=3,source='BUILD_WITHER')
 
 
+def star_clock(admin):
+    result=paper(admin,'star')
+    response=command(admin,'/data get entity @e[type=item,nbt={Item:{id:"minecraft:nether_star"}},limit=1] Age',
+                     'has the following entity data: ').decode('utf8','replace')
+    match=re.search(r'has the following entity data: (-?\d+)',response)
+    check(match,'star age',response)
+    lived=int(result['elapsed'])
+    age=int(match.group(1))
+    check(0<=lived<6000 and lived-6000<=age<0 and age-lived<=-5900,'extended reward',result,age)
+    return dict(result,despawnAge=age)
+
+
+def star_reload(out,args,first):
+    with server(out,args,'star',ADMIN,properties={'difficulty':'normal'},
+                MCCHAJIAN_MOBS_DISABLE='1') as (admin,join):
+        runner=prepare(admin,join)
+        row=star_clock(admin)
+        check(row['despawnAge']>=first['despawnAge'],'reset reward lifetime',row,first)
+        wire=int(row['wire'])
+        check(wait_until(lambda:any(pid==0x61 and (item:=parse_item_entity_data(body)) and
+              item['item_id']==1240 and item['count']==1 for pid,body,_ in runner.packets),5),'missing restored star')
+        start=len(runner.packets)
+        paper(admin,'expire',elapsed=5997)
+        check(wait_until(lambda:removed(runner,start,wire),5),'plugin age override did not expire',row)
+        return row
+
+
 def resume(out,args,last):
     with server(out,args,'resume',ADMIN,properties={'difficulty':'normal'},
                 MCCHAJIAN_MOBS_DISABLE='1') as (admin,join):
@@ -222,7 +250,7 @@ def resume(out,args,last):
         bar=bar_state(runner,0,gone=True)
         witness=bar_state(admin,0,gone=True)
         check(witness['id']==bar['id'],'inconsistent boss UUID',witness,bar)
-        return {'resume':row,'veto':veto,'death':final,'bar':bar,'items':items}
+        return {'resume':row,'veto':veto,'death':final,'bar':bar,'items':items,'reward':star_clock(admin)}
 
 
 def natural(admin,runner):
@@ -278,6 +306,7 @@ def run(args):
         report['natural']=natural(admin,runner)
         report['saved']=persist(admin,runner)
     report.update(resume(out,args,report['saved']))
+    report['rewardReload']=star_reload(out,args,report['reward'])
     path=out/'result.json'
     path.write_text(json.dumps(report,indent=2)+'\n',encoding='utf8')
     print('PASS',len(report),'wither checks',path,flush=True)
