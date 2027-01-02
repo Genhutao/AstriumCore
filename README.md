@@ -6,11 +6,13 @@ AstriumCore 以 Minecraft 1.21.11（协议 774）为默认版本。C++ 处理区
 
 ### 服务器开发入口
 
-最新生存进度见[动物繁殖与跨维度刷怪](docs/audits/2027-01-01-animal-life.md)、[末影之眼寻路](docs/audits/2027-01-01-ender-eyes.md)和[末影龙战斗](docs/audits/2027-01-01-dragon.md)。协议 774 已分段验证要塞寻路、开门、击杀和返回。完整的新档无指令通关仍待验证。
+[当前可玩性和验收范围](docs/audits/2027-01-02-play-status.md) · [开发交接](docs/HANDOVER.md) · [版本覆盖](tools/minecraft-versions/README.md)
 
-- [当前构建与交接](docs/HANDOVER.md)和[实测结果与已知边界](docs/audits/2027-01-01-release.md)
-- [版本验证工具](tools/minecraft-versions/README.md)覆盖显式启用的离线回环适配、代理路径与原生预览。分开统计可写世界、只读预览和代理转接。
-- [区块与登录压测](docs/audits/2026-12-30-play-performance.md)、[存档与世界生成](docs/audits/2026-12-29-world-storage.md)、[容器自动化与计时](docs/audits/2027-01-01-cooking.md)
+协议 774 已用无管理员权限的角色从空背包开始，分段跑通采集、合成、开门、下界狩猎、寻找要塞、击龙、取回首杀经验和回家。续档还验证了用火把收取龙蛋及开箱核对物品。[生存路线](docs/audits/2027-01-01-survival-route.md)记录了固定种子、重试、存档与复现方法。当前仍有玩法、客户端画面、插件接口和跨版本内容需要验证。
+
+- [动物繁殖](docs/audits/2027-01-01-animal-life.md) · [自然刷怪](docs/audits/2027-01-01-mob-spawn.md) · [酿造与投掷药水](docs/audits/2027-01-01-potions.md) · [末影之眼](docs/audits/2027-01-01-ender-eyes.md) · [末影龙](docs/audits/2027-01-01-dragon.md)
+- [区块与登录压测](docs/audits/2026-12-30-play-performance.md) · [存档与世界生成](docs/audits/2026-12-29-world-storage.md) · [容器自动化与计时](docs/audits/2027-01-01-cooking.md)
+- [可写世界直连、只读预览与代理转接](tools/minecraft-versions/README.md)各自有独立的测试范围和验证结果。
 
 ### 插件开发工具链
 
