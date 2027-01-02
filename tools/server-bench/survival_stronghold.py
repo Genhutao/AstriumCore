@@ -205,9 +205,11 @@ def check_history(root, current, *, runtimes=None):
                   and all(row['items'].get(key) == 1 for key in ARMOR_SLOTS.values()),
                   'missing armor or incorrect furnace balance')
         if stage == 'stock':
+            from survival_armor import check_stock_logs
             check(previous and any(tag == 'farm' for tag, _ in last_travel) and
                   not any(tag == 'stock' for tag, _ in last_travel), 'missing farm or reused mine')
-            for name, amount in (('stone', 81), ('iron_ore', 6), ('coal_ore', 1), ('oak_log', 9)):
+            check_stock_logs(previous, row)
+            for name, amount in (('stone', 81), ('iron_ore', 6), ('coal_ore', 1)):
                 check(row['mined'].get(name) == previous['mined'].get(name, 0) + amount,
                       'incorrect shield stock harvest', name)
             check(row['items'].get('RAW_IRON') == 6 and row['items'].get('COAL') == 1

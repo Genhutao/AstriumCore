@@ -26,8 +26,8 @@ from survival_route_probe import PLAYER, Survivor, check, launch, result
 
 sys.path.insert(0, str(ROOT / 'tools' / 'minecraft-versions'))
 from generate_native773 import KEYS
-from release_chunks import bounded, chunk_lighting, compound, palette_values
-from release_wire import RecordedWire, configure, login, login_start, read_join, read_position, teleport_ack
+from release_chunks import boolean, bounded, chunk_lighting, compound, palette_values
+from release_wire import RecordedWire, ReplayWire, configure, login, login_start, read_join, read_position, teleport_ack
 from run_native773 import PACKET_DIGESTS, RELEASE_PROTOCOL, TABLES, TARGET, profile_for
 from viaproxy import MAX_FRAME, Payload
 
@@ -42,7 +42,121 @@ ROUTE_ACTIONS = frozenset(('ACCEPT_TELEPORTATION', 'CHUNK_BATCH_RECEIVED', 'CONT
                            'PLAYER_COMMAND', 'SET_CARRIED_ITEM', 'USE_ITEM', 'USE_ITEM_ON'))
 
 
-def check_trace(root, evidence):
+def check_dimension(protocol, body, *, join):
+    """Read the generator and sea level on the actual, untranslated PLAY frame."""
+    data = Payload(body)
+    if join:
+        data.read(5)  # player id and hardcore
+        if protocol < 764:
+            check(data.unpack('>B')[0] == 0, 'unexpected survival mode')
+            data.read(1)
+        for _ in range(bounded(data, 1024, 'dimension names')):
+            data.string()
+        if protocol < 764:
+            compound(data, named=True)
+        else:
+            for _ in range(3):  # maximum players, view distance, simulation distance
+                data.varint()
+            data.read(3)  # reduced debug, show death screen, limited crafting
+    if protocol <= 758:
+        compound(data, named=True)
+        holder = None
+    else:
+        holder = data.string() if protocol < 766 else data.varint()
+    name = data.string()
+    check(name in ('minecraft:overworld', 'minecraft:the_nether'), 'unexpected world', name)
+    expected = 0 if name == 'minecraft:overworld' else 3
+    check(holder is None or holder == (name if protocol < 766 else expected),
+          'dimension holder mismatch', name, holder)
+    if protocol < 778:
+        data.read(8)
+    if join and protocol < 764:
+        data.varint()
+        data.varint()
+        if protocol >= 757:
+            data.varint()
+        data.read(2)
+    else:
+        mode, previous = (data.varint(), data.varint()) if protocol >= 777 else data.unpack('>BB')
+        check(mode == 0 and previous in ((0, 1) if protocol >= 777 else (0, 255)),
+              'not a survival transfer', mode, previous)
+    if protocol < 778:
+        check(not boolean(data), 'unexpected debug world', name)
+    check(not boolean(data), 'noise world was advertised as flat', name)
+    if not join and protocol < 764:
+        check(data.unpack('>B')[0] == (1 if protocol <= 760 else 3), 'lost transfer flags')
+    if protocol >= 759:
+        check(not boolean(data), 'unexpected death in first expedition')
+    if protocol >= 763:
+        data.varint()  # portal cooldown
+    if protocol >= 768:
+        sea = (data.varint() ^ 0x80000000) - 0x80000000
+        check(sea == (63 if name == 'minecraft:overworld' else 32), 'incorrect sea level', name, sea)
+    if not join and protocol >= 764:
+        check(data.unpack('>B')[0] == 3, 'lost transfer flags')
+    if join and protocol >= 776:
+        check(not boolean(data), 'unexpected session id in offline mode')
+    if join and protocol >= 766:
+        boolean(data)  # secure chat
+    data.finish()
+    return name
+
+
+class SessionEvidence:
+    """Verify the survival claim against packet IDs from the release table."""
+
+    def __init__(self, profile):
+        self.protocol = profile.protocol
+        self.cb = profile.cb
+        self.chunk_id = self.cb['LEVEL_CHUNK' if self.protocol < 757 else 'LEVEL_CHUNK_WITH_LIGHT']
+        self.entity = None
+        self.pending_cursor = False
+        self.inventory = self.normal = self.unprivileged = False
+        self.chunks = []
+
+    def observe(self, pid, body, dimensions):
+        if self.pending_cursor:
+            check(pid == self.cb['CONTAINER_SET_SLOT'] and body == b'\xff\xff\xff\0',
+                  'absent or occupied 1.17 login cursor')
+            self.pending_cursor = False
+        if pid == self.cb['LOGIN']:
+            self.entity = body[:4]
+        elif pid == self.chunk_id:
+            self.chunks.append('N' if dimensions[-1] == 'minecraft:the_nether' else 'O')
+        elif pid == self.cb['PLAYER_COMBAT_KILL']:
+            raise AssertionError('death during survival expedition')
+        elif pid == self.cb['ENTITY_EVENT'] and body[:4] == self.entity:
+            check(len(body) == 5 and not 25 <= body[4] <= 28, 'unexpected operator privilege')
+            self.unprivileged |= body[4] == 24
+        elif pid == self.cb['CHANGE_DIFFICULTY']:
+            check(len(body) == 2 and body[0] == 2, 'expected Normal difficulty throughout')
+            self.normal = True
+        elif pid == self.cb['GAME_EVENT'] and body[:1] == b'\3':
+            check(body == b'\3\0\0\0\0', 'game mode changed during expedition')
+        elif pid == self.cb['CONTAINER_SET_CONTENT'] and not self.inventory:
+            # Every supported codec uses a single zero byte for an empty
+            # stack. 1.17 sends the carried item separately from the 46 slots.
+            data = Payload(body)
+            check(data.varint() == 0, 'unexpected initial menu')
+            if self.protocol == 755:
+                self.pending_cursor = True
+                size, = data.unpack('>H')
+                empty = 46
+            else:
+                data.varint()  # menu revision
+                size = data.varint()
+                empty = 47
+            check(size == 46 and data.read(empty) == bytes(empty), 'initial inventory not empty')
+            data.finish()
+            self.inventory = True
+
+    def finish(self, terrain):
+        check(self.inventory and not self.pending_cursor and self.normal and self.unprivileged,
+              'missing initial inventory, Normal difficulty or non-op permission proof')
+        check(''.join(self.chunks) == terrain, 'actual chunk dimensions differ from report')
+
+
+def check_trace(root, evidence, *, profile=None, expected_frames=None):
     trace = root / TRACE
     protocol = evidence['protocol']
     check(755 <= protocol <= 778 and RELEASE_PROTOCOL.get(evidence['release']) == protocol
@@ -51,12 +165,25 @@ def check_trace(root, evidence):
     with trace.open('rb') as stream:
         check(hashlib.file_digest(stream, 'sha256').hexdigest() == evidence['trace_sha256'],
               'wire recording was modified')
+    dimensions = []
+    session = SessionEvidence(profile) if profile else None
+    play_start = None
+    identifiers = evidence.get('dimension_ids')
+    if profile is not None:
+        trusted = [profile.cb['LOGIN'], profile.cb['RESPAWN']]
+        check(identifiers in (None, trusted), 'dimension packet ids contradict packet table')
+        identifiers = trusted
+    if identifiers is not None:
+        check(isinstance(identifiers, list) and len(identifiers) == 2
+              and all(type(n) is int and 0x20 <= n <= 255 for n in identifiers)
+              and identifiers[0] != identifiers[1], 'incorrect dimension packet ids')
     with gzip.open(trace, 'rb') as stream:
         direction, pid, length = struct.unpack('>cII', stream.read(9))
         check(direction == b'S' and pid == 0 and 0 < length < 512, 'invalid handshake record')
         data = Payload(stream.read(length))
-        check(data.varint() == protocol and data.string() == '127.0.0.1'
-              and data.unpack('>H')[0] and data.varint() == 2, 'handshake contradicts report')
+        check(data.varint() == protocol and data.string() == '127.0.0.1', 'handshake contradicts report')
+        port = data.unpack('>H')[0]
+        check(port and data.varint() == 2, 'invalid survival handshake target')
         data.finish()
         direction, pid, length = struct.unpack('>cII', stream.read(9))
         check(direction == b'S' and pid == 0 and 0 < length < 512
@@ -69,20 +196,54 @@ def check_trace(root, evidence):
             frame_count += 1
             total += length
             check(direction in (b'S', b'C') and frame_count <= 262144 and length <= 2 << 20
-                  and total <= 256 << 20 and len(stream.read(length)) == length, 'invalid capture frame')
+                  and total <= 256 << 20, 'invalid capture frame')
+            body = stream.read(length)
+            check(len(body) == length, 'truncated capture frame')
             if direction == b'S':
                 sent.append(pid)
+                continue
+            if identifiers is not None and pid in identifiers:
+                # Both IDs exceed any LOGIN or CONFIGURATION packet ID on this range.
+                join = pid == identifiers[0]
+                check(join == (not dimensions), 'unexpected Login or Respawn order')
+                if join:
+                    play_start = len(sent)
+                dimensions.append(check_dimension(protocol, body, join=join))
+            if session is not None and dimensions:
+                session.observe(pid, body, dimensions)
+    if expected_frames is not None:
+        check(frame_count == expected_frames, 'decoder and recording frame counts differ')
+    if identifiers is not None:
+        check(dimensions == ['minecraft:overworld', 'minecraft:the_nether', 'minecraft:overworld'],
+              'incorrect dimension sequence', dimensions)
     counts = evidence['outbound']
     check(set(counts) <= ROUTE_ACTIONS and all(type(v) is int and v > 0 for v in counts.values()),
           'unexpected PLAY actions', counts)
     if 'outbound_ids' in evidence:
         ids = evidence['outbound_ids']
         skip = evidence['preplay_sent'] - 2
-        check(0 <= skip <= 64 and set(ids) == set(counts) and len(set(ids.values())) == len(ids)
+        check((play_start is None or skip == play_start)
+              and 0 <= skip <= 64 and set(ids) == set(counts) and len(set(ids.values())) == len(ids)
               and Counter(sent[skip:]) == {ids[key]: n for key, n in counts.items()},
               'recorded PLAY actions differ from report')
+    if profile is not None:
+        # Validate every packet before PLAY, including configuration replies.
+        # A reported preplay_sent count alone must not hide an extra command.
+        with gzip.open(trace, 'rb') as stream:
+            wire = ReplayWire(stream)
+            login(wire, port, profile, PLAYER)
+            if protocol >= 764:
+                configure(wire, profile)
+            check(wire.receive()[0] == identifiers[0], 'unexpected first PLAY packet')
+        session.finish(evidence['terrain'])
+        check('outbound_ids' not in evidence or all(profile.sb[key] == evidence['outbound_ids'][key]
+                                                    for key in counts),
+              'outbound actions contradict packet table')
+        check(Counter(sent[play_start:]) == {profile.sb[key]: n for key, n in counts.items()},
+              'recorded actions contradict packet table')
     check(evidence['terrain'].startswith('O') and 'N' in evidence['terrain']
-          and evidence['terrain'].endswith('O') and counts['ACCEPT_TELEPORTATION'] == 3
+          and evidence['terrain'].endswith('O') and set(evidence['terrain']) <= set('ON')
+          and counts['ACCEPT_TELEPORTATION'] == 3
           and all(counts[key] > 0 for key in ('PLAYER_ACTION', 'CONTAINER_CLICK', 'USE_ITEM_ON')),
           'incomplete survival route trace')
     return trace
@@ -110,7 +271,7 @@ class Adapter:
         self.protocol = protocol
         release = release or ('1.21.11' if protocol == 774 else TARGET[protocol])
         check(RELEASE_PROTOCOL.get(release) == protocol, 'release and wire protocol disagree')
-        # Native 774 needs only its signed packet reference. Every generated
+        # Native 774 needs only its pinned packet reference. Every generated
         # folder contains that same reference, including single-version builds.
         root = directory.resolve()
         self.folder = (next(root.glob('native*-tables/packets-774.json')).parent
@@ -403,17 +564,18 @@ class Client(Survivor):
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         data = dict(protocol=self.protocol, release=self.profile.release, trace_sha256=digest,
                     table_sha256=self.adapter.sha, outbound=dict(self.outbound), terrain=''.join(self.terrain),
+                    dimension_ids=[self.profile.cb['LOGIN'], self.profile.cb['RESPAWN']],
                     outbound_ids={name: self.profile.sb[name] for name in self.outbound},
                     preplay_sent=self.preplay_sent)
         if self.protocol < 767:
             data['structure_protocol'] = self.protocol
-        check_trace(self.path.parent, data)
+        check_trace(self.path.parent, data, profile=self.profile)
         result(f"{self.profile.release} full wire capture, {len(self.terrain)} chunks, "
                f"{sum(self.outbound.values())} PLAY actions and replies")
         return data
 
 
-def replay(root, directory, java, out, *, release=None):
+def replay(root, directory, java, out, *, release=None, tables=None):
     from verify_native773 import official
     from viaproxy import check_java
     from survival_stronghold import verify
@@ -421,12 +583,15 @@ def replay(root, directory, java, out, *, release=None):
     wire = data['wire']
     release = release or wire['release']
     check(RELEASE_PROTOCOL.get(release) == wire['protocol'], 'replay requires the same protocol')
-    path = check_trace(root, wire)
+    profile = Adapter(tables, wire['protocol'], release=release).profile if tables else None
+    path = check_trace(root, wire, profile=profile)
     moves = sum(wire['outbound'].get(key, 0) for key in ('MOVE_PLAYER_POS', 'MOVE_PLAYER_POS_ROT'))
     out.mkdir(parents=True, exist_ok=True)
     checked = official(check_java(java)[0], directory, release, [path], out,
                        expected=(1, 0, moves), terrain=wire['terrain'])
     report = dict(trace=wire['trace_sha256'], protocol=wire['protocol'], recorded_as=wire['release'],
+                  verified_packet_table=profile is not None,
+                  verified_dimensions=profile is not None or 'dimension_ids' in wire,
                   read_as=release, official=checked)
     (out / 'readback.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf8')
     result(f"{release} original codec readback including all {moves} movements")
@@ -437,22 +602,32 @@ def main(adapter=Adapter, versions=VERSIONS, default=770):
     parser.add_argument('--protocol', choices=versions, type=int, default=default)
     parser.add_argument('--release', choices=[r for r, p in RELEASE_PROTOCOL.items() if p in versions],
                         help='Patch release sharing the same protocol for capture or readback')
-    parser.add_argument('--tables', type=Path, help='Parent of the native<protocol>-tables folders')
+    parser.add_argument('--tables', type=Path,
+                        help='Parent of native<protocol>-tables. Also verifies action IDs and dimensions on replay')
     parser.add_argument('--input-first', action='store_true')
     parser.add_argument('--materials', action='store_true')
     parser.add_argument('--fortress', action='store_true')
     parser.add_argument('--bundle', action='store_true')
     parser.add_argument('--readback', type=Path, help='Completed trial folder containing results.json and raw trace')
+    parser.add_argument('--matrix', type=Path, help='Audit independent 1.17–26.4 release runs against a JSON list')
     parser.add_argument('--references', type=Path, help='Parent of verified <release>/server.jar folders')
     parser.add_argument('--java', type=Path, help='Java 21 executable for 1.19–1.21, Java 25 for 26.x')
     parser.set_defaults(stage=None, journey=False, armor=False, via_crystal=False, take_egg=False,
                         eye=False, blaze=False, pearls=False, resume=None)
     args = parser.parse_args()
+    if args.matrix:
+        if not args.tables or any((args.release, args.readback, args.references, args.java, args.materials,
+                                   args.fortress, args.input_first, args.bundle)):
+            parser.error('--matrix requires --tables without play or readback options')
+        from survival_route_matrix import audit
+        audit(args.matrix.resolve(), args.tables.resolve(), args.out.resolve())
+        return
     if args.readback:
-        if not (args.references and args.java) or any((args.tables, args.materials, args.fortress,
+        if not (args.references and args.java) or any((args.materials, args.fortress,
                                                        args.input_first, args.bundle)):
-            parser.error('--readback requires --references and --java only, plus optional --out')
-        replay(args.readback.resolve(), args.references.resolve(), args.java, args.out.resolve(), release=args.release)
+            parser.error('--readback requires --references and --java, without play options')
+        replay(args.readback.resolve(), args.references.resolve(), args.java, args.out.resolve(),
+               release=args.release, tables=args.tables)
         return
     if not args.tables or args.references or args.java:
         parser.error('a live run needs --tables only, use --references and --java with --readback')

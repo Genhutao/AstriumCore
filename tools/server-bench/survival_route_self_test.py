@@ -217,6 +217,70 @@ class RouteTest(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 check_deposit(before, dict(after, **bad))
 
+    def test_shield_stock_uses_chest_surplus_and_keeps_bench_materials(self):
+        from survival_armor import check_stock_logs, stock_logs
+        for cached, planks, sticks, logs, remaining in (
+                (False, 6, 3, 9, 40), (False, 8, 5, 9, 44), (True, 22, 3, 5, 40),
+                (True, 21, 3, 11, 63), (True, 20, 4, 5, 40), (True, 19, 4, 11, 63)):
+            prior = dict(items=dict(OAK_PLANKS=planks, STICK=sticks), mined=dict(oak_log=16))
+            if cached:
+                prior['cache'] = [[0, 'WOODEN_PICKAXE', 1, 14]]
+                prior['mined']['oak_log'] += 6
+            expected = prior['mined']['oak_log'] + logs
+            self.assertEqual(stock_logs(planks, sticks, cached), logs)
+            self.assertGreaterEqual(remaining - 36, 4)
+            items = dict(OAK_PLANKS=remaining, STICK=sticks - 2 + 4 * (sticks < 4))
+            check_stock_logs(prior, dict(items=items, mined=dict(oak_log=expected)))
+            for bad in (dict(items=items, mined=dict(oak_log=expected - 1)),
+                        dict(items=dict(items, STICK=1), mined=dict(oak_log=expected)),
+                        dict(items=dict(items, OAK_PLANKS=remaining + 1), mined=dict(oak_log=expected))):
+                with self.assertRaises(AssertionError):
+                    check_stock_logs(prior, bad)
+
+    def test_release_matrix_counts_distinct_fresh_runs_on_one_build(self):
+        from survival_route_matrix import RELEASES, summarize
+        rows = [dict(release=r, protocol=p, run=i, trace=i, world=i, runtime='a', materials=False,
+                     stock=dict(sessions=1, frames=10, chunks=5, movements=1))
+                for i, (r, p) in enumerate(RELEASES.items())]
+        summary = summarize(rows)
+        self.assertEqual((summary['releases'], summary['protocols'], summary['totals']['frames']),
+                         (35, 24, 350))
+        with self.assertRaises(AssertionError):
+            summarize(rows[:-1])
+        for key in ('run', 'trace', 'world', 'release', 'runtime'):
+            value = 'b' if key == 'runtime' else rows[-1][key]
+            with self.assertRaises(AssertionError):
+                summarize([dict(rows[0], **{key: value}), *rows[1:]])
+
+    def test_survival_replay_rejects_bonus_inventory_and_operator_status(self):
+        from survival_route_compat import SessionEvidence
+        ids = dict(LOGIN=1, ENTITY_EVENT=2, PLAYER_COMBAT_KILL=3, CHANGE_DIFFICULTY=4, GAME_EVENT=5,
+                   CONTAINER_SET_CONTENT=6, CONTAINER_SET_SLOT=7, LEVEL_CHUNK=8, LEVEL_CHUNK_WITH_LIGHT=8)
+        player = struct.pack('>i', 42)
+        for p in (755, 756, 764, 778):
+            world = ['minecraft:overworld']
+            session = SessionEvidence(SimpleNamespace(protocol=p, cb=ids))
+            session.observe(1, player, world)
+            initial = b'\0\0\x2e' + bytes(46) if p == 755 else b'\0\1\x2e' + bytes(47)
+            with self.assertRaises(AssertionError):
+                session.observe(6, initial[:-1] + b'\1', world)
+            session = SessionEvidence(SimpleNamespace(protocol=p, cb=ids))
+            session.observe(1, player, world)
+            session.observe(6, initial, world)
+            if p == 755:
+                with self.assertRaises(AssertionError):
+                    session.observe(7, b'\xff\xff\xff\1', world)
+                session.observe(7, b'\xff\xff\xff\0', world)
+            session.observe(2, player + b'\x18', world)
+            session.observe(4, b'\2\0', world)
+            session.observe(8, bytes(8), world)
+            session.finish('O')
+            for kind, body in ((2, player + b'\x19'), (3, b''), (4, b'\1\0'), (5, b'\3' + struct.pack('>f', 1))):
+                with self.assertRaises(AssertionError):
+                    session.observe(kind, body, world)
+            with self.assertRaises(AssertionError):
+                session.finish('N')
+
     def test_older_stack_readers_keep_damage_and_refuse_unmapped_tags(self):
         from survival_route_compat import Adapter, Payload
         reader = Adapter.__new__(Adapter)
@@ -256,6 +320,41 @@ class RouteTest(unittest.TestCase):
             data = world + (b'\0' * 8 if version < 778 else b'')
             for mode in (0, 1, 3):
                 self.assertEqual(client.read_respawn(data + bytes([mode])), (target.decode(), mode))
+
+    def test_noise_dimension_settings_on_join_and_both_crossings(self):
+        from functional_probe import mcstr
+        from survival_route_compat import check_dimension
+        nbt = b'\x0a\0\0\0'
+        for p in range(755, 779):
+            for join, nether in ((True, False), (False, True), (False, False)):
+                world = 'minecraft:the_nether' if nether else 'minecraft:overworld'
+                with self.subTest(version=p, join=join, world=world):
+                    start = b''
+                    if join:
+                        start = bytes(5) + (b'\0\xff' if p < 764 else b'')
+                        start += b'\1' + mcstr('minecraft:overworld')
+                        start += nbt if p < 764 else b'\x14\4\4\0\1\0'
+                    start += nbt if p <= 758 else mcstr(world) if p < 766 else vi(3 if nether else 0)
+                    start += mcstr(world) + (bytes(8) if p < 778 else b'')
+                    if join and p < 764:
+                        start += b'\x14\4' + (b'\4' if p >= 757 else b'') + b'\0\1'
+                    else:
+                        start += b'\0\xff' if p < 777 else b'\0\1'
+                    if p < 778:
+                        start += b'\0'
+                    middle = b'' if join or p >= 764 else b'\3' if p >= 761 else b'\1'
+                    middle += b'\0' * ((p >= 759) + (p >= 763))
+                    sea = vi(32 if nether else 63) if p >= 768 else b''
+                    tail = (bytes((p >= 766) + (p >= 776)) if join else
+                            b'\3' if p >= 764 else b'')
+                    packet = start + b'\0' + middle + sea + tail
+                    self.assertEqual(check_dimension(p, packet, join=join), world)
+                    with self.assertRaisesRegex(AssertionError, 'advertised as flat'):
+                        check_dimension(p, start + b'\1' + middle + sea + tail, join=join)
+                    if sea:
+                        for wrong in (-63, 63 if nether else 32):
+                            with self.assertRaisesRegex(AssertionError, 'incorrect sea level'):
+                                check_dimension(p, start + b'\0' + middle + vi(wrong) + tail, join=join)
 
     def test_trophy_uses_a_clear_shaft_and_keeps_off_the_exit(self):
         self.r.dimension = 2

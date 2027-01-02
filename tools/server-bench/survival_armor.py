@@ -142,6 +142,28 @@ def extract(r, *, stock=False):
     result(f'returned with {mined["iron_ore"]} raw iron, {mined["coal_ore"]} coal and the replacement pick')
 
 
+def stock_logs(planks, sticks, cached):
+    """Leave 36 planks for shields and four for the stronghold bench."""
+    # Cutting the oak for the storage chest can flood the low western
+    # approach. With its spare boards, one nearby trunk normally suffices.
+    # Otherwise use the dry eastern grove instead of crossing moving water.
+    if not cached:
+        return 9
+    return 5 if planks + 20 - (2 if sticks < 4 else 0) >= 40 else 11
+
+
+def check_stock_logs(previous, current):
+    before = previous['items']
+    sticks = before.get('STICK', 0)
+    planks = before.get('OAK_PLANKS', 0)
+    logs = stock_logs(planks, sticks, 'cache' in previous)
+    crafted = int(sticks < 4)
+    check(current['mined']['oak_log'] == previous['mined']['oak_log'] + logs and
+          current['items']['OAK_PLANKS'] == planks + 4 * logs - 2 * crafted and
+          current['items']['STICK'] == sticks + 4 * crafted - 2,
+          'incorrect shield wood harvest, stick or plank balance', logs)
+
+
 def restock(r):
     """Replenish after a long hunt without reusing either depleted armor branch."""
     from survival_stronghold import eat, walk
@@ -150,9 +172,15 @@ def restock(r):
         walk(r, cell, patrol=bool(r.pocket.total('SHIELD')))
 
     eat(r, target=17)
+    target = stock_logs(r.pocket.total('OAK_PLANKS'), r.pocket.total('STICK'),
+                        any(label == 'cache' for label, _ in r.stops))
+    trees = [(45, 68, -20, 5, (44, 68, -20), 4)]
+    if target == 9:
+        trees.append((40, 71, -23, 4, (40, 71, -22), 3))
+    elif target == 11:
+        trees.append((55, 71, -27, 6, (54, 71, -27), 4))
     logs = 0
-    for x, y, z, height, approach, face in ((45, 68, -20, 5, (44, 68, -20), 4),
-                                             (40, 71, -23, 4, (40, 71, -22), 3)):
+    for x, y, z, height, approach, face in trees:
         move(approach)
         r.select()
         for h in (y + 1, y):
@@ -186,8 +214,9 @@ def restock(r):
         r.pocket.craft('STICK', 4, OAK_PLANKS=[1, 3])
         stick_cost = 2
     r.pocket.close()
-    r.wait_for('OAK_PLANKS', planks + 36 - stick_cost)
-    result('gathered nine new logs for shield supplies')
+    check(logs == target, 'wrong oak harvest', logs, target)
+    r.wait_for('OAK_PLANKS', planks + 4 * logs - stick_cost)
+    result(f'gathered {logs} new logs for shield supplies')
     extract(r, stock=True)
 
 
