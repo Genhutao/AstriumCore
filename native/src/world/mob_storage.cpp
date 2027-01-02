@@ -38,6 +38,9 @@ constexpr char kCommands[] = "MCMOB13\n";
 // Version 14 reserves origin 7 for verified potion offspring. The shape of
 // each row is unchanged. Never reinterpret an invalid earlier origin as valid.
 constexpr char kTrial[] = "MCMOB14\n";
+// V16 stores Wither charge and portal policy. Ephemeral entity numbers and
+// attack targets are never saved. The V15 house ledger can coexist with it.
+constexpr char kWither[] = "MCMOB16\n";
 constexpr char kVillagers[] = "MCMOB15\n";
 constexpr char kPotions[] = "MCMOB12\n";
 constexpr char kHead[] = "MCMOB11\n";
@@ -96,7 +99,9 @@ bool valid(const Record& record) {
         s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
         s.fire_ticks >= 0 && s.head.valid() && s.tipped.valid() && s.explosive.valid() && (!s.explosive.changed() || record.name=="creeper") &&
         s.growth_ticks <= breeding::growth && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
-        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::village &&
+        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::build_wither &&
+        (s.origin != Origin::build_wither || (record.name=="wither" && record.net_type==wither::type &&
+            !s.hatched && !s.cooldown && !s.love_ticks && s.health<=wither::max_health)) &&
         (s.origin != Origin::village || (record.name == "villager" && record.net_type == villager::type &&
             !s.hatched && !s.love_ticks && !s.cooldown)) &&
         (s.origin != Origin::potion || (!s.hatched && !s.cooldown && !s.love_ticks &&
@@ -281,13 +286,15 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::ifstream input(path, std::ios::binary);
     if (size > kMaxSize) {
         char magic[kMagicBytes];
-        if (!input.read(magic,kMagicBytes) || std::memcmp(magic,kVillagers,kMagicBytes)) return false;
+        if (!input.read(magic,kMagicBytes) ||
+            (std::memcmp(magic,kVillagers,kMagicBytes) && std::memcmp(magic,kWither,kMagicBytes))) return false;
         input.seekg(0);
     }
     Bytes bytes(static_cast<std::size_t>(size));
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool village = !std::memcmp(bytes.data(), kVillagers, kMagicBytes);
+    const bool bosses = !std::memcmp(bytes.data(), kWither, kMagicBytes);
+    const bool village = bosses || !std::memcmp(bytes.data(), kVillagers, kMagicBytes);
     const bool trial = village || !std::memcmp(bytes.data(), kTrial, kMagicBytes);
     const bool commands = trial || !std::memcmp(bytes.data(), kCommands, kMagicBytes);
     const bool potions = commands || !std::memcmp(bytes.data(), kPotions, kMagicBytes);
@@ -328,6 +335,19 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
         if (!trial && staged.back().state.origin == Origin::potion) return false;
         if (!village && staged.back().state.origin == Origin::village) return false;
         if (village && !read_villager(reader,staged.back())) return false;
+        auto& row=staged.back();
+        if (!bosses && row.state.origin==Origin::build_wither) return false;
+        if (row.name=="wither") {
+            if (row.net_type!=wither::type || row.state.health>wither::max_health) return false;
+            row.state.boss=std::make_shared<wither::Controller>();
+            if (bosses) {
+                auto& boss=*row.state.boss;
+                std::uint8_t portal{};
+                if (!reader.next(boss.meta.ticks) || boss.meta.ticks<0 ||
+                    !reader.next(portal) || portal>1) return false;
+                boss.portal=portal!=0;
+            }
+        } else if (bosses && row.net_type==wither::type) return false;
     }
     villager::Settlements houses;
     if (village && (!settlements || !read_houses(reader,houses) || !valid_villagers(staged,dimension,houses))) return false;
@@ -370,7 +390,12 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     if (!battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool village = settlements && settlements->persistent();
+    const bool bosses=std::any_of(records.begin(), records.end(), [](const Record& row) {
+        return row.state.boss && (row.state.origin==Origin::build_wither ||
+               row.state.boss->meta.ticks || row.state.boss->portal);
+    });
+    const bool village = bosses || (settlements && settlements->persistent());
+    if (village && !settlements) return false;
     if (village && !valid_villagers(records,dimension,*settlements)) return false;
     const bool trial = village || std::any_of(records.begin(), records.end(), [](const Record& row) {
         return row.state.origin == Origin::potion;
@@ -401,7 +426,7 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = village ? kVillagers : trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = bosses ? kWither : village ? kVillagers : trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
     if (combat) append(bytes,static_cast<std::uint8_t>(extended ? 7 : battle ? 6 : 5));
@@ -462,6 +487,12 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             }
         }
         if (row.state.villager_data) write_villager(bytes,*row.state.villager_data);
+        if ((row.name=="wither")!=!!row.state.boss || (row.net_type==wither::type)!=!!row.state.boss) return false;
+        if (bosses && row.state.boss) {
+            if (row.state.boss->meta.ticks<0 || row.state.health>wither::max_health) return false;
+            append(bytes,row.state.boss->meta.ticks);
+            append(bytes,static_cast<std::uint8_t>(row.state.boss->portal));
+        }
     }
     if (village) write_houses(bytes,*settlements);
     if (extended) encode_arena(bytes,*arena);

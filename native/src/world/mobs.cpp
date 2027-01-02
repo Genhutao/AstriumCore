@@ -131,6 +131,7 @@ struct MobWorld {
     mc::mobs::end::Arena arena;
     mc::mobs::villager::Settlements settlements;
     mc::mobs::villager::District district;
+    std::vector<mc::mobs::wither::Event> wither_events;
 };
 
 MobWorld worlds[mc::mobs::WireIndex::dimensions];
@@ -487,6 +488,7 @@ constexpr DropDef kDrops[] = {
     {"skeleton", 895, 0, 2},       // arrow
     {"stray", 1083, 1, 2},
     {"wither_skeleton", 1083, 1, 2},
+    {"wither", 1240, 1, 1},
     {"creeper", 950, 1, 2},        // gunpowder
     {"spider", 948, 1, 2},         // string
     {"cave_spider", 948, 1, 2},
@@ -614,6 +616,8 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
         resident = new_villager(world,x,y,z);
         if (!resident) { set_error("villager identity exhausted"); return -2; }
     }
+    auto boss = def->id==mc::mobs::wither::type && !restoring ?
+        std::make_shared<mc::mobs::wither::Controller>() : nullptr;
     const bool multipart = def->id == mc::mobs::kDragonType;
     auto parts = multipart ? std::make_shared<mc::mobs::dragon::Pose>() : nullptr;
     auto flight = def->id == mc::mobs::kGhastType ? std::make_shared<mc::mobs::ghast::Flight>() : nullptr;
@@ -638,6 +642,7 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
     m.def = def;
     m.flight = std::move(flight);
     m.villager_data = std::move(resident);
+    m.boss=std::move(boss);
     if (multipart) {
         m.dragon_parts = std::move(parts);
         ++active_dragons;
@@ -1096,6 +1101,7 @@ void mc_mobs_shutdown(void) {
         world.pending.clear();
         world.settlements = {};
         world.district = {};
+        world.wither_events.clear();
         world.births.clear();
         world.breeding = {};
         world.battle = {};
@@ -1604,6 +1610,7 @@ int summon(int dimension, const char* type, double x, double y, double z, SpawnG
 
 #include "trial_spawns.inl"
 #include "villager_state.inl"
+#include "wither_state.inl"
 
 int begin_hatch(int dimension, const char* type, double x, double y, double z, float yaw,
                 int face, bool ageable, std::uint8_t variant) {
@@ -1941,6 +1948,7 @@ static int finish_hit(MobWorld& world, int idx, int rc, double impulse, int loot
         return -1;
     }
     if (infested) *infested = m.tipped.has(PotionTimers::infested);
+    if (m.boss && !m.boss->destroy) m.boss->destroy=20;
     if (m.love_ticks) {
         breeding::reset(m);
         stop_courtship(m);
@@ -2007,6 +2015,8 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
     const int idx = found.index;
     Mob& m = world.mobs[idx];
     if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
+    if (m.boss && (m.boss->meta.ticks>0 || (arrow && !arrow->throwable() &&
+                    m.health<=wither::max_health/2))) return 0;
     HitBox box;
     if (m.pending_spawn || !loaded(world,m.x,m.z) || !contact_box(m,part,box)) return 0;
     if (arrow) {
@@ -2024,6 +2034,7 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
         mcchajian::bridge::hot::combat_attack_resolved(bridge, attacker_pool_slot, m.pool_slot,
             static_cast<float>(damage), false, impulse, m.on_ground, revive_health,
             arrow ? arrow->vx : 0., arrow ? arrow->vz : 0.);
+    if (rc==MC_COMBAT_HIT && m.boss) m.boss->retaliation=attacker_wire;
     if (rc==MC_COMBAT_HIT) enderman::retaliate(world,m,attacker_wire,attacker_uuid);
     return finish_hit(world,idx,rc,impulse,loot_looting,loot_smelts,handled_loot,out_health,out_killed,infested);
 }
@@ -2041,6 +2052,7 @@ int impact_hit(mc_bridge* bridge, int dimension, const mc_mob_view& expected, in
         m.x != expected.x || m.y != expected.y || m.z != expected.z ||
         m.health != expected.health || mc_entity_health(m.pool_slot) != expected.health ||
         !loaded(world,m.x,m.z) || m.health <= 0) return 0;
+    if (m.boss && m.boss->meta.ticks>0) return 0;
     if (m.dragon_parts) impulse = 0;
     int rc;
     if (source_slot >= 0 && source_slot != m.pool_slot) {
@@ -2131,7 +2143,7 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
             const auto extra=(m.charging() ? 1u<<16 : 0u) | (m.bow.seen ? 1u<<17 : 0u) |
                     (static_cast<std::uint32_t>(m.bow.draw)<<18) |
                     (m.focus.screaming ? 1u<<23 : 0u) | (m.focus.stared ? 1u<<24 : 0u) |
-                    (m.origin == Origin::village ? 1u<<25 : 0u);
+                    (static_cast<unsigned>(m.origin)>=8 ? 1u<<25 : 0u);
             rows.push_back(pair(extra | m.cooldown, status));
         }
     };
@@ -2427,6 +2439,8 @@ int take_attacks(int dimension, mc_mob_attack_event* out, int max) {
     return n;
 }
 
+#include "wither_ai.inl"
+
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const mc_mob_player* players, int player_count, std::int64_t day_time,
           const TargetState* targets, SpawnGate gate, bool peaceful, int difficulty, SkyConditions sky) {
@@ -2434,6 +2448,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     auto& world = worlds[dimension];
     world.potions.clear();
     world.district.tasks.clear();
+    world.wither_events.clear();
     world.district.first_slot=world.district.next_slot;
     world.district.next_slot=kMaxMobs;
     world.district.scan_budget=2;
@@ -2532,6 +2547,11 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             m.tipped.advance(m.wire_id,m.pool_slot,m.age_ticks,m.poison_hit,m.regen_hit,world.potions);
         }
 
+        if (m.boss) {
+            wither::step(world,m,players,player_count,targets,difficulty);
+            pool_write_position(m.pool_slot,m.x,m.y,m.z);
+            continue;
+        }
         if (m.origin == Origin::end_battle) {
             const auto next = end::path(m.age_ticks);
             if (!loaded(world, next.x, next.z)) {
@@ -2841,7 +2861,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
 
         // Leaving a farm, going through a portal or logging off must not
         // erase livestock. Only compare with players present in this world.
-        if (m.def && m.def->hostile && !m.hatched && !m.love_ticks && !m.cooldown &&
+        if (!m.boss && m.def && m.def->hostile && !m.hatched && !m.love_ticks && !m.cooldown &&
             player_count>0 && nearest_any>kDespawnRange*kDespawnRange) {
             if (m.out_of_range_ticks<=kDespawnTicks) ++m.out_of_range_ticks;
             if (nearest_any>128.*128. || (m.out_of_range_ticks>kDespawnTicks && rng_next(world)%800u==0)) {

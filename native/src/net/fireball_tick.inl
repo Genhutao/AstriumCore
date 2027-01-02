@@ -146,6 +146,7 @@ struct Cause {
     bool valid() const {
         if (kind==1 || kind==3) return active(wire);
         if (kind==4) return mc::mobs::creeper::active(dimension,wire);
+        if (kind==11) return mc::mobs::wither::active(dimension,wire);
         if (kind==5 || kind==7 || kind==8 || kind==10) return wire==0;
         if (kind==9) {
             const auto* a=projectiles::by_id(wire);
@@ -175,6 +176,8 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
                 double impulse, Vec direction) {
     // Bound dragons have separate crystal-link damage and a durable death
     // record. A general explosion must not commit their reward twice.
+    if (m.net_type==mc::mobs::wither::type &&
+        mc::mobs::wither::invulnerable(cause.dimension,m.wire_id,type==0)) return false;
     if (m.net_type==mc::mobs::kDragonType || !cause.valid() || m.health<=0 || m.pool_slot<0 ||
         mc_combat_hurt_time(m.pool_slot)>0 || !(amount>0) ||
         mc_mobs_pool_slot_of_wire(m.wire_id)!=m.pool_slot) return 0;
@@ -274,14 +277,14 @@ void explode(int dim, int wire, int kind, int actor, bool player, Vec center,
         const auto push=(feet+Vec{0,at.eye_height,0}-center).unit()*impact;
         const CombatMotion motion{push.x,push.y,push.z};
         (void)end_world::hurt(p,type,wire,scale_hostile_damage(damage(impact)),
-                              kind==4 ? "creeper" : kind ? "fireball_explosion" : "end_crystal",&motion);
+                              kind==4 ? "creeper" : kind==11 ? "wither" : kind ? "fireball_explosion" : "end_crystal",&motion);
     }
     if (wire && cause.valid()) {
         static thread_local MobList affected;
         collect(dim,affected);
         for (const auto& m : affected) {
             if (m.net_type==mc::mobs::kDragonType || m.health<=0 ||
-                (kind==4 && static_cast<int>(m.wire_id)==wire)) continue;
+                ((kind==4 || kind==11) && static_cast<int>(m.wire_id)==wire)) continue;
             const Vec feet{m.x,m.y,m.z};
             const auto delta=feet-center;
             const double dist=std::sqrt(delta.length2());

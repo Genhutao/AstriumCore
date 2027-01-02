@@ -5,6 +5,7 @@
 #include "mob_lifecycle.h"
 #include "mob_head.h"
 #include "villager.h"
+#include "wither.h"
 #include "mob_potions.h"
 #include "creeper.h"
 #include "end_arena.h"
@@ -33,6 +34,7 @@ struct State {
     int fire_ticks = 0;
     HeadState head;
     std::shared_ptr<villager::Profile> villager_data;
+    std::shared_ptr<wither::Controller> boss;
     creeper::Settings explosive;
     // Newborns (egg or breeding) keep their remaining loaded growth ticks.
     // Chickens additionally remember their cold/temperate/warm variant.

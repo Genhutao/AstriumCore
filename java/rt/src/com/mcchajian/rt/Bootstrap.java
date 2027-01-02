@@ -2093,6 +2093,18 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
     }
 
+    public static void networkWitherBars(int[] rows) {
+        com.mcchajian.rt.entity.WitherActions.bars(rows);
+    }
+
+    public static long networkWitherPrime(int dimension, int wire) {
+        return com.mcchajian.rt.entity.WitherActions.prime(dimension, wire);
+    }
+
+    public static double networkWitherHeal(int dimension, int wire, int reason, double amount) {
+        return com.mcchajian.rt.entity.WitherActions.regain(dimension, wire, reason, amount);
+    }
+
     public static int networkVillagerCareer(int dimension, int wire, int job) {
         return com.mcchajian.rt.entity.VillagerActions.career(dimension,wire,job);
     }

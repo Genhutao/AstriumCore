@@ -132,6 +132,7 @@
 #include "../world/experience_viewers.h"
 #include "../world/melee_reach.h"
 #include "../world/mob_worlds.h"
+#include "../world/wither.h"
 #include "../world/end_battle.h"
 #include "../world/end_layout.h"
 #include "../world/dragon_egg.h"
@@ -7609,6 +7610,8 @@ bool in_rain(mc_chunk_store* store, int x, int y, int z);
 bool apply(const mc_worldtime& clock, mc_chunk_store* store, std::span<const mc_mob_view> mobs,
            std::uint64_t now);
 }
+void settle_withers(int dimension);
+void publish_wither_bars();
 namespace enderman_tick { void settle(int dim); }
 namespace projectile_tick {
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
@@ -7633,6 +7636,8 @@ namespace {
 
 void interact_mob(const PlaySlotPtr&, int, int, int);
 void settle_villagers(int dimension);
+std::vector<jint> wither_bars;
+bool wither_bars_dirty=false;
 void settle_breeding(int dimension);
 
 struct PendingEntityAttack {
@@ -8455,6 +8460,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
                   world_time ? mc_worldtime_full_time(world_time)/24000 : 0,
                   {home.x,home.y,home.z}});
     settle_villagers(dimension);
+    settle_withers(dimension);
     settle_breeding(dimension);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
@@ -8560,6 +8566,17 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
                 append_play_dragon(changed, static_cast<int>(v.wire_id), hp, static_cast<int>(phase));
             tr.health = hp;
         }
+        if (v.net_type==mc::mobs::wither::type) {
+            mc::mobs::wither::Meta current;
+            mc::mobs::wither::read(dimension,static_cast<int>(v.wire_id),current);
+            const float hp=static_cast<float>(v.health);
+            if (!created && (current!=tr.boss || hp!=tr.health))
+                mob_views::append_wither(changed,v.wire_id,hp,current);
+            tr.boss=current;
+            tr.health=hp;
+            wither_bars.insert(wither_bars.end(),{dimension,static_cast<int>(v.wire_id),
+                                std::bit_cast<jint>(hp),current.ticks});
+        }
         if (v.net_type == mc::mobs::villager::type) {
             const auto current = mc::mobs::villager::appearance(v.wire_id);
             const auto& prev = tr.resident;
@@ -8656,6 +8673,7 @@ void mob_net_tick(const struct mc_worldtime* world_time, std::vector<std::int32_
     for (int dimension = 1; dimension <= 2; ++dimension) {
         tick_mob_dimension(world_time, slots, dimension, mc_store_dimension_store(dimension));
     }
+    if (!wither_bars.empty() || wither_bars_dirty) publish_wither_bars();
 }
 
 // ---------------------------------------------------------------------------
@@ -9804,7 +9822,9 @@ std::size_t queue_container_drops(int x, int y, int z,
 }
 
 void refresh_inventory_view(const PlaySlotPtr& owner,int local);
+namespace wither_ritual { void placed(int,int,int,int,std::uint32_t); }
 #include "block_actions.inl"
+#include "wither_ritual.inl"
 
 // 玩家发言（Player Chat 0x3F 版）：发给全部在线玩家（含发送者自己 = vanilla 回显）。
 std::uint64_t broadcast_play_player_chat(const std::uint8_t sender_uuid[16],
@@ -9937,6 +9957,9 @@ struct ClientStateJni {
     jmethodID dragon_crystal = nullptr;
     jmethodID dragon_melee = nullptr;
     jmethodID dragon_arrow = nullptr;
+    jmethodID wither_bars = nullptr;
+    jmethodID wither_prime = nullptr;
+    jmethodID wither_heal = nullptr;
     jmethodID villager_career = nullptr;
     jmethodID villager_work = nullptr;
     jmethodID animal_love = nullptr;
@@ -10392,6 +10415,9 @@ bool client_state_actions_ensure(std::string& why) {
     jni.dragon_melee = optional("networkPlayerMeleeMobPart",
             "(IIIIILjava/lang/String;DI)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.dragon_arrow = optional("networkArrowDamagePart", "(IIIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
+    jni.wither_bars = optional("networkWitherBars","([I)V");
+    jni.wither_prime = optional("networkWitherPrime","(II)J");
+    jni.wither_heal = optional("networkWitherHeal","(IIID)D");
     jni.villager_career = optional("networkVillagerCareer","(III)I");
     jni.villager_work = optional("networkVillagerWork","(IIZ)V");
     jni.animal_love = optional("networkAnimalLove", "(IIII)I");
@@ -11004,6 +11030,8 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
             sees_mob(attacker, dimension, static_cast<std::int32_t>(mob.wire_id)) &&
             host_player_slot(attacker->entity_id) == attacker_slot && mc_entity_health(attacker_slot) > 0 &&
             mob.pool_slot >= 0 && mc_entity_health(mob.pool_slot) > 0 &&
+            (mob.net_type!=mc::mobs::wither::type || !mc::mobs::wither::invulnerable(
+                dimension,mob.wire_id,arrow && !arrow->throwable())) &&
             mc_combat_hurt_time(mob.pool_slot) <= 0 &&
             !mcchajian::bridge::hot::combat_state()->slots[mob.pool_slot].invulnerable &&
             mcchajian::bridge::hot::entity_position(attacker_slot, &ax, &ay, &az) &&
@@ -11120,6 +11148,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
     if (type==0 && ranged_source>0 && (!shot || !mob_arrow_reachable(*shot,victim))) return MC_COMBAT_INVALID;
     const bool fireball = !shot && ranged_source>0 && fireball_tick::active(ranged_source);
     const bool creeper = type==9 && ranged_source>0 && mc::mobs::creeper::active(dimension,ranged_source);
+    const bool wither = type==9 && ranged_source>0 && mc::mobs::wither::active(dimension,ranged_source);
     HostActionCall call;
     auto& jni = call.jni;
     auto* env = call.env;
@@ -11132,7 +11161,8 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
             ? ranged_source : 0;
         const auto* mob = actor ? mc_mobs_type_by_id(mc_mobs_net_type(actor->wire_id))
                                 : dragon ? mc_mobs_type_by_id(mc::mobs::kDragonType)
-                                : creeper ? mc_mobs_type_by_id(mc::mobs::creeper::type) : nullptr;
+                                : creeper ? mc_mobs_type_by_id(mc::mobs::creeper::type)
+                                : wither ? mc_mobs_type_by_id(mc::mobs::wither::type) : nullptr;
         if (actor && (!mob || !mob->name || mc_mobs_pool_slot_of_wire(actor->wire_id) != actor->pool_slot)) {
             return MC_COMBAT_INVALID;
         }
@@ -11145,7 +11175,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
             event.hit = env->CallStaticObjectMethod(jni.bootstrap_cls, jni.incoming_damage_method,
                 victim->entity_id, type, damage, resistance,
                 actor ? static_cast<jint>(actor->wire_id) : ranged_source,
-                actor ? actor->pool_slot : (dragon || creeper) ? mc_mobs_pool_slot_of_wire(ranged_source) :
+                actor ? actor->pool_slot : (dragon || creeper || wither) ? mc_mobs_pool_slot_of_wire(ranged_source) :
                     (shot ? -3 : fireball ? -2 : -1),
                 name, mob ? static_cast<jdouble>(mob->max_health) : 0.0);
         }
@@ -11172,6 +11202,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
         (shot && !mob_arrow_reachable(*shot,victim)) ||
         (fireball && !fireball_tick::active(ranged_source)) ||
         (creeper && !mc::mobs::creeper::active(dimension,ranged_source)) ||
+        (wither && !mc::mobs::wither::active(dimension,ranged_source)) ||
         (ranged_source && combat_has_pending_teleport(victim->entity_id))) return MC_COMBAT_INVALID;
     before = mc_entity_health(slot);
     if (!(before > 0)) return MC_COMBAT_INVALID;
@@ -20315,6 +20346,7 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
         if (committed) {
             result.committed = true;
             publish_managed_block(request);
+            wither_ritual::placed(dim,x,y,z,request.after);
             WriteBuffer ack;
             append_play_block_changed_ack(ack, request.sequence);
             (void)play_slot_send_frame(slot, ack);
@@ -22263,6 +22295,7 @@ void experience_net_tick() {
 #include "blast_blocks.inl"
 #include "end_fight.inl"
 #include "fireball_tick.inl"
+#include "wither_tick.inl"
 #include "sunlight_tick.inl"
 #include "enderman_tick.inl"
 #include "projectile_tick.inl"
@@ -22448,6 +22481,8 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
 }  // namespace
 
 bool approve_creature_spawn(int dimension, int wire, int origin) {
+    // An event can request the pending boss bar before vetoing the spawn.
+    if (wire>0 && mc_mobs_net_type(wire)==mc::mobs::wither::type) wither_bars_dirty=true;
     HostActionCall call;
     if (!call.jni.creature_spawn) return true; // older runtimes have no spawn listener
     if (!call.env) return false;
@@ -22984,6 +23019,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     }
     const auto chunks_us = split();
     block_actions::drain();
+    wither_ritual::drain();
     play_furnace_tick();
     play_container_tick();
     const auto blocks_us = split();

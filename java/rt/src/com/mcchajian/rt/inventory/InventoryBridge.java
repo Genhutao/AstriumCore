@@ -1312,8 +1312,7 @@ public final class InventoryBridge {
             int state;
             if (clickedFace >= 0) {
                 // 网络路径：先查 NMS 权威放置规则（面 + yaw 分桶）。
-                final int rule = PlacementStateTable.stateFor(
-                        type, clickedFace, PlacementStateTable.yawBucket(playerYaw));
+                final int rule = HeadPlacement.stateFor(type, clickedFace, playerYaw);
                 if (rule == PlacementStateTable.NOT_PLACEABLE) {
                     // vanilla 在该面/该角度放不上（如天花板火把）：明确拒绝，不消耗物品。
                     PlacementStateTable.noteNotPlaceable();
@@ -1448,8 +1447,7 @@ public final class InventoryBridge {
                     if (BlockRegistry.blockOfState(resolved) != blockIndex) return 0L;
                     state = resolved;
                 } else if (clickedFace >= 0) {
-                    final int rule = PlacementStateTable.stateFor(
-                            type, clickedFace, PlacementStateTable.yawBucket(playerYaw));
+                    final int rule = HeadPlacement.stateFor(type, clickedFace, playerYaw);
                     if (rule == PlacementStateTable.NOT_PLACEABLE) {
                         PlacementStateTable.noteNotPlaceable();
                         return 0L;

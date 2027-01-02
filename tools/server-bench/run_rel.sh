@@ -289,6 +289,8 @@ else
       --library "$BRIDGE_ABS"
     run_logged rel-villager-storage 180 python -B -X utf8 tools/server-bench/villager_storage_checks.py \
       --library "$BRIDGE_ABS" --out "$OUT"
+    run_logged rel-wither-storage 180 python -B -X utf8 tools/server-bench/wither_storage_checks.py \
+      --library "$BRIDGE_ABS" --out "$OUT"
     run_logged rel-region-side-parallel 180 python -B -X utf8 native/tests/region_side_parallel_test.py \
       --dll "$BRIDGE_ABS" --out "$OUT"
     run_logged rel-light-parity 240 python -B -X utf8 native/tests/light_flat_parity.py \
@@ -305,6 +307,7 @@ else
     skip rel-itemdrop-physics "bridge or fixture world missing"
     skip rel-potion-storage "bridge or fixture world missing"
     skip rel-villager-storage "bridge or fixture world missing"
+    skip rel-wither-storage "bridge or fixture world missing"
     skip rel-region-side-parallel "bridge or fixture world missing"
     skip rel-light-parity "bridge or fixture world missing"
     skip rel-chunk-metadata "bridge or fixture world missing"
@@ -327,7 +330,7 @@ else
                 difficulty spawner_lifecycle)
   INTERACTION_CHECKS=(mining_tool natural_break field_tool nether_portal portal_travel portal_cooldown spawner blaze_fireball
                       creeper skeleton enderman daylight sunlight placement_receipt entity_exposure end_return
-                      natural_light fishing teleport_order tracking_stream potion mob_effect trial_effect villager villager_trade)
+                      natural_light fishing teleport_order tracking_stream potion mob_effect trial_effect villager villager_trade wither)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \

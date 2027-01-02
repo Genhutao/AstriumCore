@@ -15,6 +15,8 @@
 #include "../world/mob_head.h"
 #include "../world/mob_identity.h"
 #include "../world/villager.h"
+#include "../world/wither.h"
+#include <bit>
 #include "../world/skeleton.h"
 #include "../world/enderman.h"
 #include "../world/blaze.h"
@@ -35,6 +37,7 @@ struct Track {
     std::size_t offset = 0, length = 0;
     mc::mobs::HeadItem head;
     mc::mobs::villager::Appearance resident;
+    mc::mobs::wither::Meta boss;
 };
 
 struct Registry {
@@ -146,8 +149,24 @@ inline void append_villager(WriteBuffer& frame, std::uint32_t wire, const mc::mo
     packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
 }
 
+inline void append_wither(WriteBuffer& frame,std::uint32_t wire,float health,const mc::mobs::wither::Meta& boss) {
+    WriteBuffer payload;
+    payload.append_varint(static_cast<int>(wire));
+    payload.append_u8(9);
+    payload.append_varint(3);
+    payload.append_i32(std::bit_cast<std::int32_t>(health));
+    for (int i=0;i<4;++i) {
+        payload.append_u8(static_cast<std::uint8_t>(16+i));
+        payload.append_varint(1);
+        payload.append_varint(i==3 ? boss.ticks : boss.targets[i]);
+    }
+    payload.append_u8(0xff);
+    packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
+}
+
 inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_view& v,
-                                   const mc::mobs::villager::Appearance& resident = {}) {
+                                   const mc::mobs::villager::Appearance& resident = {},
+                                   const mc::mobs::wither::Meta& boss = {}) {
     if (v.wire_id == 0U || v.wire_id > 0x7FFFFFFFU || v.net_type <= 0) {
         return false;
     }
@@ -161,6 +180,7 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
     }
     mc::net::append_play_add_entity(frame, tpl, v.x, v.y, v.z, v.yaw, v.pitch);
     if (resident.id) append_villager(frame,v.wire_id,resident);
+    if (v.net_type==mc::mobs::wither::type) append_wither(frame,v.wire_id,static_cast<float>(v.health),boss);
     if (v.net_type == 117 && (v.flags & MC_MOB_SLIME_MEDIUM)) {
         WriteBuffer payload;
         payload.append_varint(static_cast<std::int32_t>(v.wire_id));
@@ -250,7 +270,7 @@ public:
         for (const auto id : *next) {
             const auto& track = registry_.entries.at(static_cast<std::uint32_t>(id));
             if (!same && !contains(previous, id)) {
-                append_mob_spawn_frame(output, views_[track.row], track.resident);
+                append_mob_spawn_frame(output, views_[track.row], track.resident, track.boss);
                 if (track.head) append_head(output, id, track.head);
             } else if (track.length != 0) {
                 output.append(changes_.data() + track.offset, track.length);

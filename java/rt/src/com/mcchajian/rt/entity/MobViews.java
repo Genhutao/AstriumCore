@@ -154,6 +154,16 @@ public final class MobViews {
         return entities;
     }
 
+    static int originCode(long traits) {
+        return (int)(traits >>> 19) & 7 | (int)(traits >>> 54) & 8;
+    }
+
+    public static LivingEntity byWire(McWorld world, int wire) {
+        if (wire <= 0 || world == null) return null;
+        var row = snapshot(world, wire);
+        return row.isEmpty() ? null : row.getFirst();
+    }
+
     static org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason origin(int code) {
         return switch (code) {
             case 1 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL;
@@ -164,6 +174,7 @@ public final class MobViews {
             case 6 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.SPAWNER;
             case 7 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.POTION_EFFECT;
             case 8 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN;
+            case 9 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.BUILD_WITHER;
             default -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
         };
     }
@@ -274,12 +285,13 @@ public final class MobViews {
         if (world == null || wire <= 0 || spawnDepth >= 32) return false;
         long[] row = query(world, wire);
         if (row == null || row.length != STRIDE || (int)(row[0] >>> 32) != wire ||
-                (row[7] & PENDING) == 0 || ((row[7] & (1L << 57)) != 0 ? 8 : (row[7] >>> 19) & 7) != reason) return false;
+                (row[7] & PENDING) == 0 || originCode(row[7]) != reason) return false;
         var type = TYPES.computeIfAbsent((int)(row[1] >>> 32), MobViews::describe);
         if (!type.living()) return reason == 2; // preserve non-living /summon entries
         if (reason == 5 && (dimension != 2 || type.entity != EntityType.ENDER_DRAGON)) return false;
         if (reason == 7 && type.entity != EntityType.SILVERFISH && type.entity != EntityType.SLIME) return false;
         if (reason == 8 && (dimension != 0 || type.entity != EntityType.VILLAGER)) return false;
+        if (reason == 9 && type.entity != EntityType.WITHER) return false;
         CombatMob mob = CombatMob.resolve(world,wire,(int)row[0],type.name,type.maxHealth);
         if (mob == null) return false;
         var entity = mob.update(row,0,NativeBridge.unsafeTicks(),type);

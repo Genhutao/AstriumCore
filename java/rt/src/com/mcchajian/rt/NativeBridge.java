@@ -486,6 +486,9 @@ public final class NativeBridge {
     public static native int worldSummonInDimension(String type, double x, double y, double z, int dimension);
 
     /** revision, stable UUID high/low, appearance, profession, level, XP, restocks. */
+    public static native int[] witherState(int dimension, int wire);
+    public static native boolean witherAction(int dimension, int wire, int op, int value);
+
     public static native long[] villagerInfo(int dimension, int wire);
     public static native long villagerMemory(int dimension, int wire, int key, int action, long position);
     public static native boolean villagerShake(int dimension, int wire);

@@ -301,6 +301,8 @@ void drain() {
                 static_cast<int>(action.written_state),action.debit,false)!=1)
             log_net("play placement debit release failed: player=%d slot=%d",action.actor,action.slot);
         if (action.drop_amount>0) drops(action);
+        if (action.break_action<0 && action.result==Result::accepted)
+            wither_ritual::placed(action.dimension,action.x,action.y,action.z,action.written_state);
         completed(action.actor);
     }
 }

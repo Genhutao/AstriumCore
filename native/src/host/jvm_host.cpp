@@ -47,6 +47,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../world/skeleton.h"
 #include "../world/mob_worlds.h"
 #include "../world/villager.h"
+#include "../world/wither.h"
 #include "../world/blast_exposure.h"
 #include "../world/blast_trace.h"
 #include "mcchajian/registry/state.h"
@@ -3233,6 +3234,25 @@ jint JNICALL mc_jni_trialOffspring(JNIEnv* env, jclass, jint dimension, jint lim
 #include "trial_wind.inl"
 #include "villager_bridge.inl"
 
+jintArray JNICALL mc_jni_witherState(JNIEnv* env,jclass,jint dim,jint wire) {
+    MC_JNI_GUARD_BEGIN
+    mc::mobs::wither::Meta data;
+    bool portal=false;
+    if (!world_data_for_java(env,"witherState") || !mc::mobs::wither::read(dim,wire,data,&portal)) return nullptr;
+    const jint row[]{data.ticks,portal ? 1 : 0,data.targets[0],data.targets[1],data.targets[2]};
+    auto out=env->NewIntArray(5);
+    if (out) env->SetIntArrayRegion(out,0,5,row);
+    return out;
+    MC_JNI_GUARD_END(env,"mc_jni_witherState",nullptr)
+}
+
+jboolean JNICALL mc_jni_witherAction(JNIEnv* env,jclass,jint dim,jint wire,jint op,jint value) {
+    MC_JNI_GUARD_BEGIN
+    return world_data_for_java(env,"witherAction") && mc::mobs::wither::action(dim,wire,op,value)
+        ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env,"mc_jni_witherAction",JNI_FALSE)
+}
+
 jstring JNICALL mc_jni_worldLastError(JNIEnv* env, jclass) {
     MC_JNI_GUARD_BEGIN
     const char* err = mc_mobs_last_error();
@@ -5683,6 +5703,15 @@ bool JvmHost::bind_bridge(std::string& error) {
             JNINativeMethod method{const_cast<char*>("villagerMemory"),const_cast<char*>("(IIIIJ)J"),
                                    to_jni_fn(&mc_jni_villagerMemory)};
             rc=env_->RegisterNatives(local,&method,1);
+        } else env_->ExceptionClear();
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local,"witherState","(II)[I")) {
+            JNINativeMethod wither_methods[] = {
+                {const_cast<char*>("witherState"),const_cast<char*>("(II)[I"),to_jni_fn(&mc_jni_witherState)},
+                {const_cast<char*>("witherAction"),const_cast<char*>("(IIII)Z"),to_jni_fn(&mc_jni_witherAction)}
+            };
+            rc=env_->RegisterNatives(local,wither_methods,static_cast<jint>(std::size(wither_methods)));
         } else env_->ExceptionClear();
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {

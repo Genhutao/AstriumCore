@@ -144,7 +144,7 @@ public final class CombatMob implements InvocationHandler {
         long traits = row[i + 7];
         pendingSpawn = (traits & 0x40000) != 0;
         hatchVariant = (int)(traits >>> 16) & 3;
-        spawnOrigin = (traits & (1L << 57)) != 0 ? 8 : (int)(traits >>> 19) & 7;
+        spawnOrigin = MobViews.originCode(traits);
         growthTicks = (int)traits & 0xffff;
         cooldown = (int)(traits >>> 32) & 0xffff;
         charging = (traits & (1L << 48)) != 0;
@@ -321,6 +321,8 @@ public final class CombatMob implements InvocationHandler {
 
     @Override public synchronized Object invoke(Object proxy, Method method, Object[] args) {
         String operation = method.getName();
+        if (type == EntityType.WITHER && WitherActions.handles(operation))
+            return WitherActions.invoke((org.bukkit.entity.Wither)api, operation, args);
         var exposure = EntityExposure.forMethod(operation);
         if (exposure != null) return refresh() && exposure.test(world, state[0], state[1], state[2],
                 width, height, eyeHeight);

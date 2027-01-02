@@ -38,6 +38,10 @@ final class MobDeath {
                 entity.getFireTicks() > 0);
         var drops = loot ? rolls(entity.getName(), killer != null, lootContext, onFire, fallback)
                 : new ArrayList<ItemStack>();
+        if (loot && entity.getType() == org.bukkit.entity.EntityType.WITHER &&
+                drops.stream().noneMatch(stack -> stack.getType() == Material.NETHER_STAR)) {
+            drops.add(new ItemStack(Material.NETHER_STAR));
+        }
         if (loot && killer != null && entity.getType() == org.bukkit.entity.EntityType.GHAST &&
                 hit.getDamageSource().getDamageType() == org.bukkit.damage.DamageType.FIREBALL &&
                 hit.getDamageSource().getDirectEntity() instanceof org.bukkit.entity.LargeFireball &&

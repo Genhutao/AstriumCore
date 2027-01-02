@@ -1,0 +1,11 @@
+name: WitherProbe
+version: "1.0"
+main: probe.WitherProbe
+api-version: "1.21"
+commands:
+  witherprobe:
+    description: Inspect real wither rituals and boss events
+    permission: witherprobe.admin
+permissions:
+  witherprobe.admin:
+    default: op

@@ -149,8 +149,9 @@ public final class FireballEvents {
                 type == 23 ? PotionImpacts.source(world, wire) : source(world, wire);
         if (direct == null && (type == 9 || type == 35)) direct = DragonEvents.crystal(world, wire);
         if (direct == null && type == 9) direct = CreeperActions.source(world, wire);
+        if (direct == null && type == 9) direct = explosionSource(world, wire, 11);
         if (direct == null && !environmental) return -1;
-        var victim = MobViews.byUuid(world, WireEntityUuid.MOB.encode(mob));
+        var victim = MobViews.byWire(world, mob);
         if (victim == null || victim.isDead() || (type == 31 || direct instanceof SmallFireball) &&
                 (CombatMob.fireImmune(victim.getType()) ||
                         victim.hasPotionEffect(org.bukkit.potion.PotionEffectType.FIRE_RESISTANCE))) return -1;
@@ -242,6 +243,7 @@ public final class FireballEvents {
             case 2 -> MobViews.byUuid(world, WireEntityUuid.MOB.encode(wire)) instanceof EnderDragon dragon
                     ? dragon : null;
             case 4 -> CreeperActions.source(world, wire);
+            case 11 -> MobViews.byWire(world, wire) instanceof org.bukkit.entity.Wither wither ? wither : null;
             default -> null;
         };
     }
@@ -249,7 +251,7 @@ public final class FireballEvents {
     /** Post-blast fire is a separate proposal for each candidate, after entity damage and block removal. */
     public static boolean ignite(int dimension, int wire, int kind, int x, int y, int z) {
         var world = level(dimension);
-        if (world == null || wire <= 0 || kind < 0 || kind > 4) return false;
+        if (world == null || wire <= 0 || kind < 0 || kind > 4 && kind != 11) return false;
         if (kind != 3 && BlockIgniteEvent.getHandlerList().getRegisteredListeners().length == 0) return true;
         Entity source;
         if (kind == 3) {
@@ -271,7 +273,7 @@ public final class FireballEvents {
                                int[] xyz) {
         if (wire <= 0 || xyz == null || xyz.length % 3 != 0 || xyz.length > 3 * 65536 ||
                 !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) ||
-                !Float.isFinite(yield) || yield < 0 || kind < 0 || kind > 4 || kind == 3) return null;
+                !Float.isFinite(yield) || yield < 0 || kind < 0 || kind > 4 && kind != 11 || kind == 3) return null;
         var world = level(dimension);
         if (world == null) return null;
         if (EntityExplodeEvent.getHandlerList().getRegisteredListeners().length == 0) {
