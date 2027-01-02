@@ -58,6 +58,9 @@ def itinerary(stage, source):
         return 'EO'
     if stage in ('island', 'crystal', 'perch', 'dragon', 'egg', 'city'):
         return 'E'
+    if stage == 'glide':
+        check(source == 'home', 'glide must follow the verified return from the ship')
+        return 'O'
     check(stage in ('coop', 'reserve', 'iron', 'armor', 'village', 'equipped', 'mine', 'supplies',
                     'stock', 'shields', 'cache', 'farm', 'harvest', 'shaft', 'room', 'frame'),
           'unknown survival leg', stage)
@@ -537,6 +540,9 @@ class Client(Survivor):
 
     def translate(self, pid, body):
         name = self.adapter.clientbound.get(pid)
+        if (self.stage == 'glide' and self.protocol == 774 and name == 'SET_ENTITY_DATA' and
+                fp.read_vi(body)[0] == self.entity_id):
+            return fp.vi(0x61) + body
         if self.entities:
             observation = self.entities.translate(name, body)
             if observation is not None:

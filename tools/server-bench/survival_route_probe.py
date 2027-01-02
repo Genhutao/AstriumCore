@@ -68,7 +68,9 @@ class Survivor(fp.Bot):
 
     def send(self, pid, body=b''):
         if self.state == 'play':
-            check(pid in SURVIVAL_PACKETS, 'unexpected outbound PLAY packet', hex(pid))
+            glide = (pid == 0x29 and getattr(self, 'stage', None) == 'glide'
+                     and body == fp.vi(self.entity_id) + b'\x06\x00')
+            check(pid in SURVIVAL_PACKETS or glide, 'unexpected outbound PLAY packet', hex(pid))
             self.sent[pid] += 1
         super().send(pid, body)
 
