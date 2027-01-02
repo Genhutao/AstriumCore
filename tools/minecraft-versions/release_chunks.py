@@ -136,8 +136,8 @@ def chunk_lighting(data, protocol, sections):
     return sky.bit_count(), block.bit_count()
 
 
-def read_chunk(data, protocol, *, section_count=None, sample_at=None):
-    """Validate the full packet, including the trailing light body if present."""
+def read_chunk(data, protocol, *, section_count=None, sample_at=None, on_tile=None):
+    """Validate the full packet. An optional consumer gets only bounded, validated tile bytes."""
     x, z = data.unpack('>ii')
     full = boolean(data) if protocol < 755 else True
     if 735 <= protocol < 751:
@@ -222,10 +222,16 @@ def read_chunk(data, protocol, *, section_count=None, sample_at=None):
     entities = bounded(data, 65536, 'block entity count')
     budget = [MAX_NBT_TAGS]
     for _ in range(entities):
+        position = kind = None
         if protocol >= 757:
-            data.read(3)  # packed x/z and signed y
-            bounded(data, 0x7fffffff, 'block entity type')
+            offset, y = data.unpack('>Bh')
+            kind = bounded(data, 0x7fffffff, 'block entity type')
+            if on_tile is not None:
+                position = (16*x + (offset >> 4), y, 16*z + (offset & 15))
+        start = data.offset
         compound(data, named=protocol < 764, budget=budget, nullable=protocol >= 757)
+        if on_tile is not None:
+            on_tile(position, kind, bytes(data.data[start:data.offset]))
     light = chunk_lighting(data, protocol, total) if protocol >= 757 else None
     data.finish()
     states.discard(0)

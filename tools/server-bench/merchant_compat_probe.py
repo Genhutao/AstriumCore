@@ -52,17 +52,18 @@ def registry(folder, p):
     # component regardless of whether this release predates data components.
     if p == 774:
         return {key: range(size) for key, size in zip(KEYS,
-                (1505, 157, 0, 104, 0, 0, 0, 43, 0, 0, 0, 25))}
+                (1505, 157, 0, 104, 0, 40, 0, 43, 0, 0, 49, 25))}
     name, digest = ((f'protocol-{p}.bin', DIGESTS[p]) if p in CLASSIC else TABLES[p])
     table = folder / name
     require(sha256_file(table) == digest, f'bad table {p}')
     data = Payload(table.read_bytes())
     require(bytes(data.read(8)) == f'ASTR{p}\x01'.encode(), 'bad registry header')
-    order = {'menu': range(25)}
+    order = {'menu': range(25), 'block_entity_type': range(49)}
     for key in KEYS[:8 if p == 773 else 12]:
         src, dst = data.unpack('>HH')
         values = data.unpack(f'>{src}H')
-        if key not in ('item', 'entity_type', 'data_component_type', 'menu', 'enchantment'):
+        if key not in ('item', 'entity_type', 'data_component_type', 'menu', 'enchantment',
+                       'mob_effect', 'block_entity_type'):
             continue
         reverse = {v: i for i, v in enumerate(values) if v != 65535}
         require(len(reverse) == len(values) - values.count(65535) and max(reverse, default=-1) < dst,

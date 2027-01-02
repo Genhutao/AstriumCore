@@ -192,6 +192,12 @@ final class Protocol754Mojang {
             check(advancements(a).equals(advancements(b)), "changed advancements");
         } else if (packet instanceof rx) {
             check(tagGroups(a).equals(tagGroups(b)), "changed tags");
+        } else if (packet instanceof ow) {
+            // The 1.16 codec serializes the tile's CompoundTag from a map.
+            // Require identical position, action and typed keys and values.
+            check(a.readLong() == b.readLong() && a.readUnsignedByte() == b.readUnsignedByte() &&
+                  Objects.equals(a.l(), b.l()) && !a.isReadable() && !b.isReadable(),
+                  "changed block entity update");
         } else if (packet instanceof pt) {
             for (String k : List.of("a", "b", "c", "d", "e", "f", "g", "h"))
                 check(Objects.deepEquals(field(packet, k), field(again, k)), "terrain changed " + k);

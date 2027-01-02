@@ -507,7 +507,136 @@ void check_shulker(const std::shared_ptr<const Tables>& tables) {
     reject_stack(fields({1,1,1,0,73,0}));
 }
 
+void check_hanging_frame(const std::shared_ptr<const Tables>& tables) {
+    Client client(tables);
+    const int p = tables->protocol();
+    const auto packet = [&](int id) { return p == 773 ? id : tables->client(Registry::clientbound,id); };
+    const int frame = tables->client(Registry::entity, 73);
+    const int elytra = tables->client(Registry::item, 862);
+    require(frame >= 0 && elytra > 0, "missing End ship frame mappings");
+    const auto spawn = [](int protocol, int type) {
+        WriteBuffer b;
+        b.append_varint(47);
+        b.append_i64(2); b.append_i64(3);
+        b.append_varint(type);
+        for (double pos : {23.5, 89.5, -7.5}) b.append_i64(std::bit_cast<std::int64_t>(pos));
+        if (protocol >= 773) b.append_u8(0);
+        b.append_u8(0); b.append_u8(128);
+        if (protocol >= 759) {
+            b.append_u8(128);
+            b.append_varint(2);
+        } else b.append_i32(2);
+        if (protocol < 773) for (int i = 0; i < 3; ++i) b.append_u16(0);
+        return b.raw();
+    };
+    require(convert(client, 0x01, spawn(774,73), p < 759 ? 0 : packet(0x01)) == spawn(p,frame),
+            "hanging frame facing or velocity");
+    const int index = p < 755 ? 7 : 8;
+    auto metadata = fields({47, index, p < 761 ? 6 : 7, 1, elytra});
+    if (p < 766) {
+        // The old item constructor always attaches Damage=0 to a fresh elytra.
+        metadata = join(metadata, p < 764 ? Bytes{1,10,0,0} : Bytes{1,10});
+        metadata = join(metadata, decode_hex("03000644616d6167650000000000"));
+    } else metadata = join(metadata, {0,0});
+    metadata = join(metadata, fields({index + 1,1,3}));
+    metadata.push_back(255);
+    require(convert(client, 0x61, join(fields({47,8,7,1,862,0,0,9,1,3}), {255}),
+                    packet(0x61)) == metadata, "framed elytra or rotation");
+}
+
+void check_beacon(const std::shared_ptr<const Tables>& tables) {
+    Client client(tables);
+    const int p = tables->protocol();
+    const auto packet = [&](Registry direction, int id) { return p == 773 ? id : tables->client(direction, id); };
+    const int select = packet(Registry::serverbound, 0x33);
+    const auto clientbound = [&](int id) { return packet(Registry::clientbound, id); };
+    require(select > 0, "no beacon selection packet");
+    // Authoritative power IDs: speed=0, regeneration=9. The negative
+    // sentinel is encoded as a full five-byte VarInt on 1.16–1.18.
+    const auto raw = [](int first, int second) {
+        WriteBuffer packet_data;
+        packet_data.append_varint(first);
+        packet_data.append_varint(second);
+        return packet_data.raw();
+    };
+    const int first = p < 764 ? 1 : 0;
+    const int other = p < 764 ? 10 : 9;
+    inbound(client, select, p < 759 ? raw(1, 10) : fields({1,first,1,other}), 0x33, {1,0,1,9});
+    inbound(client, select, p < 759 ? raw(1, -1) : fields({1,first,0}), 0x33, {1,0,0});
+    inbound(client, select, p < 759 ? raw(-1, -1) : fields({0,0}), 0x33, {0,0});
+    inbound(client, select, p < 759 ? raw(-2, 10) : Bytes{2,0}, -1);
+    inbound(client, select, p < 759 ? raw(255, 10) : fields({1,255,0}), -1);
+    const auto trailing = p < 759 ? Bytes{1,1,0} : Bytes{0,0,0};
+    PacketView invalid_selection{select, trailing.data(), trailing.size()};
+    std::string why;
+    require(!client.incoming(invalid_selection, why) && !why.empty(), "trailing beacon selection");
+
+    const auto tile = [](int format, int kind, bool active) {
+        WriteBuffer b;
+        const auto name = [&](std::string_view key) {
+            b.append_u16(static_cast<std::uint16_t>(key.size()));
+            b.append(key.data(), key.size());
+        };
+        const auto number = [&](std::string_view key, int n) {
+            b.append_u8(3); name(key); b.append_i32(n);
+        };
+        const auto string = [&](std::string_view key, std::string_view value) {
+            b.append_u8(8); name(key); name(value);
+        };
+        const auto pos = (std::uint64_t{0x3fffffb} << 38) | (std::uint64_t{0x3fffffa} << 12) | 85;
+        b.append_i64(std::bit_cast<std::int64_t>(pos));
+        b.append_varint(kind);
+        b.append_u8(10);
+        if (format < 764) {
+            b.append_u16(0);
+            number("Primary",active ? 1 : -1);
+            number("Secondary",active ? 10 : -1);
+        }
+        number("Levels",active ? 4 : 0);
+        if (format >= 764 && active) {
+            string("primary_effect","minecraft:speed");
+            string("secondary_effect","minecraft:regeneration");
+        }
+        if (format < 755) {
+            string("id","minecraft:beacon");
+            number("x",-5); number("y",85); number("z",-6);
+        }
+        b.append_u8(0);
+        return b.raw();
+    };
+    const int beacon = p < 757 ? 3 : packet(Registry::block_entity, 15);
+    for (bool active : {false,true}) {
+        const auto source = tile(774, 15, active);
+        require(convert(client, 0x06, source, clientbound(0x06)) == tile(p, beacon, active),
+                "wrong beacon effect, position or action byte");
+    }
+    if (p < 764) {
+        auto invalid = tile(774,15,true);
+        invalid[invalid.size()-2] = 'Q';
+        convert(client, 0x06, invalid, -1);
+        invalid = tile(774,15,true);
+        invalid.pop_back();
+        convert(client, 0x06, join(invalid, decode_hex("0300064c6576656c730000000100")), -1);
+    }
+    const Bytes active{5,0,1,0,1}, absent{5,0,2,0,0}, level{5,0,0,0,4};
+    const auto data = [&](const Bytes& packet_data) {
+        return convert(client, 0x13, packet_data, clientbound(0x13));
+    };
+    convert(client, 0x39, {5,9,8,0,1,'B'}, clientbound(0x39));
+    require(data(active) == active && data(level) == level &&
+            data(absent) == (p < 764 ? Bytes{5,0,2,255,255} : absent),
+            "wrong beacon properties");
+    require(data({7,0,2,0,0}) == Bytes{7,0,2,0,0}, "another menu was modified");
+    convert(client, 0x11, {5}, clientbound(0x11));
+    require(data(absent) == absent, "stale beacon properties after close");
+    convert(client, 0x39, {5,9,8,0,1,'B'}, clientbound(0x39));
+    convert(client, 0x39, {5,2,8,0,1,'C'}, clientbound(0x39));
+    require(data(absent) == absent, "recycled beacon menu ID");
+}
+
 void check_merchant(std::shared_ptr<const Tables> tables) {
+    check_hanging_frame(tables);
+    check_beacon(tables);
     check_shulker(tables);
     Client client(tables);
     const auto p = tables->protocol();

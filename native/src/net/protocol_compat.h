@@ -39,6 +39,7 @@ struct Format {
     constexpr bool portal_cooldown() const noexcept { return protocol >= 763; }
     constexpr bool configuration() const noexcept { return protocol >= 764; }
     constexpr bool named_nbt() const noexcept { return protocol < 764; }
+    constexpr bool legacy_effect_ids() const noexcept { return protocol < 764; }
     constexpr bool json_components() const noexcept { return protocol < 765; }
     constexpr bool known_packs() const noexcept { return protocol >= 766; }
     constexpr bool item_components() const noexcept { return protocol >= 766; }
@@ -138,6 +139,7 @@ public:
     bool append_biomes(Reader& input, WriteBuffer& output) const;
     std::string_view legacy_key(Registry key, std::int32_t backend_id) const noexcept;
     int legacy_item(std::string_view name) const noexcept;
+    int legacy_effect(std::string_view name) const noexcept;
     bool damageable(std::int32_t old_id) const noexcept {
         const auto index = static_cast<std::size_t>(old_id);
         return index < damageable_.size() && damageable_[index] != 0;
@@ -212,6 +214,8 @@ private:
     // Only the ordered writer observes dimension changes. Until 1.21.9
     // the stock End dimension has no sky light engine.
     bool omit_end_sky_ = false;
+    // Ordered writer only. Beacon properties share a packet with unrelated menus.
+    int legacy_beacon_window_ = 0;
     // Old clients have a dedicated experience-orb spawn, no chicken
     // variants and, before 1.21.2, different arrow metadata.
     std::unordered_map<int, int> classic_entities_;

@@ -1,26 +1,12 @@
 #!/usr/bin/env python3
 """Carry two filled shulkers across original protocol sessions with one UUID per world."""
-import argparse
-from contextlib import ExitStack
-import json
-import os
-from pathlib import Path
-import shutil
 import struct
-import subprocess
-import time
 
-from merchant_compat_probe import (CLASSIC, EXTRA_RELEASES, LOOPBACK, PATCHES, VERSIONS, Payload, Trader,
-                                   boolean, compile_plugin, environment, field_name, free_ports,
-                                   official, offline_id, require, saved_profile, sha256_file,
-                                   tree_snapshot, vi, write_json)
+from compat_sessions import run_scenario
+from merchant_compat_probe import CLASSIC, Payload, Trader, boolean, field_name, require, saved_profile, vi
 
 PLAYER = 'BoxTraveller'
 RED, BLUE = 596, 593
-VERSIONS_TO_CHECK = {
-    release: p for p in sorted(VERSIONS)
-    for release in PATCHES.get(p, (*EXTRA_RELEASES.get(p, ()), VERSIONS[p]))
-}
 
 
 def legacy_tag(data, kind=10, depth=0):
@@ -439,157 +425,39 @@ def inspect_saved(root, side, mode):
     return items
 
 
-def run(args, group, targets, plugin, cold=False):
-    root = args.out / group
-    stage = root / ('cold' if cold else 'live')
-    classic = group == 'classic'
-    stage.mkdir(parents=True)
-    port = free_ports()[0]
-    options = ['server-ip=' + LOOPBACK, f'server-port={port}', 'online-mode=false',
-               'gamemode=survival' if args.mode == 'survival' else 'gamemode=creative',
-               'network-compression-threshold=256', 'view-distance=2', 'difficulty=peaceful',
-               'spawn-protection=0', 'max-players=4', 'level-name=world', 'pause-when-empty-seconds=-1']
-    (root / 'server.properties').write_text('\n'.join(options) + '\n', encoding='utf8')
-    if not cold:
-        write_json(root / 'ops.json', [dict(name=PLAYER, uuid=str(offline_id(PLAYER)), level=4, bypassesPlayerLimit=False)])
-        (root / 'plugins').mkdir()
-        shutil.copyfile(plugin, root / 'plugins' / plugin.name)
-        if not classic:
-            shutil.copytree(args.world / 'region', root / 'world/region')
-            shutil.copyfile(args.world / 'level.dat', root / 'world/level.dat')
-    cp = os.pathsep.join((str(args.classes), str(args.demo), args.deps_cp.read_text('utf-8-sig').strip()))
-    cmd = [str(args.host), '40', '--fast', '--no-probe', '--classes', cp, '--bind-ip', LOOPBACK,
-           '--net-port', str(port), '--max-players', '4', '--store-area', '2', '--hold-seconds', '480',
-           '--plugins', str(root / 'plugins')]
-    for p in sorted({VERSIONS_TO_CHECK[v] for v in targets} - {774}):
-        cmd += [f'--compat-{p}', str(args.tables / f'native{p}-tables')]
-    if classic:
-        cmd += ['--open-world-754' if cold else '--new-world-754', str(root / 'world')]
-    else:
-        cmd += ['--store-attach', str(root / 'world/region')]
-    env = environment(args.java)
-    env.update(MCCHAJIAN_OPS_JSON=str(root / 'ops.json'))
-    log = stage / 'host.log'
-    with log.open('xb') as stream:
-        host = subprocess.Popen(cmd, cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT)
-    rows = []
-    try:
-        for _ in range(1600):
-            require(host.poll() is None, f'host startup failed: {log}')
-            if b'holding for' in log.read_bytes():
-                break
-            time.sleep(.05)
-        else:
-            raise TimeoutError(log)
-        side = len(targets) % 2 if cold else 0
-        versions = targets[:1] if cold else targets
-        for i, release in enumerate(versions):
-            p = VERSIONS_TO_CHECK[release]
-            with ExitStack() as stack:
-                factory = StatefulTraveller if args.mode == 'state' else Traveller
-                client = factory(args, stage, stack, port, release, p, PLAYER)
-                row = client.transfer(side, not cold and not i, args.mode)
-                side ^= 1
-                if i + 1 == len(versions):
-                    client.command('stop')
-                    require(host.wait(timeout=45) == 0, 'unclean stop')
-            if i + 1 < len(versions):
-                marker = f'unregister player "{PLAYER}"'.encode()
-                for _ in range(300):
-                    if log.read_bytes().count(marker) >= i + 1:
-                        break
-                    time.sleep(.05)
-                else:
-                    raise TimeoutError(f'player not released: {log}')
-            row.update(phase=stage.name, trace_sha256=sha256_file(client.path), saved=inspect_saved(root, side, args.mode))
-            write_json(stage / (release + '.json'), row)
-            rows.append(row)
-            print('PASS', group, stage.name, release, args.mode, 'session', i + 1, flush=True)
-        text = log.read_text('utf8', errors='replace')
-        require(not any(error in text for error in ('encode failed', 'Exception in thread', 'AssertionError',
-                                                     '写回失败')), f'host errors: {log}')
-        return rows
-    finally:
-        if host.poll() is None:
-            host.terminate()
-            host.wait(timeout=20)
+class BoxScenario:
+    schema = 'astrium.compat-box.v1'
+    player = PLAYER
+    modes = ('survival', 'creative', 'reject', 'state')
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.gamemode = 'survival' if mode == 'survival' else 'creative'
+        self.malformed = mode == 'reject'
+        self.box_literals = mode == 'state'
+        self.plugin = (('shulker-state-plugin', 'ShulkerStateProbe') if self.box_literals
+                       else ('box-compat-plugin', 'BoxCompatProbe'))
+        self.client = StatefulTraveller if self.box_literals else Traveller
+
+    def exercise(self, client, index):
+        return client.transfer(index % 2, index == 0, self.mode)
+
+    def saved(self, root, index):
+        return inspect_saved(root, 1 - index % 2, self.mode)
+
+    def verify(self, row, index):
+        p, release = row['protocol'], row['release']
+        clicks = {'state': 2, 'creative': 0}.get(self.mode, 4)
+        require(row['before'] == index % 2 and row['after'] == 1 - index % 2 and
+                row['clicks'] == clicks and row.get('creative', 0) == 4 - clicks and
+                row.get('rejected', 0) == ((6 if p < 766 else 8 if p < 770 else 11) if self.malformed else 0)
+                and (row['red'] >= 3 and row['blue'] >= 3 if not self.box_literals else row['red'] >= 3) and
+                row['receipts'] == ([[0, i, True] for i in range(1, clicks + 1)] if p in CLASSIC else []),
+                f'bad session for {release}')
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('host', 'classes', 'demo', 'deps-cp', 'java', 'java25', 'world', 'tables', 'references',
-                 'readback', 'out'):
-        parser.add_argument('--' + name, type=lambda x: Path(x).resolve(), required=name == 'out')
-    parser.add_argument('--releases', nargs='+', choices=tuple(VERSIONS_TO_CHECK))
-    parser.add_argument('--mode', choices=('survival', 'creative', 'reject', 'state'), default='survival')
-    args = parser.parse_args()
-    if args.mode == 'reject' and (args.readback or args.references):
-        parser.error('rejection probes contain intentionally malformed frames and cannot use stock replay')
-    releases = args.releases or list(VERSIONS_TO_CHECK)
-    require(len(set(releases)) == len(releases), 'duplicate releases')
-    if not args.readback:
-        require(all((args.host, args.classes, args.demo, args.deps_cp, args.java, args.tables, args.world)),
-                'missing host, Java, table or world path')
-        for source in (args.world, args.tables, args.classes, args.demo, args.host.parent):
-            require(not args.out.is_relative_to(source.resolve(strict=True)), 'output inside inputs')
-    if args.references:
-        for release in releases:
-            require(args.java25 if VERSIONS_TO_CHECK[release] >= 775 else args.java, 'missing Java')
-    elif args.readback:
-        parser.error('--readback requires --references')
-    args.out.mkdir(parents=True, exist_ok=False)
-    groups = {group: [v for v in releases if (VERSIONS_TO_CHECK[v] in CLASSIC) == classic]
-              for group, classic in (('classic', True), ('tall', False))}
-    source = args.readback or args.out
-    if not args.readback:
-        before = tree_snapshot(args.world)
-        plugin = (compile_plugin(args, 'shulker-state-plugin', 'ShulkerStateProbe') if args.mode == 'state'
-                  else compile_plugin(args, 'box-compat-plugin', 'BoxCompatProbe'))
-        report = dict(schema='astrium.compat-box.v1', mode=args.mode, host=sha256_file(args.host),
-                      bridge=sha256_file(args.host.with_name('mcchajian_bridge.dll')), plugin=sha256_file(plugin),
-                      classes=tree_snapshot(args.classes), source=before, uuid=str(offline_id(PLAYER)), sessions={})
-        for group, targets in groups.items():
-            if targets:
-                rows = run(args, group, targets, plugin)
-                rows.extend(run(args, group, targets, plugin, cold=True))
-                report['sessions'][group] = rows
-        require(before == tree_snapshot(args.world) and report['classes'] == tree_snapshot(args.classes),
-                'input world or runtime changed')
-        write_json(args.out / 'live.json', report)
-    else:
-        report = json.loads((source / 'live.json').read_text('utf8'))
-    require(report['schema'] == 'astrium.compat-box.v1' and report['uuid'] == str(offline_id(PLAYER)), 'bad evidence')
-    require(report.get('mode', 'survival') == args.mode, 'wrong box probe mode')
-    report['stock'] = {}
-    for group, targets in groups.items():
-        if not targets:
-            continue
-        rows = report['sessions'][group]
-        require([row['release'] for row in rows] == targets + targets[:1], 'incomplete version chain')
-        files = {}
-        for index, row in enumerate(rows):
-            release = row['release']
-            p = VERSIONS_TO_CHECK[release]
-            phase = 'live' if index < len(targets) else 'cold'
-            trace = source / group / phase / (release + '.bin.gz')
-            clicks = {'state': 2, 'creative': 0}.get(args.mode, 4)
-            require(row['phase'] == phase and sha256_file(trace) == row['trace_sha256'] and row['protocol'] == p
-                    and row['before'] == index % 2 and row['after'] == 1 - index % 2 and
-                    row['clicks'] == clicks and row.get('creative', 0) == 4 - clicks and
-                    row.get('rejected', 0) == ((6 if p < 766 else 8 if p < 770 else 11) if args.mode == 'reject' else 0)
-                    and (row['red'] >= 3 and row['blue'] >= 3 if args.mode != 'state' else row['red'] >= 3) and
-                    row['receipts'] == ([[0, i, True] for i in range(1, clicks + 1)] if p in CLASSIC else []),
-                    f'bad session for {release}')
-            files.setdefault(release, []).append(trace)
-        require(inspect_saved(source / group, rows[-1]['after'], args.mode) == rows[-1]['saved'], 'wrong cold inventory')
-        if args.references:
-            for release, traces in files.items():
-                java = args.java25 if VERSIONS_TO_CHECK[release] >= 775 else args.java
-                checked = official(java, args.references, release, traces, args.out,
-                                   expected=(len(traces), 0, len(traces)), box_literals=args.mode == 'state')
-                report['stock'][release] = checked
-                print('PASS stock', release, checked['frames'], 'frames', flush=True)
-    write_json(args.out / 'report.json', report)
+    run_scenario(BoxScenario, __doc__)
 
 
 if __name__ == '__main__':

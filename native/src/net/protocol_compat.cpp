@@ -294,6 +294,12 @@ std::string_view Tables::legacy_key(Registry key, std::int32_t backend_id) const
     return id < names.size() ? std::string_view(names[id]) : std::string_view{};
 }
 
+int Tables::legacy_effect(std::string_view name) const noexcept {
+    const auto& names = tables_[static_cast<unsigned>(Registry::effect)].names;
+    const auto it = std::find(names.begin(), names.end(), name);
+    return it == names.end() ? -1 : static_cast<int>(it - names.begin()) + 1;
+}
+
 int Tables::legacy_item(std::string_view name) const noexcept {
     const auto& names = tables_[static_cast<unsigned>(Registry::item)].names;
     const auto& order = legacy_item_order_;

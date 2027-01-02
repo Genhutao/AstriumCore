@@ -1,5 +1,6 @@
 #include "protocol_compat.h"
 #include "protocol_compat_765.h"
+#include "protocol_compat_beacon.h"
 #include "protocol_compat_component.h"
 #include "protocol_compat_sign.h"
 #include "lp_vec3.h"
@@ -110,7 +111,7 @@ class Payload {
             return true;
         }
         if (mapped < 0) return false;
-        const int origin = !to_backend_ && type == Registry::effect && tables_.protocol() < 764 ? 1 : 0;
+        const int origin = !to_backend_ && type == Registry::effect && tables_.format().legacy_effect_ids() ? 1 : 0;
         out_.append_varint(mapped + prefix + origin);
         if (backend_id) *backend_id = to_backend_ ? mapped : source;
         return true;
@@ -201,19 +202,36 @@ class Payload {
         if (!*in_.current()) return bytes(1);
         if (kind == 7 && tables_.protocol() < 770)
             return sign_projection(in_, out_, tables_.format());
+        if (kind == 15 && tables_.format().legacy_effect_ids())
+            return beacon_wire::legacy_tile(tables_, in_, out_);
         if (kind == 22 && tables_.protocol() <= 765) return classic_gateway();
         return nbt();
     }
 
-    bool block_entity() {
+    bool block_entity(const std::array<std::int32_t, 3>* position = nullptr) {
         int kind{};
         if (tables_.format().split_chunk_light()) {
-            // 1.17 uses an action byte, not a block entity registry ID.
-            // cjq and cjv send actions 9 and 8 from their update packets.
-            if (in_.read_varint(kind) != ok || (kind != 7 && kind != 22)) return false;
-            out_.append_u8(kind == 7 ? 9 : 8);
+            // Through 1.17.1 an action byte selects the tile update.
+            if (in_.read_varint(kind) != ok || (kind != 7 && kind != 15 && kind != 22)) return false;
+            out_.append_u8(kind == 7 ? 9 : kind == 15 ? 3 : 8);
+            if (position) return legacy_identity(kind, *position);
         } else if (!field(Registry::block_entity, 0, &kind)) return false;
         return block_entity_tag(kind);
+    }
+
+    bool live_block_entity() {
+        if (!tables_.format().classic_world()) return bytes(8) && block_entity() && in_.empty();
+        // 1.16's base tile loader also replaces its position from the
+        // document. A public update without x/y/z would move it to 0,0,0.
+        std::int64_t packed{};
+        if (in_.read_i64(packed) != ok) return false;
+        const auto bits = std::bit_cast<std::uint64_t>(packed);
+        const std::array<std::int32_t, 3> position{
+            static_cast<std::int32_t>(packed >> 38), static_cast<std::int32_t>(bits & 4095),
+            static_cast<std::int32_t>(std::bit_cast<std::int64_t>(bits << 26) >> 38)};
+        if (position[1] > 255) return false;
+        out_.append_i64(packed);
+        return block_entity(&position) && in_.empty();
     }
 
     // A 1.17 chunk carries a list of named NBT compounds. Reconstitute
@@ -225,10 +243,14 @@ class Payload {
         std::int32_t kind{};
         if (in_.read_u8(xz) != ok || in_.read_u16(y) != ok || in_.read_varint(kind) != ok || in_.empty())
             return false;
-        const auto id = tables_.legacy_key(Registry::block_entity, kind);
         const auto sy = std::bit_cast<std::int16_t>(y);
-        if (id.empty() || (sections == 24 ? sy < -64 || sy > 319 : sy < 0 || sy > 255)) return false;
-        const std::array<std::int32_t, 3> position{cx * 16 + (xz >> 4), sy, cz * 16 + (xz & 15)};
+        if (sections == 24 ? sy < -64 || sy > 319 : sy < 0 || sy > 255) return false;
+        return legacy_identity(kind, {cx * 16 + (xz >> 4), sy, cz * 16 + (xz & 15)});
+    }
+
+    bool legacy_identity(int kind, const std::array<std::int32_t, 3>& position) {
+        const auto id = tables_.legacy_key(Registry::block_entity, kind);
+        if (id.empty() || in_.empty()) return false;
         const auto start = out_.size();
         if (!*in_.current()) {
             if (!in_.advance(1)) return false;
@@ -2295,7 +2317,7 @@ public:
         return true;
     }
 
-    bool rewrite(int id, bool& changed, int source = -1, int tracked = 0) {
+    bool rewrite(int id, bool& changed, int source = -1, int tracked = 0, int* beacon_window = nullptr) {
         changed = true;
         if (to_backend_) {
             if (tables_.format().pre_1_21_2()) {
@@ -2356,6 +2378,7 @@ public:
                 if (id == 0x19) return interact();
             }
             if (id == 0x32) return value() && in_.empty(); // invalid indices are resynced by the server
+            if (id == 0x33) return beacon_wire::select(tables_, in_, out_);
             if (id == 0x37) return bytes(2) && stack(0, false, false, false, true) && in_.empty();
             if (id == 0x11) return click() && in_.empty();
             if (tables_.protocol() < 770 && (id == 0x08 || id == 0x07)) {
@@ -2370,6 +2393,19 @@ public:
             return id >= 0 && id <= 0x41;
         }
         std::int32_t n{};
+        if (tables_.format().legacy_effect_ids() && beacon_window) {
+            if (id == 0x39) {
+                int menu{};
+                if (!number(n, 127) || !field(Registry::menu, 0, &menu) ||
+                    !chat_component() || !in_.empty()) return false;
+                *beacon_window = menu == 9 ? n : 0;
+                return true;
+            }
+            if (id == 0x30 || id == 0x50 || (id == 0x11 && !in_.empty() && *in_.current() == *beacon_window))
+                *beacon_window = 0;
+            if (id == 0x13 && *beacon_window && !in_.empty() && *in_.current() == *beacon_window)
+                return beacon_wire::property(tables_, in_, out_);
+        }
         if (tables_.format().pre_1_19() && id == kInternalBreakResult) {
             std::uint8_t accepted{};
             return bytes(8) && field(Registry::state) && number(n, 2) && boolean(accepted) && in_.empty();
@@ -2457,7 +2493,7 @@ public:
         }
         if (full_tables_) {
             switch (id) {
-            case 0x06: return bytes(8) && block_entity() && in_.empty();
+            case 0x06: return live_block_entity();
             case 0x07: return bytes(10) && field(Registry::block) && in_.empty();
             case 0x08: return bytes(8) && field(Registry::state) && in_.empty();
             case 0x0d: return tables_.append_biomes(in_, out_);
@@ -2694,6 +2730,7 @@ void Client::confirm_classic_click(WriteBuffer& frames, bool committed) {
 bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::string& why) {
     Reader input(data, length);
     bool omit_end_sky = omit_end_sky_;
+    int beacon_window = legacy_beacon_window_;
     std::array<int, 2> revisions{-2, -2};
     outgoing_.clear();
     std::size_t copied = 0;
@@ -2889,7 +2926,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
                 continue;
             }
         }
-        if (id < 0 || !payload.rewrite(frame.id, changed, -1, tracked) ||
+        if (id < 0 || !payload.rewrite(frame.id, changed, -1, tracked, &beacon_window) ||
             (changed && payload_.size() + varint_size(id) > kMaxPacketLength)) {
             why = "unsupported 774 clientbound PLAY packet or value for " + std::to_string(protocol()) +
                   ": " + std::to_string(frame.id);
@@ -2945,6 +2982,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
         length = outgoing_.size();
     }
     omit_end_sky_ = omit_end_sky;
+    legacy_beacon_window_ = beacon_window;
     if (!tables_->format().menu_state()) {
         for (unsigned i = 0; i < revisions.size(); ++i)
             if (revisions[i] != -2) menu_117_[i].store(revisions[i]);
