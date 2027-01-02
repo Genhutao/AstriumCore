@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -24,6 +25,8 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
+    constexpr bool split_chunk_light() const noexcept { return protocol < 757; }
+    constexpr bool menu_state() const noexcept { return protocol >= 756; }
     constexpr bool pre_1_19() const noexcept { return protocol < 759; }
     constexpr bool pre_1_19_3() const noexcept { return protocol < 761; }
     constexpr bool pre_1_19_4() const noexcept { return protocol < 762; }
@@ -39,7 +42,7 @@ struct Format {
     constexpr bool named_recipes() const noexcept { return protocol < 768; }
     constexpr bool pre_1_21_2() const noexcept { return protocol < 768; }
     constexpr bool counted_palettes() const noexcept { return protocol < 770; }
-    constexpr unsigned direct_biome_bits() const noexcept { return protocol <= 768 ? 6U : 7U; }
+    constexpr unsigned direct_biome_bits() const noexcept { return split_chunk_light() ? 8U : protocol <= 768 ? 6U : 7U; }
     constexpr bool hashed_clicks() const noexcept { return protocol >= 770; }
     constexpr bool fixed_velocity() const noexcept { return protocol <= 772; }
     constexpr bool modern() const noexcept { return protocol >= 775; }
@@ -50,6 +53,8 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{755, "--compat-755", "1.17", "1.17", 2, 85, 0x22},
+    Format{756, "--compat-756", "1.17.1", "1.17.1", 2, 85, 0x22},
     Format{757, "--compat-757", "1.18.1", "1.18/1.18.1", 2, 65, 0x22},
     Format{758, "--compat-758", "1.18.2", "1.18.2", 2, 65, 0x22},
     Format{759, "--compat-759", "1.19", "1.19", 3, 75, 0x1f},
@@ -121,7 +126,7 @@ public:
         const auto index = static_cast<std::size_t>(client_state);
         return index < flags_.size() ? flags_[index] : -1;
     }
-    bool append_chunk_sections(Reader& input, WriteBuffer& output) const;
+    bool append_chunk_sections(Reader& input, WriteBuffer& output, unsigned* section_count = nullptr) const;
     bool append_biomes(Reader& input, WriteBuffer& output) const;
     std::string_view legacy_key(Registry key, std::int32_t backend_id) const noexcept;
     bool damageable(std::int32_t old_id) const noexcept {
@@ -180,6 +185,10 @@ private:
     // Named recipe mutations include all eight settings.
     // Only the ordered writer accesses this copy.
     std::array<std::uint8_t, 8> book_settings_{};
+    // 1.17 has no window revision on the wire. The ordered writer
+    // publishes the last accepted snapshot for the player inventory and
+    // the open menu. The owner consumes it once, after parsing a click.
+    std::array<std::atomic<int>, 2> menu_117_{-1, -1};
     // Only the ordered writer observes dimension changes. Until 1.21.9
     // the stock End dimension has no sky light engine.
     bool omit_end_sky_ = false;

@@ -12,7 +12,7 @@ from run_play393_dual import sha256_file
 from viaproxy import encode_varint
 
 # Item IDs from each pinned stock registry. The crafting table follows the chest.
-CHEST = {757: 245, 758: 245, 759: 256, 760: 256, 761: 263, 762: 275, 763: 277, 764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
+CHEST = {755: 245, 756: 245, 757: 245, 758: 245, 759: 256, 760: 256, 761: 263, 762: 275, 763: 277, 764: 277, 765: 298, 766: 299, 767: 299, 768: 311, 769: 313, 770: 319, 771: 319, 772: 319,
          773: 331, 774: 331, 775: 332, 776: 359, 777: 404, 778: 416}
 CHEST_SIZE = 27
 
@@ -42,8 +42,9 @@ def chest_contents(protocol, owner, players, readback, after):
 
 
 def click(protocol, window, state, slot, button=0, mode=0, *, carried=None, changed=()):
-    require(0 <= window <= 127 and 0 <= state <= 32767, 'invalid click header')
-    body = bytes([window]) + encode_varint(state) + struct.pack('>hB', slot, button) + encode_varint(mode)
+    require(0 <= window <= 127 and (protocol == 755 or 0 <= state <= 32767), 'invalid click header')
+    revision = b'' if protocol == 755 else encode_varint(state)
+    body = bytes([window]) + revision + struct.pack('>hB', slot, button) + encode_varint(mode)
     body += encode_varint(len(changed))
     for index, stack in changed:
         body += struct.pack('>h', index) + predicted_stack(stack, protocol)
@@ -126,11 +127,11 @@ class Stations:
             require(actual == expected, f'{phase} expected {expected}, got {actual}')
             if phase == 'table':
                 self.first_revision = state
-            elif phase == 'stale':
+            elif phase == 'stale' and self.p != 755:
                 require(state != self.first_revision, 'stale click rewound the state')
             elif self.state is not None and phase not in ('open', 'login'):
                 require(state != self.state, f'{phase} did not advance state')
-            row.setdefault('revisions', []).append([phase, state])
+            row.setdefault('revisions', []).append(['outside' if self.p == 755 and phase == 'stale' else phase, state])
             self.state, self.waiting = state, False
 
     def step(self, wire, chunk, row, timestamp):
@@ -180,7 +181,10 @@ class Stations:
         elif phase == 'table':
             action('preview', 37, mode=1)
         elif phase == 'preview':
-            action('stale', 0, mode=1, state=self.first_revision)
+            # 1.17 has no revision to forge. Request an invalid slot and
+            # require the same authoritative result without using an input.
+            action('stale', 99 if self.p == 755 else 0, mode=1, state=self.first_revision,
+                   changed=[(99, None)] if self.p == 755 else ())
         elif phase == 'stale':
             action('batch', 0, mode=1)
         elif phase == 'batch':

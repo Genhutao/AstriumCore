@@ -181,7 +181,7 @@ def extra_tables(directories, protocol):
         return rows[0]
 
     parsers = identical('arguments.txt').decode('ascii').splitlines()
-    require(len(parsers) == (44 if protocol == 757 else 46) and parsers == sorted(set(parsers)),
+    require(len(parsers) == (44 if protocol <= 757 else 46) and parsers == sorted(set(parsers)),
             'wrong command argument names')
     living = identical('living.bin')
     require(len(living) == 113 and set(living) == {0, 1}, 'wrong entity spawn kinds')

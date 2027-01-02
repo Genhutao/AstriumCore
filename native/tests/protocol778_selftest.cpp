@@ -255,12 +255,12 @@ void check_bobber(Client& client, const Tables& tables, int spawn_packet, int me
     // From each pinned release's minecraft:entity_type registry. The
     // owner's runtime ID and the hooked entity's ID are not registry keys.
     constexpr int wire_types[] = {
-        112, 112, 117, 117, 118, 123, 123, 123, 125, 129, 129, 149,
+        112, 112, 112, 112, 117, 117, 118, 123, 123, 123, 125, 129, 129, 149,
         148, 149, 150, 150, 152, 156, 156, 157, 160, 162,
     };
     const int protocol = tables.protocol();
-    require(protocol >= 757 && protocol <= 778, "missing fishing bobber profile");
-    const int type = wire_types[protocol - 757];
+    require(protocol >= 755 && protocol <= 778, "missing fishing bobber profile");
+    const int type = wire_types[protocol - 755];
     require(tables.client(Registry::entity, 156) == type && tables.backend(Registry::entity, type) == 156,
             "fishing bobber entity map");
     auto spawn = [](int kind, int profile) {
@@ -357,7 +357,7 @@ void check_end(int p, const std::filesystem::path& directory) {
     check_end_light(client, p, mapped(0x2f), mapped(0x50));
     if (p < 774) check_effects(client, p, mapped(0x82), mapped(0x4c), mapped(8));
     check_bobber(client, *tables, mapped(1), mapped(0x61));
-    check_sign(client, p, mapped(0x06), p == 773 ? 7 : tables->client(Registry::block_entity, 7));
+    check_sign(client, p, mapped(0x06), p <= 756 ? 9 : p == 773 ? 7 : tables->client(Registry::block_entity, 7));
     if (p == 778) {
         const auto commands = [](bool modern, const std::string& registry) {
             WriteBuffer tree;
@@ -391,11 +391,11 @@ void check_end(int p, const std::filesystem::path& directory) {
         }
     }
     // Release registry IDs, independent of the tables under test.
-    constexpr int sounds[]{402,402,430,430,465,508,517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
-    constexpr int gates[]{513,513,537,537,576,600,603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
-    static_assert(std::size(gates) == 778 - 757 + 1 && std::size(sounds) == std::size(gates));
-    const int sound = sounds[p - 757] + 1;
-    const int breath = p <= 765 ? 8 : p <= 772 ? 7 : p <= 775 ? 8 : 15;
+    constexpr int sounds[]{399,399,402,402,430,430,465,508,517,517,546,576,576,596,602,606,615,615,646,668,697,699,703,501};
+    constexpr int gates[]{513,513,513,513,537,537,576,600,603,603,603,603,603,624,631,635,635,635,665,665,667,667,725,734};
+    static_assert(std::size(gates) == 778 - 755 + 1 && std::size(sounds) == std::size(gates));
+    const int sound = sounds[p - 755] + 1;
+    const int breath = p <= 756 ? 9 : p <= 765 ? 8 : p <= 772 ? 7 : p <= 775 ? 8 : 15;
     const int emitter = breath + 14;
     for (float power : {1.5f, 6.f}) {
         WriteBuffer source, target;
@@ -543,9 +543,9 @@ void check_end(int p, const std::filesystem::path& directory) {
     auto legacy = decode_hex("0a04000341676500000000000000c80a000a45786974506f7274616c03000158000003d0030001590000003f0300015afffffec30001000d457861637454656c65706f72740100");
     if (p < 764) legacy.insert(legacy.begin() + 1, 2, 0);
     require(convert(client, 6, join(join(location,{22}), gateway), mapped(6)) ==
-            join(join(location, fields({p <= 760 ? 20 : p < 768 ? 21 : 22})), p <= 765 ? legacy : gateway), "gateway NBT");
+            join(join(location, fields({p <= 756 ? 8 : p <= 760 ? 20 : p < 768 ? 21 : 22})), p <= 765 ? legacy : gateway), "gateway NBT");
     require(convert(client, 7, join(location, fields({1,0,665})), mapped(7)) ==
-        join(location, fields({1,0,gates[p-757]})), "gateway block event");
+        join(location, fields({1,0,gates[p-755]})), "gateway block event");
     if (p <= 765) {
         gateway[32] = 2;
         convert(client, 6, join(join(location,{22}), gateway), -1);
@@ -683,12 +683,13 @@ void charged_1204(Client& client, int protocol) {
     if (protocol == 762) bow[5] = 0xf1;
     if (protocol == 761) bow[5] = 0xd8;
     if (protocol <= 760) bow[5] = 0xb6;
-    if (protocol <= 758) bow[5] = 0x89;
+    if (protocol <= 758) bow[5] = protocol <= 756 ? 0x88 : 0x89;
     if (protocol < 764) bow.insert(bow.begin() + 9, 2, 0);
+    if (protocol == 755) bow.erase(bow.begin() + 1);
     require(convert(client, 0x5e, charged, protocol <= 758 ? 0x16 : protocol <= 760 ? 0x13 : protocol == 761 ? 0x12 : protocol < 764 ? 0x14 : 0x15) == bow,
             "changed legacy crossbow compound");
     auto creative = Bytes{0,36};
-    creative.insert(creative.end(), bow.begin() + 4, bow.end());
+    creative.insert(creative.end(), bow.begin() + (protocol == 755 ? 3 : 4), bow.end());
     inbound(client, protocol <= 758 ? 0x28 : protocol == 759 ? 0x2a : protocol < 764 ? 0x2b : protocol == 764 ? 0x2e : 0x2f, creative, -1);
     convert(client, 0x5e, fields({1,1339,1,0,47,1,1,895,1,0,3}), -1);
     convert(client, 0x5e, fields({1,1339,1,0,47,1,1,1293,0,0}), -1);
@@ -700,13 +701,13 @@ void charged_1204(Client& client, int protocol) {
 }
 
 void cooldown(Client& client, int protocol, const Tables& tables) {
-    constexpr std::array ids{858,858,897,897,925,948,952,952,990,993,993};
+    constexpr std::array ids{858,858,858,858,897,897,925,948,952,952,990,993,993};
     const int wire = protocol == 773 ? 0x16 : tables.client(Registry::clientbound, 0x16);
     for (int duration : {0,20,65535}) {
         WriteBuffer group;
         group.append_string("minecraft:ender_pearl");
         group.append_varint(duration);
-        const auto wanted = protocol < 768 ? fields({ids.at(protocol - 757),duration}) : group.raw();
+        const auto wanted = protocol < 768 ? fields({ids.at(protocol - 755),duration}) : group.raw();
         require(convert(client, 0x16, group.raw(), wire) == wanted, "incorrect pearl cooldown");
         if (protocol < 768) {
             group.append_u8(0);
@@ -1116,6 +1117,7 @@ struct PacketIds119 {
 };
 constexpr PacketIds119 ids119(int protocol) {
     switch (protocol) {
+    case 755: case 756: return {0x1b,-1,0x25,0x3f,0x33,0x2f,0x62, 0x39,0x4d,0x58,0x38,0x61,0x4f};
     case 757: case 758: return {0x1b,-1,0x25,0x3f,0x33,0x2f,0x63, 0x39,0x4d,0x59,0x38,0x62,0x4f};
     case 759: return {0x18,0x3f,0x22,0x3d,0x31,0x2c,0x64, 0x37,0x4d,0x59,0x36,0x63,0x4f};
     case 760: return {0x1a,0x42,0x24,0x40,0x34,0x2e,0x67, 0x3a,0x50,0x5c,0x39,0x66,0x52};
@@ -1385,7 +1387,129 @@ void before_sequences(Client& client) {
     convert(client, 4, fields({-1}), -1);
 }
 
+void compare_frames(Client& client, const WriteBuffer& input, const WriteBuffer& expected, const char* why) {
+    auto size = input.size();
+    const auto* data = input.data();
+    std::string failure;
+    if (!client.outgoing(data, size, failure)) throw std::runtime_error(failure);
+    require(size == expected.size() && std::equal(expected.raw().begin(), expected.raw().end(), data), why);
+}
+
+void check_menu_117(Client& client) {
+    // A 1.17 click has no stateId field. Bind each window to one committed
+    // outbound state. Neither a short click nor a failed batch may replace it.
+    const auto click = [&](int window, int revision) {
+        const Bytes rest{0, 9, 0, 0, 0, 0};
+        inbound(client, 8, join(fields({window}), rest), 0x11, join(fields({window, revision}), rest));
+    };
+    click(0, -1);
+    WriteBuffer input, expected;
+    packet_append(input, 0x12, fields({0, 17, 2, 0, 0, 1, 1, 0, 0}));
+    packet_append(expected, 0x14, {0, 0, 2, 0, 0});
+    packet_append(expected, 0x16, {255, 255, 255, 1, 1, 1, 0});
+    packet_append(input, 0x14, fields({5, 32767, 0, 9, 0}));
+    packet_append(expected, 0x16, {5, 0, 9, 0});
+    packet_append(input, 0x4b, fields({2, 97, 200}));
+    packet_append(expected, 0x3a, fields({97}));
+    packet_append(expected, 0x3a, fields({200}));
+    compare_frames(client, input, expected, "1.17 cursor or singleton removals");
+    for (auto bad : {fields({5, 1, 2, 0}), fields({5, 32768, 1, 0, 0}), fields({5, -1, 1, 0, 0})})
+        convert(client, 0x12, bad, -1);
+    convert(client, 0x4b, {2, 97}, -1);
+    convert(client, 0x14, {0, 6, 0, 1, 0, 1}, -1);
+    click(6, -1);
+    click(5, 32767);
+    click(5, -1);
+    click(0, 17);
+    click(0, -1);
+    require(convert(client, 0x14, {5, 1, 0, 0, 0}, 0x16) == Bytes{5, 0, 0, 0}, "1.17 single slot");
+    inbound(client, 9, {5}, 0x12, {5});
+    click(5, -1);
+}
+
+void check_chunk_117(Client& client, const Tables& tables) {
+    require(tables.client(Registry::biome, 10) < 0 && tables.client(Registry::biome, 30) == 175 &&
+            tables.client(Registry::biome, 40) == 1 && tables.client(Registry::biome, 62) == 3,
+            "1.17 sparse biome IDs or historical names");
+    // Negative chunk coords, both extreme sections occupied and sparse biome
+    // indices through both a 1-bit palette and the 7-bit direct path.
+    const auto source = [](unsigned count, int biome, int y, const Bytes& nbt) {
+        WriteBuffer body, area;
+        body.append_i32(-1);
+        body.append_i32(2);
+        body.append_varint(0);
+        for (unsigned i = 0; i < count; ++i) {
+            bool solid = i == 0 || i == count-1;
+            area.append_u16(solid ? 4096 : 0);
+            area.append_u8(0);
+            area.append_varint(solid ? 1 : 0);
+            if (i == 0) {
+                for (int n : {1, 2, 30, 40}) area.append_varint(n);
+                area.append_i64(std::bit_cast<std::int64_t>(0xaaaaaaaaaaaaaaaaULL));
+            } else if (i == 1) {
+                area.append_u8(7);
+                for (unsigned cell = 0; cell < 64;) {
+                    std::uint64_t packed = 0;
+                    for (unsigned j = 0; j < 9 && cell < 64; ++j, ++cell)
+                        packed |= (cell % 2 ? 1ULL * 40 : 1ULL * 30) << (7 * j);
+                    area.append_i64(std::bit_cast<std::int64_t>(packed));
+                }
+            } else {
+                area.append_u8(0);
+                area.append_varint(biome);
+            }
+        }
+        body.append_varint(static_cast<int>(area.size()));
+        body.append(area.data(), area.size());
+        body.append_varint(1);
+        body.append_u8(0xf2);
+        body.append_u16(static_cast<std::uint16_t>(y));
+        body.append_varint(1);  // chest at (-1,y,34)
+        body.append(nbt.data(), nbt.size());
+        body.raw().insert(body.raw().end(), 6, 0);
+        return body.raw();
+    };
+    for (int count : {16, 24}) {
+        WriteBuffer input, expected, chunk;
+        const int y = count == 16 ? 255 : -64;
+        const auto raw = source(count, 62, y, {0});
+        packet_append(input, 0x2c, raw);
+        chunk.append_i32(-1);
+        chunk.append_i32(2);
+        chunk.append_varint(1);
+        chunk.append_i64((1LL << (count-1)) | 1);
+        chunk.append_i32(0x0a000000);
+        chunk.append_varint(count * 64);
+        for (int cell = 0; cell < count * 64; ++cell)
+            chunk.append_varint(cell < 128 ? cell % 2 ? 1 : 175 : 3);
+        chunk.append_varint(2 * (2048 + 7));
+        for (int i = 0; i < 2; ++i) {
+            chunk.append_u16(4096);
+            for (int n : {4, 1, 1, 256}) chunk.append_varint(n);
+            chunk.raw().insert(chunk.raw().end(), 2048, 0);
+        }
+        chunk.append_varint(1);
+        auto tag = decode_hex("0a00000800026964000f6d696e6563726166743a636865737403000178ffffffff03000179");
+        chunk.append(tag.data(), tag.size());
+        chunk.append_i32(y);
+        tag = decode_hex("0300017a0000002200");
+        chunk.append(tag.data(), tag.size());
+        packet_append(expected, 0x22, chunk.raw());
+        packet_append(expected, 0x25, fields({-1,2,0,0,0,0,0,0,0}));
+        compare_frames(client, input, expected, "1.17 chunk shape, named block entity or paired light");
+        convert(client, 0x2c, source(count, 62, count == 16 ? -1 : 320, {0}), -1);
+        convert(client, 0x2c, source(count, 10, y, {0}), -1);
+        convert(client, 0x2c, source(count, 62, y, decode_hex("0a030001780000000000")), -1);
+        convert(client, 0x2c, source(count, 62, y, decode_hex("0a080002696400047369676e00")), -1);
+        convert(client, 0x2c, Bytes(raw.begin(), raw.end()-1), -1);
+    }
+    convert(client, 0x2c, source(17, 62, 0, {0}), -1);
+    convert(client, 0x2c, source(25, 62, 0, {0}), -1);
+}
+
 void pre_config(Client& client, const Tables& tables) {
+    if (!tables.format().menu_state()) check_menu_117(client);
+    if (tables.format().split_chunk_light()) check_chunk_117(client, tables);
     const bool classic = tables.format().pre_1_19();
     if (classic) before_sequences(client);
     const bool earlier = tables.protocol() <= 762;
@@ -1398,7 +1522,7 @@ void pre_config(Client& client, const Tables& tables) {
     if (previews && !classic) preview_chat_profile(client, tables.format());
     if (initial) before_damage_registry(client, tables.protocol());
     require(!tables.format().configuration() && tables.format().named_nbt() &&
-        tables.join_registry().size() == (tables.protocol() == 757 ? 23591U : classic ? 23595U : first ? 26837U : previews ? 26831U : initial ? 28019U : earlier ? 32769U : 39164U),
+        tables.join_registry().size() == (tables.protocol() <= 756 ? 31161U : tables.protocol() == 757 ? 23591U : classic ? 23595U : first ? 26837U : previews ? 26831U : initial ? 28019U : earlier ? 32769U : 39164U),
             "embedded registry layout");
     WriteBuffer scratch;
     std::string why;
@@ -1426,13 +1550,15 @@ void pre_config(Client& client, const Tables& tables) {
         tool[5] = damaged[3] = classic ? 0xcc : 0xf0;
         tool[6] = damaged[4] = 5;
     }
+    if (!tables.format().menu_state()) tool.erase(tool.begin() + 1);
     require(convert(client, 0x5e, fields({1,933,0,0}), slot) == tool, "pre-CONFIG default Damage");
     inbound(client, creative, damaged, 0x37, fields({0,36,1,933,1,0,3,7}));
     inbound(client, creative, decode_hex("0024019a06010a03000644616d6167650000000700"), -1);
     inbound(client, creative, decode_hex("0024019a06010a000003000644616d61676500000007010001780000"), -1);
     auto stew = decode_hex("ff00ffff01f808010a0000090007456666656374730a0000000101000845666665637449640a"
                            "03000e4566666563744475726174696f6e0000008c0000");
-    if (earlier) stew[5] = classic ? 0x8a : previews ? 0xb7 : initial ? 0xd9 : 0xf2;
+    if (earlier) stew[5] = tables.protocol() <= 756 ? 0x89 : classic ? 0x8a : previews ? 0xb7 : initial ? 0xd9 : 0xf2;
+    if (!tables.format().menu_state()) stew.erase(stew.begin() + 1);
     require(convert(client, 0x5e, fields({1,1340,1,0,51,1,9,140}), slot) == stew, "one-based stew effect");
     if (previews) {
         require(tables.backend(Registry::menu, 20) < 0 && tables.client(Registry::biome, 5) < 0,
@@ -1526,7 +1652,7 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
             "unexpected state exclusions");
     require(tables.backend(Registry::state, count_states) < 0 && tables.client(Registry::state, 8051) < 0,
             "767 state bound");
-    old_biomes(tables);
+    if (!tables.format().split_chunk_light()) old_biomes(tables);
     require(tables.recipe_display("minecraft:oak_planks") == 838 &&
             tables.recipe_name(838) == "minecraft:oak_planks" &&
             tables.recipe_display("minecraft:iron_chain") == -1 &&
@@ -1551,8 +1677,8 @@ void named_profile(Client& client, const Tables& tables, const char* recipes) {
     require(convert(client, 0x49, fields({2,838,770}), book) == removed.raw(), "named recipe removal");
     convert(client, 0x49, fields({2,838}), -1);
     convert(client, 0x4a, {2,0,0,0,0,0,0,0}, -1);
-    require(convert(client, 0x5e, {0}, slot) == Bytes{0xff,0,0xff,0xff,0}, "old cursor channel");
-    require(convert(client, 0x6a, {4,0}, slot) == Bytes{0xfe,0,0,4,0}, "old inventory channel");
+    require(convert(client, 0x5e, {0}, slot) == (tables.format().menu_state() ? Bytes{0xff,0,0xff,0xff,0} : Bytes{0xff,0xff,0xff,0}), "old cursor channel");
+    require(convert(client, 0x6a, {4,0}, slot) == (tables.format().menu_state() ? Bytes{0xfe,0,0,4,0} : Bytes{0xfe,0,4,0}), "old inventory channel");
     convert(client, 0x6a, {41,0}, -1);
     Bytes time(17, 0);
     Bytes frozen(16, 0);
@@ -1849,7 +1975,7 @@ int main(int argc, char** argv) {
     try {
         if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--end") {
             const auto first = argc == 4 ? std::stoi(argv[3]) : 764;
-            require(first >= 757 && first <= 773, "unsupported first End profile");
+            require(first >= 755 && first <= 773, "unsupported first End profile");
             for (int p = first; p <= 778; ++p) {
                 if (p != 774) check_end(p, std::filesystem::path(argv[2]) / ("native" + std::to_string(p) + "-tables"));
             }
@@ -1861,7 +1987,7 @@ int main(int argc, char** argv) {
         }
         if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--profile") {
             const int protocol = std::stoi(argv[2]);
-            require(protocol >= 757 && protocol <= 772, "expected an early direct profile");
+            require(protocol >= 755 && protocol <= 772, "expected an early direct profile");
             earlier(protocol, argv[3], argc == 5 ? argv[4] : nullptr);
             return 0;
         }

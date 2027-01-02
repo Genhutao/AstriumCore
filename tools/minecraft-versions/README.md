@@ -94,11 +94,12 @@ $world = "$batch/translated-340-02/astrium/backend/world"
 $common = @('--java', $java, '--java25', $java25, '--references', "$batch/references")
 $run = "$batch/direct-matrix"
 python -u -B "$tools/run_native_matrix.py" @common --host $exe --classes java/rt/build/classes `
-    --demo java/demo/build/classes --world $world --out $run --minimum 757 --full
-python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 757 --full
+    --demo java/demo/build/classes --world $world --out $run --minimum 755 --full
+python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/direct-replay" --minimum 755 --full
 ```
 
-- `--minimum 757` 选择 1.18 到 26.4 的 33 个发行版，横跨 22 个协议。测试会给前 27 个账号分配一个共享箱，再为剩余账号放置第二个箱子。每个账号存入不同数量的下界之星，重启后改用其他协议取回。检查包括箱内所有邻近槽位、区块文件和每位玩家的背包。
+- `--minimum 755` 选择 1.17 到 26.4 的 35 个发行版，横跨 24 个协议。测试会给前 27 个账号分配一个共享箱，再为剩余账号放置第二个箱子。每个账号存入不同数量的下界之星，重启后改用其他协议取回。检查包括箱内所有邻近槽位、区块文件和每位玩家的背包。
+- `--minimum 756` 从 1.17.1 开始，共 34 版。使用 `--minimum 757` 可验证从 1.18 开始的 33 个版本。
 - `--minimum 758` 从 1.18.2 开始，共 31 版。
 - `--minimum 759` 从 1.19 开始，共 30 版。
 - `--minimum 760` 从 1.19.1 开始，共 29 版。
@@ -108,10 +109,12 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 - `--full` 追加工作台和共享箱实测、各协议的启动拒绝、三轮世界读写与三人同时在线。`--replay` 不启动宿主，只读取已完成的 PLAY 转录和存档，复核原始 JAR 的包编解码。每个适配发行版独立读取对应原版类库，普通 774 对照使用协议脚本复核。现场拒绝启动用例只在实机阶段执行。
 - 如使用不同构建目录，可增加 `--deps-cp <依赖清单>`，并替换示例中的宿主、Java 类目录和未改动测试世界。切勿把先前运行的 `server/world` 副本用作下一次的输入。
 
-## 1.18 至 1.21.10 原生接入可写的 1.21.11 世界
+## 1.17 至 1.21.10 原生接入可写的 1.21.11 世界
 
 | 普通宿主参数 | 可接入版本 | 动态注册表 | 主要差异 |
 |---|---|---:|---|
+| `--compat-755 <表目录>` | 1.17 | 2 张 85 项 | 分发区块与光照，单独同步光标，按窗口核对上次成功下发的版本号，逐实体删除 |
+| `--compat-756 <表目录>` | 1.17.1 | 2 张 85 项 | 分发区块与光照，旧版方块实体坐标和类型标签，菜单点击自带版本号 |
 | `--compat-757 <表目录>` | 1.18、1.18.1 | 2 张 65 项 | 仅玩家名登录，维度类型直接编码，5 组标签，状态效果编号使用单字节，破坏按位置和动作回执 |
 | `--compat-758 <表目录>` | 1.18.2 | 2 张 65 项 | 仅玩家名登录，维度类型嵌入具名 NBT，生物和物体分包生成，破坏按位置和动作回执 |
 | `--compat-759 <表目录>` | 1.19 | 3 张 75 项 | 登录无 UUID 字段，独立的聊天类型表、玩家消息与系统消息格式 |
@@ -140,11 +143,32 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 
 757 的 1.18 和 1.18.1 分别从原版服务端导出并核对了相同的 152 个 PLAY 包绑定、113 类实体、44 个命令参数类型和 20,342 个可双向映射的方块状态。两版都使用 5 组标签、217 项、2,716 个引用，1,058 条具名配方中 1,000 个键能对应 774。1.18.x 在加入和切换维度时发送完整的维度类型。757 直接从动态注册表读取，758 使用原版的 Holder 编解码。
 
-758 的 1.18.2 官方服务端包含 152 个 PLAY 包绑定、113 类实体、46 个命令参数类型和 20,342 个可双向映射的方块状态。6 组标签共 260 项、2,974 个引用。1,058 条具名配方中 1,000 个键能对应 774。客户端以一条聊天包提交普通消息和斜杠命令。维度切换时，757 至 760 的保留属性字段为布尔值，761 起使用位掩码。旧版不支持深暗之域等新群系，仍拒绝发送无法表示的区块。
+758 的 1.18.2 官方服务端包含 152 个 PLAY 包绑定、113 类实体、46 个命令参数类型和 20,342 个可双向映射的方块状态。6 组标签共 260 项、2,974 个引用。1,058 条具名配方中 1,000 个键能对应 774。客户端以一条聊天包提交普通消息和斜杠命令。维度切换时，755 至 760 的保留属性字段为布尔值，761 起使用位掩码。旧版不支持深暗之域等新群系，仍拒绝发送无法表示的区块。
 
 759 的 1.19 官方服务端有 155 个 PLAY 包绑定和 8 种聊天类型。可双向映射 21,448 个方块状态，使用 11 组 327 个标签、1,089 条配方，其中 1,031 个键可对应 774。登录仅携带玩家名和可选公钥。此版本没有聊天历史回执，适配器只接受无签名、无预览的命令与聊天，按该版格式写入发言者、普通文本与可选的服务端展示内容。旧锻造台仍拒绝转换。
 
+1.17 和 1.17.1 各自使用 151 个 PLAY 包绑定、113 类实体、44 种命令参数、1,100 种物品和 20,342 个可双向映射的方块状态。各有 5 组 201 项标签，分别引用 2,510 和 2,542 个条目。两版原版配方各有 1,058 条，其中 1,000 个键能对应 774。
+
+1.17.x 的原版维度编解码器可读取自定义世界高度。导出器将主世界及其洞穴变体设为 `min_y=-64`、`height=384`，同步修改登录及切换维度时附带的主世界类型，再用相应原版类复读。主世界保留 24 个区段和 1,536 个群系采样，下界及末地各为 16 段和 1,024 个采样。区块和光照逐对发送，方块实体的类型、绝对坐标存入具名 NBT。原版群系编号在 0 至 175 间有间隙，只使用原始注册条目，并根据 1.18 的更名记录恢复旧名。774 的 65 种群系可表达 55 种，缺少深暗之域、樱花树林等 10 种，包含这些内容的区块会拒绝发送。
+
+1.17 的点击包没有菜单版本号。适配器给随身背包和打开的容器分别保留最近一次成功下发的版本，一次点击只能使用一次。同批提前到达且没有可用版本的点击按过期请求重同步，关闭容器会清除菜单记录。整窗内容与手中物品分两个包发送。实服探针用越界的预测槽位触发拒绝并检查完整回滚，1.17.1 开始按原版包格式传递版本号并测试过期点击。
+
+1.16.4 与 1.16.5（754）保持独立预览。两版原版客户端的 `brx.b(int)` 均将 `y < 0` 或 `y >= 256` 判为越界，`cgh` 只分配 16 个区段。该版本的 `logical_height` 无法改变这个限制，因此没有让 754 直接写入 384 格高的普通主世界。
+
 以下记录来自本机隔离副本。协议客户端直连回环宿主，原版 JAR 复读录制的帧。未测试图形客户端或对外监听。本机 `build/tmp/continuation/versions/` 下的证据文件不随仓库分发。
+
+| 755 和 756 接入后的核验 | 结果 |
+|---|---|
+| 1.17 与 1.17.1 | 两版各通过 12 个启动拒绝用例（[755](../../build/tmp/continuation/versions/acceptance-755/guard755-arena33ca.json)、[756](../../build/tmp/continuation/versions/acceptance-755/guard756-arena33ca.json)）及三轮 10 次登录与存档（[755](../../build/tmp/continuation/versions/acceptance-755/755-arena33ca.json)、[756](../../build/tmp/continuation/versions/acceptance-755/756-arena33ba.json)）。[1.17](../../build/tmp/continuation/versions/acceptance-755/755-arena33ca-stock1.json) 与 [1.17.1 原版复读](../../build/tmp/continuation/versions/acceptance-755/756-arena33ba-stock1.json)分别为 1,693 和 1,683 帧，各 702 个区块。 |
+| 与 774、778 同服 | [755 组](../../build/tmp/continuation/versions/acceptance-755/mix755-arena33ca.json)和[756 组](../../build/tmp/continuation/versions/acceptance-755/mix756-arena33ba.json)各 5 次会话，含实体、姿态、聊天、建造、他人破坏与重登。[755 组](../../build/tmp/continuation/versions/acceptance-755/mix755-arena33ca-stock1.json)与[756 组原版复读](../../build/tmp/continuation/versions/acceptance-755/mix756-arena33ba-stock1.json)分别为 833 和 831 帧，各 351 个区块。 |
+| 旧版逐块破坏回执 | [1.17](../../build/tmp/continuation/versions/acceptance-755/legacy-actions-l_3kdydg.json) 和 [1.17.1](../../build/tmp/continuation/versions/acceptance-755/legacy-actions-ol8jg3mh.json)分别核对 23 条回执，含延迟取消、恢复、重复操作、排队与创造模式单击破坏，原版复读分别为 475 和 464 帧。 |
+| 35 个发行版重启换版 | [背包](../../build/tmp/continuation/versions/acceptance-755/wood755-arena33cb.json)、[可疑炖菜](../../build/tmp/continuation/versions/acceptance-755/stew755-arena33cb.json)、[工作台和共享箱](../../build/tmp/continuation/versions/acceptance-755/stations755-arena33cb.json)合计 210 次会话。34 个适配发行版[前两轮](../../build/tmp/continuation/versions/acceptance-755/wood755-arena33cb-stock1.json)及[第三轮](../../build/tmp/continuation/versions/acceptance-755/stations755-arena33cb-stock1.json)共 204 份原版复读、40,298 帧、23,868 个区块和 1,088 份物品栏。 |
+| 24 个协议的投射物 | [非管理员射手与 774 观察端](../../build/tmp/continuation/versions/acceptance-755/projectile-compat-ovazrqd_.json)验证 264 个投射物，[原版复读](../../build/tmp/continuation/versions/acceptance-755/projectile-compat-ovazrqd_-stock1.json)共 72,369 帧、1,309 个区块。 |
+| 24 个协议的状态效果 | [施加并清除](../../build/tmp/continuation/versions/acceptance-755/effects-kve54myr.json)共 264 组，其中 175 组有图标、89 组对应客户端不提供图标。所有连接都能继续执行在线列表查询。[原版复读](../../build/tmp/continuation/versions/acceptance-755/effects755-stock1.json)共 3,259 帧。 |
+| 跨维度同场 | [24 个协议的 25 个观察端](../../build/tmp/continuation/versions/acceptance-755/end-compat-lnyi19s8.json)含 774 两种核心包选择，验证下界门往返、恶魂火球破坏玻璃、末地传送门、十根晶柱、龙战及折跃门。[原版复读](../../build/tmp/continuation/versions/acceptance-755/end-compat-lnyi19s8-stock1.json)共 65,752 帧、7,934 个区块。 |
+| 告示牌和管理员 | 755、756、757、774、778 的[告示牌编辑与重登](../../build/tmp/continuation/versions/acceptance-755/signs-arena33cp2.json)覆盖 11 次会话、8 个无效用例，[原版复读](../../build/tmp/continuation/versions/acceptance-755/signs-arena33cp2-stock.json)共 2,227 帧。[管理员命令树](../../build/tmp/continuation/versions/acceptance-755/operators-arena33cp2.json)每版 221 个节点，[复读](../../build/tmp/continuation/versions/acceptance-755/operators-arena33cp2-stock.json)共 1,174 帧。 |
+
+原版复读为每份双向记录保留每帧 2 MiB 上限。为支持完整生存路线，单份记录最多读取 262,144 帧，同时限制解压后的总计 256 MiB（含帧头）。
 
 | 757 接入后的核验 | 结果 |
 |---|---|
@@ -202,6 +226,10 @@ python -u -B "$tools/run_native_matrix.py" @common --replay $run --out "$batch/d
 ```powershell
 $play = @('--host', $exe, '--classes', 'java/rt/build/classes', '--demo', 'java/demo/build/classes',
           '--tables', "$run/tables", '--world-dir', 'fixtures/world-20261209')
+foreach ($protocol in @(755, 756)) {
+    python -u -B "$tools/legacy_action_probe.py" @play --protocol $protocol --references "$batch/references" --java $java --out "$batch/actions-$protocol"
+    if ($LASTEXITCODE) { throw "Break receipts failed on protocol $protocol" }
+}
 foreach ($release in @('1.18', '1.18.1')) {
     python -u -B "$tools/legacy_action_probe.py" @play --protocol 757 --release $release --references "$batch/references" --java $java --out "$batch/actions-$release"
     if ($LASTEXITCODE) { throw "Break receipts failed on $release" }
@@ -222,9 +250,9 @@ $trace = (Get-ChildItem "$batch/dimensions" -Directory -Filter 'end-compat-*' | 
 python -u -B "$tools/end_compat_probe.py" @play @common --replay $trace --stock-out "$batch/dimensions-stock"
 ```
 
-适配器只会略去旧客户端没有的状态效果图标及移除提示。757、758 缺少黑暗，757 至 765 缺少试炼之兆、袭击之兆、蓄风、盘丝、渗浆和寄生，757 至 773 缺少鹦鹉螺之息。服务端仍负责施加和清除，不能映射的物品栈不允许写入。757 至 765 的原版等级字段保留低 8 位，超过 127 的等级在这些客户端可能按负数显示。757 和 758 的倒计时最多显示 32,767 刻。759 至 761 将无限时长显示为 2,147,483,647 刻，762 起按原版传输 `-1`。
+适配器只会略去旧客户端没有的状态效果图标及移除提示。755 至 758 缺少黑暗，755 至 765 缺少试炼之兆、袭击之兆、蓄风、盘丝、渗浆和寄生，755 至 773 缺少鹦鹉螺之息。服务端仍负责施加和清除，不能映射的物品栈不允许写入。755 至 765 的原版等级字段保留低 8 位，超过 127 的等级在这些客户端可能按负数显示。755 至 758 的倒计时最多显示 32,767 刻。759 至 761 将无限时长显示为 2,147,483,647 刻，762 起按原版传输 `-1`。
 
-757 至 767 只能接收物品编号的冷却提示。服务端仍处理自定义冷却组，没有对应物品的组不会生成旧版提示。766 起，多重射击的额外箭使用原版 `intangible_projectile` 空 NBT 复合标签。旧客户端通过装填箭列表显示，是否可以回收由服务端决定。末地的 `has_skylight` 在 773 改为开启。758 至 772 只在末地移除天空光掩码和数组，保留方块光及主世界天空光。原版复读使用各协议的一个代表发行版，同协议的其它补丁版不计入这一组。
+755 至 767 只能接收物品编号的冷却提示。服务端仍处理自定义冷却组，没有对应物品的组不会生成旧版提示。766 起，多重射击的额外箭使用原版 `intangible_projectile` 空 NBT 复合标签。旧客户端通过装填箭列表显示，是否可以回收由服务端决定。末地的 `has_skylight` 在 773 改为开启。755 至 772 只在末地移除天空光掩码和数组，保留方块光及主世界天空光。原版复读使用各协议的一个代表发行版，同协议的其它补丁版不计入这一组。
 
 以下是此前 762 接入后的独立回环验收记录。
 
@@ -249,7 +277,7 @@ foreach ($name in 'sign_compat_probe', 'sign_authority_probe', 'operator_compat_
 }
 ```
 
-普通文本告示牌仅接受已获授权的位置和面，757 至 762 只能编辑正面。客户端的普通编辑不会覆盖上蜡、带样式或暂不支持的数据。26.4 的命令节点为单词、引号字符串和贪婪字符串分配不同的类型编号，并使用新的时间上下界、三维坐标居中标志及补全注册表。管理员探针直接核对这些字段。
+普通文本告示牌仅接受已获授权的位置和面，755 至 762 只能编辑正面。客户端的普通编辑不会覆盖上蜡、带样式或暂不支持的数据。26.4 的命令节点为单词、引号字符串和贪婪字符串分配不同的类型编号，并使用新的时间上下界、三维坐标居中标志及补全注册表。管理员探针直接核对这些字段。
 
 764 使用 1.20.2 和 1.21.11 两份原版服务端 JAR 生成独立适配表。它将后端文本转换成旧版 JSON，支持文本、翻译、按键、追加内容与基础样式。未覆盖的交互事件和无法转写的文本会拒绝发送。仅允许正常的 20 Hz 计时及零步进。普通服的在线认证和非回环监听仍不能启用适配。详见[1.20.2 实服与 23 版重登](../../docs/audits/2026-12-29-version-coverage.md#q189-原生-764-和-23-版重登)。
 

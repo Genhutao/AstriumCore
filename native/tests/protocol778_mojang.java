@@ -333,12 +333,14 @@ final class Protocol778Mojang {
         ProtocolInfo<ClientGamePacketListener> clientbound = null;
         ProtocolInfo<ServerGamePacketListener> serverbound = null;
         int phase = 0, seen = 0, beforeJoins = joins, beforeChunks = chunks;
+        long remaining = 256L << 20;  // Long survival routes, bounded after gzip expansion.
         try (var stream = new DataInputStream(new GZIPInputStream(Files.newInputStream(path)))) {
             for (int direction; (direction = stream.read()) != -1; ) {
                 int id = stream.readInt();
                 int size = stream.readInt();
-                check(++seen <= 16384 && (direction == 'S' || direction == 'C') &&
+                check(++seen <= 262144 && (direction == 'S' || direction == 'C') &&
                       id >= 0 && size >= 0 && size <= (2 << 20), "invalid recorded frame");
+                check((remaining -= 9L + size) >= 0, "trace exceeds 256 MiB");
                 byte[] body = stream.readNBytes(size);
                 check(body.length == size, "truncated recorded frame");
                 boolean client = direction == 'C';

@@ -68,7 +68,7 @@ final class StockClick {
     private static Snapshot read(ByteBuf data, int protocol) {
         if (protocol >= 766) number(data);  // These drivers include the packet ID.
         number(data);  // container ID, one-byte fixture value before 1.21.2
-        number(data);  // state
+        if (protocol >= 756) number(data);  // revision introduced in 1.17.1
         data.skipBytes(3);  // slot and button
         number(data);  // click type
         int count = number(data);

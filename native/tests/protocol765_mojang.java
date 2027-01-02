@@ -177,14 +177,16 @@ final class Protocol765Mojang {
 
     private void trace(Path path) throws Exception {
         int phase = 0, seen = 0, previousJoins = joins, previousChunks = chunks;
+        long remaining = 256L << 20;  // Long survival routes, bounded after gzip expansion.
         registries = null;
         tags = false;
         try (var input = new DataInputStream(new GZIPInputStream(Files.newInputStream(path)))) {
             for (int direction; (direction = input.read()) != -1;) {
                 int id = input.readInt();
                 int length = input.readInt();
-                check((direction == 'C' || direction == 'S') && ++seen <= 16384 && id >= 0 &&
+                check((direction == 'C' || direction == 'S') && ++seen <= 262144 && id >= 0 &&
                       length >= 0 && length <= 2 << 20, "invalid trace header");
+                check((remaining -= 9L + length) >= 0, "trace exceeds 256 MiB");
                 byte[] body = input.readNBytes(length);
                 check(body.length == length, "short trace frame");
                 boolean client = direction == 'C';

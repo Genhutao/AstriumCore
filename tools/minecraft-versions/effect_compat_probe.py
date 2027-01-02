@@ -39,9 +39,9 @@ EFFECTS = {
     'oozing': (37, 766, 0, 90),
     'infested': (38, 766, 1, 90),
     'breath_of_the_nautilus': (39, 774, 2, 90),
-    'haste': (2, 757, 255, 4000),
-    'night_vision': (15, 757, 127, -1),
-    'speed': (0, 757, 0, 90),
+    'haste': (2, 755, 255, 4000),
+    'night_vision': (15, 755, 127, -1),
+    'speed': (0, 755, 0, 90),
 }
 
 
@@ -89,7 +89,7 @@ def session(profile, port, wire, stamp, admin=None):
         elif pid == cb['PLAYER_POSITION']:
             pose, token = read_position(data, p, pose)
             wire.send(sb['ACCEPT_TELEPORTATION'], teleport_ack(p, token, pose))
-        elif pid == cb['LEVEL_CHUNK_WITH_LIGHT']:
+        elif pid == cb['LEVEL_CHUNK' if p <= 756 else 'LEVEL_CHUNK_WITH_LIGHT']:
             chunk = read_chunk(data, p)
             if chunk['full']:
                 chunks.add((chunk['x'], chunk['z']))
@@ -108,7 +108,7 @@ def session(profile, port, wire, stamp, admin=None):
             data.finish()
         elif pid in (cb['UPDATE_MOB_EFFECT'], cb['REMOVE_MOB_EFFECT']):
             require(data.varint() == entity, f'{p} unintended effect recipient')
-            key = data.read(1)[0] if p == 757 else data.varint()
+            key = data.read(1)[0] if p <= 757 else data.varint()
             require(key in keys, f'{p} unknown or substituted effect {key}')
             label = keys[key]
             if pid == cb['UPDATE_MOB_EFFECT']:

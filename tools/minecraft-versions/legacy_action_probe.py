@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check 1.18 positional break replies in a disposable, real Paper plugin session."""
+"""Check 1.17 and 1.18 positional break replies in a disposable, real Paper plugin session."""
 from contextlib import ExitStack
 import gzip
 from pathlib import Path
@@ -22,7 +22,7 @@ from paper_probe_host import arguments, command, compile_plugin, server, stage
 from placement_receipt_checks import ADMIN, RUNNER, SITE, report, tp
 import functional_probe as fp
 
-# The 1.18.x reports give the block state IDs, not item IDs.
+# The 1.17.x / 1.18.x reports give the block state IDs, not item IDs.
 TABLE = 3413
 CHEST = 2091
 BOX = (25, 90, -41)
@@ -54,7 +54,7 @@ class Builder:
             raise ValueError(data.string())
         if kind == self.cb['LOGIN']:
             self.entity = read_join(data, self.p)['entity_id']
-        elif kind == self.cb['LEVEL_CHUNK_WITH_LIGHT']:
+        elif kind == self.cb['LEVEL_CHUNK' if self.p <= 756 else 'LEVEL_CHUNK_WITH_LIGHT']:
             chunk = read_chunk(data, self.p)
             if chunk['full']:
                 self.terrain.add((chunk['x'], chunk['z']))
@@ -149,7 +149,7 @@ def trials(admin, bot):
         armed = report(admin, f'arm {mode} {amount}')
         require(armed['total'] == amount and armed['block'] == 'AIR', 'unclear worksite')
         if mode == 'slowcancel':
-            # Too far to modify, but already loaded and visible. 1.18
+            # Too far to modify, but already loaded and visible. 1.17 / 1.18
             # requires refreshing the support block and the predicted cell.
             before = bot.place(FAR, 0)
             bot.update(before, FLOOR, 1)
@@ -224,9 +224,9 @@ def trials(admin, bot):
 
 def main():
     parser = arguments(__doc__)
-    parser.add_argument('--tables', required=True, type=Path, help='parent of native757-tables or native758-tables')
-    parser.add_argument('--protocol', type=int, choices=(757, 758), default=758)
-    parser.add_argument('--release', choices=('1.18', '1.18.1', '1.18.2'))
+    parser.add_argument('--tables', required=True, type=Path, help='parent of the native protocol table directories')
+    parser.add_argument('--protocol', type=int, choices=(755, 756, 757, 758), default=758)
+    parser.add_argument('--release', choices=('1.17', '1.17.1', '1.18', '1.18.1', '1.18.2'))
     parser.add_argument('--references', type=Path, required=True)
     parser.add_argument('--java', type=Path, required=True)
     args = parser.parse_args()

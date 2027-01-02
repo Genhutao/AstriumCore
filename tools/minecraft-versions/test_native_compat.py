@@ -24,7 +24,7 @@ class NativeProfiles(unittest.TestCase):
     def test_legacy_effect_display_fields(self):
         from effect_compat_probe import check_update
 
-        for p in range(757, 779):
+        for p in range(755, 779):
             with self.subTest(protocol=p):
                 raw = b'\xff' if p < 766 else encode_varint(255)
                 ticks = 32767 if p <= 758 else 80_000
@@ -44,7 +44,8 @@ class NativeProfiles(unittest.TestCase):
         # distinct metadata layouts captured on the 765 and 766 clients.
         ordinary = bytes.fromhex('00 00 02 06 14 05 ff')
         shifted = bytes.fromhex('00 00 02 06 15 05 ff')
-        expected = {757: bytes.fromhex('00 00 02 06 12 05 ff'), 758: bytes.fromhex('00 00 02 06 12 05 ff'),
+        expected = {755: bytes.fromhex('00 00 02 06 12 05 ff'), 756: bytes.fromhex('00 00 02 06 12 05 ff'),
+                    757: bytes.fromhex('00 00 02 06 12 05 ff'), 758: bytes.fromhex('00 00 02 06 12 05 ff'),
                     759: bytes.fromhex('00 00 02 06 12 05 ff'), 760: bytes.fromhex('00 00 02 06 12 05 ff'),
                     761: bytes.fromhex('00 00 02 06 13 05 ff'),
                     762: ordinary, 763: ordinary, 764: ordinary, 765: ordinary, 766: shifted, 767: shifted,
@@ -103,6 +104,11 @@ class NativeProfiles(unittest.TestCase):
             for p in (757, 758):
                 self.assertEqual(captured_config(path, p), registry + holder + b'\x02\x67\0')
             self.assertRaises(ValueError, captured_config, path, 759)
+            for p in (755, 756):
+                path.write_bytes(gzip.compress(prefix + old + tags118))
+                self.assertRaises(ValueError, captured_config, path, p)
+                path.write_bytes(gzip.compress(prefix + old + packet(0x66, b'\0')))
+                self.assertEqual(captured_config(path, p), registry + holder + b'\x02\x66\0')
             for missing in (b'', holder[3:], holder[:-1]):
                 path.write_bytes(gzip.compress(prefix + packet(0x26, world + registry + missing) + tags118))
                 for p in (757, 758):
@@ -147,10 +153,10 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(predicted_stack((1161, 6), 769), b'\6' + encode_varint(1161) + b'\0\0')
         self.assertEqual(predicted_stack((1172, 6), 770), b'\1' + encode_varint(1172) + b'\6\0\0')
         self.assertEqual(predicted_stack((1103, 6), 765), b'\1' + encode_varint(1103) + b'\6\0')
-        for p in (757, 758, 759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 770, 778):
+        for p in range(755, 779):
             self.assertEqual(predicted_stack(None, p), b'\0')
             self.assertEqual(click(p, 1, 42, 1, 2, carried=(1, 12), changed=[(36, None)]),
-                             b'\0\1\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))
+                             (b'\0' if p == 755 else b'\0\1') + b'\0\x2a\1\2\1\0\x24\0' + predicted_stack((1, 12), p))
 
     def test_shared_chest_preserves_every_neighbour_across_release_switches(self):
         phases = [list(variants(step, VERSIONS)) for step in (0, 1)]
@@ -176,9 +182,29 @@ class NativeProfiles(unittest.TestCase):
         for p in STARS:
             item = STARS[p], 4
             data = menu_click(p, 2, 1, 3, 1, 2, changed=[(3, item), (55, None)])
-            self.assertEqual(data, b'\2\1\0\3\1\2\2\0\3' + predicted_stack(item, p) + b'\0\x37\0\0')
+            header = b'\2' if p == 755 else b'\2\1'
+            self.assertEqual(data, header + b'\0\3\1\2\2\0\3' + predicted_stack(item, p) + b'\0\x37\0\0')
         for window, state in [(-1, 1), (128, 2), (0, -1), (1, 32768)]:
             self.assertRaises(ValueError, menu_click, 774, window, state, 1)
+
+    def test_old_chunk_identity_includes_y_and_sparse_biomes(self):
+        from protocol756 import chunk_entities
+
+        def entity(x=-1, y=-64, z=34):
+            return (b'\x0a\0\0\x08\0\x02id\0\x0eminecraft:sign' +
+                    b''.join(struct.pack('>BHci', 3, 1, k, val) for k, val in
+                             ((b'x', x), (b'y', y), (b'z', z))) + b'\1\0\1A\1\0')
+
+        def body(*tags, biome=175, bits=1):
+            return (struct.pack('>iiBQ', -1, 2, 1, bits) + b'\x0a\0\0\0' + encode_varint(1536) +
+                    encode_varint(biome) * 1536 + b'\0' + encode_varint(len(tags)) + b''.join(tags))
+
+        self.assertEqual(chunk_entities(body(entity()), 24),
+                         {(-1, -64, 34): ('minecraft:sign', b'\x0a\0\0\1\0\1A\1\0')})
+        for bad in (body(entity(x=0)), body(entity(y=-65)), body(entity(z=-1)), body(entity(), entity()),
+                    body(entity(), bits=2), body(entity(), biome=128), body(entity(), biome=176),
+                    body(entity()) + b'\0', body(entity()[:-1]), body(entity().replace(b'id', b'xx'))):
+            self.assertRaises(ValueError, chunk_entities, bad, 24)
 
     def test_player_loaded_is_required_only_on_the_wire_that_has_it(self):
         direct = {'enums': {'source': 'official server report'}}

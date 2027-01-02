@@ -22,6 +22,7 @@ import time
 
 from release_wire import RecordedWire, ReplayWire, configure, login, read_join, read_position, settings, teleport_ack
 from release_chunks import bitset, chunk_lighting, compound
+from protocol756 import chunk_entities
 from run_native773 import TABLES, TARGET, profile_for
 from run_play393_dual import sha256_file
 from viaproxy import LOOPBACK, Payload
@@ -41,6 +42,8 @@ from worldgen_probe import leveldat_seed
 # Gateway block entity and block. Particles: breath, explosion, emitter.
 # Last: raw sound_event ID (the network holder adds one).
 IDS = {
+    755: (20, 19, 0, 16, 30, 43, 20, 513, 9, 24, 23, 399),
+    756: (20, 19, 0, 16, 30, 43, 20, 513, 9, 24, 23, 399),
     757: (20, 19, 0, 16, 30, 43, 20, 513, 8, 23, 22, 402),
     758: (20, 19, 0, 16, 30, 43, 20, 513, 8, 23, 22, 402),
     759: (22, 21, 1, 18, 33, 46, 20, 537, 8, 23, 22, 430),
@@ -69,7 +72,7 @@ DIMENSIONS = {'minecraft:overworld': (0, 'O'), 'minecraft:the_nether': (3, 'N'),
               'minecraft:the_end': (2, 'E')}
 NETHER_LEDGE = (11.5, -59., 13.5)
 END_LEDGE = (6.5, -59., 3.5)
-# Named dimension compounds exported by the pinned 1.18.2 server.
+# 1.17.x and 1.18.1 encode identical compounds after setting the tall overworld bounds.
 DIMENSION_HASHES_757 = {
     'O': '07eb26cd9688486e97ae455c776e43ba68e26ee4bfafc5ca011c236e89cf0d56',
     'N': '870f8ca8745de66125491f0ec46a6667aad9f5d26d4f3f604fc613b02a9636e9',
@@ -92,7 +95,7 @@ def respawn(data, protocol):
     name = data.string()
     check(name in DIMENSIONS, 'unknown dimension', name)
     index, code = DIMENSIONS[name]
-    hashes = DIMENSION_HASHES_757 if protocol == 757 else DIMENSION_HASHES
+    hashes = DIMENSION_HASHES_757 if protocol <= 757 else DIMENSION_HASHES
     expected = hashes[code] if protocol <= 758 else name if protocol < 766 else index
     check(holder == expected, 'dimension registry mismatch', holder, name)
     if protocol < 778:
@@ -234,6 +237,7 @@ class Observer:
         self.pose, self.loaded, self.arrived, self.bar = None, False, False, None
         self.boss_id = self.dragon_id = None
         self.motion = None
+        self.pending_light = None
         self.count, self.types, self.towers = Counter(), {}, set()
         self.inner, self.outer = battle.gates(seed, 1)
         x, y, z = self.inner
@@ -329,12 +333,31 @@ class Observer:
         self.count['end_light_' + kind] += 1
         self.count['end_sky_' + kind] += sky
 
+    def unbatched_ready(self, coords):
+        # Before 1.20.2 wait for actual terrain at each new pose. In 1.17
+        # each chunk is complete only when its separate light arrives.
+        if self.pose and not self.waiting_for_pose:
+            self.unbatched.add(coords)
+            center = (math.floor(self.pose[0]) >> 4, math.floor(self.pose[2]) >> 4)
+            if center in self.unbatched and len(self.unbatched) >= 9:
+                self.terrain_ready()
+                self.unbatched.clear()
+
     def pump(self):
         pid, data = self.wire.receive()
         p, cb, c = self.p, self.profile.cb, self.count
         dragon, crystal, pool, ball, ghast, fireball, be, block = IDS[p][:8]
         c['frames'] += 1
         check(c['frames'] <= 60000, 'excess PLAY frames')
+        if self.pending_light is not None:
+            coords, kind = self.pending_light
+            check(pid == cb['LIGHT_UPDATE'] and (data.varint(), data.varint()) ==
+                  tuple(i & 0xffffffff for i in coords), 'missing separate light packet', coords)
+            if self.in_end and self.verify_sky:
+                self.end_light(data, kind)
+            self.pending_light = None
+            self.unbatched_ready(coords)
+            return
         if self.motion is not None:
             check(pid == cb['SET_ENTITY_MOTION'] and data.varint() == self.motion,
                   'position not paired with motion', p, self.motion, pid)
@@ -401,25 +424,30 @@ class Observer:
             data.varint()
             data.varint()
             self.end_light(data, 'update')
-        elif pid == cb['LEVEL_CHUNK_WITH_LIGHT']:
+        elif pid == cb['LEVEL_CHUNK' if p <= 756 else 'LEVEL_CHUNK_WITH_LIGHT']:
             self.terrain.append(self.dimensions[-1])
             body = bytes(data.data[data.offset:])
             coords = struct.unpack_from('>ii', body)
+            if p <= 756:
+                self.pending_light = coords, 'initial'
             for source, target, key in ((self.inner, self.away, 'inner'), (self.outer, self.home, 'outer')):
                 if self.in_end and coords == (source[0] >> 4, source[2] >> 4):
                     opened = bool(c['dragon_removed'])
-                    offset = crystals.gateway_chunk(body, source, target, protocol=p, kind=be, present=opened)
-                    if self.verify_sky:
-                        self.end_light(Payload(body[offset:]), 'gateway')
+                    if p <= 756:
+                        rows = chunk_entities(body, 16)
+                        check((source in rows) == opened, 'legacy gateway presence', coords, opened, rows)
+                        if opened:
+                            name, raw = rows[source]
+                            check(name == 'minecraft:end_gateway', 'wrong legacy gateway type', name)
+                            crystals.gateway_tag(raw, source, target, classic=True, named=True)
+                        self.pending_light = coords, 'gateway'
+                    else:
+                        offset = crystals.gateway_chunk(body, source, target, protocol=p, kind=be, present=opened)
+                        if self.verify_sky:
+                            self.end_light(Payload(body[offset:]), 'gateway')
                     c[key if opened else 'before_death_' + key] += 1
-            if p < 764 and self.pose and not self.waiting_for_pose:
-                # There is no batch envelope or client acknowledgement
-                # before 1.20.2. Wait for actual terrain at each new pose.
-                self.unbatched.add(coords)
-                center = (math.floor(self.pose[0]) >> 4, math.floor(self.pose[2]) >> 4)
-                if center in self.unbatched and len(self.unbatched) >= 9:
-                    self.terrain_ready()
-                    self.unbatched.clear()
+            if 757 <= p < 764:
+                self.unbatched_ready(coords)
         elif pid == cb.get('CHUNK_BATCH_FINISHED'):
             check(data.varint() >= 0, 'batch count')
             data.finish()
@@ -479,8 +507,8 @@ class Observer:
                     check(body[-4:] in (bytes((16, serializer, 0, 255)), bytes((16, serializer, 1, 255))),
                           'ghast charging', body.hex())
                     self.charging.append(body[-2])
-        elif pid == cb['REMOVE_ENTITIES']:
-            for _ in range(data.varint()):
+        elif pid == cb['REMOVE_ENTITY' if p == 755 else 'REMOVE_ENTITIES']:
+            for _ in range(1 if p == 755 else data.varint()):
                 wire = data.varint()
                 kind = self.types.pop(wire, None)
                 if kind == dragon:
@@ -543,7 +571,7 @@ class Observer:
             point = fp.unpack_block_pos(data.unpack('>q')[0])
             if point == self.inner:
                 if pid == cb['BLOCK_ENTITY_DATA']:
-                    check(data.varint() == be, 'gateway block entity kind', be)
+                    check(data.varint() == (8 if p <= 756 else be), 'gateway block entity kind', be)
                     crystals.gateway_tag(bytes(data.data[data.offset:]), point, self.away,
                                          classic=p < 766, named=p < 764)
                     c['refresh'] += 1

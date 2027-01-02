@@ -31,13 +31,13 @@ from verify_native773 import SOURCES, official
 from viaproxy import LOOPBACK, check_java, encode_string, encode_varint
 
 # Protocol IDs from the pinned reports. Gold block changes both item and state.
-PLAYER = {757: 111, 758: 111, 759: 116, 760: 116, 761: 117, 762: 122, 763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148,
+PLAYER = {755: 111, 756: 111, 757: 111, 758: 111, 759: 116, 760: 116, 761: 117, 762: 122, 763: 122, 764: 122, 765: 124, 766: 128, 767: 128, 768: 148,
           769: 147, 770: 148, 771: 149, 772: 149, 773: 151,
           774: 155, 775: 155, 776: 156, 777: 159, 778: 161}
-GOLD_ITEM = {757: 67, 758: 67, 759: 70, 760: 70, 761: 72, 762: 75, 763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92,
+GOLD_ITEM = {755: 67, 756: 67, 757: 67, 758: 67, 759: 70, 760: 70, 761: 72, 762: 75, 763: 76, 764: 76, 765: 89, 766: 90, 767: 90, 768: 92, 769: 92,
              770: 92, 771: 92, 772: 92, 773: 92, 774: 92,
              775: 92, 776: 126, 777: 128, 778: 140}
-GOLD_STATE = {757: 1483, 758: 1483, 759: 1681, 760: 1681, 761: 2039, 762: 2087, 763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
+GOLD_STATE = {755: 1483, 756: 1483, 757: 1483, 758: 1483, 759: 1681, 760: 1681, 761: 2039, 762: 2087, 763: 2091, 764: 2091, 765: 2091, 766: 2091, 767: 2091, 768: 2134, 769: 2134,
               770: 2137, 771: 2137, 772: 2137, 773: 2137, 774: 2137,
               775: 2338, 776: 2338, 777: 3830, 778: 3830}
 # golden_dandelion, cinnabar, abandoned_camp_map (26.3 and 26.4).
@@ -51,7 +51,7 @@ def read_posture(protocol, fields):
     # EntityDataSerializers registers one additional type before Pose
     # in 1.20.5 through 1.21.8. Check the observer's wire format.
     require(protocol in PLAYER, f'unsupported posture protocol {protocol}')
-    serializer = {757: 18, 758: 18, 759: 18, 760: 18, 761: 19}.get(protocol, 21 if 766 <= protocol <= 772 else 20)
+    serializer = {755: 18, 756: 18, 757: 18, 758: 18, 759: 18, 760: 18, 761: 19}.get(protocol, 21 if 766 <= protocol <= 772 else 20)
     require(len(fields) == 7 and fields[:2] == b'\0\0' and fields[3] == 6 and
             fields[5] < 128 and fields[-1] == 255, 'invalid player posture metadata')
     require(fields[4] == serializer,
@@ -139,7 +139,7 @@ class Player:
             require(self.batch is None, 'nested batch')
             self.batch = 0
             data.finish()
-        elif kind == cb['LEVEL_CHUNK_WITH_LIGHT']:
+        elif kind == cb['LEVEL_CHUNK' if p <= 756 else 'LEVEL_CHUNK_WITH_LIGHT']:
             require(p < 764 or self.batch is not None, 'unbatched terrain')
             part = read_chunk(data, p, sample_at=POINT)
             self.seen.add((part['x'], part['z']))
@@ -302,8 +302,8 @@ class Player:
                 new = [old + change / 4096 for old, change in zip(coords, delta)]
                 self.entities[entity] = (uid, new)
                 row['updates'].append([uid, new])
-        elif kind == cb['REMOVE_ENTITIES']:
-            for _ in range(bounded(data, 8192, 'removed entities')):
+        elif kind == cb['REMOVE_ENTITY' if p == 755 else 'REMOVE_ENTITIES']:
+            for _ in range(1 if p == 755 else bounded(data, 8192, 'removed entities')):
                 entity = data.varint()
                 if entity in self.entities:
                     row['removed'].append(self.entities.pop(entity)[0])

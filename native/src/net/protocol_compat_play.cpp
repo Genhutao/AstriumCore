@@ -208,14 +208,86 @@ class Payload {
         return false;
     }
 
-    bool block_entity() {
-        int kind{};
-        if (!field(Registry::block_entity, 0, &kind) || in_.empty()) return false;
+    bool block_entity_tag(int kind) {
+        if (in_.empty()) return false;
         if (!*in_.current()) return bytes(1);
         if (kind == 7 && tables_.protocol() < 770)
             return sign_projection(in_, out_, tables_.format());
         if (kind == 22 && tables_.protocol() <= 765) return classic_gateway();
         return nbt();
+    }
+
+    bool block_entity() {
+        int kind{};
+        if (tables_.format().split_chunk_light()) {
+            // 1.17 uses an action byte, not a block entity registry ID.
+            // cjq and cjv send actions 9 and 8 from their update packets.
+            if (in_.read_varint(kind) != ok || (kind != 7 && kind != 22)) return false;
+            out_.append_u8(kind == 7 ? 9 : 8);
+        } else if (!field(Registry::block_entity, 0, &kind)) return false;
+        return block_entity_tag(kind);
+    }
+
+    // A 1.17 chunk carries a list of named NBT compounds. Reconstitute
+    // identity for live data. Saved NBT can already contain x/y/z/id,
+    // in which case those fields must agree with the section envelope.
+    bool chunk_entity_117(int cx, int cz, unsigned sections) {
+        std::uint8_t xz{};
+        std::uint16_t y{};
+        std::int32_t kind{};
+        if (in_.read_u8(xz) != ok || in_.read_u16(y) != ok || in_.read_varint(kind) != ok || in_.empty())
+            return false;
+        const auto id = tables_.legacy_key(Registry::block_entity, kind);
+        const auto sy = std::bit_cast<std::int16_t>(y);
+        if (id.empty() || (sections == 24 ? sy < -64 || sy > 319 : sy < 0 || sy > 255)) return false;
+        const std::array<std::int32_t, 3> position{cx * 16 + (xz >> 4), sy, cz * 16 + (xz & 15)};
+        const auto start = out_.size();
+        if (!*in_.current()) {
+            if (!in_.advance(1)) return false;
+            out_.append_i32(0x0a000000); // empty named compound
+        } else if (!block_entity_tag(kind)) return false;
+        if (out_.size() < start + 4 || out_.raw()[start] != 10 || out_.raw().back()) return false;
+        const auto tail_input = in_;
+        in_.reset(out_.data() + start + 3, out_.size() - start - 4);
+        bool has_id = false;
+        std::array<bool, 3> axes{};
+        while (!in_.empty()) {
+            std::uint8_t type{};
+            std::uint16_t length{};
+            if (in_.read_u8(type) != ok || !type || in_.read_u16(length) != ok || length > in_.remaining())
+                return false;
+            const std::string_view key(reinterpret_cast<const char*>(in_.current()), length);
+            if (!in_.advance(length)) return false;
+            if (key == "id") {
+                if (has_id || type != 8 || in_.read_u16(length) != ok || length > in_.remaining()) return false;
+                const std::string_view saved(reinterpret_cast<const char*>(in_.current()), length);
+                if ((saved != id && saved != id.substr(10)) || !in_.advance(length)) return false;
+                has_id = true;
+            } else if (key.size() == 1 && key[0] >= 'x' && key[0] <= 'z') {
+                const auto axis = static_cast<unsigned>(key[0] - 'x');
+                std::int32_t value{};
+                if (axes[axis] || type != 3 || in_.read_i32(value) != ok || value != position[axis]) return false;
+                axes[axis] = true;
+            } else if (!tag(type, 1)) return false;
+        }
+        in_ = tail_input;
+        out_.raw().pop_back();
+        if (!has_id) {
+            out_.append_u8(8);
+            out_.append_u16(2);
+            out_.append_u16(0x6964); // id
+            out_.append_u16(static_cast<std::uint16_t>(id.size()));
+            out_.append(reinterpret_cast<const std::uint8_t*>(id.data()), id.size());
+        }
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            if (axes[axis]) continue;
+            out_.append_u8(3);
+            out_.append_u16(1);
+            out_.append_u8(static_cast<std::uint8_t>('x' + axis));
+            out_.append_i32(position[axis]);
+        }
+        out_.append_u8(0);
+        return out_.size() < kMaxPacketLength;
     }
 
     // Before 1.21.5 several components carried an individual tooltip flag.
@@ -395,7 +467,8 @@ class Payload {
 
     bool click() {
         std::int32_t n{};
-        if (!window() || !value() || !bytes(3) || !value() || !number(n, 128)) return false;
+        if (!window() || (tables_.format().menu_state() && !value()) ||
+            !bytes(3) || !value() || !number(n, 128)) return false;
         for (int i = 0; i < n; ++i) if (!bytes(2) || !hashed()) return false;
         return hashed();
     }
@@ -913,7 +986,7 @@ class Payload {
         std::int64_t seed{}, death_point{};
         std::string level, death_level;
         const std::uint8_t *keys = nullptr, *options = nullptr;
-        std::size_t key_bytes{}, option_bytes{};
+        std::size_t key_bytes{}, option_bytes{}, view_bytes{};
         if (!respawn) {
             if (!bytes(5)) return false;  // player ID and hardcore
             keys = in_.current();
@@ -922,7 +995,9 @@ class Payload {
             for (int i = 0; i < n; ++i) if (in_.read_string(name, 32767) != ok) return false;
             options = in_.current();
             key_bytes = static_cast<std::size_t>(options - keys);
-            for (int i = 0; i < 3; ++i) if (in_.read_varint(n) != ok || n < 0) return false;
+            for (int i = 0; i < 2; ++i) if (in_.read_varint(n) != ok || n < 0) return false;
+            view_bytes = static_cast<std::size_t>(in_.current() - options);
+            if (in_.read_varint(n) != ok || n < 0) return false;
             std::uint8_t a{}, b{}, limited{};
             if (in_.read_u8(a) != ok || a > 1 || in_.read_u8(b) != ok || b > 1) return false;
             option_bytes = static_cast<std::size_t>(in_.current() - options);
@@ -957,6 +1032,9 @@ class Payload {
         if (respawn) {
             out_.append_u8(mode);
             out_.append_u8(previous);
+        } else if (tables_.format().split_chunk_light()) {
+            out_.append(options, view_bytes);  // no distinct simulation distance
+            out_.append(options + option_bytes - 2, 2);
         } else out_.append(options, option_bytes);
         out_.append_u8(debug);
         out_.append_u8(flat);
@@ -1181,7 +1259,7 @@ class Payload {
         }
         out_.append_varint(entity);
         const int key = mapped + (version < 764 ? 1 : 0);
-        if (version == 757) out_.append_u8(static_cast<std::uint8_t>(key));
+        if (version <= 757) out_.append_u8(static_cast<std::uint8_t>(key));
         else out_.append_varint(key);
         if (remove) return true;
 
@@ -1296,7 +1374,7 @@ class Payload {
         std::int32_t slot = -1;
         if (!cursor && (in_.read_varint(slot) != ok || slot < 0 || slot > 40)) return false;
         out_.append_u8(cursor ? 0xff : 0xfe);  // cursor or player inventory
-        out_.append_varint(0);
+        if (tables_.format().menu_state()) out_.append_varint(0);
         out_.append_u16(static_cast<std::uint16_t>(slot));
         return stack() && in_.empty();
     }
@@ -1754,6 +1832,63 @@ public:
 
     bool omit_end_sky() const noexcept { return omit_end_sky_; }
 
+    bool menu_117(bool content, WriteBuffer& frames, std::array<int, 2>& revisions) {
+        const int slot_id = tables_.client(Registry::clientbound, 0x14);
+        const int content_id = tables_.client(Registry::clientbound, 0x12);
+        std::int32_t id{}, state{}, count{};
+        if (slot_id < 0 || content_id < 0 || !number(id, 127) ||
+            in_.read_varint(state) != ok || state < 0 || state > 32767) return false;
+        revisions[id != 0] = (id << 16) | state;
+        if (content) {
+            if (in_.read_varint(count) != ok || count < 0 || count > 4096) return false;
+            out_.append_u16(static_cast<std::uint16_t>(count));
+            for (int i = 0; i < count; ++i) if (!stack()) return false;
+            if (out_.size() + 1 > kMaxPacketLength) return false;
+            packet_append(frames, content_id, out_.raw());
+            // SetContent predates the carried stack. Send its value,
+            // including an empty result, on the dedicated cursor channel.
+            out_.clear();
+            out_.append_u8(0xff);
+            out_.append_u16(0xffff);
+        } else if (!bytes(2)) return false;
+        if (!stack() || !in_.empty() || out_.size() + 1 > kMaxPacketLength) return false;
+        packet_append(frames, slot_id, out_.raw());
+        return true;
+    }
+
+    bool remove_117(WriteBuffer& frames) {
+        // rs in 1.17 contains a single VarInt. 1.17.1 switched to an
+        // array, including when exactly one entity is being retired.
+        const int id = tables_.client(Registry::clientbound, 0x4b);
+        std::int32_t count{};
+        if (id < 0 || in_.read_varint(count) != ok || count < 0 || count > 65536) return false;
+        for (int i = 0; i < count; ++i) {
+            out_.clear();
+            if (!value()) return false;
+            packet_append(frames, id, out_.raw());
+        }
+        return in_.empty();
+    }
+
+    bool split_chunk(WriteBuffer& frames) {
+        auto coords = in_;
+        std::int32_t x{}, z{}, entities{};
+        unsigned sections{};
+        if (coords.read_i32(x) != ok || coords.read_i32(z) != ok ||
+            x < -1875000 || x >= 1875000 || z < -1875000 || z >= 1875000 ||
+            !tables_.append_chunk_sections(in_, out_, &sections) || !number(entities, 65536)) return false;
+        for (int i = 0; i < entities; ++i) if (!chunk_entity_117(x, z, sections)) return false;
+        const int light = tables_.client(Registry::clientbound, 0x2f);
+        if (light < 0 || out_.size() + 1 > kMaxPacketLength) return false;
+        packet_append(frames, tables_.format().chunk_packet, out_.raw());
+        out_.clear();
+        out_.append_varint(x);
+        out_.append_varint(z);
+        if (!lighting()) return false;
+        packet_append(frames, light, out_.raw());
+        return true;
+    }
+
     // Old absolute teleports and 26.3+ PositionPath both require a separate
     // velocity frame. Keep it adjacent, including a zero when motion stops.
     bool split_entity_pose(bool has_flags, WriteBuffer& frames) {
@@ -1935,6 +2070,7 @@ public:
                 switch (id) {
                 case 0x0d:  // Client Information, no particle setting
                     if (in_.remaining() > 95 || !tail()) return false;
+                    if (tables_.format().split_chunk_light()) out_.append_u8(1); // 1.17 has no listing field
                     out_.append_u8(0);
                     return true;
                 case 0x12: return window() && in_.empty();
@@ -2194,6 +2330,9 @@ bool Client::incoming(PacketView& packet, std::string& why, int own_entity, floa
              tables_->backend(Registry::serverbound, packet.id);
     }
     Payload payload(*tables_, packet, incoming_, true);
+    const bool legacy_click = !tables_->format().menu_state() && id == 0x11 && packet.length;
+    const unsigned menu = legacy_click && packet.payload[0] != 0 ? 1U : 0U;
+    int snapshot = legacy_click ? menu_117_[menu].load() : -1;
     bool valid;
     if (tables_->format().pre_1_19() && id == 0x08) {
         changed = true;
@@ -2216,6 +2355,20 @@ bool Client::incoming(PacketView& packet, std::string& why, int own_entity, floa
         why = "unsupported or malformed " + std::to_string(protocol()) +
               " serverbound PLAY packet " + std::to_string(packet.id);
         return false;
+    }
+    if (legacy_click) {
+        // Do not invent a current revision for an unknown window, race,
+        // or second click sent before the first authoritative response.
+        // -1 cannot match a server state and forces the normal correction.
+        int revision = -1;
+        if (snapshot >= 0 && (snapshot >> 16) == packet.payload[0] &&
+            menu_117_[menu].compare_exchange_strong(snapshot, -1)) revision = snapshot & 0x7fff;
+        WriteBuffer encoded;
+        encoded.append_varint(revision);
+        auto& bytes = incoming_.raw();
+        bytes.insert(bytes.begin() + 1, encoded.raw().begin(), encoded.raw().end());
+    } else if (!tables_->format().menu_state() && id == 0x12) {
+        menu_117_[1].store(-1);
     }
     packet.id = id;
     if (changed) {
@@ -2265,6 +2418,7 @@ bool Client::classic_entity(const PacketView& frame, int& tracked) {
 bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::string& why) {
     Reader input(data, length);
     bool omit_end_sky = omit_end_sky_;
+    std::array<int, 2> revisions{-2, -2};
     outgoing_.clear();
     std::size_t copied = 0;
     while (!input.empty()) {
@@ -2303,6 +2457,40 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             }
         }
         if (tables_->format().pre_1_19()) {
+            if (!tables_->format().menu_state()) {
+                if (frame.id == 0x11 || frame.id == 0x39 || frame.id == 0x50) revisions[1] = -1;
+                if (frame.id == 0x12 || frame.id == 0x14 || frame.id == 0x4b) {
+                    if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                    if (frame.id == 0x4b ? !payload.remove_117(outgoing_) :
+                        !payload.menu_117(frame.id == 0x12, outgoing_, revisions)) {
+                        why = "invalid 1.17 window or entity removal";
+                        return false;
+                    }
+                    copied = input.position();
+                    continue;
+                }
+            }
+            if (frame.id == 0x6d && tables_->format().split_chunk_light()) {
+                // No independent simulation-distance notification until 1.18.
+                Reader setting(frame.payload, frame.length);
+                std::int32_t radius{};
+                if (setting.read_varint(radius) != ok || radius < 0 || !setting.empty()) {
+                    why = "malformed simulation distance";
+                    return false;
+                }
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                copied = input.position();
+                continue;
+            }
+            if (frame.id == 0x2c && tables_->format().split_chunk_light()) {
+                if (offset != copied) outgoing_.append(data + copied, offset - copied);
+                if (!payload.split_chunk(outgoing_)) {
+                    why = "invalid or unrepresentable 1.17 chunk, block entity or light";
+                    return false;
+                }
+                copied = input.position();
+                continue;
+            }
             if (frame.id == 1) {
                 if (offset != copied) outgoing_.append(data + copied, offset - copied);
                 if (!payload.spawn_118(outgoing_)) {
@@ -2452,6 +2640,10 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
         length = outgoing_.size();
     }
     omit_end_sky_ = omit_end_sky;
+    if (!tables_->format().menu_state()) {
+        for (unsigned i = 0; i < revisions.size(); ++i)
+            if (revisions[i] != -2) menu_117_[i].store(revisions[i]);
+    }
     return true;
 }
 

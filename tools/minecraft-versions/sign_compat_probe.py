@@ -14,6 +14,7 @@ import shutil
 import struct
 
 from play393 import MAX_NBT_TAGS, _skip_nbt_payload
+from protocol756 import chunk_entities
 from release_chest_storage import REGION, read_origin
 from release_chunks import bounded, compound, require
 from release_gameplay import connection_id, field_name, packed_position, place_stone
@@ -52,7 +53,8 @@ def read_sign(data, protocol, *, embedded=False):
         require(isinstance(value, str), 'expected plain text component')
         return value
 
-    require(data.varint() == 7, 'wrong sign block entity type')
+    if not (embedded and protocol <= 756):
+        require(data.varint() == (9 if protocol <= 756 else 7), 'wrong sign block entity type')
     tag(10, '' if protocol < 764 else None)
     sides = []
     if protocol < 763:
@@ -131,11 +133,18 @@ def chunk_signs(trace, desc):
             require(n <= MAX_FRAME, 'oversize trace')
             body = stream.read(n)
             require(len(body) == n, 'short trace')
-            if direction == b'C' and kind == desc.cb['LEVEL_CHUNK_WITH_LIGHT'] and body[:8] == bytes(8):
+            if direction == b'C' and kind == desc.cb['LEVEL_CHUNK' if p <= 756 else 'LEVEL_CHUNK_WITH_LIGHT'] and body[:8] == bytes(8):
                 break
         else:
             raise ValueError('missing spawn chunk')
     data, result = Payload(body[8:]), {}
+    if p <= 756:
+        for point, (name, raw) in chunk_entities(body, 24).items():
+            require(name == 'minecraft:sign', 'unexpected old block entity')
+            tag = Payload(raw)
+            result[point] = read_sign(tag, p, embedded=True)
+            tag.finish()
+        return result
     if p < 770:
         compound(data, named=p < 764)
     else:

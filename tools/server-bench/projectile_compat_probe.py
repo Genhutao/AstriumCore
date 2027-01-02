@@ -35,6 +35,8 @@ from viaproxy import LOOPBACK, check_java
 # Independent registry IDs from the release reports: arrow, crossbow, pearl,
 # pearl entity, charged_projectiles and intangible_projectile. Through 765 items use NBT.
 IDS = {
+    755: (683, 1032, 858, 90, None, None),
+    756: (683, 1032, 858, 90, None, None),
     757: (683, 1033, 858, 90, None, None),
     758: (683, 1033, 858, 90, None, None),
     759: (719, 1078, 897, 94, None, None),
@@ -56,6 +58,8 @@ IDS = {
 
 # The item registry and entity type registry use independent numbers.
 SPECTRAL = {
+    755: (1006, 84),
+    756: (1006, 84),
     757: (1006, 84),
     758: (1006, 84),
     759: (1049, 87),
@@ -74,6 +78,8 @@ SPECTRAL = {
 # Experience bottle item, thrown entity, orb entity. Protocols before
 # 1.21.5 carry the orb value in a dedicated spawn instead of entity data.
 BOTTLE = {
+    755: (940, 91, 25),
+    756: (940, 91, 25),
     757: (940, 91, 25),
     758: (940, 91, 25),
     759: (983, 95, 27),
@@ -93,6 +99,8 @@ BOTTLE = {
 # Snowball item, egg item, snowball, thrown egg, chicken, chicken variant serializer.
 # From 770 onward the two egg colours follow the ordinary egg in the registry.
 HATCH = {
+    755: (780, 794, 83, 89, 10, None),
+    756: (780, 794, 83, 89, 10, None),
     757: (780, 794, 83, 89, 10, None),
     758: (780, 794, 83, 89, 10, None),
     759: (817, 832, 86, 93, 12, None),
@@ -222,7 +230,7 @@ class Client:
         elif pid == cb['PLAYER_POSITION']:
             self.pose, token = read_position(row, p, self.pose)
             self.send('ACCEPT_TELEPORTATION', teleport_ack(p, token, self.pose))
-        elif p < 764 and pid == cb['LEVEL_CHUNK_WITH_LIGHT']:
+        elif p < 764 and pid == cb['LEVEL_CHUNK' if p <= 756 else 'LEVEL_CHUNK_WITH_LIGHT']:
             # No batch envelope on this wire. Wait for actual terrain,
             # including the spawn chunk, before issuing range commands.
             chunk = read_chunk(row, p)
@@ -281,8 +289,8 @@ class Client:
             if kind == 2002:
                 assert colour == -13083194 and broadcast == 0
                 self.splashes.append(loc)
-        elif pid == cb['REMOVE_ENTITIES']:
-            for _ in range(row.varint()):
+        elif pid == cb['REMOVE_ENTITY' if p == 755 else 'REMOVE_ENTITIES']:
+            for _ in range(1 if p == 755 else row.varint()):
                 self.removed.add(row.varint())
             row.finish()
         elif pid == (cb['TELEPORT_ENTITY'] if p < 768 else cb['ENTITY_POSITION_SYNC']):

@@ -19,7 +19,7 @@ from run_release_play import ROOT, check_status, free_ports, stage, start_backen
 from verify_native773 import SOURCES, official
 from viaproxy import check_java
 
-VERSIONS = ('1.18', '1.18.1', '1.18.2', '1.19', '1.19.1', '1.19.2', '1.19.3', '1.19.4', '1.20', '1.20.1', '1.20.2', '1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1',
+VERSIONS = ('1.17', '1.17.1', '1.18', '1.18.1', '1.18.2', '1.19', '1.19.1', '1.19.2', '1.19.3', '1.19.4', '1.20', '1.20.1', '1.20.2', '1.20.3', '1.20.4', '1.20.5', '1.20.6', '1.21', '1.21.1',
             '1.21.2', '1.21.3', '1.21.4', '1.21.5', '1.21.6',
             '1.21.7', '1.21.8',
             '1.21.9', '1.21.10', '1.21.11',
@@ -27,6 +27,8 @@ VERSIONS = ('1.18', '1.18.1', '1.18.2', '1.19', '1.19.1', '1.19.2', '1.19.3', '1
 # oak_log, oak_planks, birch_planks, stick, oak_button, iron_pickaxe. These
 # are the numeric item IDs in the pinned server reports for each release.
 ITEMS = {
+    755: (101, 22, 24, 729, 611, 716),
+    756: (101, 22, 24, 729, 611, 716),
     757: (101, 22, 24, 729, 611, 716),
     758: (101, 22, 24, 729, 611, 716),
     759: (104, 23, 25, 765, 634, 752),
@@ -88,15 +90,15 @@ class Pocket:
         phase = self.stage
         cursor = kind == cb.get('SET_CURSOR_ITEM')
         if self.p < 768 and kind == cb['CONTAINER_SET_SLOT'] and data.data[data.offset:data.offset + 1] == b'\xff':
-            require(data.unpack('>b')[0] == -1 and data.varint() == 0 and data.unpack('>h')[0] == -1,
+            require(data.unpack('>b')[0] == -1 and (self.p == 755 or data.varint() == 0) and data.unpack('>h')[0] == -1,
                     'unexpected old cursor slot')
             cursor = True
         if kind == cb['CONTAINER_SET_SLOT'] and not cursor:
             require(self.waiting and phase in ('start', 'reload', 'out', 'back'), f'{phase} unexpected differential packet')
             require(data.varint() == 0, 'wrong player inventory ID')
-            state = bounded(data, 32767, 'inventory revision')
+            state = None if self.p == 755 else bounded(data, 32767, 'inventory revision')
             if not self.delta:
-                require(state != self.state, 'stale slot packet')
+                require(self.p == 755 or state != self.state, 'stale slot packet')
                 self.state = state
             slot = data.unpack('>h')[0]
             if phase in ('start', 'reload'):
@@ -123,11 +125,11 @@ class Pocket:
             state, slots = read_menu(data, self.p, 0, 46, expected_carried=cursor)
             present = {k: item for k, item in enumerate(slots) if item is not None}
             require(self.slots[phase] == present, f'{phase}: expected {self.slots[phase]}, got {present}')
-            require(state != self.state, f'{phase} stale grid')
+            require(self.p == 755 or state != self.state, f'{phase} stale grid')
             self.state = state
         else:
             return
-        row.setdefault('revisions', []).append([phase, self.state])
+        row.setdefault('revisions', []).append(['outside' if self.p == 755 and phase == 'stale' else phase, self.state])
         self.waiting = phase in ('start', 'reload')
 
     def step(self, wire, chunk, row, timestamp):
@@ -153,7 +155,11 @@ class Pocket:
             'planks': ('sticks', 4, 1, 2), 'sticks': ('finish', 0, 0, 1)
         }[phase]
         revision = 32767 if phase == 'start' else self.old_state if phase == 'take' else state
+        if self.p == 755 and phase in ('start', 'take'):
+            slot = 99  # no menu revision in the original 1.17 packet
         changed = [(slot, self.slots[next_phase].get(slot)) for slot in (9, 37)] if next_phase in ('out', 'back') else []
+        if slot == 99:
+            changed = [(99, None)]
         carried = self.cursor if next_phase in ('take', 'stale') else None
         wire.send(sb['CONTAINER_CLICK'], click(self.p, revision, slot, button, mode, carried=carried, changed=changed))
         self.stage, self.waiting = next_phase, True
@@ -163,6 +169,8 @@ class Pocket:
 # suspicious_stew_effects component. The oxeye daisy gives regeneration
 # for 140 ticks. Effect IDs were one-based before 1.20.2.
 STEW_IDS = {
+    755: (730, 187, 188, 182, 1033, 'Effects'),
+    756: (730, 187, 188, 182, 1033, 'Effects'),
     757: (730, 187, 188, 182, 1034, 'Effects'),
     758: (730, 187, 188, 182, 1034, 'Effects'),
     759: (766, 197, 198, 192, 1079, 'Effects'),
@@ -182,7 +190,7 @@ STEW_IDS = {
     775: (893, 248, 249, 241, 1341, 53), 776: (920, 275, 276, 268, 1371, 53),
     777: (1006, 317, 318, 310, 1492, 55), 778: (1029, 329, 330, 322, 1518, 56),
 }
-MUSHROOM_STEW = {757: 731, 758: 731, 759: 767, 760: 767, 761: 784, 762: 805, 763: 809, 764: 809, 765: 846, 766: 849, 767: 849, 768: 871, 769: 880,
+MUSHROOM_STEW = {755: 731, 756: 731, 757: 731, 758: 731, 759: 767, 760: 767, 761: 784, 762: 805, 763: 809, 764: 809, 765: 846, 766: 849, 767: 849, 768: 871, 769: 880,
                  770: 889, 771: 906, 772: 906, 773: 947, 774: 947,
                  775: 948, 776: 975, 777: 1061, 778: 1084}
 
@@ -216,8 +224,8 @@ class Stew:
             return
         if kind == cb['CONTAINER_SET_SLOT']:
             require(self.next_step == 0 and self.offhand < 2 and data.varint() == 0, 'unexpected slot change')
-            delta = bounded(data, 32767, 'offhand revision')
-            require(self.state is not None and self.state != delta and data.unpack('>h')[0] == 45 and
+            delta = None if self.p == 755 else bounded(data, 32767, 'offhand revision')
+            require((self.p == 755 or self.state is not None and self.state != delta) and data.unpack('>h')[0] == 45 and
                     data.varint() == 0, 'unexpected offhand stack')
             data.finish()
             self.state = delta
@@ -226,8 +234,9 @@ class Stew:
         elif kind == cb['CONTAINER_SET_CONTENT']:
             step = self.next_step
             require(self.waiting and data.varint() == 0, 'wrong stew inventory')
-            state = bounded(data, 32767, 'stew menu revision')
-            require(state != self.state and data.varint() == 46, 'stale or incomplete menu')
+            state = None if self.p == 755 else bounded(data, 32767, 'stew menu revision')
+            size = data.unpack('>h')[0] if self.p == 755 else data.varint()
+            require((self.p == 755 or state != self.state) and size == 46, 'stale or incomplete menu')
             self.state = state
             if self.readback or step == 6:
                 expected = {36: (self.items[4], 1)}
@@ -281,7 +290,8 @@ class Stew:
                     row.setdefault('stew', []).append([step, slot, item, self.items[5], 9, 140])
                 elif count:
                     require(data.varint() == 0 and data.varint() == 0, 'unexpected ingredient components')
-            require(data.varint() == 0, 'unexpected stew cursor')
+            if self.p != 755:
+                require(data.varint() == 0, 'unexpected stew cursor')
             data.finish()
             row.setdefault('revisions', []).append([step, state])
             self.waiting = step == 0
@@ -300,7 +310,8 @@ class Stew:
         if not step:
             for i, item in enumerate(self.items[:4]):
                 wire.send(sb['SET_CREATIVE_MODE_SLOT'], struct.pack('>h', 36 + i) + creative(item, 1, self.p)[2:])
-            wire.send(sb['CONTAINER_CLICK'], click(self.p, 32767, 0))
+            wire.send(sb['CONTAINER_CLICK'], click(self.p, 32767, 99, changed=[(99, None)]) if self.p == 755
+                      else click(self.p, 32767, 0))
         elif step <= 4:
             wire.send(sb['CONTAINER_CLICK'], click(self.p, self.state, step, step - 1, 2))
         else:
@@ -332,10 +343,44 @@ def variants(readback, versions):
         yield f'Bag{index}', target
 
 
+class SeparateCursor:
+    """1.17 carries the authoritative cursor in a second Set Slot frame."""
+    def __init__(self, game):
+        self.game = game
+        self.pending = False
+
+    def __getattr__(self, key):
+        return getattr(self.game, key)
+
+    def observe(self, kind, data, row):
+        cb = self.profile.cb
+        if self.pending:
+            require(kind == cb['CONTAINER_SET_SLOT'] and data.unpack('>bh') == (-1, -1),
+                    'missing separate cursor after 1.17 menu')
+            actual = read_stack(data, 755, [MAX_NBT_TAGS])
+            data.finish()
+            require(actual == self.expected, f'wrong 1.17 cursor {actual} != {self.expected}')
+            row.setdefault('cursor_frames', []).append(list(actual) if actual else None)
+            self.pending = False
+            return
+        if kind == cb['CONTAINER_SET_CONTENT'] and not self.awaiting_list:
+            self.pending = True
+            phase = getattr(self.game, 'stage', None)
+            self.expected = self.game.planks if phase == 'cursor' else (
+                self.game.cursor if isinstance(self.game, Pocket) and phase in ('take', 'stale') else None)
+        self.game.observe(kind, data, row)
+
+    def step(self, *args):
+        if not self.pending:
+            self.game.step(*args)
+
+
 def scenario(profile, readback, role, players, stew, stations):
     if stations:
-        return Stations(profile, readback, int(role[3:]), players, ITEMS[profile.protocol])
-    return (Stew if stew else Pocket)(profile, readback)
+        game = Stations(profile, readback, int(role[3:]), players, ITEMS[profile.protocol])
+    else:
+        game = (Stew if stew else Pocket)(profile, readback)
+    return SeparateCursor(game) if profile.protocol == 755 else game
 
 
 def saved_result(path, readback, role, stew, stations):
@@ -381,8 +426,12 @@ def session(tables, folder, row, readback, role, release, nonce, log, stew, stat
                     'missing backend workbench or nether star')
     elif not readback:
         events = [line for line in log.splitlines() if f'play conn={conn} Window Click(' in line]
-        require(sum('result=rejected reason=stale-state' in l for l in events) == (1 if stew else 2),
-                'stale rejection mismatch')
+        if protocol == 755:
+            require(sum('slot=99 ' in line and 'result=rejected reason=prediction-slot-outside-window' in line
+                        for line in events) == (1 if stew else 2), 'wrong 1.17 outside-window rejection')
+        else:
+            require(sum('result=rejected reason=stale-state' in l for l in events) == (1 if stew else 2),
+                    'stale rejection mismatch')
         require(sum('Set Slot(0x14) x2' in l for l in events) == (0 if stew else 2),
                 'missing differential updates')
     return trace, bool(core)

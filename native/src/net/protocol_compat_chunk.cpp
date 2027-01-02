@@ -46,6 +46,18 @@ bool blocks(Reader& in, WriteBuffer& out, const Tables& tables) {
         flags[i] = static_cast<std::uint8_t>(state);
     }
     if (width == 0) {
+        if (tables.format().split_chunk_light()) {
+            // 1.17 omits empty sections via its BitSet and has no zero-bit
+            // singleton. Preserve even a nonstandard air type as real data.
+            if (ids[0] == 0) return count == 0;
+            out.append_u16(count);
+            out.append_u8(4);
+            out.append_varint(1);
+            out.append_varint(ids[0]);
+            word_count(out, tables, 4, kCells);
+            out.raw().resize(out.size() + kCells / 2, 0);
+            return true;
+        }
         if (fluid_counter) {
             out.append_u16((flags[0] & 1U) ? 0 : kCells);
             out.append_u16((flags[0] & 2U) ? kCells : 0);
@@ -123,6 +135,10 @@ bool biomes(Reader& in, WriteBuffer& out, const Tables& tables) {
         if (palette[i] < 0) return false;
     }
     if (!width) {
+        if (tables.format().split_chunk_light()) {
+            for (unsigned i = 0; i < kQuarts; ++i) out.append_varint(palette[0]);
+            return true;
+        }
         out.append_u8(0);
         out.append_varint(palette[0]);
         word_count(out, tables, 0, kQuarts);
@@ -140,6 +156,11 @@ bool biomes(Reader& in, WriteBuffer& out, const Tables& tables) {
             const auto index = static_cast<unsigned>(packed & ((1U << width) - 1U));
             if (width != 7 && index >= static_cast<unsigned>(size)) return false;
             const auto id = width == 7 ? tables.client(Registry::biome, static_cast<int>(index)) : palette[index];
+            if (tables.format().split_chunk_light()) {
+                if (id < 0 || id > 175) return false;
+                out.append_varint(id);
+                continue;
+            }
             if (id < 0 || static_cast<unsigned>(id) >= inverse.size()) return false;
             if (!inverse[id]) {
                 entries[unique++] = static_cast<std::uint8_t>(id);
@@ -148,6 +169,7 @@ bool biomes(Reader& in, WriteBuffer& out, const Tables& tables) {
             values[cell] = static_cast<std::uint8_t>(inverse[id] - 1U);
         }
     }
+    if (tables.format().split_chunk_light()) return true;
     const bool per_block = tables.format().block_biomes();
     const bool direct = !per_block && unique > 8;
     const unsigned target = direct ? tables.format().direct_biome_bits() : std::bit_width(unique - 1U);
@@ -172,7 +194,8 @@ bool biomes(Reader& in, WriteBuffer& out, const Tables& tables) {
     return true;
 }
 
-bool sections(Reader& input, WriteBuffer& out, const Tables& tables, bool include_blocks) {
+bool sections(Reader& input, WriteBuffer& out, const Tables& tables, bool include_blocks,
+              const WriteBuffer* heights = nullptr, unsigned* section_count = nullptr) {
     std::int32_t length{};
     if (input.read_varint(length) != ok || length <= 0 ||
         static_cast<std::size_t>(length) > input.remaining()) return false;
@@ -180,30 +203,48 @@ bool sections(Reader& input, WriteBuffer& out, const Tables& tables, bool includ
     if (!input.advance(static_cast<std::size_t>(length))) return false;
     WriteBuffer body;
     body.reserve(static_cast<std::size_t>(length));
-    int count = 0;
+    WriteBuffer biome_ids;
+    unsigned count = 0;
+    unsigned mask = 0;
+    if (tables.format().split_chunk_light() && (!heights || !include_blocks)) return false;
     while (!in.empty()) {
-        if (++count > 24 || (include_blocks && !blocks(in, body, tables)) || !biomes(in, body, tables)) return false;
+        const auto before = body.size();
+        if (count >= 24 || (include_blocks && !blocks(in, body, tables))) return false;
+        if (heights && body.size() != before) mask |= 1U << count;
+        if (!biomes(in, heights ? biome_ids : body, tables)) return false;
+        ++count;
+    }
+    if (heights) {
+        out.append_varint(mask ? 1 : 0);
+        if (mask) out.append_i64(mask);
+        out.append(heights->data(), heights->size());
+        out.append_varint(static_cast<int>(count * kQuarts));
+        out.append(biome_ids.data(), biome_ids.size());
     }
     if ((count != 16 && count != 24) || body.size() + out.size() + 5 > kMaxPacketLength) return false;
     out.append_varint(static_cast<int>(body.size()));
-    out.append(body.data(), body.size());
+    if (!body.empty()) out.append(body.data(), body.size());
+    if (section_count) *section_count = count;
     return true;
 }
 }  // namespace
 
-bool Tables::append_chunk_sections(Reader& input, WriteBuffer& out) const {
+bool Tables::append_chunk_sections(Reader& input, WriteBuffer& out, unsigned* section_count) const {
     constexpr std::array<std::string_view, 6> keys{
         "WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG",
         "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"};
     const bool nbt_heights = format().counted_palettes();
+    const bool separate = format().split_chunk_light();
+    WriteBuffer old_heights;
+    auto& target = separate ? old_heights : out;
     const auto* start = input.current();
     const auto offset = input.position();
     std::int32_t maps{};
     if (!input.advance(8) || input.read_varint(maps) != ok || maps < 0 || maps > 6) return false;
     if (nbt_heights) {
         out.append(start, 8);
-        out.append_u8(10);
-        if (format().named_nbt()) out.append_u16(0);  // empty root name through 1.20.1
+        target.append_u8(10);
+        if (format().named_nbt()) target.append_u16(0);  // empty root name through 1.20.1
     }
     unsigned seen = 0;
     for (int i = 0; i < maps; ++i) {
@@ -215,17 +256,17 @@ bool Tables::append_chunk_sections(Reader& input, WriteBuffer& out) const {
         if (!input.advance(bytes)) return false;
         if (nbt_heights) {
             const auto key = keys[static_cast<unsigned>(type)];
-            out.append_u8(12); // TAG_Long_Array
-            out.append_u16(static_cast<std::uint16_t>(key.size()));
-            out.append(reinterpret_cast<const std::uint8_t*>(key.data()), key.size());
-            out.append_i32(size);
-            if (bytes) out.append(values, bytes);
+            target.append_u8(12); // TAG_Long_Array
+            target.append_u16(static_cast<std::uint16_t>(key.size()));
+            target.append(reinterpret_cast<const std::uint8_t*>(key.data()), key.size());
+            target.append_i32(size);
+            if (bytes) target.append(values, bytes);
         }
         seen |= 1U << type;
     }
-    if (nbt_heights) out.append_u8(0);
+    if (nbt_heights) target.append_u8(0);
     else out.append(start, input.position() - offset);
-    return sections(input, out, *this, true);
+    return sections(input, out, *this, true, separate ? &old_heights : nullptr, section_count);
 }
 
 bool Tables::append_biomes(Reader& input, WriteBuffer& out) const {

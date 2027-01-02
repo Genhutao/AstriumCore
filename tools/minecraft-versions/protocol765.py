@@ -543,9 +543,25 @@ WIRE_CLASSES_757 = """
 WIRE_KEYS_757 = {key: WIRE_KEYS_758[parent]
                  for key, parent in zip(WIRE_CLASSES_757, sorted(WIRE_KEYS_758), strict=True)}
 
+# 1.17 and 1.17.1 use the same class names. Light is a separate packet
+# and there is no independently negotiated simulation distance.
+WIRE_CLASSES_756 = """
+    po pp pq pr ps pt pu pv pw px py pz qa qb qc qd qe qf qg qh qi qj qk ql qm qn qo qp qq
+    qr qs qt qu qv qw qx qy qz ra rb rc rd$a rd$b rd$c re rf rg rh ri rj rk rl rm rn ro rp rq rr
+    rs rt ru rv rw rx ry rz sa sb sc sd se sf sg sh si sj sk sl sm sn so sp sq sr ss st su
+    sv sw sx sy sz ta tb tc td te tf tg th ti tj tk to tp tq tr ts tt tu tv tw tx ty tz ua
+    ub uc ud ue uf$a uf$b uf$c uf$d ug uh ui uj uk ul um un uo up uq ur us ut uu uv uw ux uy uz va
+    vb vc vd ve vf vg
+""".split()
+WIRE_KEYS_756 = {key: WIRE_KEYS_757[parent]
+                 for key, parent in zip(WIRE_CLASSES_756, sorted(WIRE_KEYS_757.keys() - {'ue'}), strict=True)}
+WIRE_KEYS_756['qw'] = 'level_chunk'
+WIRE_KEYS_755 = {**WIRE_KEYS_756, 'rs': 'remove_entity'}
+
 
 def packet_report(path, protocol=765):
-    symbols = {757: WIRE_KEYS_757, 758: WIRE_KEYS_758, 759: WIRE_KEYS_759, 760: WIRE_KEYS_760, 761: WIRE_KEYS_761, 762: WIRE_KEYS_762, 763: WIRE_KEYS_763,
+    symbols = {755: WIRE_KEYS_755, 756: WIRE_KEYS_756, 757: WIRE_KEYS_757, 758: WIRE_KEYS_758,
+               759: WIRE_KEYS_759, 760: WIRE_KEYS_760, 761: WIRE_KEYS_761, 762: WIRE_KEYS_762, 763: WIRE_KEYS_763,
                764: WIRE_KEYS_764, 765: WIRE_KEYS}[protocol]
     report = {}
     seen = set()

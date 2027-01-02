@@ -15,6 +15,10 @@ struct Profile {
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
 constexpr std::array profiles{
+    Profile{755, 291001, "e42852d45037f4bab06d2f94929623bde7da8dc794e71532e8d2cd3a7961d165", "ASTR755\x01",
+        {1100, 113, 1190, 0, 75, 32, 0, 38, 898, 20342, 34, 24, 13, 89, 0, 44, 176, 103, 48}},
+    Profile{756, 291041, "531d2b616fc00b7ec6c4c0d6e20838fd59f9764a340c596540a5ae375794fbee", "ASTR756\x01",
+        {1100, 113, 1190, 0, 75, 32, 0, 38, 898, 20342, 34, 24, 13, 89, 0, 44, 176, 103, 48}},
     Profile{757, 283605, "c7570b358e8fa569b8e2ed755b50c6ceb1e5333650feafa3b76c3cdfa76fa8f0", "ASTR757\x01",
         {1101, 113, 1203, 0, 75, 32, 0, 38, 898, 20342, 34, 24, 13, 88, 0, 44, 61, 104, 48}},
     Profile{758, 285475, "942b4f2c9973a2cdcd9ca4335fdedc58819c547775ec744276d54b3a4f8bb4ed", "ASTR758\x01",
@@ -157,7 +161,9 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_bytes(count, flags) != ok ||
             std::any_of(flags, flags + count, [](auto flag) { return flag > 1; })) return {};
         result->damageable_.assign(flags, flags + count);
-        for (auto key : {Registry::item, Registry::effect, Registry::enchantment, Registry::attribute}) {
+        for (auto key : {Registry::item, Registry::effect, Registry::enchantment, Registry::attribute,
+                         Registry::block_entity}) {
+            if (key == Registry::block_entity && !format->split_chunk_light()) break;
             auto& table = result->tables_[static_cast<unsigned>(key)];
             std::uint16_t entries{};
             if (input.read_u16(entries) != ok || entries != table.backend.size()) return {};
@@ -196,7 +202,7 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(size_nbt) != ok || size_nbt < 4 || size_nbt > 1048576 ||
             input.read_bytes(static_cast<unsigned>(size_nbt), data) != ok ||
             data[0] != 10 || data[1] || data[2] || data[size_nbt - 1] ||
-            !frames(input, result->tags_, version <= 758 ? 0x67 : version == 759 ? 0x68 : version == 760 ? 0x6b :
+            !frames(input, result->tags_, version <= 756 ? 0x66 : version <= 758 ? 0x67 : version == 759 ? 0x68 : version == 760 ? 0x6b :
                     version == 761 ? 0x6a : 0x6e, 1))
             return {};
         result->full_.assign(data, data + size_nbt);

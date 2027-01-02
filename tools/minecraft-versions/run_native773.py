@@ -28,7 +28,7 @@ from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapsh
 from run_release_play import ROOT, check_status, free_ports, host_evidence, stage, start_backend, stop_host, wait_log
 from viaproxy import LOOPBACK, MAX_FRAME, Payload, Wire, encode_string, encode_varint
 
-STARS = {757: 959, 758: 959, 759: 1002, 760: 1002, 761: 1036, 762: 1060, 763: 1064, 764: 1064, 765: 1103, 766: 1110, 767: 1110, 768: 1152, 769: 1161,
+STARS = {755: 959, 756: 959, 757: 959, 758: 959, 759: 1002, 760: 1002, 761: 1036, 762: 1060, 763: 1064, 764: 1064, 765: 1103, 766: 1110, 767: 1110, 768: 1152, 769: 1161,
          770: 1172, 771: 1190, 772: 1190, 773: 1236, 774: 1240,
          775: 1241, 776: 1270, 777: 1391, 778: 1416}  # minecraft:nether_star
 STAR_NAME = b'minecraft:nether_star'
@@ -37,7 +37,7 @@ TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items()} |
 TARGET = {p: versions[-1] for p, versions in PATCHES.items()} | {p: v.version for p, v in PROFILES.items()}
 RELEASE_PROTOCOL = PER_VERSION | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
 EXTRA_RELEASES = {p: names[:-1] for p, names in PATCHES.items() if p != 773} | {775: ('26.1', '26.1.1')}
-NEIGHBOURS = {757: (756, 758, 773), 758: (757, 759, 773), 759: (758, 760, 773), 760: (759, 761, 773), 761: (760, 762, 773), 762: (761, 763, 773), 763: (762, 764, 773),
+NEIGHBOURS = {755: (754, 756, 773), 756: (755, 757, 773), 757: (756, 758, 773), 758: (757, 759, 773), 759: (758, 760, 773), 760: (759, 761, 773), 761: (760, 762, 773), 762: (761, 763, 773), 763: (762, 764, 773),
               764: (763, 765, 773), 765: (764, 766, 773),
               766: (765, 767, 773), 767: (766, 768, 773),
               768: (767, 769, 773), 769: (768, 770, 773),
@@ -112,9 +112,10 @@ def config_sections(binary, protocol=773):
     if protocol in PROFILES:
         data.read(PROFILES[protocol].states)  # Air/fluid flags, one per client block state.
     if protocol <= 765:
-        items = {757: 1101, 758: 1101, 759: 1152, 760: 1152, 761: 1186, 762: 1228, 763: 1255, 764: 1255, 765: 1312}[protocol]
+        items = {755: 1100, 756: 1100, 757: 1101, 758: 1101, 759: 1152, 760: 1152, 761: 1186, 762: 1228, 763: 1255, 764: 1255, 765: 1312}[protocol]
         data.read(items)  # default Damage slots by client item ID
-        for size in (items, 32 if protocol <= 758 else 33, 38 if protocol <= 758 else 39, 13 if protocol < 764 else 14):
+        sizes = (items, 32 if protocol <= 758 else 33, 38 if protocol <= 758 else 39, 13 if protocol < 764 else 14)
+        for size in (sizes + (34,) if protocol <= 756 else sizes):
             require(data.unpack('>H')[0] == size, f'wrong {protocol} resource table')
             values = [data.string() for _ in range(size)]
             require(len(set(values)) == size and all(k.startswith('minecraft:') for k in values),
@@ -122,7 +123,7 @@ def config_sections(binary, protocol=773):
     overworld = b''
     if protocol <= 758:
         arguments = [data.string() for _ in range(data.unpack('>H')[0])]
-        require(len(arguments) == (44 if protocol == 757 else 46) and arguments == sorted(set(arguments)), 'invalid command argument list')
+        require(len(arguments) == (44 if protocol <= 757 else 46) and arguments == sorted(set(arguments)), 'invalid command argument list')
         require(set(data.read(113)) == {0, 1}, 'invalid entity kinds')
         holders = [bytes(data.read(data.unpack('>H')[0])) for _ in range(3)]
         require(all(h.startswith(b'\x0a\x00\x00') and h.endswith(b'\0') for h in holders)
@@ -162,7 +163,7 @@ def captured_config(path, protocol=773):
                     require(packet in (2, 3), 'unexpected login response before Join Game')
                     config = packet == 2
                 elif not frames:
-                    require(packet == {757: 0x26, 758: 0x26, 759: 0x23, 760: 0x25, 761: 0x24}.get(protocol, 0x28),
+                    require(packet == {755: 0x26, 756: 0x26, 757: 0x26, 758: 0x26, 759: 0x23, 760: 0x25, 761: 0x24}.get(protocol, 0x28),
                             'Login Success not followed by Join Game')
                     join = Payload(body)
                     join.read(7)
@@ -177,7 +178,7 @@ def captured_config(path, protocol=773):
                     require(not features and body == b'\x01' + encode_string('minecraft:vanilla'),
                             'unexpected enabled features')
                     features = True
-                elif packet == {757: 0x67, 758: 0x67, 759: 0x68, 760: 0x6b, 761: 0x6a}.get(protocol, 0x6e):
+                elif packet == {755: 0x66, 756: 0x66, 757: 0x67, 758: 0x67, 759: 0x68, 760: 0x6b, 761: 0x6a}.get(protocol, 0x6e):
                     require(features == (protocol >= 761), 'wrong feature state before tags')
                     return bytes(frames) + encode_varint(1 + size) + bytes((packet,)) + body
                 elif protocol <= 760:
