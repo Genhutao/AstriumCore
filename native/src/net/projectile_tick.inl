@@ -371,7 +371,8 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         int part = 0;
         const double t = mob.net_type == mc::mobs::kDragonType
             ? mc::mobs::dragon_contact(a, mob, part)
-            : projectiles::contact(a,mob.x,mob.y,mob.z,type->width * scale,type->height * scale);
+            : projectiles::contact(a,mob.x,mob.y,mob.z,type->width * scale,
+                  mc::mobs::shulker::hit_height(mob.net_type,mob.flags,type->height * scale));
         if (hostile && a.mob_owner==static_cast<int>(mob.wire_id) && !(a.flags & projectiles::kLeftShooter)) {
             if (t>=1.) a.flags |= projectiles::kLeftShooter;
             continue;
@@ -402,7 +403,30 @@ bool try_hit(Arrow& a, const Slots& slots, const PlaySlotPtr& shooter,
         const auto* store = a.dimension == 0 ? mc_store_current() : mc_store_dimension_store(a.dimension);
         return !projectiles::sweep(a,store,wall);
     }
-    if (target && target->net_type==mc::mobs::enderman::type && !a.throwable()) {
+    if (!crystal && target && target->net_type==mc::mobs::shulker::type && !a.throwable()) {
+        // An arrow that hit the shell still fires ProjectileHitEvent. Respect
+        // removal and any movement or new cover from the event before bouncing.
+        if (a.removed) return true;
+        mc_mob_view current{};
+        int dim=-1;
+        if (mc::mobs::lookup(static_cast<std::uint32_t>(id),dim,current) &&
+            dim==a.dimension && current.pool_slot==target->pool_slot &&
+            current.net_type==mc::mobs::shulker::type && !(current.flags & MC_MOB_SHULKER_OPEN)) {
+            const auto* store=mc_store_dimension_store(dim);
+            if (store && arrow_hits(a,store,current.x,current.y,current.z,1.,
+                    mc::mobs::shulker::hit_height(current.net_type,current.flags,1.))) {
+                a.vx*=-.1; a.vy*=-.1; a.vz*=-.1;
+                a.flags&=~projectiles::kCritical;
+                a.changed=a.metadata_dirty=true;
+                a.reject(id);
+                return true;
+            }
+            a.reject(id);
+            wall={};
+            return !store || !projectiles::sweep(a,store,wall);
+        }
+    }
+    if (!crystal && target && target->net_type==mc::mobs::enderman::type && !a.throwable()) {
         // An indirect attack can trigger one escape decision. It must not
         // enter the damage or tipped-effect pipeline, even when no safe
         // landing exists. A successful dodge leaves the arrow in flight.

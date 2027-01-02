@@ -86,10 +86,70 @@ void discover(MobWorld& world, const mc_mob_player* players, int count, std::uin
     }
 }
 
+// Resident shulkers occupy a block face. Restrict retries to the current
+// loaded neighbourhood. In particular, seeking a new anchor must never
+// generate terrain or leave a suspended entity firing into the old room.
+Site cell(const Mob& mob) {
+    return {static_cast<int>(std::floor(mob.x)),static_cast<int>(std::floor(mob.y)),
+            static_cast<int>(std::floor(mob.z))};
+}
+
+bool supported(const MobWorld& world,Site p) {
+    if (p.x<=-30000000 || p.x>=30000000 || p.z<=-30000000 || p.z>=30000000 ||
+        p.y<=(world.dimension ? 0 : -64) || p.y>=(world.dimension ? 255 : 319) ||
+        !loaded(world,p.x,p.z)) return false;
+    const auto state=mc_store_get(world.store,p.x,p.y-1,p.z);
+    return mc::collision::bounds(state,p.x,p.y-1,p.z).each([&](const auto& b) {
+        return b.y1==p.y && b.x0<=p.x && b.z0<=p.z && b.x1>=p.x+1 && b.z1>=p.z+1;
+    });
+}
+
+bool clear_anchor(const MobWorld& world,Site p) {
+    return supported(world,p) && !mc_store_get(world.store,p.x,p.y,p.z) &&
+        !mc_store_get(world.store,p.x,p.y+1,p.z) && room(world,p);
+}
+
+bool destination(const MobWorld& world, Site start, Site point, const mc_mob_player* players,
+                 int count, int except) {
+    const auto dx=static_cast<std::int64_t>(start.x)-point.x;
+    const auto dy=static_cast<std::int64_t>(start.y)-point.y;
+    const auto dz=static_cast<std::int64_t>(start.z)-point.z;
+    return (dx || dy || dz) && std::abs(dx)<=8 && std::abs(dy)<=8 && std::abs(dz)<=8 &&
+        clear_anchor(world,point) && !occupied(world,point,players,count,except);
+}
+
+bool choose(MobWorld& world, Site start, Site& point, const mc_mob_player* players,
+            int count, int except) {
+    // Prefer the adjacent floor when the support was dug out. A bounded
+    // search also lets a resident escape a hole in a hollow tower.
+    constexpr Site offsets[]{{0,0,-1},{1,0,0},{0,0,1},{-1,0,0}};
+    const auto begin=static_cast<unsigned>(rng_next(world))&3;
+    for (int i=0;i<4;++i) {
+        const auto delta=offsets[(begin+i)&3];
+        point={start.x+delta.x,start.y,start.z+delta.z};
+        if (destination(world,start,point,players,count,except)) return true;
+    }
+    for (int i=0;i<5;++i) {
+        const auto offset=[&](){return static_cast<int>(rng_next(world)%17u)-8;};
+        point={start.x+offset(),start.y+offset(),start.z+offset()};
+        if (destination(world,start,point,players,count,except)) return true;
+    }
+    return false;
+}
+
 void tick_shell(MobWorld& world, Mob& mob, const mc_mob_player* players, int count,
                 const mc::mobs::TargetState* targets, bool peaceful) {
     mob.vx=mob.vy=mob.vz=0;
-    mob.on_ground=true;
+    if (mob.age_ticks==1 || mob.age_ticks%5==0) {
+        mob.shell.detached=!clear_anchor(world,cell(mob));
+        if (mob.shell.detached) world.unanchored.push_back(mob.wire_id);
+    }
+    mob.on_ground=!mob.shell.detached;
+    if (mob.shell.detached) {
+        mob.target_player=0;
+        mob.shell.advance(0,mob.attack_cooldown);
+        return;
+    }
     int target=0;
     double nearest=range_sq;
     for (int i=0; !peaceful && players && i<count; ++i) {

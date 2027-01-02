@@ -326,7 +326,7 @@ else
                 grindstone managed_dimension dimension_light chunk_api inhabited_time world_query persistent_api checkpoint recipe_api
                 ray world_handle tag_api blockdata dig_progress join_footing placement_support vertical_placement offhand_placement
                 bucket cauldron ender_chest craft_batch shulker_craft drop_keys menu_api merchant tile_api oven_api breeding natural_dimension
-                dragon_battle eye_of_ender end_crystal dragon_interactions dragon_collision end_gateway ghast_fireball
+                dragon_battle eye_of_ender end_crystal dragon_interactions dragon_collision end_gateway city_shulker ghast_fireball
                 difficulty spawner_lifecycle)
   INTERACTION_CHECKS=(mining_tool natural_break shulker shulker_state shulker_payload field_tool nether_portal portal_travel portal_cooldown spawner blaze_fireball
                       creeper skeleton enderman daylight sunlight placement_receipt entity_exposure end_return

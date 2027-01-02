@@ -93,6 +93,9 @@ def clear_room(r, floor, ledger):
             break
         check(time.monotonic() < end, 'expected two live residents', floor, residents)
         time.sleep(.025)
+    # The first volley is the dangerous one. Both residents have a clear shot
+    # as the player enters. Hold the shield until their first seekers pass.
+    opening = time.monotonic() + 1.5
     for uid in residents:
         row = fight.actors[uid]
         check(math.dist(r.pos, (row['x'], row['y'], row['z'])) <= 2.5, 'melee distance', row, r.pos)
@@ -101,6 +104,13 @@ def clear_room(r, floor, ledger):
             r.check_alive()
             check(time.monotonic() < fight.deadline and r.sword_hits < start + 10, 'resident survived', row)
             fight.scan()
+            incoming = any(m['type'] == 113 and
+                           math.dist(r.pos, (m['x'], m['y'], m['z'])) < 4.
+                           for m in fight.actors.values())
+            if incoming or time.monotonic() < opening:
+                guard.raise_shield()
+                time.sleep(.035)
+                continue
             cooldown = max(fight.last_hit + .67, row.get('hurt_until', 0.)) - time.monotonic()
             if cooldown > .01:
                 time.sleep(min(.04, cooldown))
@@ -299,7 +309,8 @@ class Proof:
     """Check parsed combat and workshop actions independently of the log."""
     def __init__(self, profile):
         self.profile = profile
-        self.mobs, self.drops, self.shells = {}, set(), {}
+        self.mobs, self.drops, self.shells = {}, {}, {}
+        self.awards, self.collected = {}, set()
         self.hero = None
         self.attacks, self.deaths = Counter(), []
         self.taken, self.chest, self.box = 0, False, False
@@ -320,7 +331,11 @@ class Proof:
             if row['type'] == 112:
                 self.mobs[row['id']] = row['x'], row['y'], row['z']
             elif row['type'] == 71:
-                self.drops.add(row['id'])
+                point = row['x'], row['y'], row['z']
+                # Attribute the spawn itself, never an item left on the floor
+                # before combat. The two residents stand two blocks apart.
+                self.drops[row['id']] = [wire for wire in self.deaths
+                                         if math.dist(point, self.mobs[wire]) < .8]
         elif pid == 0x22 and body[4] == 3:
             wire, = struct.unpack_from('>i', body)
             if wire in self.mobs:
@@ -334,14 +349,22 @@ class Proof:
                 if material == item('SHULKER_SHELL'):
                     check(self.deaths and count == 1 and body[off:] == b'\0\0\xff',
                           'unexpected shell components or supply')
+                    sources = self.drops[wire]
+                    check(len(sources) == 1 and wire not in self.collected,
+                          'unattributed shell spawn', wire, sources)
+                    previous = self.awards.setdefault(sources[0], wire)
+                    check(previous == wire, 'second shell from one resident', sources[0])
                     self.shells[wire] = count
         elif pid == 0x7a:
             wire, off = fp.read_vi(body)
+            check(wire not in self.collected, 'duplicated shell pickup', wire)
             if wire in self.shells:
                 recipient, off = fp.read_vi(body, off)
                 count, off = fp.read_vi(body, off)
-                check(off == len(body) and recipient == self.hero and count == self.shells.pop(wire),
+                check(off == len(body) and recipient == self.hero and count == self.shells[wire],
                       'unmatched shell pickup')
+                del self.shells[wire]
+                self.collected.add(wire)
                 self.taken += count
         elif pid == 0x12:
             from grindstone_probe import content
@@ -359,7 +382,8 @@ class Proof:
 
     def verify(self, stats):
         expected_kills = [row['wire'] for row in stats['kills']]
-        check(self.deaths == expected_kills and self.taken == stats['shells'] and not self.shells,
+        check(self.deaths == expected_kills and len(self.awards) == self.taken == stats['shells'] and
+              set(self.awards.values()) == self.collected and not self.shells,
               'death and shell evidence', self.deaths, self.taken)
         for row in stats['kills']:
             wire, floor = row['wire'], row['floor']

@@ -1,5 +1,21 @@
 // Included inside fireball_tick. Keep target lookup in the current dimension
 // and reject stale player ids during teleports, disconnects or mode changes.
+bool move_shulker(int dimension,int wire,mc::mobs::shulker::Site& target) {
+    HostActionCall call;
+    if (!call.env || !call.jni.shulker_move) return true;
+    auto* env=call.env;
+    const auto row=static_cast<jintArray>(env->CallStaticObjectMethod(
+            call.jni.bootstrap_cls,call.jni.shulker_move,dimension,wire,target.x,target.y,target.z));
+    if (call.failed("networkShulkerTeleport") || !row) return false;
+    jint xyz[3]{};
+    const bool valid=env->GetArrayLength(row)==3;
+    if (valid) env->GetIntArrayRegion(row,0,3,xyz);
+    env->DeleteLocalRef(row);
+    if (call.failed("networkShulkerTeleport") || !valid) return false;
+    target={xyz[0],xyz[1],xyz[2]};
+    return true;
+}
+
 bool track_target(int id, int dim, Vec* aim) {
     if (id<=0) return false;
     int level=-1;

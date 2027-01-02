@@ -109,6 +109,43 @@ def combat(admin, join):
     command(admin, f'/gamemode creative {PLAYER}', 'Creative')
     check(wait_until(lambda: b'\x11\0\0\xff' in meta(bot, index, owner), 4),
           'creative target still tracked', meta(bot, index, owner))
+    poll(admin, closed=1, x=0)
+    # Shoot from outside melee range while creative keeps the shell closed.
+    command(admin, f'/item replace entity {PLAYER} weapon.mainhand with bow', 'Replaced')
+    command(admin, f'/tp {PLAYER} 0.5 -59 0.5 0 8', 'Teleported')
+    bot.send(0x1e, struct.pack('>dddffB', .5, -59., .5, 0., 8., 1))
+    index = len(bot.packets)
+    bot.send(0x40, fp.vi(0) + fp.vi(51) + struct.pack('>ff', 0., 8.))
+    check(bot.wait_packet(lambda p: p[0] == 4 and fp.read_vi(p[1])[0] == 51, 6, index), 'draw bow')
+    time.sleep(1.25)
+    bot.send(0x28, fp.vi(5) + struct.pack('>qB', 0, 0) + fp.vi(52))
+    check(wait_until(lambda: arrow_spawns(bot, index), 6), 'no arrow')
+    arrow, = arrow_spawns(bot, index)
+
+    def positions(wire):
+        for kind, raw, _ in bot.packets[index:]:
+            if kind != 0x23:
+                continue
+            entity, offset = fp.read_vi(raw)
+            if entity == wire:
+                yield struct.unpack_from('>dddddd', raw, offset)
+
+    rows['closedHit'] = poll(admin, bounce=1, penetrated=0, closed=1, x=0)
+    check(wait_until(lambda: any(p[-1] < -.1 for p in positions(arrow[0])), 4),
+          'no reflected arrow velocity', list(positions(arrow[0])))
+    print('PASS closed shell reflects a player arrow before damage', flush=True)
+
+    index = len(bot.packets)
+    command(admin, '/setblock 0 -60 7 air', 'Changed')
+    rows['repair'] = poll(admin, moves=3, x=0, closed=1)
+    time.sleep(.5)
+    check(status(admin)['moves'] == 3, 'repair during the callback was lost')
+    check(not any(p[:3] != (.5, -59., 7.5) for p in positions(owner)), 'published a rejected teleport')
+    command(admin, '/setblock 0 -60 7 air', 'Changed')
+    rows['redirect'] = poll(admin, moves=4, x=1, closed=1)
+    check(wait_until(lambda: any(p[:3] == (1.5, -59., 7.5) for p in positions(owner)), 4),
+          'missing redirected position', list(positions(owner)))
+    print('PASS cancelled, out-of-range, repaired and redirected shulker teleports', flush=True)
     return rows
 
 
@@ -126,6 +163,7 @@ def main():
     with server(out, args, 'second', ADMIN, properties={'difficulty': 'normal'}) as (admin, _):
         fp.wait_initial_sync(admin)
         check(residents(admin, False) == coords, 'positions changed across restart')
+        poll(admin, moves=0, x=1, closed=1)
     (out / 'results.json').write_text(json.dumps(dict(city=coords, combat=tests), indent=2), encoding='utf8')
 
 

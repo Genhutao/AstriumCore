@@ -2102,6 +2102,10 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
     }
 
+    public static int[] networkShulkerTeleport(int dimension, int wire, int x, int y, int z) {
+        return com.mcchajian.rt.bukkit.ShulkerFlight.teleport(dimension, wire, x, y, z);
+    }
+
     public static void networkShulkerEffect(int dimension, int wire, int target) {
         com.mcchajian.rt.bukkit.FireballEvents.levitate(dimension, wire, target);
     }

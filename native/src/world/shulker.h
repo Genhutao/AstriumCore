@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdint>
 
+struct mc_mob_player;
+
 // Entity and item ids refer to the internal 1.21.11 registry. The connection
 // adapter translates the published entities, never the saved encounter mask.
 namespace mc::mobs::shulker {
@@ -24,6 +26,28 @@ inline constexpr std::array<Site, 10> sites{{
 inline constexpr std::uint16_t all_sites = (1u << sites.size()) - 1;
 inline constexpr std::uint16_t tower = 0xff;
 inline constexpr std::uint16_t ship = all_sites ^ tower;
+
+// Type-specific wire snapshot bits, not a Java enum or a packet serializer.
+inline constexpr int extension_shift = 9;
+inline constexpr int full_extension = 20;
+inline double height(unsigned progress) noexcept {
+    // Vanilla interpolates opening and closing over twenty ticks. The
+    // bounding box follows a half cosine, the metadata holds the target.
+    static const auto heights=[] {
+        std::array<double,full_extension+1> values{};
+        for (int tick=0; tick<=full_extension; ++tick)
+            values[tick]=1.5-.5*std::cos(tick*3.14159265358979323846/full_extension);
+        return values;
+    }();
+    return heights[(std::min)(progress,static_cast<unsigned>(full_extension))];
+}
+
+inline double hit_height(int id, std::uint32_t flags, double fallback) noexcept {
+    return id==type ? height((flags>>extension_shift)&31u) : fallback;
+}
+
+using MoveGate = bool (*)(int dimension, int wire, Site& destination);
+void settle(int dimension, const mc_mob_player* players, int count, MoveGate gate);
 
 inline bool ledger_ok(std::uint16_t visited, int dimension, unsigned live) noexcept {
     if ((visited & ~all_sites) || (visited && dimension != 2)) return false;
@@ -51,15 +75,19 @@ struct Scan {
 
 struct Attack {
     int target = 0;
+    std::uint8_t extension = 0;
+    bool detached = false;
     bool opened() const noexcept { return target != 0; }
 
     // The attack delay is on the mob, not the player. It survives unloads.
     // Losing line of sight closes the shell and stops new projectiles.
     bool advance(int player, int& delay) noexcept {
         if (player <= 0) {
+            if (extension) --extension;
             target = 0;
             return false;
         }
+        if (extension<full_extension) ++extension;
         if (target != player) {
             target = player;
             delay = std::max(delay, 20);

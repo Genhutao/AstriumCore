@@ -132,6 +132,7 @@
 #include "../world/experience_viewers.h"
 #include "../world/melee_reach.h"
 #include "../world/mob_worlds.h"
+#include "../world/shulker.h"
 #include "../world/wither.h"
 #include "../world/wither_rose.h"
 #include "../world/end_battle.h"
@@ -7667,6 +7668,7 @@ namespace projectile_tick {
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
 }
 namespace fireball_tick {
+bool move_shulker(int dimension,int wire,mc::mobs::shulker::Site& target);
 bool mark_fire(mc_mob_view& mob,mc_chunk_store* store,std::uint64_t now);
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now);
 void tick_potions(int dim);
@@ -8512,6 +8514,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     settle_villagers(dimension);
     settle_withers(dimension);
     settle_breeding(dimension);
+    mc::mobs::shulker::settle(dimension,players.data(),static_cast<int>(players.size()),fireball_tick::move_shulker);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
     static mc_mob_view buffer[mc::mobs::kCapacity+1];
@@ -9941,6 +9944,7 @@ struct ClientStateJni {
     jmethodID wither_target = nullptr;
     jmethodID wither_break = nullptr;
     jmethodID wither_effect = nullptr, shulker_effect = nullptr;
+    jmethodID shulker_move = nullptr;
     jmethodID rose_contact = nullptr;
     jmethodID rose_size = nullptr;
     jmethodID villager_career = nullptr;
@@ -10408,6 +10412,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.rose_contact = optional("networkWitherRose","(IIIII)V");
     jni.rose_size = optional("networkRosePlayerSize","(I)J");
     jni.shulker_effect = optional("networkShulkerEffect","(III)V");
+    jni.shulker_move = optional("networkShulkerTeleport","(IIIII)[I");
     jni.villager_career = optional("networkVillagerCareer","(III)I");
     jni.villager_work = optional("networkVillagerWork","(IIZ)V");
     jni.animal_love = optional("networkAnimalLove", "(IIII)I");

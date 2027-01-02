@@ -50,9 +50,14 @@ void flight() {
     CHECK(!attack.advance(3,delay) && delay==20 && attack.opened());
     for (delay=19;delay>0;--delay) CHECK(!attack.advance(3,delay));
     CHECK(attack.advance(3,delay));
+    CHECK(attack.extension==20 && height(attack.extension)==2.);
+    CHECK(close(height(10),1.5) && height(0)==1. && height(100)==2.);
+    CHECK(hit_height(112,20u<<extension_shift,.4)==2. && hit_height(113,20u<<extension_shift,.4)==.4);
     delay=Attack::recovery(9);
     CHECK(!attack.advance(4,delay) && delay==110);
     CHECK(!attack.advance(0,delay) && !attack.opened());
+    for (int tick=1;tick<20;++tick) CHECK(!attack.advance(0,delay));
+    CHECK(!attack.extension && !attack.opened());
     Guidance<Vec> guide;
     double target=11.;
     CHECK(!guide.edit(5,&target,1));
@@ -134,8 +139,52 @@ void storage(const std::filesystem::path& dir) {
     CHECK(down && restored.city_sites==0 && rows.empty());
 }
 
+int moving=0;
+bool redirect(int dimension,int wire,shulker::Site& target) {
+    CHECK(!dimension && wire>0);
+    switch (++moving) {
+        case 1: return false;
+        case 2: target={INT_MAX,64,0}; return true;
+        case 3: worlds[0].hole=false; return true;
+        case 4: target={1,64,0}; return true;
+        case 5: target={1,64,0}; return true;
+        default: CHECK(false); return false;
+    }
+}
+
+void attachment() {
+    reset();
+    worlds[0].floor=true;
+    worlds[0].hole=true;
+    const auto wire=summon(0,"shulker",.5,64.,.5);
+    CHECK(wire>0);
+    auto step=[&](int at,bool occupied=false) {
+        mc_mob_player observer{1,1.5,64.,.5};
+        TargetState creative{1.62,false};
+        const auto* p=occupied ? &observer : nullptr;
+        tick(0,at,&worlds[0],p,occupied ? 1 : 0,6000,&creative);
+        shulker::settle(0,p,occupied ? 1 : 0,redirect);
+        int dimension=-1;
+        mc_mob_view view{};
+        CHECK(lookup(static_cast<std::uint32_t>(wire),dimension,view) && !dimension);
+        CHECK(view.z==.5 && view.y==64. && (view.flags & MC_MOB_SHULKER_OPEN)==0);
+        return view.x;
+    };
+    worlds[0].loaded=false;
+    CHECK(step(0)==.5 && !moving);
+    worlds[0].loaded=true;
+    for (int t=1;t<=25;++t) {
+        if (moving==3) worlds[0].hole=true;
+        const auto x=step(t,moving==3);
+        CHECK(x==(moving==5 ? 1.5 : .5));
+    }
+    CHECK(moving==5);
+    worlds[0].floor=worlds[0].hole=false;
+}
+
 void run(const char* dir) {
     flight();
+    attachment();
     storage(dir);
     reset();
     mc_mobs_set_natural_spawning(1);

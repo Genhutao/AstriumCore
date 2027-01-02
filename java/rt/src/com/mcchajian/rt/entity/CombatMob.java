@@ -156,7 +156,9 @@ public final class CombatMob implements InvocationHandler {
         loveTicks = ((int)traits) >>> 22;
         double scale = type == EntityType.SLIME && spawnOrigin == 7 ? 2 : growthTicks == 0 ? 1 : .5;
         width = spec.width() * scale;
-        height = spec.height() * scale;
+        height = type == EntityType.SHULKER
+                ? 1.5 - .5 * Math.cos(Math.PI * Math.min(20, traits >>> 59) / 20.)
+                : spec.height() * scale;
         eyeHeight = type == EntityType.UNKNOWN ? height * .85 : EntityDefaults.forType(type).eyeHeight() * scale;
         yaw = Float.intBitsToFloat((int) (row[i + 3] >>> 32));
         pitch = Float.intBitsToFloat((int) row[i + 3]);

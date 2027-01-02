@@ -136,6 +136,7 @@ struct MobWorld {
     mc::mobs::villager::Settlements settlements;
     mc::mobs::villager::District district;
     mc::mobs::shulker::Scan city;
+    std::vector<std::uint32_t> unanchored;
     std::vector<mc::mobs::wither::Event> wither_events;
 };
 
@@ -1164,6 +1165,7 @@ void mc_mobs_shutdown(void) {
         world.settlements = {};
         world.district = {};
         world.city = {};
+        world.unanchored.clear();
         world.wither_events.clear();
         world.births.clear();
         world.breeding = {};
@@ -1591,6 +1593,43 @@ int mc_mobs_probe_run(struct mc_chunk_store* store) {
 
 namespace mc::mobs {
 
+void shulker::settle(int dimension, const mc_mob_player* players, int count, MoveGate gate) {
+    if (!valid_dimension(dimension)) return;
+    auto& world=worlds[dimension];
+    if (!world.store || world.unanchored.empty()) return;
+    for (const auto wire : world.unanchored) {
+        const auto pending=[&]() {
+            const auto f=locate(wire);
+            const auto* m=f.mob();
+            if (f.world!=&world || !m || !m->active || m->pending_spawn || m->health<=0. ||
+                !m->shell.detached || !loaded(world,m->x,m->z)) return -1;
+            return f.index;
+        };
+        const auto before=pending();
+        if (before<0) continue;
+        const auto src=city_residents::cell(world.mobs[before]);
+        Site to{};
+        if (city_residents::clear_anchor(world,src) ||
+            !city_residents::choose(world,src,to,players,count,before) ||
+            (gate && !gate(dimension,static_cast<int>(wire),to))) continue;
+        // No array reference survives a plugin callback. A listener can
+        // repair the original support, redirect, fill the destination, or
+        // replace a creature in the same pool slot.
+        const auto index=pending();
+        if (index<0) continue;
+        auto& mob=world.mobs[index];
+        const auto here=city_residents::cell(mob);
+        if (here.x!=src.x || here.y!=src.y || here.z!=src.z ||
+            city_residents::clear_anchor(world,src) ||
+            !city_residents::destination(world,src,to,players,count,index)) continue;
+        mob.x=to.x+.5; mob.y=to.y; mob.z=to.z+.5;
+        mob.shell={};
+        mob.on_ground=true;
+        pool_write_position(mob.pool_slot,mob.x,mob.y,mob.z);
+    }
+    world.unanchored.clear();
+}
+
 end::Battle end::state() { return worlds[2].battle; }
 end::Arena& end::arena(int dimension) { return worlds[dimension].arena; }
 bool end::writable(int dimension) {
@@ -1923,7 +1962,8 @@ bool contact_box(const Mob& m, int part, HitBox& box) {
         return true;
     }
     if (part) return false;
-    box = {m.x,m.y,m.z,m.def->width*m.size_scale(),m.def->height*m.size_scale(),0};
+    const auto height=m.def->id==shulker::type ? shulker::height(m.shell.extension) : m.def->height*m.size_scale();
+    box = {m.x,m.y,m.z,m.def->width*m.size_scale(),height,0};
     return true;
 }
 } // namespace
@@ -2016,7 +2056,7 @@ static int finish_hit(MobWorld& world, int idx, int rc, double impulse, int loot
         breeding::reset(m);
         stop_courtship(m);
     }
-    if (m.dragon_parts && rc == MC_COMBAT_HIT) {
+    if ((m.dragon_parts || (m.def && m.def->id==shulker::type)) && rc == MC_COMBAT_HIT) {
         auto& combat = mcchajian::bridge::hot::combat_state()->slots[m.pool_slot];
         combat.velocity_x = combat.velocity_y = combat.velocity_z = 0;
     } else if (impulse >= 0 && rc == MC_COMBAT_HIT) {
@@ -2085,12 +2125,13 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
     if (arrow) {
         projectiles::Impact wall;
         if (arrow->dimension != world.dimension || arrow->removed || arrow->grounded() ||
+            (m.def->id==shulker::type && !m.shell.opened() && !arrow->throwable()) ||
             (m.dragon_parts && m.dragon_parts->sitting() && !arrow->throwable()) ||
             !projectiles::sweep(*arrow,world.store,wall) ||
             projectiles::contact(*arrow,box.x,box.y,box.z,box.width,box.height) >= wall.t) return 0;
     } else if (!mc::combat::player_melee_in_reach(world.store, ax, ay, az, eye_height,
             box.x, box.y, box.z, box.width, box.height, 36.0)) return 0;
-    if (m.dragon_parts && impulse > 0) impulse = 0.;
+    if ((m.dragon_parts || m.def->id==shulker::type) && impulse > 0) impulse = 0.;
     if (out_slot != nullptr) *out_slot = m.pool_slot;
     const int rc = impulse < 0 ?
         mc_combat_attack(bridge, attacker_pool_slot, m.pool_slot, static_cast<float>(damage)) :
@@ -2116,7 +2157,7 @@ int impact_hit(mc_bridge* bridge, int dimension, const mc_mob_view& expected, in
         m.health != expected.health || mc_entity_health(m.pool_slot) != expected.health ||
         !loaded(world,m.x,m.z) || m.health <= 0) return 0;
     if (m.boss && m.boss->meta.ticks>0) return 0;
-    if (m.dragon_parts) impulse = 0;
+    if (m.dragon_parts || (m.def && m.def->id==shulker::type)) impulse = 0;
     int rc;
     if (source_slot >= 0 && source_slot != m.pool_slot) {
         rc = mcchajian::bridge::hot::combat_attack_resolved(bridge,source_slot,m.pool_slot,
@@ -2164,6 +2205,7 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     if (mob->head.burns(out.net_type)) out.flags |= MC_MOB_FLAG_SUN_SENSITIVE;
     if (mob->charging()) out.flags |= MC_MOB_FLAG_CHARGING;
     if (mob->shell.opened()) out.flags |= MC_MOB_SHULKER_OPEN;
+    out.flags |= static_cast<std::uint32_t>(mob->shell.extension)<<shulker::extension_shift;
     if (mob->focus.screaming) out.flags |= MC_MOB_FLAG_SCREAMING;
     if (mob->focus.stared) out.flags |= MC_MOB_FLAG_STARED;
     return true;
@@ -2207,7 +2249,8 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
             const auto extra=(m.charging() ? 1u<<16 : 0u) | (m.bow.seen ? 1u<<17 : 0u) |
                     (static_cast<std::uint32_t>(m.bow.draw)<<18) |
                     (m.focus.screaming ? 1u<<23 : 0u) | (m.focus.stared ? 1u<<24 : 0u) |
-                    (static_cast<unsigned>(m.origin)>=8 ? 1u<<25 : 0u) | (m.shell.opened() ? 1u<<26 : 0u);
+                    (static_cast<unsigned>(m.origin)>=8 ? 1u<<25 : 0u) | (m.shell.opened() ? 1u<<26 : 0u) |
+                    (static_cast<std::uint32_t>(m.shell.extension)<<27);
             rows.push_back(pair(extra | m.cooldown, status));
         }
     };
@@ -2471,6 +2514,7 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.growth_ticks) v.flags |= MC_MOB_FLAG_BABY;
         if (m.origin == Origin::potion && v.net_type == trials::slime) v.flags |= MC_MOB_SLIME_MEDIUM;
         if (m.shell.opened()) v.flags |= MC_MOB_SHULKER_OPEN;
+        v.flags |= static_cast<std::uint32_t>(m.shell.extension)<<shulker::extension_shift;
         if (m.hatched == 2) v.flags |= MC_MOB_FLAG_COLD_CHICKEN;
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
         if (m.charging()) v.flags |= MC_MOB_FLAG_CHARGING;
@@ -2523,6 +2567,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     world.store = store;
     world.attacks.clear();
     world.attention.clear();
+    world.unanchored.clear();
     world.weather=sky;
     if (!world.pending.empty() && tick_index % 10 == 0) activate_pending(world);
     if (peaceful) {

@@ -215,7 +215,8 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
         const auto* def=mc_mobs_type_by_id(m.net_type);
         const auto scale=mc::mobs::size_scale(m);
         const auto* store=mc_store_dimension_store(dim);
-        return store && a && def && arrow_hits(*a,store,m.x,m.y,m.z,def->width*scale,def->height*scale);
+        return store && a && def && arrow_hits(*a,store,m.x,m.y,m.z,def->width*scale,
+                mc::mobs::shulker::hit_height(m.net_type,m.flags,def->height*scale));
     };
     if (!contact()) return 0;
     HostActionCall call;
