@@ -3661,7 +3661,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.entity.Firework boostElytra(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException("not implemented: boostElytra（缺烟花/鞘翅推进子系统：无烟花实体与推进逻辑）");
+        return RocketBoost.api(this, p0);
     }
 
     @Override
@@ -4226,7 +4226,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.entity.Firework fireworkBoost(org.bukkit.inventory.ItemStack p0) {
-        throw new UnsupportedOperationException("not implemented: fireworkBoost（缺烟花/鞘翅推进子系统：无烟花实体与推进逻辑）");
+        return RocketBoost.api(this, p0);
     }
 
     @Override

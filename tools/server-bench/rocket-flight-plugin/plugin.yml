@@ -1,0 +1,7 @@
+name: RocketFlightProbe
+version: '1.0'
+main: probe.RocketFlightProbe
+api-version: '1.21.11'
+commands:
+  wingprobe:
+    description: Inspect attached rockets in an isolated two-player world

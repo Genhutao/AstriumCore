@@ -246,6 +246,14 @@ final class PlayerItemUse {
         var item = inv.combatItem(hand == EquipmentSlot.HAND ? -1 : InventoryLayout.SLOT_OFFHAND);
         if (item == null) return "EMPTY";
         if (cooldown(group(item.before())) > 0) return "COOLDOWN";
+        if (item.before().getType() == Material.FIREWORK_ROCKET) {
+            completing = true;
+            try {
+                return RocketBoost.use(owner, item, hand) ? "THROWN" : "UNAVAILABLE";
+            } finally {
+                completing = false;
+            }
+        }
         if (item.before().getType() == Material.FISHING_ROD) {
             completing = true;
             try {

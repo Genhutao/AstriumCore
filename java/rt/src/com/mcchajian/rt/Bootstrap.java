@@ -292,6 +292,7 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.ChunkRequests.reset();
         com.mcchajian.rt.bukkit.PlayerTeleports.reset();
         com.mcchajian.rt.bukkit.Fishing.reset();
+        com.mcchajian.rt.bukkit.RocketBoost.reset();
         com.mcchajian.rt.bukkit.FireballEvents.reset();
         com.mcchajian.rt.bukkit.PotionImpacts.reset();
         com.mcchajian.rt.scheduler.McScheduler.reset();
@@ -1132,6 +1133,7 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.ChunkRequests.tick();
         com.mcchajian.rt.bukkit.PlayerTeleports.tick();
         com.mcchajian.rt.bukkit.Fishing.tick();
+        com.mcchajian.rt.bukkit.RocketBoost.tick();
         com.mcchajian.rt.bukkit.TrialEffects.tick(tickCount);
         com.mcchajian.rt.inventory.VillagerTrades.tick(tickCount);
         com.mcchajian.rt.bukkit.FireballEvents.reset();

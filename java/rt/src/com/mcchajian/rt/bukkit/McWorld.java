@@ -1224,6 +1224,8 @@ public final class McWorld implements org.bukkit.World {
         if (fireballId > 0) return FireballView.byId(this, fireballId);
         int hookId = com.mcchajian.rt.entity.WireEntityUuid.FISHING_BOBBER.decode(id);
         if (hookId > 0) return Fishing.byId(this, hookId);
+        int rocketId = com.mcchajian.rt.entity.WireEntityUuid.FIREWORK_ROCKET.decode(id);
+        if (rocketId > 0) return RocketBoost.byId(this, rocketId);
         var projectile = ProjectileView.byUuid(this, id);
         if (projectile != null) return projectile;
         for (var entity : com.mcchajian.rt.entity.McEntity.snapshotInWorld(this)) {

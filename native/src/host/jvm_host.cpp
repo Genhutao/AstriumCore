@@ -4250,6 +4250,13 @@ jlongArray JNICALL mc_jni_mobSnapshot(JNIEnv* env, jclass, jint dimension, jint 
     return mob_snapshot_rows(env,dimension,wanted,false);
 }
 
+jint JNICALL mc_jni_fireworkBoost(JNIEnv* env,jclass,jint owner,jint wire,jint dim,jint action,jint item) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"fireworkBoost")) return 0;
+    return mc::net::firework_boost(owner,wire,dim,action,item);
+    MC_JNI_GUARD_END(env,"mc_jni_fireworkBoost",0)
+}
+
 jint JNICALL mc_jni_fishHookPublish(JNIEnv* env,jclass,jint owner,jint wire,jint dim,
         jdouble x,jdouble y,jdouble z,jdouble vx,jdouble vy,jdouble vz,jint hooked,jboolean biting) {
     MC_JNI_GUARD_BEGIN
@@ -5890,6 +5897,13 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("mobTrackers"), const_cast<char*>("(II)[I"), to_jni_fn(&mc_jni_mobTrackers)},
             };
             rc = env_->RegisterNatives(local, mobs, static_cast<jint>(std::size(mobs)));
+            if (rc == JNI_OK && !env_->ExceptionCheck()) {
+                if (env_->GetStaticMethodID(local,"fireworkBoost","(IIIII)I")) {
+                    JNINativeMethod rocket = {const_cast<char*>("fireworkBoost"),
+                            const_cast<char*>("(IIIII)I"),to_jni_fn(&mc_jni_fireworkBoost)};
+                    rc = env_->RegisterNatives(local,&rocket,1);
+                } else env_->ExceptionClear();
+            }
             if (rc == JNI_OK && !env_->ExceptionCheck()) {
                 if (env_->GetStaticMethodID(local,"fishHookPublish","(IIIDDDDDDIZ)I")) {
                     JNINativeMethod entries[] = {

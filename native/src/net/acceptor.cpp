@@ -885,6 +885,14 @@ namespace fishing {
 void forget(WriteBuffer& frame,std::vector<FishingWatch>& prior);
 }
 
+struct RocketWatch {
+    std::int32_t wire;
+    int item;
+};
+namespace firework {
+void forget(WriteBuffer& frame,std::vector<RocketWatch>& prior);
+}
+
 struct PortalTravelTarget {
     int dimension;
     double x, y, z;
@@ -979,6 +987,7 @@ struct PlaySlot : PlayOutbox {
     std::vector<std::int32_t> published_arrows;
     std::vector<std::int32_t> published_eyes;
     std::vector<FishingWatch> published_bobbers;
+    std::vector<RocketWatch> published_rockets;
     std::vector<std::int32_t> published_crystals;
     std::vector<std::int32_t> published_breath, published_fireballs;
     PlayChunkScope crystal_scope{};
@@ -14862,6 +14871,7 @@ bool handle_play_client_command(std::uint64_t conn_index,
         append_play_remove_entities(frame, runtime.slot->published_eyes.data(), runtime.slot->published_eyes.size());
         runtime.slot->published_eyes.clear();
         fishing::forget(frame,runtime.slot->published_bobbers);
+        firework::forget(frame,runtime.slot->published_rockets);
         append_play_remove_entities(frame, runtime.slot->published_crystals.data(), runtime.slot->published_crystals.size());
         runtime.slot->published_crystals.clear();
         append_play_remove_entities(frame, runtime.slot->published_breath.data(), runtime.slot->published_breath.size());
@@ -22469,6 +22479,7 @@ void experience_net_tick() {
 #include "projectile_tick.inl"
 #include "ender_eye_tick.inl"
 #include "fishing_tick.inl"
+#include "firework_tick.inl"
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -22547,6 +22558,7 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
     append_play_remove_entities(frame, runtime.slot->published_eyes.data(), runtime.slot->published_eyes.size());
     runtime.slot->published_eyes.clear();
     fishing::forget(frame,runtime.slot->published_bobbers);
+    firework::forget(frame,runtime.slot->published_rockets);
     append_play_remove_entities(frame, runtime.slot->published_crystals.data(), runtime.slot->published_crystals.size());
     runtime.slot->published_crystals.clear();
     append_play_remove_entities(frame, runtime.slot->published_breath.data(), runtime.slot->published_breath.size());
@@ -23064,6 +23076,10 @@ bool potion_on_mob(int wire,int target,int effect,int duration,int amplifier,dou
     return projectile_tick::potion_on_mob(wire,target,effect,duration,amplifier,amount);
 }
 
+int firework_boost(int owner,int wire,int dimension,int action,int item) {
+    return firework::stage(owner,wire,dimension,action,item);
+}
+
 int fish_hook_publish(int owner,int wire,int dimension,double x,double y,double z,
                       double vx,double vy,double vz,int hooked,bool biting) {
     return fishing::stage(owner,wire,dimension,{x,y,z,vx,vy,vz},hooked,biting);
@@ -23307,6 +23323,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
         }
     }
     fishing::tick();
+    firework::tick();
     PlayWorldSnapshot snapshot = make_world_snapshot(*world_time);
     PlayWorldSnapshot previous;
     std::vector<PlaySlotPtr> weather_slots;

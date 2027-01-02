@@ -812,6 +812,9 @@ public final class NativeBridge {
     /** Native item identities in loaded chunks, optionally restricted to one wire ID. */
     public static native long[] itemDropSnapshot(int dimension, int entityId);
 
+    /** Tick-thread attached rocket. Actions reserve, publish/update, discard and detonate (0..3). */
+    public static native int fireworkBoost(int owner, int wire, int dimension, int action, int item);
+
     /** Main-thread fishing line. A zero wire allocates, hookedWire -1 removes, 0 detaches, positive attaches. */
     public static native int fishHookPublish(int owner, int wire, int dimension,
                                               double x, double y, double z,
