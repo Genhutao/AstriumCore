@@ -127,6 +127,8 @@ abstract class NbtTileState extends McBlockState implements TileState {
         root = next;
     }
 
+    final byte[] expectedDocument() { return expected.clone(); }
+
     final boolean matchesDocument(int dim) {
         return expected != null && Arrays.equals(expected, codec.reader.read(dim, getX(), getY(), getZ()));
     }

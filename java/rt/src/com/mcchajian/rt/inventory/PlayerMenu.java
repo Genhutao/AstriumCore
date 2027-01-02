@@ -51,6 +51,7 @@ class PlayerMenu implements InventoryView {
             case ENDER_CHEST -> player.getEnderChest();
             case FURNACE, SMOKER, BLAST_FURNACE -> new OvenTop();
             case BREWING -> new BrewingTop();
+            case BEACON -> new BeaconTop();
             case CHEST -> image.top.length == 54 ? new DoubleTop() : new Top(image.top.length);
             default -> new Top(image.top.length);
         };
@@ -311,6 +312,17 @@ class PlayerMenu implements InventoryView {
         OvenTop() { super(3); }
         @Override public org.bukkit.block.Furnace getHolder() {
             return (org.bukkit.block.Furnace) super.getHolder();
+        }
+    }
+
+    private final class BeaconTop extends Top implements org.bukkit.inventory.BeaconInventory {
+        BeaconTop() { super(1); super.setMaxStackSize(1); }
+        @Override public ItemStack getItem() { return getItem(0); }
+        @Override public void setItem(ItemStack item) { setItem(0, item); }
+        @Override void replace(ItemStack[] next) {
+            if (!empty(next[0]) && !BeaconMenu.payment(next[0]))
+                throw new IllegalArgumentException("Expected a single beacon payment");
+            super.replace(next);
         }
     }
 

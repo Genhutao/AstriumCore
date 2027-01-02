@@ -223,7 +223,7 @@ bool prepare_click(const container_slots::Snapshot& native_snapshot, container_s
          snapshot.menu != MenuKind::enchanting && snapshot.menu != MenuKind::anvil &&
          snapshot.menu != MenuKind::grindstone && snapshot.menu != MenuKind::chest &&
          snapshot.menu != MenuKind::hopper && snapshot.menu != MenuKind::dispenser &&
-         snapshot.menu != MenuKind::merchant &&
+         snapshot.menu != MenuKind::merchant && snapshot.menu != MenuKind::beacon &&
          snapshot.menu != MenuKind::inventory && snapshot.menu != MenuKind::crafting) ||
         (snapshot.menu == MenuKind::brewing && !options.brewing_slot) ||
         descriptors.size() != kDescriptorInts || snapshot.top_count < 0 ||

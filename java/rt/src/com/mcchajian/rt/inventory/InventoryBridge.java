@@ -349,6 +349,10 @@ public final class InventoryBridge {
     }
     private static void closeMerchant(int entity) { TradeMenu.detach(entity); }
     private static boolean selectTrade(int entity, int index) { return TradeMenu.select(entity, index); }
+    private static boolean selectBeacon(int entity, long generation, int primary, int secondary) {
+        return BeaconMenu.select(entity, generation, primary, secondary);
+    }
+    static native boolean settleBeacon(int entity, byte[] menu, long instance, byte[] before, byte[] next, boolean pay);
     static native boolean exchange(int entity, byte[] expected, byte[] edits, Object plan, int experience);
     private static boolean commitTrade(Object plan) { return ((TradePlan) plan).commit(); }
 

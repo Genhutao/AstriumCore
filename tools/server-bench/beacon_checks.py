@@ -139,6 +139,10 @@ def run(args):
             check(runner.wait_packet(lambda p: p[0] == 0x50, 12, start), dim, 'no respawn')
             check(runner.wait_packet(lambda p: p[0] == 0x46, 12, start), dim, 'no position')
             runner.move(7.5, 221., .5)
+            # Respawn and Sync Position precede the destination chunk batch.
+            # Barrier on this connection before the other player requests a
+            # second transfer. Do not mask a genuinely rejected teleport.
+            command(runner, '/list', ADMIN)
             wait(admin, lambda r: r['inside'] == included)
             save('high target '+dim, state(admin, inside=included))
         state(admin, 'high')

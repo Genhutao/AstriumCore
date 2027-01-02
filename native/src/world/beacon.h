@@ -56,6 +56,19 @@ inline bool append(mc_nbt_tag* parent, mc_nbt_tag* owned) {
     mc_nbt_free(owned);
     return false;
 }
+// Menu property IDs are the six selectable 774 registry IDs plus one.
+// Other plugin effects are kept on the tile without lighting an unrelated
+// button in a vanilla menu.
+inline int property(std::string_view key) {
+    if (key.starts_with("minecraft:")) key.remove_prefix(10);
+    if (key=="speed") return 1;
+    if (key=="haste") return 3;
+    if (key=="resistance") return 11;
+    if (key=="jump_boost") return 8;
+    if (key=="strength") return 5;
+    if (key=="regeneration") return 10;
+    return 0;
+}
 inline bool encode(mc_nbt_tag* tag, Beacon& row, bool changed) {
     const auto pos = position(tag);
     if (!id(tag) || !valid(pos)) return false;
@@ -68,12 +81,26 @@ inline bool encode(mc_nbt_tag* tag, Beacon& row, bool changed) {
                    !std::isfinite(mc_nbt_get_double(radius,-1.0)))) return false;
     Tag display(mc_nbt_new_compound(nullptr),mc_nbt_free);
     if (!display || !append(display.get(),mc_nbt_new_int("Levels",static_cast<int>(n)))) return false;
+    row.primary=row.secondary=0;
     for (const auto* field : {"primary_effect","secondary_effect"}) {
         if (auto* value = mc_nbt_find(tag,field)) {
             const auto* text = mc_nbt_get_string(value);
             if (!text || std::string_view(text).size()>256 ||
                 !append(display.get(),mc_nbt_new_string(field,text))) return false;
+            (field[0]=='p' ? row.primary : row.secondary)=property(text);
         }
+    }
+    // Presented only to the in-process menu API. Do not put the full plugin
+    // document in each open/click snapshot or expose access rules on PLAY.
+    if (mc_nbt_find(tag,"CustomName") || mc_nbt_find(tag,"lock") || mc_nbt_find(tag,"Lock")) {
+        Tag access(mc_nbt_new_compound(nullptr),mc_nbt_free);
+        if (!access) return false;
+        for (const auto* field : {"CustomName","lock","Lock"})
+            if (auto* value=mc_nbt_find(tag,field))
+                if (!append(access.get(),mc_nbt::clone(value))) return false;
+        auto bytes=std::make_shared<Bytes>();
+        if (!mc_nbt::serialize_to(access.get(),*bytes)) return false;
+        row.presentation=std::move(bytes);
     }
     auto data = std::make_shared<Bytes>();
     auto wire = std::make_shared<Bytes>();

@@ -593,6 +593,7 @@ inline constexpr std::int32_t kPlayClientboundOpenWindow = 0x39;
 inline constexpr std::int32_t kPlayMenuTypeGeneric9x3 = 2;
 inline constexpr std::int32_t kPlayMenuTypeMerchant = 19;
 inline constexpr std::int32_t kPlayServerboundSelectTrade = 0x32;
+inline constexpr std::int32_t kPlayServerboundSetBeacon = 0x33;
 inline constexpr std::int32_t kPlayClientboundMerchantOffers = 0x32;
 inline constexpr std::int32_t kPlayChestContainerSlots = 27;
 inline constexpr std::int32_t kPlayChestWindowSlots = 63;

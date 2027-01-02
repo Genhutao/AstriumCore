@@ -19,6 +19,7 @@ constexpr Equipment kArmor[] = {Equipment::feet, Equipment::legs, Equipment::che
 
 bool valid_top_count(const Snapshot& snapshot) noexcept {
     switch (snapshot.menu) {
+        case MenuKind::beacon: return snapshot.top_count == 1;
         case MenuKind::inventory: return snapshot.top_count == 5;
         case MenuKind::chest:
             return snapshot.top_count >= 9 && snapshot.top_count <= kMaxTopSlots &&
@@ -160,6 +161,10 @@ bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept 
     if (crafting_result(address)) return false;
     if (snapshot_.menu == MenuKind::merchant && address == top(2)) return false;
     if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) return false;
+    if (snapshot_.menu == MenuKind::beacon && address.owner == Owner::top) {
+        const char* item=furnace_item_name_by_id(stack.item_id);
+        return address.index==0 && item && furnace_item_in_tag("beacon_payment_items",item);
+    }
     if (snapshot_.menu == MenuKind::grindstone && address.owner == Owner::top) {
         return address.index < 2 && stack.grindable;
     }
@@ -196,6 +201,7 @@ int Planner::limit(SlotAddress address, const Stack& stack) const noexcept {
     if ((address.owner == Owner::player && address.index >= 36 && address.index < 40) ||
         (address.owner == Owner::top && snapshot_.menu == MenuKind::brewing && address.index < BREWING_BOTTLES) ||
         (address == top(1) && snapshot_.menu == MenuKind::furnace && stack.empty_bucket) ||
+        (snapshot_.menu == MenuKind::beacon && address == top(0)) ||
         (snapshot_.menu == MenuKind::enchanting && address == top(0)) ||
         (snapshot_.menu == MenuKind::anvil && address == top(0))) {
         cap = 1;
@@ -333,6 +339,12 @@ void Planner::quick_move(int slot, SlotAddress address) noexcept {
                 if (from.stack.empty() || player_[40].stack.empty()) return;
             }
             if (slot == 45) move_range(from, main_begin, end, false);
+            else between_player_rows();
+            return;
+        case MenuKind::beacon:
+            if (slot == 0) move_range(from,main_begin,end,true);
+            else if (from.stack.count == 1 && at(top(0)).stack.empty() && may_place(top(0),from.stack))
+                move_range(from,0,1,false);
             else between_player_rows();
             return;
         case MenuKind::merchant:

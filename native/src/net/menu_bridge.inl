@@ -36,6 +36,7 @@ struct Access {
             case kOpenWindowNone: return "CRAFTING";
             case kOpenWindowCrafting: return "WORKBENCH";
             case kOpenWindowEnder: return "ENDER_CHEST";
+            case kOpenWindowBeacon: return "BEACON";
             case kOpenWindowMerchant: return "MERCHANT";
             case kOpenWindowStonecutter: return "STONECUTTER";
             case kOpenWindowSmithing: return "SMITHING";
@@ -80,6 +81,7 @@ struct Access {
                 return read_ender_view(slot->entity_id, view, 0) == EnderRead::changed;
             case kOpenWindowStonecutter: return stonecutter_view(r.cutter, view);
             case kOpenWindowSmithing: return smithing_view(r.smithing, view);
+            case kOpenWindowBeacon: return beacon_menu::snapshot(store,pos,r.beacon,view);
             case kOpenWindowEnchanting: return enchanting_view(r.enchanting, view);
             case kOpenWindowAnvil:
             case kOpenWindowGrindstone:
@@ -194,6 +196,7 @@ bool apply(Access& access, StoredWindow& view, std::span<const std::uint8_t> edi
     request.snapshot.top_count = view.top_count();
     request.slot_edits.emplace();
     const bool craft = r.open_window_kind == kOpenWindowNone || r.stored_crafting_window;
+    if (r.open_window_kind == kOpenWindowBeacon) request.beacon = &r.beacon;
     if (craft) request.crafting = &r.crafting_window;
     if (r.open_window_kind == kOpenWindowNone) {
         const auto position = play_slot_position(access.slot);
@@ -216,7 +219,7 @@ bool apply(Access& access, StoredWindow& view, std::span<const std::uint8_t> edi
             result = std::move(entry.after);
             continue;
         }
-        if (!craft && r.stored_window_kind == Kind::none) return false;
+        if (!craft && !request.beacon && r.stored_window_kind == Kind::none) return false;
         auto& after = entry.slot < view.storage.slot_count ? view.storage.slots[entry.slot]
             : view.second->slots[entry.slot - view.storage.slot_count];
         after = entry.after;
@@ -237,6 +240,10 @@ bool apply(Access& access, StoredWindow& view, std::span<const std::uint8_t> edi
         for (const auto& change : changes)
             r.crafting_window.drops[change.slot] = std::move(request.next_grid_drops[change.slot]);
         r.crafting_window.view = view;
+    } else if (request.beacon && !changes.empty()) {
+        if (!r.beacon.present(access.store,access.pos)) return false;
+        r.beacon.payment = std::move(changes[0].after);
+        r.beacon.drop = std::move(request.next_input_drop);
     } else if (!changes.empty()) {
         const auto status = r.open_window_kind == kOpenWindowChest
             ? commit_chest(access.store, view.chest, changes)
@@ -259,6 +266,7 @@ bool apply(Access& access, StoredWindow& view, std::span<const std::uint8_t> edi
 }
 } // namespace menu_bridge
 
+#include "beacon_commit.inl"
 #include "merchant_commit.inl"
 
 jbyteArray JNICALL read_menu_view(JNIEnv* env, jclass, jint entity) {
@@ -430,7 +438,8 @@ jboolean JNICALL update_menu_property(JNIEnv*, jclass, jint entity, jlong expect
 bool OpenAttempt::begin(PlayRuntime& r, const mc::net::PlayUseItemOn& use, std::uint32_t hit, int kind) {
     if (!inventory_jni_ensure()) return false;
     auto& jni = inventory_jni();
-    if (!jni.open_listener || !jni.before_open || !jni.finish_open) return true;
+    if (kind == kOpenWindowBeacon && !jni.select_beacon) return false;
+    if (!jni.open_listener || !jni.before_open || !jni.finish_open) return kind != kOpenWindowBeacon;
     bool attached = false;
     auto* env = inventory_attach(jni, attached);
     if (!env) return false;
@@ -449,7 +458,7 @@ bool OpenAttempt::begin(PlayRuntime& r, const mc::net::PlayUseItemOn& use, std::
     StoredWindow view;
     const Position pos{use.x, use.y, use.z};
     const auto stored = kind_of_state(hit);
-    if (!observed && stored == Kind::none) return true;
+    if (!observed && stored == Kind::none && kind != kOpenWindowBeacon) return true;
     auto* store = mc_store_current();
     {
         std::lock_guard lock(r.menu_mutex);
@@ -457,6 +466,9 @@ bool OpenAttempt::begin(PlayRuntime& r, const mc::net::PlayUseItemOn& use, std::
         epoch = r.slot->dimension_epoch.load(std::memory_order_acquire);
     }
     switch (kind) {
+        case kOpenWindowBeacon:
+            if (!beacon_menu::snapshot(store,pos,{},view)) return false;
+            break;
         case kOpenWindowChest:
             if (read_chest(store, pos, stored, view.chest, view.storage, view.second) != Status::ok)
                 return false;

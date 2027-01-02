@@ -65,7 +65,8 @@ struct DragPreview {
                 kind == kOpenWindowSmithing ? &r.smithing : nullptr,
                 kind == kOpenWindowEnchanting ? &r.enchanting : nullptr,
                 is_repair_window(kind) ? &r.repair : nullptr, &revision,
-                kind == kOpenWindowMerchant ? &r.merchant : nullptr)) return false;
+                kind == kOpenWindowMerchant ? &r.merchant : nullptr,
+                kind == kOpenWindowBeacon ? &r.beacon : nullptr)) return false;
         remaining = plan.transaction.cursor.after.count;
         for (std::size_t i = 0; i < plan.transaction.change_count; ++i) {
             const auto& change = plan.transaction.changes[i];

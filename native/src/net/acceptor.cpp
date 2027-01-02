@@ -1419,6 +1419,7 @@ struct InventoryJni {
     jmethodID close_custom = nullptr;
     jmethodID read_merchant = nullptr;
     jmethodID close_merchant = nullptr;
+    jmethodID select_beacon = nullptr;
     jmethodID select_trade = nullptr;
     jmethodID commit_trade = nullptr;
     jmethodID container_click = nullptr;
@@ -1687,6 +1688,20 @@ struct MerchantWindow {
     std::array<std::unique_ptr<mc_itemdrop_batch>, 2> drops{};
 };
 
+// A payment belongs to one viewer, never to the beacon block. Reserve
+// the overflow route before anything can leave the player's inventory.
+struct BeaconWindow {
+    mc::containers::Stack payment;
+    std::unique_ptr<mc_itemdrop_batch> drop;
+    std::uint64_t instance = 0;
+    std::array<int,3> properties{};
+    bool present(const mc_chunk_store* store, mc::containers::Position p) const {
+        mc::beacons::Beacon row;
+        return store && instance && mc::beacons::read(store,{p.x,p.y,p.z},row)
+               && instance == row.instance;
+    }
+};
+
 using GridDrops = std::array<std::unique_ptr<mc_itemdrop_batch>, mc::net::kPlayCraftingContainerSlots>;
 struct CraftingWindow {
     StoredWindow view;
@@ -1720,6 +1735,7 @@ struct InventoryClickRequest {
     EnchantingWindow* enchanting = nullptr;
     RepairWindow* repair = nullptr;
     MerchantWindow* merchant = nullptr;
+    BeaconWindow* beacon = nullptr;
     std::array<std::unique_ptr<mc_itemdrop_batch>, mc::smithing::kResult> next_table_drops{};
     std::unique_ptr<mc_itemdrop_batch> next_input_drop;
     std::unique_ptr<mc_itemdrop_batch> overflow_drop;
@@ -1955,6 +1971,12 @@ jboolean JNICALL commit_inventory_click(JNIEnv* env, jclass, jlong token) {
             table.inputs[edit.slot] = std::move(edit.after);
             table.drops[edit.slot] = std::move(request->next_table_drops[edit.slot]);
         }
+    } else if (request->beacon) {
+        if (!request->beacon->present(request->store,request->position)) return JNI_FALSE;
+        if (request->slot_edit_count) {
+            request->beacon->payment = std::move((*request->slot_edits)[0].after);
+            request->beacon->drop = std::move(request->next_input_drop);
+        }
     } else if (request->enchanting) {
         // B1b：附魔台无方块实体；提交前把规划后的两个容器槽（物品/青金石）写回窗口状态。
         auto& win = *request->enchanting;
@@ -2051,6 +2073,7 @@ jboolean JNICALL edit_menu_view(JNIEnv*, jclass, jint, jbyteArray, jbyteArray);
 jboolean JNICALL close_menu_view(JNIEnv*, jclass, jint, jlong);
 void notify_menu_close(int entity, int window);
 jboolean JNICALL open_custom_menu(JNIEnv*, jclass, jint, jlong, jint, jbyteArray);
+jboolean JNICALL settle_beacon(JNIEnv*, jclass, jint, jbyteArray, jlong, jbyteArray, jbyteArray, jboolean);
 jboolean JNICALL exchange_trade(JNIEnv*, jclass, jint, jbyteArray, jbyteArray, jobject, jint);
 jboolean JNICALL update_menu_title(JNIEnv*, jclass, jint, jlong, jbyteArray);
 jboolean JNICALL update_menu_property(JNIEnv*, jclass, jint, jlong, jint, jint);
@@ -2199,6 +2222,15 @@ bool inventory_jni_ensure() {
             jni.close_custom = optional_menu_method("closeCustom", "(I)V");
             jni.read_merchant = optional_menu_method("readMerchant", "(IJ[B)[B");
             jni.close_merchant = optional_menu_method("closeMerchant", "(I)V");
+            jni.select_beacon = optional_menu_method("selectBeacon", "(IJII)Z");
+            if (jni.select_beacon) {
+                JNINativeMethod method{const_cast<char*>("settleBeacon"),
+                    const_cast<char*>("(I[BJ[B[BZ)Z"), reinterpret_cast<void*>(&settle_beacon)};
+                if (env->RegisterNatives(jni.cls, &method, 1) != JNI_OK) {
+                    inventory_jni_note_exception(env, "RegisterNatives(settleBeacon)");
+                    jni.select_beacon = nullptr;
+                }
+            }
             jni.select_trade = optional_menu_method("selectTrade", "(II)Z");
             jni.commit_trade = optional_menu_method("commitTrade", "(Ljava/lang/Object;)Z");
             if (jni.read_merchant && jni.close_merchant && jni.select_trade && jni.commit_trade) {
@@ -12365,6 +12397,7 @@ constexpr std::int32_t kOpenWindowGrindstone = 11;
 constexpr std::int32_t kOpenWindowEnder = 12;
 constexpr std::int32_t kOpenWindowPlugin = 13;
 constexpr std::int32_t kOpenWindowMerchant = 14;
+constexpr std::int32_t kOpenWindowBeacon = 15;
 
 constexpr bool is_repair_window(std::int32_t kind) {
     return kind == kOpenWindowAnvil || kind == kOpenWindowGrindstone;
@@ -12401,6 +12434,7 @@ std::int32_t container_window_container_slots(std::int32_t window_kind) {
             return kPlayHopperContainerSlots;
         case kOpenWindowDispenser:
             return kPlayDispenserContainerSlots;
+        case kOpenWindowBeacon: return 1;
         case kOpenWindowEnchanting:
             return 2;  // 槽 0 物品 + 槽 1 青金石
         case kOpenWindowGrindstone:
@@ -12429,6 +12463,7 @@ std::int32_t container_window_slot_count(std::int32_t window_kind) {
             return kPlayHopperWindowSlots;
         case kOpenWindowDispenser:
             return kPlayDispenserWindowSlots;
+        case kOpenWindowBeacon: return 1 + 36;
         case kOpenWindowEnchanting:
             return 2 + 36;
         case kOpenWindowGrindstone:
@@ -12451,6 +12486,7 @@ const char* menu_window_label(std::int32_t window_kind) {
         case kOpenWindowBrewing: return "brewing_stand";
         case kOpenWindowHopper: return "hopper";
         case kOpenWindowDispenser: return "dispenser";
+        case kOpenWindowBeacon: return "beacon";
         case kOpenWindowEnchanting: return "enchanting_table";
         case kOpenWindowAnvil: return "anvil";
         case kOpenWindowGrindstone: return "grindstone";
@@ -12551,6 +12587,7 @@ struct PlayRuntime {
     EnchantingWindow enchanting;
     RepairWindow repair;
     MerchantWindow merchant;
+    BeaconWindow beacon;
     // Server-owned carried stack and guaranteed fallback if a transient window is
     // closed/disconnected with a full inventory. Discard the reservation on placement.
     mc::containers::Stack menu_cursor;
@@ -13331,7 +13368,7 @@ bool registered_drop_extension(int item_id) noexcept {
 
 bool reserve_menu_drops(InventoryClickRequest& request) {
     if (!request.crafting && !request.cutter && !request.smithing && !request.enchanting && !request.repair &&
-        !request.merchant &&
+        !request.merchant && !request.beacon &&
         request.snapshot.menu != container_slots::MenuKind::brewing &&
         request.snapshot.menu != container_slots::MenuKind::chest &&
         request.snapshot.menu != container_slots::MenuKind::hopper &&
@@ -13380,6 +13417,15 @@ bool reserve_menu_drops(InventoryClickRequest& request) {
         const auto& overflow = request.prepared.transaction.drop.after;
         if (!overflow.empty() && !reserve(request.overflow_drop, {overflow.item_id, overflow.count, nullptr, 0}))
             return false;
+    } else if (request.beacon) {
+        if (request.slot_edit_count > 1) return false;
+        if (request.slot_edit_count) {
+            const auto& change = (*request.slot_edits)[0];
+            const auto& payment = change.after;
+            if (change.slot != 0 || (payment.count &&
+                (payment.count != 1 || !furnace_item_in_tag("beacon_payment_items",payment.id.c_str()) ||
+                 !reserve_stack(request.next_input_drop,payment)))) return false;
+        }
     } else if (request.enchanting) {
         // 附魔台输入槽不是独立库存（物品始终在窗口状态里）；只有交换/回退溢出会掉落。
         const auto& overflow = request.prepared.transaction.drop.after;
@@ -13573,6 +13619,9 @@ TemporaryInventory temporary_inventory(const PlayRuntime& runtime) {
     case kOpenWindowSmithing:
         for (const auto& stack : runtime.smithing.inputs) result.add(stack);
         break;
+    case kOpenWindowBeacon:
+        result.add(runtime.beacon.payment);
+        break;
     case kOpenWindowEnchanting:
         result.add(runtime.enchanting.item);
         result.add(runtime.enchanting.lapis);
@@ -13644,6 +13693,7 @@ bool settle_menu_items(PlayRuntime& runtime, bool consumed = false) {
         runtime.smithing = {};
         runtime.enchanting = {};
         runtime.repair = {};
+        runtime.beacon = {};
         runtime.merchant = {};
         if (runtime.open_window_kind == kOpenWindowMerchant && runtime.slot)
             close_plugin_inventory(runtime.slot->entity_id, true);
@@ -13654,6 +13704,11 @@ bool settle_menu_items(PlayRuntime& runtime, bool consumed = false) {
         return true;
     }
     if (!settle_menu_stack(runtime, runtime.menu_cursor, runtime.cursor_drop)) return false;
+    if (runtime.open_window_kind == kOpenWindowBeacon) {
+        if (!settle_menu_stack(runtime, runtime.beacon.payment, runtime.beacon.drop)) return false;
+        runtime.beacon = {};
+        return true;
+    }
     if (runtime.open_window_kind == kOpenWindowMerchant) {
         for (int i = 0; i < 2; ++i)
             if (!settle_menu_stack(runtime, runtime.merchant.inputs[i], runtime.merchant.drops[i])) return false;
@@ -13939,6 +13994,8 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
  * @return true = Open Window + Window Items 已写出并登记窗口；false = 背包桥未就绪
  *         或发送失败（调用方仍然消费本次右键、不放块）。
  */
+#include "beacon_view.inl"
+
 bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
                       const mc::net::PlayUseItemOn& use, std::uint32_t hit_state,
                       std::int32_t window_kind) {
@@ -13975,6 +14032,7 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     // 共用 stored-window 事务；工作台仍走无 block-entity 的 46 槽空菜单（合成另见）。
     StoredWindow contents;
     mc::containers::Kind furnace_kind = mc::containers::Kind::none;
+    BeaconWindow beacon;
     mc::containers::Kind hopper_dispenser_kind = mc::containers::Kind::none;
     if (window_kind == kOpenWindowCrafting) {
         contents.storage.slot_count = 10;
@@ -14060,6 +14118,12 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
                     static_cast<unsigned long long>(conn_index));
             return false;
         }
+    } else if (window_kind == kOpenWindowBeacon) {
+        menu_type = 9;
+        title = "container.beacon";
+        if (!beacon_menu::snapshot(mc_store_current(),{use.x,use.y,use.z},beacon,
+                                   contents,&beacon.properties)) return false;
+        beacon.instance = contents.storage.incarnation;
     } else if (window_kind == kOpenWindowEnchanting) {
         // B1b：附魔台 MenuType.ENCHANTMENT(13) / container.enchant；2 容器槽 + 36 玩家槽。
         menu_type = 13;
@@ -14117,6 +14181,9 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     if (window_kind == kOpenWindowFurnace || window_kind == kOpenWindowHopper ||
         window_kind == kOpenWindowBrewing || window_kind == kOpenWindowDispenser) {
         append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
+    } else if (window_kind == kOpenWindowBeacon) {
+        append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
+        beacon_menu::append(frame,window_id,beacon.properties);
     } else if (window_kind == kOpenWindowCrafting) {
         append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
     } else if (is_repair_window(window_kind)) {
@@ -14167,6 +14234,12 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
             runtime.stored_crafting_window = false;
             runtime.cutter = {};
             runtime.smithing = std::move(table);
+        } else if (window_kind == kOpenWindowBeacon) {
+            runtime.stored_window_kind = mc::containers::Kind::none;
+            runtime.stored_window_incarnation = 0;
+            runtime.stored_window_revision = 0;
+            runtime.stored_crafting_window = false;
+            runtime.beacon = std::move(beacon);
         } else if (window_kind == kOpenWindowEnchanting) {
             runtime.stored_window_kind = mc::containers::Kind::none;
             runtime.stored_window_incarnation = 0;
@@ -14327,6 +14400,9 @@ bool handle_play_block_interaction(std::uint64_t conn_index, PlayRuntime& runtim
             if (name == "smithing_table") {
                 container_gui_label = "smithing_table";
                 gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowSmithing);
+            } else if (name == "beacon") {
+                container_gui_label = "beacon";
+                gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowBeacon);
             } else if (name == "enchanting_table") {
                 container_gui_label = "enchanting_table";
                 gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowEnchanting);
@@ -15127,7 +15203,8 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
                       std::unique_ptr<mc_itemdrop_batch>* fallback = nullptr,
                       StonecutterWindow* cutter = nullptr, SmithingWindow* smithing = nullptr,
                       EnchantingWindow* enchanting = nullptr, RepairWindow* repair = nullptr,
-                      std::int64_t* preview_revision = nullptr, MerchantWindow* merchant = nullptr) {
+                      std::int64_t* preview_revision = nullptr, MerchantWindow* merchant = nullptr,
+                      BeaconWindow* beacon = nullptr) {
     if (!inventory_jni_ensure() || active_inventory_click != nullptr) {
         return false;
     }
@@ -15151,12 +15228,13 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
     request.enchanting = enchanting;
     request.repair = repair;
     request.merchant = merchant;
+    request.beacon = beacon;
     // B1b：附魔台/铁砧与锻造台同用 Java 锁内无损组件往返（物品/青金石/附魔物品/铁砧输入）。
     if (ender) request.options.top_limit = view->ender_limit;
     const bool simple_storage = view && (view->descriptors.menu == container_slots::MenuKind::chest ||
         view->descriptors.menu == container_slots::MenuKind::hopper ||
         view->descriptors.menu == container_slots::MenuKind::dispenser);
-    request.options.full_payloads = (smithing || enchanting || repair || merchant || simple_storage || crafting) &&
+    request.options.full_payloads = (smithing || enchanting || repair || merchant || beacon || simple_storage || crafting) &&
         jni.menu_player_payload && jni.container_top_payload_registered && jni.return_menu_cursor;
     request.options.allow_drop = cutter && click.slot == 1 && click.mode == 1;
     if (view) {
@@ -16189,9 +16267,11 @@ bool handle_play_rename_item(std::uint64_t conn_index, const mc::net::PacketView
 }
 
 #include "plugin_inventory.inl"
+#include "beacon_menu.inl"
 #include "merchant_window.inl"
 
 bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* click) {
+    if (runtime.open_window_kind == kOpenWindowBeacon) return beacon_menu::sync(runtime,click);
     if (runtime.open_window_kind == kOpenWindowMerchant) return sync_merchant(runtime, click);
     if (runtime.open_window_kind == kOpenWindowPlugin) return sync_plugin_inventory(runtime, click);
     if (runtime.open_window_kind == kOpenWindowEnchanting) return sync_enchanting(runtime, click);
@@ -16411,6 +16491,7 @@ bool handle_play_window_click(std::uint64_t conn_index,
     }
     std::lock_guard<std::mutex> inventory_sync_lock(runtime.slot->inventory_sync_mutex);
     if (runtime.stored_window_kind != mc::containers::Kind::none ||
+        runtime.open_window_kind == kOpenWindowBeacon ||
         runtime.open_window_kind == kOpenWindowMerchant ||
         runtime.open_window_kind == kOpenWindowPlugin ||
         runtime.open_window_kind == kOpenWindowEnder ||
@@ -19700,6 +19781,9 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
         return handle_play_pick_item_from_entity(conn_index, packet, runtime, why);
     }
     // 本轮：关窗（0x12）—— 只处理"关闭当前箱子窗口"这一种，发 block.chest.close。
+    if (packet.id == mc::net::kPlayServerboundSetBeacon) {
+        return beacon_menu::select(packet,runtime,why);
+    }
     if (packet.id == mc::net::kPlayServerboundSelectTrade) {
         return handle_select_trade(packet, runtime, why);
     }
@@ -23648,6 +23732,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 refresh_inventory_view(play_runtime.slot,-1);
             if (std::unique_lock menu_guard(play_runtime.menu_mutex, std::try_to_lock);
                 menu_guard.owns_lock() && (play_runtime.stored_window_kind != mc::containers::Kind::none ||
+                play_runtime.open_window_kind == kOpenWindowBeacon ||
                 play_runtime.open_window_kind == kOpenWindowMerchant ||
                 play_runtime.open_window_kind == kOpenWindowPlugin ||
                 play_runtime.open_window_kind == kOpenWindowEnder ||

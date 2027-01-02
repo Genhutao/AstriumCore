@@ -1,0 +1,11 @@
+name: BeaconMenuProbe
+version: "1.0"
+main: probe.BeaconMenuProbe
+api-version: "1.21"
+commands:
+  beam:
+    description: Observe a player's beacon menu and payment
+    permission: beam.admin
+permissions:
+  beam.admin:
+    default: op

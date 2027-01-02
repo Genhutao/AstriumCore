@@ -543,7 +543,10 @@ public final class StoreView {
         final Material material = BlockRegistry.materialOfState(state);
         return material == Material.CHEST || material == Material.TRAPPED_CHEST
                 || material == Material.FURNACE || material == Material.BLAST_FURNACE
-                || material == Material.SMOKER;
+                || material == Material.SMOKER
+                // Beacon payment validates the physical tile inside the same
+                // callback. An AIR/BEACON edit cannot wait for ring drain.
+                || material == Material.BEACON;
     }
 
     private static int setStateV2(final int x, final int y, final int z, final int state) {

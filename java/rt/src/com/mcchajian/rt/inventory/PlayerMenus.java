@@ -28,6 +28,10 @@ public final class PlayerMenus {
 
     public PlayerMenus(McPlayer player) { this.player = player; }
 
+    private static PlayerMenu fromImage(McPlayer player, MenuImage image) {
+        return image.type == InventoryType.BEACON ? new BeaconMenu(player, image) : new PlayerMenu(player, image);
+    }
+
     public InventoryView current() {
         if (view != null && view.callbacks > 0 && !view.closed) return view;
         if (view != null) view.flush();
@@ -36,7 +40,7 @@ public final class PlayerMenus {
             view.update(image);
         } else {
             if (view != null) view.closed = true;
-            view = new PlayerMenu(player, image);
+            view = fromImage(player, image);
         }
         return view;
     }
@@ -60,7 +64,7 @@ public final class PlayerMenus {
                 player.sendMessage("The container is locked.");
                 return "DENY";
             }
-            var next = new PlayerMenu(player, image);
+            var next = fromImage(player, image);
             var original = next.title();
             var event = new InventoryOpenEvent(next);
             BukkitBridge.pluginManager().call(event);

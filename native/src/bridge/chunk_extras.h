@@ -40,7 +40,8 @@ using Signs = std::vector<Sign>;
 struct Beacon {
     int x = 0, y = 0, z = 0, levels = 0;
     std::uint64_t instance = 0;
-    std::shared_ptr<const Bytes> data, display;
+    int primary = 0, secondary = 0; // Menu properties. Zero or one-based effect ID.
+    std::shared_ptr<const Bytes> data, display, presentation;
     bool changed = false;
 };
 using Beacons = std::vector<Beacon>;
