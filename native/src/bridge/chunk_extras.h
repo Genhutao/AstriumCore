@@ -61,6 +61,7 @@ using Beacons = std::vector<Beacon>;
 struct Spawner {
     int x = 0, y = 0, z = 0;
     std::shared_ptr<const Bytes> data;
+    int entity_type = -1; // No template. Opaque data also has delay < -1.
     int delay = -2; // -2 opaque/inactive, -1 initialise, 0 ready, >0 remaining ticks
     int min_delay = 200, max_delay = 800, count = 4;
     int limit = 6, activation = 16, range = 4;
@@ -127,6 +128,6 @@ bool set_gateway(mc_chunk_store* store, int x, int y, int z, std::uint64_t insta
 bool set_gateway(mc_chunk_store* store, int x, int y, int z, const Bytes& expected, Bytes proposal);
 bool set_spawner_delay(mc_chunk_store* store, const Spawner& expected, int delay);
 bool has_spawners(const mc_chunk_store* store) noexcept;
-std::shared_ptr<const Spawners> spawners_in(const mc_chunk_store* store, int cx, int cz);
+std::shared_ptr<const Spawners> spawners_in(const mc_chunk_store* store, int cx, int cz, bool active_only = false);
 bool set_time(mc_chunk_store* store, int cx, int cz, std::int64_t ticks);
 } // namespace mc::chunkdata

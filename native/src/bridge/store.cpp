@@ -177,7 +177,7 @@ struct store_chunk {
     bool has_saved_record = false;
     // The owning metadata mutex guards these fields after publication.
     mc::chunkdata::Snapshot extras;
-    bool has_spawners = false; // immutable once the chunk is published
+    std::atomic<unsigned char> spawner_status{0}; // 0 none, 1 blank, 2 active
     std::uint64_t last_inhabited_step = 0;
     bool activity_pending = false;
     bool activity_saved = false;
@@ -270,7 +270,7 @@ struct mc_chunk_store {
     std::atomic<bool>       has_dragon_eggs{false};
     mc::roses::Index<store_chunk> roses;
     mc::chunkdata::Beacons broken_beacons; // guarded by metadata.mutex
-    std::atomic<bool>       has_spawners{false};
+    std::atomic<std::uint32_t> active_spawner_chunks{0};
     // B2：维度（0=overworld / 1=nether / 2=end）；装载前由 mc_store_set_dimension 设置。
     int                     dimension = 0;
 };
@@ -309,7 +309,7 @@ void store_clear(mc_chunk_store* s) noexcept {
     mc::dragon_egg::forget(s);
     mc::nether_portal::forget(s);
     s->has_dragon_eggs.store(false, std::memory_order_relaxed);
-    s->has_spawners.store(false, std::memory_order_relaxed);
+    s->active_spawner_chunks.store(0, std::memory_order_relaxed);
     // R3（P0，审查 B1/B2）：**释放前先失效** —— v2 指针表是 Java 直读入口，段被
     // delete[] 后表里仍是旧 VA 即悬垂。顺序：清空全部指针槽 + epoch++（读者此后读不到
     // 旧指针），再把段挂进 retire 列表（epoch 宽限期后才真正 free）。
@@ -373,6 +373,7 @@ struct load_ctx {
     std::uint32_t  portal_sections = 0;
     std::uint32_t  rose_sections = 0;
     std::uint32_t  beacon_sections = 0;
+    std::uint32_t  spawner_sections = 0;
 };
 
 std::uint16_t rose_state() noexcept {
@@ -416,6 +417,8 @@ void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry
             ctx->rose_sections |= 1u << (y >> kChunkShift);
         if (state == mc::beacons::state() && static_cast<unsigned>(y) < 384u)
             ctx->beacon_sections |= 1u << (y >> kChunkShift);
+        if (state == mc::spawners::state() && static_cast<unsigned>(y) < 384u)
+            ctx->spawner_sections |= 1u << (y >> kChunkShift);
     }
     if (state == 0 || state > 0xFFFFU) {
         return; // air（或不可表示）不写入
@@ -448,6 +451,8 @@ void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry
         ++(*ctx->blocks_written);
     }
 }
+
+#include "spawner_store.inl"
 
 // Some worlds contain block-only beacons. Scan just the sections whose
 // decoded palette contained one and do not dirty a chunk on a read.
@@ -688,9 +693,9 @@ void store_load_one_chunk(void* user, int index) {
     if (ctx.chunk && ctx.rose_sections)
         t->s->roses.loaded(*ctx.chunk, ctx.rose_sections);
     t->s->grid[li] = ctx.chunk;
-    if (ctx.chunk && ctx.chunk->extras.spawners && !ctx.chunk->extras.invalid_spawners) {
-        ctx.chunk->has_spawners = true;
-        t->s->has_spawners.store(true, std::memory_order_relaxed);
+    if (ctx.chunk && (ctx.spawner_sections || ctx.chunk->extras.spawners)) {
+        load_spawners(*ctx.chunk,cx,cz,ctx.spawner_sections);
+        index_spawners(*t->s,*ctx.chunk);
     }
     if (ctx.chunk && ctx.portal_sections)
         ctx.chunk->portal_sections.store(ctx.portal_sections, std::memory_order_relaxed);
@@ -1326,21 +1331,8 @@ void note_special_cell_change(mc_chunk_store* store, store_chunk* chunk, int x, 
         note_gateway_change(store, chunk, x, y, z, after);
     if (mc::signs::ordinary(before) || mc::signs::ordinary(after))
         note_sign_change(store, chunk, x, y, z, before, after);
-    if (before && before != after && before == mc::spawners::state()) {
-        std::unique_lock guard(store->metadata.mutex);
-        auto& extra = chunk->extras;
-        if (!extra.invalid_spawners && extra.spawners) {
-            auto next = std::make_shared<mc::chunkdata::Spawners>(*extra.spawners);
-            auto iter = mc::spawners::locate(*next,{x,y,z});
-            if (iter != next->end() && iter->data) {
-                iter->data.reset();
-                iter->delay = -2;
-                iter->changed = true;
-                extra.replace_spawners = true;
-                extra.spawners = std::move(next);
-            }
-        }
-    }
+    if (before != after && (before == mc::spawners::state() || after == mc::spawners::state()))
+        note_spawner_change(*store,*chunk,{x,y,z},after);
     static const auto egg = mc::dragon_egg::state();
     const auto here = 1u << ((y + 64) >> kChunkShift);
     const auto above = 1u << ((y + 65) >> kChunkShift);
@@ -2439,19 +2431,21 @@ bool mc::spawners::write(mc_chunk_store* store, Pos p, std::uint64_t instance,
     if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store),p.x>>4,p.z>>4) != MC_WS_OK) return false;
     extra.spawners = std::move(next);
     extra.replace_spawners = true;
+    index_spawners(*store,*chunk);
     return true;
 }
 
 #include "beacon_store.inl"
 
 bool mc::chunkdata::has_spawners(const mc_chunk_store* store) noexcept {
-    return store && store->has_spawners.load(std::memory_order_relaxed);
+    return store && store->active_spawner_chunks.load(std::memory_order_acquire) != 0;
 }
 
 std::shared_ptr<const mc::chunkdata::Spawners> mc::chunkdata::spawners_in(
-        const mc_chunk_store* store, int cx, int cz) {
+        const mc_chunk_store* store, int cx, int cz, bool active_only) {
     const auto* chunk = store ? lookup_chunk(store,cx,cz) : nullptr;
-    if (!chunk || !chunk->has_spawners || !mc_store_chunk_is_loaded(store,cx,cz)) return {};
+    if (!chunk || chunk->spawner_status.load(std::memory_order_acquire) < (active_only ? 2 : 1) ||
+        !mc_store_chunk_is_loaded(store,cx,cz)) return {};
     std::shared_lock guard(store->metadata.mutex);
     return chunk->extras.spawners;
 }
@@ -2683,10 +2677,8 @@ static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
         ctx.chunk->egg_sections.store(ctx.egg_sections, std::memory_order_relaxed);
     }
     if (ctx.beacon_sections) load_beacons(*ctx.chunk,cx,cz,ctx.beacon_sections);
-    if (ctx.chunk->extras.spawners && !ctx.chunk->extras.invalid_spawners) {
-        ctx.chunk->has_spawners = true;
-        s->has_spawners.store(true, std::memory_order_relaxed);
-    }
+    if (ctx.spawner_sections || ctx.chunk->extras.spawners)
+        load_spawners(*ctx.chunk,cx,cz,ctx.spawner_sections);
     if (ctx.chunk->flat_completion.load(std::memory_order_relaxed) != mc::flat::Completion::none) {
         struct Publication {
             std::atomic<lazy_chunk*>& bucket;
@@ -2699,6 +2691,7 @@ static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
             mc::worldsave::publish_dirty_chunk(cx, cz, &publication, [](void* context) noexcept {
                 const auto& p = *static_cast<Publication*>(context);
                 if (p.flowers) p.store->roses.loaded(*p.node->chunk,p.flowers);
+                if (p.node->chunk->extras.spawners) index_spawners(*p.store,*p.node->chunk);
                 p.bucket.store(p.node, std::memory_order_release);
             });
         } catch (const std::bad_alloc&) {
@@ -2708,6 +2701,7 @@ static int load_requested_chunk(mc_chunk_store* s, int cx, int cz, char* error,
         }
     } else {
         if (ctx.rose_sections) s->roses.loaded(*ctx.chunk,ctx.rose_sections);
+        if (ctx.chunk->extras.spawners) index_spawners(*s,*ctx.chunk);
         bucket.store(node, std::memory_order_release);
     }
     reservation.store = nullptr;

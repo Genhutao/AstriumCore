@@ -7,8 +7,8 @@
 #include <algorithm>
 #include <string_view>
 
-// A genuine Minecraft mob_spawner row. Only the plain blaze configuration is
-// simulated. Unsupported entity templates and weighted pools remain opaque.
+// A genuine Minecraft mob_spawner row. An explicit empty template is inert.
+// Unsupported entity templates and weighted pools remain opaque.
 namespace mc::spawners {
 using chunkdata::Bytes;
 using chunkdata::Spawner;
@@ -21,6 +21,8 @@ struct Pos {
 inline constexpr int kType = 9; // 774 block_entity_type minecraft:mob_spawner
 inline constexpr char kId[] = "minecraft:mob_spawner";
 inline constexpr char kBlaze[] = "minecraft:blaze";
+inline constexpr int kBlazeType = 14, kEmptyType = -1, kUnsupported = -2;
+inline constexpr std::size_t kMaxRows = 256;
 inline constexpr char kList[] = "block_entities";
 
 bool read(const mc_chunk_store*, Pos, Bytes&);
@@ -58,22 +60,30 @@ inline bool append(mc_nbt_tag* parent, mc_nbt_tag* tag) {
     mc_nbt_free(tag);
     return false;
 }
-inline bool blaze(mc_nbt_tag* data) {
+inline int template_type(mc_nbt_tag* data) {
+    if (!data) return kEmptyType;
+    if (mc_nbt_type(data) != MC_NBT_COMPOUND) return kUnsupported;
+    if (!mc_nbt_count(data)) return kEmptyType;
     auto* entity = mc_nbt_find(data, "entity");
+    if (mc_nbt_count(data) != 1 || mc_nbt_type(entity) != MC_NBT_COMPOUND) return kUnsupported;
+    if (!mc_nbt_count(entity)) return kEmptyType;
     const auto* key = mc_nbt_get_string(mc_nbt_find(entity, "id"));
     // Never execute Position, passengers, equipment, custom lighting rules or
     // any other non-default template unless explicitly supported.
-    return mc_nbt_count(data) == 1 && mc_nbt_count(entity) == 1 &&
-        key && (std::string_view(key) == kBlaze || std::string_view(key) == "blaze");
+    return mc_nbt_count(entity) == 1 && key &&
+        (std::string_view(key) == kBlaze || std::string_view(key) == "blaze") ? kBlazeType : kUnsupported;
 }
 inline bool decode(mc_nbt_tag* tag, Spawner& row) {
-    if (!blaze(mc_nbt_find(tag, "SpawnData"))) return false;
+    const int type = template_type(mc_nbt_find(tag, "SpawnData"));
+    if (type == kUnsupported) return false;
     if (auto* pool = mc_nbt_find(tag, "SpawnPotentials")) {
         if (mc_nbt_type(pool) != MC_NBT_LIST || mc_nbt_count(pool) > 1) return false;
         if (mc_nbt_count(pool)) {
             auto* entry = mc_nbt_at(pool, 0);
-            if (!blaze(mc_nbt_find(entry,"data")) || mc_nbt_get_int(mc_nbt_find(entry,"weight"),0) <= 0)
-                return false;
+            auto* weight = mc_nbt_find(entry,"weight");
+            if (type == kEmptyType || mc_nbt_count(entry) != 2 ||
+                template_type(mc_nbt_find(entry,"data")) != type ||
+                mc_nbt_type(weight) != MC_NBT_INT || mc_nbt_get_int(weight,0) <= 0) return false;
         }
     }
     const auto field = [&](const char* key, int& value, int lo, int hi) {
@@ -93,6 +103,7 @@ inline bool decode(mc_nbt_tag* tag, Spawner& row) {
         !field("MaxNearbyEntities", row.limit, 1, 32) ||
         !field("RequiredPlayerRange", row.activation, 1, 16) ||
         !field("SpawnRange", row.range, 1, 8)) return false;
+    row.entity_type = type;
     row.delay = delay;
     return true;
 }
@@ -114,17 +125,19 @@ inline bool put(Spawners& rows, Pos p, const Bytes& proposal) {
     } else rows.push_back(std::move(entry));
     return true;
 }
-inline bool spawn_data(mc_nbt_tag* root) {
+inline bool spawn_data(mc_nbt_tag* root, int type) {
     Tag data(mc_nbt_new_compound("SpawnData"),mc_nbt_free);
     Tag entity(mc_nbt_new_compound("entity"),mc_nbt_free);
-    return data && entity && append(entity.get(),mc_nbt_new_string("id",kBlaze)) &&
+    return data && entity && (type == kEmptyType ||
+           (type == kBlazeType && append(entity.get(),mc_nbt_new_string("id",kBlaze)))) &&
            append(data.get(),entity.release()) && append(root,data.release());
 }
-inline bool initial(Pos p, chunkdata::Snapshot& out) {
+inline bool initial(Pos p, Spawners& rows, int type) {
+    if (rows.size() >= kMaxRows && locate(rows,p) == rows.end()) return false;
     Tag tag(mc_nbt_new_compound(nullptr),mc_nbt_free);
     if (!tag || !append(tag.get(),mc_nbt_new_string("id",kId)) ||
         !append(tag.get(),mc_nbt_new_int("x",p.x)) || !append(tag.get(),mc_nbt_new_int("y",p.y)) ||
-        !append(tag.get(),mc_nbt_new_int("z",p.z)) || !spawn_data(tag.get())) return false;
+        !append(tag.get(),mc_nbt_new_int("z",p.z)) || !spawn_data(tag.get(),type)) return false;
     const auto number = [&](const char* key, int n) {
         return append(tag.get(),mc_nbt_new_short(key,static_cast<std::int16_t>(n)));
     };
@@ -132,9 +145,12 @@ inline bool initial(Pos p, chunkdata::Snapshot& out) {
     if (!number("Delay",20) || !number("MinSpawnDelay",200) || !number("MaxSpawnDelay",800) ||
         !number("SpawnCount",4) || !number("MaxNearbyEntities",6) || !number("RequiredPlayerRange",16) ||
         !number("SpawnRange",4) || !mc_nbt::serialize_to(tag.get(),bytes)) return false;
+    return put(rows, p, bytes);
+}
+inline bool initial(Pos p, chunkdata::Snapshot& out) {
     auto next = std::make_shared<Spawners>();
     if (out.spawners) *next = *out.spawners;
-    if (!put(*next,p,bytes)) return false;
+    if (!initial(p,*next,kBlazeType)) return false;
     out.spawners = std::move(next);
     out.replace_spawners = true;
     return true;
@@ -156,7 +172,7 @@ inline Bytes wire(const Spawner& row) {
     Tag root(mc_nbt_new_compound(nullptr),mc_nbt_free);
     Bytes out;
     if (row.delay < -1 || !root || !append(root.get(),mc_nbt_new_short("Delay",
-        static_cast<std::int16_t>(row.delay))) || !spawn_data(root.get()) ||
+        static_cast<std::int16_t>(row.delay))) || !spawn_data(root.get(),row.entity_type) ||
         !mc_nbt::serialize_unnamed_to(root.get(),out)) return {};
     return out;
 }
@@ -175,7 +191,7 @@ inline bool capture(std::span<const std::uint8_t> field, chunkdata::Snapshot& ou
         auto* child = mc_nbt_at(list,i);
         if (!id(child)) continue;
         const Pos p = position(child);
-        if (!valid(p) || rows->size() >= 256 || locate(*rows,p) != rows->end()) return false;
+        if (!valid(p) || rows->size() >= kMaxRows || locate(*rows,p) != rows->end()) return false;
         Spawner entry;
         entry.x=p.x; entry.y=p.y; entry.z=p.z;
         auto original = std::make_shared<Bytes>();

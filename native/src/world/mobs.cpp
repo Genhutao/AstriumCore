@@ -50,6 +50,7 @@
 #include "projectiles.h"
 #include "mob_index.h"
 #include "chunk_extras.h"
+#include "classic_754.h"
 #include "worldgen.h"
 #include "villager_sites.h"
 #include "structure_starts.h"
@@ -684,7 +685,7 @@ int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs
         const auto& source = pending_spawner->cage;
         const auto rows = mc::chunkdata::spawners_in(world.store,source.x>>4,source.z>>4);
         accepted = rows && std::any_of(rows->begin(),rows->end(),[&](const auto& current) {
-            return current.data == source.data;
+            return current.instance == source.instance && current.data == source.data;
         });
     }
     if (!mc::mobs::finish_spawn(static_cast<std::uint32_t>(wire),accepted)) {
@@ -916,7 +917,7 @@ void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_
         (void)mc::chunkdata::set_spawner_delay(store,row,row.delay-1);
         return;
     }
-    const auto* def = mc_mob_type_find("blaze");
+    const auto* def = mc_mob_type_by_id(row.entity_type);
     if (!def) return;
     const auto reset = [&] {
         const int span = row.max_delay - row.min_delay;
@@ -940,6 +941,9 @@ void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_
         (void)reset();
         return;
     }
+    const bool tall = world.dimension == 0 && !mc::classic754::enabled(store);
+    const int lower = tall ? -64 : 0;
+    const int upper = tall ? 320 : 256;
     bool reserved = false;
     for (int attempt=0;attempt<row.count && world.count<kTotalCap;++attempt) {
         const auto random_axis = [&](int origin) {
@@ -948,7 +952,7 @@ void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_
         };
         const double x = random_axis(row.x), z = random_axis(row.z);
         const int y = row.y + static_cast<int>(rng_next(world) % 3u) - 1;
-        if (y < 1 || y > 125 || !loaded(world,x,z)) continue;
+        if (y < lower || y + static_cast<double>(def->height) > upper || !loaded(world,x,z)) continue;
         const auto box = Size(*def).body(x,y,z);
         if (!Obstacles(store,box).empty()) continue;
         const int bx = static_cast<int>(std::floor(x)), bz = static_cast<int>(std::floor(z));
@@ -966,7 +970,7 @@ void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_
         if (occupied) continue;
         if (!reserved && !reset()) return;
         reserved = true;
-        const int wire = summon_impl(world,"blaze",x,y,z,true);
+        const int wire = summon_impl(world,def->name,x,y,z,true);
         if (wire<=0) return;
         const SpawnerSource source{world.dimension,wire,row};
         const auto* previous = pending_spawner;
@@ -985,10 +989,11 @@ void tick_spawners(MobWorld& world, const mc_mob_player* players, int count, mc:
         if (!(std::abs(p.x)<30000016 && std::abs(p.z)<30000016)) continue;
         const int px = static_cast<int>(std::floor(p.x))>>4, pz = static_cast<int>(std::floor(p.z))>>4;
         for (int cx=px-1;cx<=px+1;++cx) for (int cz=pz-1;cz<=pz+1;++cz) {
-            auto rows = mc::chunkdata::spawners_in(world.store,cx,cz);
+            auto rows = mc::chunkdata::spawners_in(world.store,cx,cz,true);
             if (!rows) continue;
             for (const auto& row : *rows) {
-                if (!row.data || row.delay < -1 || (row.x>>4)!=cx || (row.z>>4)!=cz || !cage_range(row,p))
+                if (!row.data || row.delay < -1 || row.entity_type < 0 ||
+                    (row.x>>4)!=cx || (row.z>>4)!=cz || !cage_range(row,p))
                     continue;
                 // Two viewers advance a shared timer only once.
                 if (std::any_of(players,players+i,[&](const auto& other) { return cage_range(row,other); }))
@@ -1932,7 +1937,7 @@ bool needs_tick(int dimension) {
     if (!valid_dimension(dimension)) return false;
     const auto& world = worlds[dimension];
     return world.count != 0 || !world.pending.empty() || !world.attacks.empty() ||
-        g_natural_spawning || (dimension == 1 && mc::chunkdata::has_spawners(world.store)) ||
+        g_natural_spawning || mc::chunkdata::has_spawners(world.store) ||
         (dimension==2 && world.arena.ship_frame.stage==end::ShipFrame::Unknown &&
          loaded(world,end::ShipFrame::x,end::ShipFrame::z));
 }
@@ -2587,7 +2592,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         return;  // 无玩家、无 mob：零成本
     }
 
-    if (!peaceful && dimension == 1) tick_spawners(world,players,player_count,gate);
+    if (!peaceful) tick_spawners(world,players,player_count,gate);
     if (dimension == 0 && g_natural_spawning) residents::discover(world,players,player_count,tick_index,gate);
     if (dimension==2 && players && player_count>0) {
         city_residents::discover_frame(world,tick_index);

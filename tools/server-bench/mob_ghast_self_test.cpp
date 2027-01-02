@@ -236,6 +236,12 @@ void cages(const char* dir) {
     int t=0;
     auto step = [&](int count=2) { tick(1,++t,&w,p,count,6000,state,cage_gate); };
     CHECK(needs_tick(1));
+    // The shared fixture bypasses the loaded-chunk index. An inert row in
+    // an otherwise active chunk must still be skipped without a timer write.
+    step();
+    CHECK(delay()==2 && !mob_fixture::writes && !candidates);
+    entry.entity_type=14;
+    install();
     step(0);
     can_spawn = false;
     step();
@@ -525,10 +531,26 @@ void tipped_arrows(const char* dir) {
     std::vector<Record> rows;
     CHECK(load_records(path,1,rows) && rows.size()==1);
     CHECK(rows[0].state.tipped.packed()==(596ull|(96ull<<16)|(596ull<<32)));
-    rows[0].state.tipped.poison=101;
-    CHECK(!save_records(path,1,rows));
-    rows[0].state.tipped={601,0,0};
-    CHECK(!save_records(path,1,rows));
+    // These durations exceed the compact v9 representation. They became
+    // valid in v12, and must promote losslessly instead of wrapping.
+    const auto original=rows[0].state.tipped;
+    for (int id : {PotionTimers::poison,PotionTimers::slowness}) {
+        auto& effects=rows[0].state.tipped;
+        effects=original;
+        CHECK(effects.put(id,id==PotionTimers::poison ? 101 : 601,0) && effects.extended());
+        auto extended=path;
+        extended+=".extended";
+        CHECK(save_records(extended,1,rows));
+        std::vector<Record> loaded;
+        CHECK(load_records(extended,1,loaded) && loaded.size()==1 &&
+              loaded[0].state.tipped.packed()==effects.packed());
+        // Invalid durations and inconsistent active masks must still fail.
+        effects.entries.front().ticks=0;
+        CHECK(!save_records(extended,1,rows));
+        effects=original;
+        effects.active=0;
+        CHECK(!save_records(extended,1,rows));
+    }
     reset();
     CHECK(mc_mobs_load(dir)==1);
     const auto restored=only(150);

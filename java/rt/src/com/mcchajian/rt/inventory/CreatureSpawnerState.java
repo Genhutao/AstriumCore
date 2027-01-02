@@ -16,7 +16,7 @@ import org.bukkit.entity.EntityType;
 import org.bukkit.inventory.ItemStack;
 import static com.mcchajian.rt.inventory.Nbt.*;
 
-/** The native spawner currently runs plain blaze templates only. Never discard custom spawn data. */
+/** An empty cage has no candidate. Never reinterpret or erase unsupported spawn data. */
 @SuppressWarnings("deprecation")
 final class CreatureSpawnerState extends NbtTileState implements CreatureSpawner {
     static final Codec CODEC = new Codec("mob_spawner", NativeBridge::worldSpawner,
@@ -62,11 +62,19 @@ final class CreatureSpawnerState extends NbtTileState implements CreatureSpawner
                 ("minecraft:blaze".equals(id.value()) || "blaze".equals(id.value()));
     }
 
+    private static boolean empty(Tag data) {
+        return data == null || data instanceof CompoundTag template &&
+                (template.isEmpty() || template.entries().size() == 1 &&
+                        template.get("entity") instanceof CompoundTag entity && entity.isEmpty());
+    }
+
     private static boolean valid(CompoundTag root) {
-        if (!blaze(root.get("SpawnData"))) return false;
+        boolean blank = empty(root.get("SpawnData"));
+        if (!blank && !blaze(root.get("SpawnData"))) return false;
         if (root.get("SpawnPotentials") != null) {
             if (!(root.get("SpawnPotentials") instanceof ListTag list) || list.values().size() > 1) return false;
-            if (!list.values().isEmpty() && (!(list.values().getFirst() instanceof CompoundTag entry) ||
+            if (!list.values().isEmpty() && (blank || !(list.values().getFirst() instanceof CompoundTag entry) ||
+                    entry.entries().size() != 2 ||
                     !blaze(entry.get("data")) || !(entry.get("weight") instanceof IntTag weight) ||
                     weight.value() <= 0)) return false;
         }
@@ -126,21 +134,54 @@ final class CreatureSpawnerState extends NbtTileState implements CreatureSpawner
         @Override public Entity createEntity(Location location) { throw new UnsupportedOperationException("Detached entity"); }
     }
 
-    @Override public EntityType getSpawnedType() { current(); return EntityType.BLAZE; }
-    @Override public String getCreatureTypeName() { return getSpawnedType().getName(); }
+    @Override public EntityType getSpawnedType() {
+        return empty(current().get("SpawnData")) ? null : EntityType.BLAZE;
+    }
+
+    @Override public String getCreatureTypeName() {
+        var type = getSpawnedType();
+        return type == null ? null : type.getName();
+    }
+
     @Override public EntitySnapshot getSpawnedEntity() {
-        return new Blaze(ItemComponentCodec.toSnbt(((CompoundTag) current().get("SpawnData")).get("entity")));
+        var data = current().get("SpawnData");
+        return empty(data) ? null : new Blaze(ItemComponentCodec.toSnbt(((CompoundTag) data).get("entity")));
     }
 
     private static void template(boolean supported) {
-        if (!supported) throw new UnsupportedOperationException("Only a plain blaze spawner template is supported");
+        if (!supported) throw new UnsupportedOperationException("Only an empty or plain blaze spawner is supported");
     }
 
-    @Override public void setSpawnedType(EntityType type) { template(type == getSpawnedType()); }
-    @Override public void setCreatureTypeByName(String name) { setSpawnedType(EntityType.fromName(name)); }
-    @Override public void setSpawnedEntity(EntitySnapshot snapshot) { template(snapshot instanceof Blaze); }
+    private static CompoundTag spawnData(EntityType type) {
+        if (type == EntityType.UNKNOWN) throw new IllegalArgumentException("Unknown spawner entity");
+        template(type == null || type == EntityType.BLAZE);
+        var entity = new CompoundTag();
+        if (type != null) entity.putString("id", "minecraft:blaze");
+        return new CompoundTag().put("entity", entity);
+    }
+
+    @Override public void setSpawnedType(EntityType type) {
+        var data = spawnData(type);
+        current();
+        change("SpawnData", data, "SpawnPotentials");
+    }
+
+    @Override public void setCreatureTypeByName(String name) {
+        setSpawnedType(EntityType.fromName(name != null && name.startsWith("minecraft:") ? name.substring(10) : name));
+    }
+
+    @Override public void setSpawnedEntity(EntitySnapshot snapshot) {
+        template(snapshot instanceof Blaze);
+        setSpawnedType(snapshot.getEntityType());
+    }
+
+    private static void validateEntry(SpawnerEntry entry) {
+        template(entry != null && entry.getEquipment() == null && entry.getSpawnRule() == null &&
+                entry.getSnapshot() instanceof Blaze);
+    }
+
     @Override public void setSpawnedEntity(SpawnerEntry entry) {
-        template(entry != null && entry.getEquipment() == null && entry.getSpawnRule() == null);
+        validateEntry(entry);
         setSpawnedEntity(entry.getSnapshot());
     }
     @Override public void setSpawnedItem(ItemStack item) {
@@ -165,14 +206,15 @@ final class CreatureSpawnerState extends NbtTileState implements CreatureSpawner
 
     @Override public void setPotentialSpawns(Collection<SpawnerEntry> entries) {
         template(entries.size() <= 1);
-        var root = current();
+        current();
         if (entries.isEmpty()) {
             change("SpawnPotentials", null);
             return;
         }
         var entry = entries.iterator().next();
-        setSpawnedEntity(entry);
-        var data = new CompoundTag().putInt("weight", entry.getSpawnWeight()).put("data", root.get("SpawnData"));
-        change("SpawnPotentials", new ListTag(TAG_COMPOUND, List.of(data)));
+        validateEntry(entry);
+        var spawn = spawnData(entry.getSnapshot().getEntityType());
+        var data = new CompoundTag().putInt("weight", entry.getSpawnWeight()).put("data", spawn);
+        changePair("SpawnData", spawn, "SpawnPotentials", new ListTag(TAG_COMPOUND, List.of(data)));
     }
 }

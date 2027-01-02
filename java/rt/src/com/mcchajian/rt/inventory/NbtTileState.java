@@ -136,10 +136,17 @@ abstract class NbtTileState extends McBlockState implements TileState {
     }
 
     final void change(String key, Tag value, String obsoleteKey) {
-        // Existing components are privately owned. Only replace the edited field.
+        changePair(key, value, obsoleteKey, null);
+    }
+
+    // Keep linked fields in one document commit, including for live handles.
+    final void changePair(String key, Tag value, String otherKey, Tag otherValue) {
         var next = new CompoundTag();
         next.entries().putAll(root.entries());
-        if (obsoleteKey != null) next.entries().remove(obsoleteKey);
+        if (otherKey != null) {
+            if (otherValue == null) next.entries().remove(otherKey);
+            else next.put(otherKey, otherValue);
+        }
         if (value == null) next.entries().remove(key);
         else next.put(key, value);
         if (!snapshot && !commit(next)) throw new IllegalStateException("Stale tile state");
