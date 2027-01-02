@@ -191,6 +191,7 @@ public final class PlayerProtection {
             changed = (result & 1) != 0;
             if (fullyBlocked()) shieldFeedback = 0x10 | (result & 0x20);
         }
+        if (event.getFinalDamage() > 0) TrialEffects.hurt(victim);
         double unblocked = event.getDamage() - blocked;
         if (!damageArmor || !(unblocked > 0)) return changed;
         int amount = Math.max(1, (int) (unblocked / 4));

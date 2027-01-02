@@ -31,6 +31,7 @@
 #include "mob_types.h"
 #include "../../gen/mob_attributes.gen.h"
 #include "mob_collision.h"
+#include "trial_potions.h"
 #include "ghast.h"
 #include "blaze.h"
 #include "skeleton.h"
@@ -546,7 +547,7 @@ void spawn_drops_for(MobWorld& world, Mob& m, int looting, int smelts_loot) {
 }
 
 int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
-                bool raw, bool restoring = false) {
+                bool raw, bool restoring = false, bool medium_slime = false) {
     if (type == nullptr || *type == '\0') {
         set_error("missing entity type");
         return -3;
@@ -565,6 +566,18 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
         std::snprintf(msg, sizeof(msg), "unknown entity type '%s'", type);
         set_error(msg);
         return -1;
+    }
+    if (medium_slime) {
+        if (def->id != mc::mobs::trials::slime) return -3;
+        // Survive dense-array moves with a shared, immutable species record.
+        static const auto medium = [] {
+            auto value = *mc_mob_type_by_id(mc::mobs::trials::slime);
+            value.width *= 2;
+            value.height *= 2;
+            value.max_health = 4;
+            return value;
+        }();
+        def = &medium;
     }
     if (world.store == nullptr) {
         set_error("mob subsystem not initialized (no store)");
@@ -614,7 +627,7 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
         m.dragon_parts = std::move(parts);
         ++active_dragons;
     }
-    m.attack_damage = runtime_attack_damage_for(def);
+    m.attack_damage = medium_slime ? 2.f : runtime_attack_damage_for(def);
     m.x = x;
     m.y = y;
     m.z = z;
@@ -973,7 +986,8 @@ void activate_pending(MobWorld& world) {
         const auto& record = rows[i];
         const auto& row = record.state;
         if (loaded(world, row.x, row.z) &&
-                summon_impl(world, record.name.c_str(), row.x, row.y, row.z, true, true) > 0) {
+                summon_impl(world, record.name.c_str(), row.x, row.y, row.z, true, true,
+                            row.origin == mc::mobs::Origin::potion && record.net_type == mc::mobs::trials::slime) > 0) {
             Mob& mob = world.mobs[world.count - 1];
             static_cast<mc::mobs::State&>(mob) = row;
             if (mob.fire_ticks>0) {
@@ -1560,6 +1574,8 @@ int summon(int dimension, const char* type, double x, double y, double z, SpawnG
     return authorize_spawn(world,wire,Origin::command,gate);
 }
 
+#include "trial_spawns.inl"
+
 int begin_hatch(int dimension, const char* type, double x, double y, double z, float yaw,
                 int face, bool ageable, std::uint8_t variant) {
     if (!valid_dimension(dimension) || !type || !*type || !std::isfinite(yaw) ||
@@ -1887,7 +1903,7 @@ bool lookup_hit(std::uint32_t target, int& dimension, mc_mob_view& parent, HitBo
 }
 
 static int finish_hit(MobWorld& world, int idx, int rc, double impulse, int loot_looting,
-                      int loot_smelts, bool handled_loot, double* out_health, int* out_killed) {
+                      int loot_smelts, bool handled_loot, double* out_health, int* out_killed, bool* infested) {
     Mob& m = world.mobs[idx];
     if (rc == MC_COMBAT_IMMUNE || rc == MC_COMBAT_DEAD || rc == MC_COMBAT_INVULNERABLE) {
         return 0;
@@ -1895,6 +1911,7 @@ static int finish_hit(MobWorld& world, int idx, int rc, double impulse, int loot
     if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) {
         return -1;
     }
+    if (infested) *infested = m.tipped.has(PotionTimers::infested);
     if (m.love_ticks) {
         breeding::reset(m);
         stop_courtship(m);
@@ -1954,7 +1971,7 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
                double damage, double ax, double ay, double az, double impulse,
                int loot_looting, int loot_smelts, double* out_health, int* out_killed, int* out_slot,
                bool handled_loot, double revive_health, double eye_height, const projectiles::Arrow* arrow,
-               int part,int attacker_wire,const std::uint8_t* attacker_uuid) {
+               int part,int attacker_wire,const std::uint8_t* attacker_uuid, bool* infested) {
     const auto found = locate(target_wire_id);
     if (!found.world) return 0;
     auto& world = *found.world;
@@ -1979,12 +1996,12 @@ int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_poo
             static_cast<float>(damage), false, impulse, m.on_ground, revive_health,
             arrow ? arrow->vx : 0., arrow ? arrow->vz : 0.);
     if (rc==MC_COMBAT_HIT) enderman::retaliate(world,m,attacker_wire,attacker_uuid);
-    return finish_hit(world,idx,rc,impulse,loot_looting,loot_smelts,handled_loot,out_health,out_killed);
+    return finish_hit(world,idx,rc,impulse,loot_looting,loot_smelts,handled_loot,out_health,out_killed,infested);
 }
 
 int impact_hit(mc_bridge* bridge, int dimension, const mc_mob_view& expected, int source_slot,
                double damage, double impulse, double dx, double dz, bool handled_loot,
-               double revive_health) {
+               double revive_health, bool* infested) {
     const auto found = locate(expected.wire_id);
     if (!found.world || found.world->dimension != dimension || !bridge ||
         !(damage > 0 && damage <= 1e12) || !(impulse >= 0 && impulse <= 3.2) ||
@@ -2016,7 +2033,7 @@ int impact_hit(mc_bridge* bridge, int dimension, const mc_mob_view& expected, in
         pool.velocity_y = m.on_ground ? (std::min)(.4,impulse) : 0.;
         rc = hp > 0 ? MC_COMBAT_HIT : MC_COMBAT_KILL;
     }
-    return finish_hit(world,found.index,rc,impulse,0,0,handled_loot,nullptr,nullptr);
+    return finish_hit(world,found.index,rc,impulse,0,0,handled_loot,nullptr,nullptr,infested);
 }
 
 bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
@@ -2346,6 +2363,7 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.glow_ticks > 0 || m.tipped.has(PotionTimers::glowing)) v.flags |= MC_MOB_FLAG_GLOWING;
         if (m.tipped.has(PotionTimers::invisibility)) v.flags |= MC_MOB_FLAG_INVISIBLE;
         if (m.growth_ticks) v.flags |= MC_MOB_FLAG_BABY;
+        if (m.origin == Origin::potion && v.net_type == trials::slime) v.flags |= MC_MOB_SLIME_MEDIUM;
         if (m.hatched == 2) v.flags |= MC_MOB_FLAG_COLD_CHICKEN;
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
         if (m.charging()) v.flags |= MC_MOB_FLAG_CHARGING;

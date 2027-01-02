@@ -485,6 +485,16 @@ public final class NativeBridge {
     /** As worldSummon, with a validated command-source dimension (0, 1, 2). */
     public static native int worldSummonInDimension(String type, double x, double y, double z, int dimension);
 
+    /** Infested on an accepted hit (limit -1), or Oozing on death (max entity cramming). */
+    public static native int trialOffspring(int dimension, int limit, double x, double y, double z,
+                                            double width, double height, float yaw, float pitch);
+    public static native double trialExposure(int dimension, double x, double y, double z,
+                                              double px, double py, double pz, double width, double height);
+    /** Unique x,y,z,state rows sampled by the trigger-only wind explosion. */
+    public static native int[] trialWindBlocks(int dimension, double x, double y, double z, float radius, long seed);
+    public static native boolean trialMobMotion(int dimension, int wire, double vx, double vy, double vz,
+                                                double x, double y, double z);
+
     /** 最近一次 worldSummon 失败原因（无错误返回空串，绝不为 null）。 */
     public static native String worldLastError();
 

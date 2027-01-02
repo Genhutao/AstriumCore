@@ -143,6 +143,7 @@ public final class MobViews {
             case 4 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.BREEDING;
             case 5 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT; // initial End dragon
             case 6 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.SPAWNER;
+            case 7 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.POTION_EFFECT;
             default -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
         };
     }
@@ -257,6 +258,7 @@ public final class MobViews {
         var type = TYPES.computeIfAbsent((int)(row[1] >>> 32), MobViews::describe);
         if (!type.living()) return reason == 2; // preserve non-living /summon entries
         if (reason == 5 && (dimension != 2 || type.entity != EntityType.ENDER_DRAGON)) return false;
+        if (reason == 7 && type.entity != EntityType.SILVERFISH && type.entity != EntityType.SLIME) return false;
         CombatMob mob = CombatMob.resolve(world,wire,(int)row[0],type.name,type.maxHealth);
         if (mob == null) return false;
         var entity = mob.update(row,0,NativeBridge.unsafeTicks(),type);

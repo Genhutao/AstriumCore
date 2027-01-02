@@ -218,8 +218,9 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
             return 0;
         }
     }
+    bool infested=false;
     const int rc=mc::mobs::impact_hit(mc_bridge_current(),dim,m,cause.pool(),amount,impulse,
-                                      direction.x,direction.z,death.handled,death.revive);
+                                      direction.x,direction.z,death.handled,death.revive,&infested);
     if (lethal) applied(rc==2);
     if (rc<=0) return 0;
     if (rc==2 && death.xp>0) {
@@ -235,6 +236,7 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
     } else append_play_sound_effect(frame,rc==2 ? kPlaySoundRegistryGenericDeath : kPlaySoundRegistryGenericHurt,
                                     m.x,m.y,m.z,1.f,1.f,kPlaySoundSourceHostile);
     (void)broadcast_visible_mob(frame,dim,target);
+    if (infested && !(death.revive>0)) mc::mobs::trial_infest(dim,m,approve_creature_spawn);
     return rc;
 }
 
@@ -246,21 +248,7 @@ void collect(int dim, MobList& rows) {
 }
 
 double exposure(const mc_chunk_store* store,Vec from,Vec pos,double w,double h) {
-    // Sample the target's bounding volume. A blocked or unloaded ray cannot
-    // contribute damage, even close to a chunk edge or through partial cover.
-    const double dx=1./(w*2.+1.),dy=1./(h*2.+1.);
-    const double correction=(1.-std::floor(1./dx)*dx)*.5;
-    int hits=0,total=0;
-    for (double x=0;x<=1.;x+=dx) for (double z=0;z<=1.;z+=dx) for (double y=0;y<=1.;y+=dy) {
-        ++total;
-        const mc::collision::Ray ray(pos.x+(x-.5)*w+correction,pos.y+y*h,pos.z+(z-.5)*w+correction,
-                                      from.x,from.y,from.z);
-        if (ray.clear(128,[&](int bx,int by,int bz) {
-            return mc_store_chunk_is_loaded(store,bx>>4,bz>>4) &&
-                   ray.clip(mc_store_get(store,bx,by,bz),bx,by,bz)>=1.;
-        })) ++hits;
-    }
-    return total ? static_cast<double>(hits)/total : 0;
+    return mc::blast::exposure(store,from.x,from.y,from.z,pos.x,pos.y,pos.z,w,h);
 }
 
 void explode(int dim, int wire, int kind, int actor, bool player, Vec center,

@@ -6,6 +6,11 @@ import org.bukkit.entity.LivingEntity;
 import org.bukkit.util.Vector;
 
 public class EntityKnockbackByEntityEvent extends EntityPushedByEntityAttackEvent {
+    // CombatKnockback emits the subclass on the parent's shared handler list.
+    public static org.bukkit.event.HandlerList getHandlerList() {
+        return EntityPushedByEntityAttackEvent.getHandlerList();
+    }
+
     private final float strength;
 
     public EntityKnockbackByEntityEvent(LivingEntity entity, Entity source, Cause cause,

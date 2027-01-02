@@ -141,6 +141,15 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
         return false;
     }
     mc::net::append_play_add_entity(frame, tpl, v.x, v.y, v.z, v.yaw, v.pitch);
+    if (v.net_type == 117 && (v.flags & MC_MOB_SLIME_MEDIUM)) {
+        WriteBuffer payload;
+        payload.append_varint(static_cast<std::int32_t>(v.wire_id));
+        payload.append_u8(16); // Slime.DATA_SIZE_ID
+        payload.append_varint(1); // VarInt
+        payload.append_varint(2);
+        payload.append_u8(0xff);
+        packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
+    }
     if (v.net_type == 43) {
         append_play_dragon(frame, static_cast<int>(v.wire_id), static_cast<float>(v.health),
                            static_cast<int>(dragon_phase(v.flags)));

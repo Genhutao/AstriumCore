@@ -46,6 +46,9 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../world/mob_identity.h"
 #include "../world/skeleton.h"
 #include "../world/mob_worlds.h"
+#include "../world/blast_exposure.h"
+#include "../world/blast_trace.h"
+#include "mcchajian/registry/state.h"
 #include "../world/mob_head.h"
 #include "../world/creeper.h"
 #include "../world/end_battle.h"
@@ -3217,6 +3220,17 @@ int JNICALL mc_jni_worldSummonInDimension(JNIEnv* env, jclass, jstring type,
     MC_JNI_GUARD_END(env, "mc_jni_worldSummonInDimension", -1)
 }
 
+jint JNICALL mc_jni_trialOffspring(JNIEnv* env, jclass, jint dimension, jint limit, jdouble x,
+                                   jdouble y, jdouble z, jdouble width, jdouble height, jfloat yaw,
+                                   jfloat pitch) {
+    MC_JNI_GUARD_BEGIN
+    if (!world_data_for_java(env,"trialOffspring")) return 0;
+    return mc::mobs::trial_offspring(dimension,limit,x,y,z,width,height,yaw,pitch,mc::net::approve_creature_spawn);
+    MC_JNI_GUARD_END(env,"mc_jni_trialOffspring",0)
+}
+
+#include "trial_wind.inl"
+
 jstring JNICALL mc_jni_worldLastError(JNIEnv* env, jclass) {
     MC_JNI_GUARD_BEGIN
     const char* err = mc_mobs_last_error();
@@ -5660,6 +5674,25 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("updateMobPotion"),const_cast<char*>("(IIIJJ)Z"),to_jni_fn(&mc_jni_updateMobPotion)},
             };
             rc = env_->RegisterNatives(local,effects,static_cast<jint>(std::size(effects)));
+        } else env_->ExceptionClear();
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local,"trialOffspring","(IIDDDDDFF)I")) {
+            JNINativeMethod method{const_cast<char*>("trialOffspring"),const_cast<char*>("(IIDDDDDFF)I"),
+                                   to_jni_fn(&mc_jni_trialOffspring)};
+            rc=env_->RegisterNatives(local,&method,1);
+        } else env_->ExceptionClear();
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "trialExposure", "(IDDDDDDDD)D") &&
+            env_->GetStaticMethodID(local, "trialWindBlocks", "(IDDDFJ)[I") &&
+            env_->GetStaticMethodID(local, "trialMobMotion", "(IIDDDDDD)Z")) {
+            JNINativeMethod wind[] = {
+                {const_cast<char*>("trialExposure"),const_cast<char*>("(IDDDDDDDD)D"),to_jni_fn(&mc_jni_trialExposure)},
+                {const_cast<char*>("trialWindBlocks"),const_cast<char*>("(IDDDFJ)[I"),to_jni_fn(&mc_jni_trialWindBlocks)},
+                {const_cast<char*>("trialMobMotion"),const_cast<char*>("(IIDDDDDD)Z"),to_jni_fn(&mc_jni_trialMobMotion)}
+            };
+            rc=env_->RegisterNatives(local,wind,static_cast<jint>(std::size(wind)));
         } else env_->ExceptionClear();
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {

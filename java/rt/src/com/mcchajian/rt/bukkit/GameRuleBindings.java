@@ -18,7 +18,7 @@ public final class GameRuleBindings {
             "lava_source_conversion", "spawn_monsters", "players_sleeping_percentage",
             "ender_pearls_vanish_on_death", "entity_drops", "mob_griefing",
             "block_explosion_drop_decay", "mob_explosion_drop_decay",
-            "forgive_dead_players", "universal_anger");
+            "forgive_dead_players", "universal_anger", "max_entity_cramming");
     private static final Set<String> WRITABLE = Set.of(
             "advance_time", "advance_weather", "spawn_mobs", "mob_drops", "block_drops",
             "fire_spread_radius_around_player", "random_tick_speed", "pvp", "keep_inventory",
@@ -123,7 +123,7 @@ public final class GameRuleBindings {
             case "random_tick_speed" -> "between 0 and 4096";
             case "fire_spread_radius_around_player" -> ">= -1";
             case "players_nether_portal_default_delay", "players_nether_portal_creative_delay",
-                    "players_sleeping_percentage" -> ">= 0";
+                    "players_sleeping_percentage", "max_entity_cramming" -> ">= 0";
             default -> ">= 1";
         };
     }

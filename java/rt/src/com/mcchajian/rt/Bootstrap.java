@@ -1128,6 +1128,7 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.ChunkRequests.tick();
         com.mcchajian.rt.bukkit.PlayerTeleports.tick();
         com.mcchajian.rt.bukkit.Fishing.tick();
+        com.mcchajian.rt.bukkit.TrialEffects.tick(tickCount);
         com.mcchajian.rt.bukkit.FireballEvents.reset();
         com.mcchajian.rt.scheduler.McScheduler.instance().tick(tick);
         // 数据包函数：/schedule 到期执行 + #minecraft:load（首个 tick 一次）/ #minecraft:tick。

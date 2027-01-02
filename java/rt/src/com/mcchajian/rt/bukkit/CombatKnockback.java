@@ -25,17 +25,29 @@ public final class CombatKnockback {
         var source = shield ? hit.getEntity() : hit.getDamager();
         if (!(target instanceof LivingEntity living)) return null;
 
-        var previous = new Vector(vx, vy, vz);
-        var change = new Vector(x, y, z);
+        return dispatch(living, source, strength, new Vector(vx, vy, vz), new Vector(x, y, z),
+                shield ? KnockbackCause.SHIELD_BLOCK : KnockbackCause.ENTITY_ATTACK,
+                shield ? EntityKnockbackEvent.Cause.SHIELD_BLOCK : EntityKnockbackEvent.Cause.ENTITY_ATTACK);
+    }
+
+    static double[] explosion(LivingEntity living, LivingEntity source, Vector previous, Vector change) {
+        if (BukkitBridge.pluginManager() == null) return null;
+        return dispatch(living, source, change.length(), previous, change, KnockbackCause.EXPLOSION,
+                EntityKnockbackEvent.Cause.EXPLOSION);
+    }
+
+    private static double[] dispatch(LivingEntity living, org.bukkit.entity.Entity source, double strength,
+                                     Vector previous, Vector change, KnockbackCause bukkitCause,
+                                     EntityKnockbackEvent.Cause paperCause) {
+        var manager = BukkitBridge.pluginManager();
+        if (manager == null) return null;
         var saved = CombatMob.duringKnockback(living, previous);
         try {
             var bukkit = new EntityKnockbackByEntityEvent(living, source,
-                    shield ? KnockbackCause.SHIELD_BLOCK : KnockbackCause.ENTITY_ATTACK,
-                    strength, change, previous.clone().add(change));
+                    bukkitCause, strength, change, previous.clone().add(change));
             manager.call(bukkit);
             var paper = new com.destroystokyo.paper.event.entity.EntityKnockbackByEntityEvent(living, source,
-                    shield ? EntityKnockbackEvent.Cause.SHIELD_BLOCK : EntityKnockbackEvent.Cause.ENTITY_ATTACK,
-                    (float) strength, bukkit.getFinalKnockback().subtract(previous));
+                    paperCause, (float) strength, bukkit.getFinalKnockback().subtract(previous));
             paper.setCancelled(bukkit.isCancelled());
             manager.call(paper);
             if (paper.isCancelled()) return CANCELLED;

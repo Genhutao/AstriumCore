@@ -34,6 +34,9 @@ static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(double) == 8);
 // V13 uses a separate row bit for command/plugin timers (flags, infinite,
 // nonstandard durations and levels). V9/V12 encodings remain byte-identical.
 constexpr char kCommands[] = "MCMOB13\n";
+// Version 14 reserves origin 7 for verified potion offspring. The shape of
+// each row is unchanged. Never reinterpret an invalid earlier origin as valid.
+constexpr char kTrial[] = "MCMOB14\n";
 constexpr char kPotions[] = "MCMOB12\n";
 constexpr char kHead[] = "MCMOB11\n";
 constexpr char kAngry[] = "MCMOB10\n";
@@ -86,7 +89,10 @@ bool valid(const Record& record) {
         s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
         s.fire_ticks >= 0 && s.head.valid() && s.tipped.valid() && s.explosive.valid() && (!s.explosive.changed() || record.name=="creeper") &&
         s.growth_ticks <= breeding::growth && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
-        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::spawner &&
+        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::potion &&
+        (s.origin != Origin::potion || (!s.hatched && !s.cooldown && !s.love_ticks &&
+            ((record.name == "silverfish" && record.net_type == 114 && s.health <= 8) ||
+             (record.name == "slime" && record.net_type == 117 && s.health <= 4)))) &&
         (s.origin != Origin::spawner || (record.name == "blaze" && !s.hatched &&
             !s.love_ticks && !s.cooldown)) &&
         (s.origin != Origin::end_battle || (record.name == "ender_dragon" && !s.hatched &&
@@ -267,7 +273,8 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     std::ifstream input(path, std::ios::binary);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool commands = !std::memcmp(bytes.data(), kCommands, kMagicBytes);
+    const bool trial = !std::memcmp(bytes.data(), kTrial, kMagicBytes);
+    const bool commands = trial || !std::memcmp(bytes.data(), kCommands, kMagicBytes);
     const bool potions = commands || !std::memcmp(bytes.data(), kPotions, kMagicBytes);
     const bool gear = potions || !std::memcmp(bytes.data(), kHead, kMagicBytes);
     const bool angry = gear || !std::memcmp(bytes.data(), kAngry, kMagicBytes);
@@ -303,6 +310,7 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     staged.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         if (!decode(reader, legacy, effects, hatches, traits, combat, tipped, angry, gear, potions, commands, staged.emplace_back())) return false;
+        if (!trial && staged.back().state.origin == Origin::potion) return false;
     }
     end::Arena staged_arena;
     if (extended && !decode_arena(reader, staged_arena)) return false;
@@ -342,7 +350,10 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     if (!battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool commands = std::any_of(records.begin(), records.end(), [](const Record& row) {
+    const bool trial = std::any_of(records.begin(), records.end(), [](const Record& row) {
+        return row.state.origin == Origin::potion;
+    });
+    const bool commands = trial || std::any_of(records.begin(), records.end(), [](const Record& row) {
         return row.state.tipped.wide();
     });
     const bool potions = commands || std::any_of(records.begin(), records.end(), [](const Record& row) {
@@ -368,7 +379,7 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
     if (combat) append(bytes,static_cast<std::uint8_t>(extended ? 7 : battle ? 6 : 5));

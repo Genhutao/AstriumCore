@@ -1,0 +1,11 @@
+name: TrialEffectProbe
+version: "1.0"
+main: probe.TrialEffectProbe
+api-version: "1.21"
+commands:
+  trialprobe:
+    description: Check potion-triggered deaths and offspring
+    permission: trialprobe.admin
+permissions:
+  trialprobe.admin:
+    default: op

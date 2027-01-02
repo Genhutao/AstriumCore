@@ -25,6 +25,7 @@ final class MobDeath {
     private final byte[] result;
     private final int directReward;
     private final McPlayer killer;
+    private final TrialEffects.Result trial;
 
     MobDeath(EntityDamageEvent hit, int dimension, int lootContext, boolean loot,
              boolean hostile, boolean xpCapacity, int[] fallback) {
@@ -83,6 +84,7 @@ final class MobDeath {
                 }
             }
         }
+        trial = event.isCancelled() ? null : TrialEffects.capture(entity, position);
         directReward = xpCapacity ? 0 : experience;
         result = ByteBuffer.allocate(25).putDouble(revive).putInt(xpCapacity ? experience : 0).putInt(sound)
                 .put((byte) category).putFloat(volume).putFloat(pitch).array();
@@ -114,6 +116,7 @@ final class MobDeath {
             if (plugins != null) plugins.call(change);
             killer.giveExp(change.getAmount(), true);
         }
+        TrialEffects.publish(trial);
     }
 
     private static List<ItemStack> rolls(String name, boolean playerKill, int context, boolean onFire, int[] fallback) {

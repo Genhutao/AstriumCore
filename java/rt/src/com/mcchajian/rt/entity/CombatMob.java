@@ -140,7 +140,7 @@ public final class CombatMob implements InvocationHandler {
         screaming = (traits & (1L << 55)) != 0;
         stared = (traits & (1L << 56)) != 0;
         loveTicks = ((int)traits) >>> 22;
-        double scale = growthTicks == 0 ? 1 : .5;
+        double scale = type == EntityType.SLIME && spawnOrigin == 7 ? 2 : growthTicks == 0 ? 1 : .5;
         width = spec.width() * scale;
         height = spec.height() * scale;
         eyeHeight = type == EntityType.UNKNOWN ? height * .85 : EntityDefaults.forType(type).eyeHeight() * scale;
@@ -462,7 +462,16 @@ public final class CombatMob implements InvocationHandler {
                     instanceof org.bukkit.entity.Player player ? player : null;
             case "isDead" -> dying || !sample();
             case "getHealth" -> !dying && sample() ? state[3] : 0d;
-            case "getMaxHealth" -> maxHealth;
+            case "getMaxHealth" -> {
+                if (type == EntityType.SLIME) refresh();
+                yield type == EntityType.SLIME && spawnOrigin == 7 ? 4d : maxHealth;
+            }
+            case "getSize" -> {
+                if (type != EntityType.SLIME && type != EntityType.MAGMA_CUBE)
+                    throw new UnsupportedOperationException("Size unavailable for " + type);
+                refresh();
+                yield type == EntityType.SLIME && spawnOrigin == 7 ? 2 : 1;
+            }
             case "getX", "getY", "getZ" -> {
                 sample();
                 yield state[operation.charAt(3) - 'X'];

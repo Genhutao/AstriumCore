@@ -208,12 +208,14 @@ public final class PlayerDeathHandler {
         if (!event.getKeepLevel()) {
             player.resetDeathExperience(event.getNewLevel(), event.getNewTotalExp(), event.getNewExp());
         }
+        var trials = com.mcchajian.rt.bukkit.TrialEffects.capture(player, location);
         boolean effectsCleared = false;
         try {
             effectsCleared = player.clearActivePotionEffects();
         } catch (RuntimeException ex) {
             System.err.printf("[death] player=%s tick=%d failed to clear effects: %s%n", name, tick, ex);
         }
+        com.mcchajian.rt.bukkit.TrialEffects.publish(trials);
         boolean autoRespawnRequested = false;
         if (immediateRespawn) {
             try {

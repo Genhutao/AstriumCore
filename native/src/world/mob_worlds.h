@@ -17,8 +17,14 @@ int summon(int dimension, const char* type, double x, double y, double z, SpawnG
 bool spawner_source(int dimension, int wire, int& x, int& y, int& z) noexcept;
 bool needs_tick(int dimension);
 inline double size_scale(const mc_mob_view& mob) noexcept {
+    if (mob.net_type == 117 && (mob.flags & MC_MOB_SLIME_MEDIUM)) return 2.;
     return (mob.flags & MC_MOB_FLAG_BABY) ? .5 : 1.;
 }
+// A negative limit requests the chance-based Infested reaction. Otherwise
+// the limit is max_entity_cramming, with zero meaning no cap for Oozing.
+int trial_offspring(int dimension, int limit, double x, double y, double z, double width, double height,
+                    float yaw, float pitch, SpawnGate gate);
+void trial_infest(int dimension, const mc_mob_view& victim, SpawnGate gate);
 // A pending spawn reserves a real pool slot. It remains invisible to public
 // snapshots until CreatureSpawnEvent succeeds on the host thread.
 int begin_hatch(int dimension, const char* type, double x, double y, double z, float yaw,
@@ -79,12 +85,13 @@ int player_hit(mc_bridge* bridge, std::uint32_t wire, int attacker, double damag
                double* out_health, int* out_killed, int* out_slot,
                bool handled_loot = false, double revive_health = 0.0, double eye_height = 1.62,
                const projectiles::Arrow* arrow = nullptr, int part = 0,
-               int attacker_wire = 0, const std::uint8_t* attacker_uuid = nullptr);
+               int attacker_wire = 0, const std::uint8_t* attacker_uuid = nullptr,
+               bool* infested = nullptr);
 // A ranged contact has already been swept on the host tick. Validate its
 // exact actor snapshot again after all synchronous damage/death listeners.
 int impact_hit(mc_bridge* bridge, int dimension, const mc_mob_view& expected, int source_slot,
                double damage, double impulse, double dx, double dz, bool handled_loot,
-               double revive_health);
+               double revive_health, bool* infested = nullptr);
 // Raw (id, min, max) triples. Only used when the Java loot table is unavailable.
 std::vector<std::int32_t> fallback_drops(const char* name);
 bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out);

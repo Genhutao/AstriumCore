@@ -16,6 +16,21 @@ final class EffectWire {
         output.position(MessageWire.writeVarInt(output.array(), output.position(), value));
     }
 
+    /** Explosion frame with the optional per-recipient velocity change (774). */
+    static byte[] breeze(org.bukkit.Location center, float radius, int blocks, org.bukkit.util.Vector push) {
+        int sound = SoundRegistryIds.id("entity.breeze.wind_burst") + 1;
+        int particle = com.mcchajian.rt.command.builtin.ParticleRegistryIds.id(org.bukkit.Particle.GUST_EMITTER_LARGE);
+        ByteBuffer out = ByteBuffer.allocate(34 + (push == null ? 0 : 24) +
+                MessageWire.varIntSize(particle) + MessageWire.varIntSize(sound));
+        out.putDouble(center.getX()).putDouble(center.getY()).putDouble(center.getZ());
+        out.putFloat(radius).putInt(blocks).put((byte)(push == null ? 0 : 1));
+        if (push != null) out.putDouble(push.getX()).putDouble(push.getY()).putDouble(push.getZ());
+        varInt(out, particle);
+        varInt(out, sound);
+        varInt(out, 0); // no weighted block particles
+        return out.array();
+    }
+
     /** A registered sound uses a holder id. A resource-pack sound uses an inline key. */
     record Sound(int holder, byte[] key) {
         static Sound resolve(String name) {

@@ -32,7 +32,7 @@ inline const auto& directions() {
 
 // One bit per possible cell instead of a hash entry per ray step. Only
 // successful first visits reach emit. The strongest legal ray fits in <200 KiB.
-template<class Read,class Random,class Emit>
+template<bool trigger = false, class Read,class Random,class Emit>
 void trace(double x,double y,double z,float radius,bool include_air,Read&& read,Random&& random,Emit&& emit) {
     if (!(radius>0 && radius<=32) || !(std::abs(x)<30000000. && std::abs(z)<30000000. &&
         y>=-64. && y<320.)) return;
@@ -53,8 +53,12 @@ void trace(double x,double y,double z,float radius,bool include_air,Read&& read,
             const auto state=read(ix,iy,iz);
             if (!known(state)) break;
             const bool empty=air(state);
-            if (!empty) force-=(static_cast<float>(resistance(state))+.3f)*.3f;
-            if (force>0 && (include_air || !empty) && !unbreakable(state) && !has_fluid(state)) {
+            // Wind bursts use a tag of ray blockers instead of blast resistance.
+            // The caller rejects those blocks (and unloaded data) in read().
+            if constexpr (!trigger) {
+                if (!empty) force-=(static_cast<float>(resistance(state))+.3f)*.3f;
+            }
+            if (force>0 && (include_air || !empty) && (trigger || (!unbreakable(state) && !has_fluid(state)))) {
                 const int bit=(dy*side+dz)*side+dx;
                 const auto mask=std::uint64_t{1}<<(bit&63);
                 auto& word=seen[static_cast<unsigned>(bit)>>6];

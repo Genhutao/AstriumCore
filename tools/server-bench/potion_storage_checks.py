@@ -9,12 +9,13 @@ import tempfile
 import zlib
 
 
-def world_file(version, *states, position=(97.5, 172., 61.5)):
+def world_file(version, *states, position=(97.5, 172., 61.5), species=(b'cow', 30, 10., 2)):
+    name, wire, hp, origin = species
     data = bytearray(version + struct.pack('<iBI', 0, 5, len(states)))
     for state in states:
         # Storage fixtures default to an unloaded chunk. The tick benchmark overrides the location.
-        data.extend(struct.pack('<H3si7d2fiiBiiHBB3H16si', 3, b'cow', 30, *position,
-                                0., 0., 0., 10., 0., 0., 450, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, bytes(16), 0))
+        data.extend(struct.pack(f'<H{len(name)}si7d2fiiBiiHBB3H16si', len(name), name, wire, *position,
+                                0., 0., 0., hp, 0., 0., 450, 0, 1, 0, 0, 0, 0, origin, 0, 0, 0, bytes(16), 0))
         data.extend(state)
     return bytes(data) + struct.pack('<I', zlib.crc32(data))
 
@@ -42,7 +43,12 @@ def storage(library: Path, out: Path):
     wide = b'MCMOB13\n'
     infinite = command_effect(0, 255, 1, -1)
     custom = b'\x20\x03' + infinite + command_effect(23, 0, 2, -1) + command_effect(25, 9, 6, 18000000)
+    trial = b'MCMOB14\n'
+    slime = (b'slime', 117, 4., 7)
+    fish = (b'silverfish', 114, 8., 7)
     good = {
+        'trial_slime': (1, world_file(trial, b'\x00', species=slime)),
+        'trial_fish': (2, world_file(trial, custom, stronger, species=fish)),
         'deferred': (1, world_file(wide, b'\x20\x01' + command_effect(6, 3, 14, 0))),
         'extended_mixed': (4, world_file(wide, arrow, stronger, b'\x00', custom)),
         'extended_limits': (1, world_file(wide, b'\x20\x01' + command_effect(18, 0, 4, 2147483647))),
@@ -54,6 +60,12 @@ def storage(library: Path, out: Path):
     # CRC-correct malformed inputs must fail before publication. Failure
     # also disables saves to that dimension until a valid file is loaded.
     bad = {
+        'trial_old': world_file(wide, b'\x00', species=slime),
+        'trial_id': world_file(trial, b'\x00', species=(b'slime', 114, 4., 7)),
+        'trial_species': world_file(trial, b'\x00', species=(b'cow', 30, 2., 7)),
+        'trial_max_hp': world_file(trial, b'\x00', species=(b'slime', 117, 4.1, 7)),
+        'trial_bad_fish': world_file(trial, b'\x00', species=(b'silverfish', 114, 8.1, 7)),
+        'trial_malformed': world_file(trial, custom, stronger[:-1], species=fish),
         'wide_in_v12': world_file(latest, custom),
         'wide_in_v9': world_file(legacy, custom),
         'wide_duplicate_form': world_file(wide, b'\x30' + custom[1:] + stronger[1:]),

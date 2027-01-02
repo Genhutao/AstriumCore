@@ -141,6 +141,7 @@
 #include "../world/large_fireball.h"
 #include "../../gen/mob_attributes.gen.h"
 #include "../world/blast_trace.h"
+#include "../world/blast_exposure.h"
 #include "../world/block_tags.h"
 #include "../bridge/command_blocks.h"
 #include "natural_break.h"
@@ -10984,9 +10985,10 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
             !valid() || mc_mobs_pool_slot_of_wire(mob.wire_id) != mob.pool_slot ||
             mc_entity_health(mob.pool_slot) != before) return 0;
     }
+    bool infested = false;
     const int rc = mc::mobs::player_hit(bridge, mob.wire_id, attacker_slot, damage,
         ax, ay, az, impulse, loot & 0xff, (loot & 0x100) ? 1 : 0, &health, &killed, &out_slot,
-        death.handled, death.revive, eye(), arrow, part,attacker->entity_id,attacker->uuid);
+        death.handled, death.revive, eye(), arrow, part,attacker->entity_id,attacker->uuid,&infested);
     if (rc > 0 && killed && death.xp > 0) {
         std::uint8_t source[16]{};
         mob_views::mob_entity_uuid(mob.wire_id, source);
@@ -11010,6 +11012,8 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
         }
         if (!killed && impulse > 0) mob_push(call, event.hit, dimension, mob, impulse, nullptr);
     }
+    if (infested && rc > 0 && !(death.revive > 0))
+        mc::mobs::trial_infest(dimension,mob,approve_creature_spawn);
     return rc;
 }
 
