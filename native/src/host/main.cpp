@@ -1715,7 +1715,7 @@ int main(int argc, char** argv) {
             !opt.load_world.empty() || !opt.store_load.empty() || !opt.region_write_dir.empty() ||
             !opt.astrium_plugins_dir.empty() || !opt.mods_dir.empty() ||
             !opt.datapack_dir.empty() || opt.store_emit || opt.probe || opt.world_probe || opt.astrium_demo))) {
-        std::fprintf(stderr, "[754] --compat-751/753/754 requires exactly one --new-world-754 or --open-world-754 "
+        std::fprintf(stderr, "[754] --compat-735/736/751/753/754 requires exactly one --new-world-754 or --open-world-754 "
                              "directory and cannot share a regular store, registry extension, or listener profile\n");
         return 1;
     }

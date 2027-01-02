@@ -136,7 +136,10 @@ bool biomes(Reader& in, WriteBuffer& out, const Tables& tables) {
     }
     if (!width) {
         if (tables.format().split_chunk_light()) {
-            for (unsigned i = 0; i < kQuarts; ++i) out.append_varint(palette[0]);
+            for (unsigned i = 0; i < kQuarts; ++i) {
+                if (tables.format().early_1_16()) out.append_i32(palette[0]);
+                else out.append_varint(palette[0]);
+            }
             return true;
         }
         out.append_u8(0);
@@ -158,7 +161,8 @@ bool biomes(Reader& in, WriteBuffer& out, const Tables& tables) {
             const auto id = width == 7 ? tables.client(Registry::biome, static_cast<int>(index)) : palette[index];
             if (tables.format().split_chunk_light()) {
                 if (id < 0 || id > 175) return false;
-                out.append_varint(id);
+                if (tables.format().early_1_16()) out.append_i32(id);
+                else out.append_varint(id);
                 continue;
             }
             if (id < 0 || static_cast<unsigned>(id) >= inverse.size()) return false;
@@ -218,13 +222,15 @@ bool sections(Reader& input, WriteBuffer& out, const Tables& tables, bool includ
         if (tables.format().classic_world()) {
             if (count != 16) return false;
             out.append_u8(1);  // full chunk, biome array present
+            if (tables.format().early_1_16()) out.append_u8(1);  // discard old chunk data
             out.append_varint(static_cast<int>(mask));
         } else {
             out.append_varint(mask ? 1 : 0);
             if (mask) out.append_i64(mask);
         }
         out.append(heights->data(), heights->size());
-        out.append_varint(static_cast<int>(count * kQuarts));
+        if (!tables.format().early_1_16()) out.append_varint(static_cast<int>(count * kQuarts));
+        else if (biome_ids.size() != 1024U * 4U) return false;
         out.append(biome_ids.data(), biome_ids.size());
     }
     if ((count != 16 && count != 24) || body.size() + out.size() + 5 > kMaxPacketLength) return false;

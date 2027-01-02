@@ -1889,10 +1889,37 @@ void check_classic(const std::filesystem::path& directory, int protocol) {
     auto tables = Tables::open(protocol, directory, error);
     if (!tables) throw std::runtime_error(error);
     Client client(tables);
+    const bool early = protocol == 735 || protocol == 736;
+    const auto book = convert(client, 0x4a, {1,0,1,0,1,1,0,0}, early ? 0x36 : 0x35);
+    require(book == (early ? Bytes{1,1,0,1,0,0} : Bytes{1,1,0,1,0,1,1,0,0,0}),
+            "1.16 recipe settings width");
+    if (early) {
+        inbound(client, 0x1e, {1,1,0,1,0,1,1,0,0}, kInternalClassicRecipeSettings, {1,0,1,0,1,1,0,0});
+        inbound(client, 0x1e, {1,1,0,1,0,1,1,0,2}, -1);
+        inbound(client, 0x1e, {1,1,0,1,0}, -1);
+        inbound(client, 0x1e, {2,1,0,1,0,1,1,0,0}, -1);
+        const auto delta = [&](int y) {
+            WriteBuffer payload;
+            // Chunk (-2, 3) with changes at x/z 13, 7 and absolute y edges.
+            const auto section = (std::uint64_t(0x3ffffe) << 42) | (std::uint64_t(3) << 20) |
+                                 static_cast<unsigned>(y & 0xfffff);
+            payload.append_i64(std::bit_cast<std::int64_t>(section));
+            payload.append_varint(2);
+            payload.append_varlong(0x1d70);
+            payload.append_varlong(0x0d7f);
+            return payload.raw();
+        };
+        const auto header = decode_hex("fffffffe0000000302");
+        require(convert(client, 0x52, delta(0), 0x0f) == join(header, decode_hex("d70001d70f00")) &&
+                convert(client, 0x52, delta(15), 0x0f) == join(header, decode_hex("d7f001d7ff00")),
+                "1.16 chunk-local change coordinates");
+        convert(client, 0x52, delta(-1), -1);
+        convert(client, 0x52, delta(16), -1);
+    }
     check_villager(client, protocol, 0x44);
     check_merchant(tables);
     const auto publish = [&](int window, int revision) {
-        require(convert(client, 0x14, join(fields({window,revision}), {0,9,0}), 0x15) ==
+        require(convert(client, 0x14, join(fields({window,revision}), {0,9,0}), early ? 0x16 : 0x15) ==
                 join(fields({window}), {0,9,0}), "1.16 slot snapshot");
     };
     const auto click = [&](int window, int action, int revision) {
@@ -1905,7 +1932,7 @@ void check_classic(const std::filesystem::path& directory, int protocol) {
         client.confirm_classic_click(input, accepted);
         Bytes body{static_cast<std::uint8_t>(window), static_cast<std::uint8_t>(action >> 8),
                    static_cast<std::uint8_t>(action), static_cast<std::uint8_t>(accepted)};
-        packet_append(expected, 0x11, body);
+        packet_append(expected, early ? 0x12 : 0x11, body);
         compare_frames(client, input, expected, "1.16 transaction reply");
         WriteBuffer duplicate;
         client.confirm_classic_click(duplicate, accepted);
@@ -1935,12 +1962,12 @@ void check_classic(const std::filesystem::path& directory, int protocol) {
     const Bytes trailing{5,0,9,0,0,11,0,0,0};
     PacketView invalid{9, trailing.data(), trailing.size()};
     require(!client.incoming(invalid, error), "unexpected transaction trailer");
-    require(convert(client, 0x4b, fields({2,97,200}), 0x36) == fields({2,97,200}), "1.16 batched removal");
+    require(convert(client, 0x4b, fields({2,97,200}), early ? 0x37 : 0x36) == fields({2,97,200}), "1.16 batched removal");
     require(convert(client, 0x0e, {0}, 0x4f) == Bytes{4}, "1.16 title clear");
     require(convert(client, 0x0e, {1}, 0x4f) == Bytes{5}, "1.16 title reset");
     convert(client, 0x0e, {2}, -1);
-    require(convert(client, 0x41, {}, 0x31) == Bytes{0}, "1.16 combat enter");
-    require(convert(client, 0x40, {7}, 0x31) == Bytes{1,7,255,255,255,255}, "1.16 combat end");
+    require(convert(client, 0x41, {}, early ? 0x32 : 0x31) == Bytes{0}, "1.16 combat enter");
+    require(convert(client, 0x40, {7}, early ? 0x32 : 0x31) == Bytes{1,7,255,255,255,255}, "1.16 combat end");
     require(convert(client, 0x59, {9}, 0x3d) == Bytes{4,9}, "1.16 border warning time");
     require(convert(client, 0x5a, {7}, 0x3d) == Bytes{5,7}, "1.16 border warning distance");
     require(convert(client, 0x61, {1,7,1,10,8,1,20,255}, 0x44) == Bytes{1,7,1,20,255},

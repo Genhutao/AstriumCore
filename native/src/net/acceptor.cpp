@@ -19873,6 +19873,24 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
         if (handled) return true;
     }
 
+    if (packet.id == mc::net::protocol_compat::kInternalClassicRecipeSettings &&
+        runtime.slot && runtime.slot->codec && runtime.slot->codec->compatibility &&
+        runtime.slot->codec->compatibility->protocol() <= 736) {
+        // On 1.16/1.16.1 one validated packet replaces all four book
+        // settings, in crafting, furnace, blast furnace, smoker order.
+        if (packet.length != 8 ||
+            std::any_of(packet.payload, packet.payload + 8, [](auto flag) { return flag > 1; })) {
+            why = "play: invalid 1.16 recipe book settings";
+            return false;
+        }
+        if (runtime.registered && runtime.player_java_registered && runtime.recipe_book_restore_ok) {
+            for (int book = 0; book < 4; ++book) {
+                const RecipeBookAction action{book, packet.payload[2 * book], packet.payload[2 * book + 1]};
+                player_registry_recipe_book_action(runtime.player_java_entity_id, true, action);
+            }
+        }
+        return true;
+    }
     if (packet.id == kPlayRecipeBookSettings || packet.id == kPlayRecipeBookSeen) {
         RecipeBookAction action;
         if (!decode_recipe_book_action(packet, action)) {

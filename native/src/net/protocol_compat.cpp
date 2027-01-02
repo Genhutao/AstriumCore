@@ -14,9 +14,13 @@ struct Profile {
     std::string_view digest, magic;
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
+constexpr decltype(Profile::counts) early_counts{
+    975, 107, 985, 0, 74, 32, 0, 38, 763, 17104, 33, 24, 13, 72, 0, 43, 174, 92, 47};
 constexpr decltype(Profile::counts) classic_counts{
     976, 108, 992, 0, 74, 32, 0, 38, 763, 17112, 33, 24, 13, 72, 0, 44, 174, 92, 48};
 constexpr std::array profiles{
+    Profile{735, 220802, "9fe38a77d9f8a6428e8d6476d13c57c417ecb4d706c651dd3d7e5a73bfd9e81d", "ASTR735\x01", early_counts},
+    Profile{736, 220802, "0151c023e762ad842614fd413622cd441e77b5b25d1f3444cf556aa7e492a821", "ASTR736\x01", early_counts},
     Profile{751, 251265, "77f5a0e0b8acec748e22670b2c6db510211f7bdaf90fc2e287621098030fbd2c", "ASTR751\x01", classic_counts},
     Profile{753, 251265, "6ac4f85834d97da972d956b29c176fa46714b10a9a8834faf05ade27ff7c930b", "ASTR753\x01", classic_counts},
     Profile{754, 251265, "ad5c4818b8d52fa6ed854c39306e881deea6a558e61ed9e37c3dda93f363e6f3", "ASTR754\x01", classic_counts},
@@ -200,7 +204,8 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_bytes(entities, living) != ok ||
             std::any_of(living, living + entities, [](auto flag) { return flag > 1; })) return {};
         result->living_.assign(living, living + entities);
-        for (auto& holder : result->holders_) {
+        // 1.16 and 1.16.1 use the dimension key in Login and Respawn.
+        if (!format->early_1_16()) for (auto& holder : result->holders_) {
             const std::uint8_t* data = nullptr;
             std::uint16_t length{};
             if (input.read_u16(length) != ok || length < 4 || length >= 4096 ||

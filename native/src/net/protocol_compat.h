@@ -18,7 +18,7 @@
 namespace mc::net::protocol_compat {
 
 constexpr bool classic_protocol(int protocol) noexcept {
-    return protocol == 751 || protocol == 753 || protocol == 754;
+    return protocol == 735 || protocol == 736 || protocol == 751 || protocol == 753 || protocol == 754;
 }
 
 struct Format {
@@ -30,6 +30,7 @@ struct Format {
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
     constexpr bool classic_world() const noexcept { return classic_protocol(protocol); }
+    constexpr bool early_1_16() const noexcept { return protocol == 735 || protocol == 736; }
     constexpr bool split_chunk_light() const noexcept { return protocol < 757; }
     constexpr bool menu_state() const noexcept { return protocol >= 756; }
     constexpr bool pre_1_19() const noexcept { return protocol < 759; }
@@ -59,6 +60,8 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{735, "--compat-735", "1.16", "1.16", 1, 4, 0x21},
+    Format{736, "--compat-736", "1.16.1", "1.16.1", 1, 4, 0x21},
     Format{751, "--compat-751", "1.16.2", "1.16.2", 2, 83, 0x20},
     Format{753, "--compat-753", "1.16.3", "1.16.3", 2, 83, 0x20},
     Format{754, "--compat-754", "1.16.5", "1.16.4/1.16.5", 2, 83, 0x20},
@@ -176,6 +179,7 @@ bool optional_uuid_login(PacketView& login, WriteBuffer& scratch, std::string& e
 // through the same ordered mapper and compressor as Block Update.
 inline constexpr int kInternalBreakResult = 0x100;
 inline constexpr int kInternalContainerAck = 0x101;
+inline constexpr int kInternalClassicRecipeSettings = 0x102;
 void append_break_result(WriteBuffer& frames, int x, int y, int z, std::uint32_t state,
                          int action, bool accepted);
 

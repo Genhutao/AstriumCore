@@ -215,8 +215,8 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(player_loaded_marker({'protocol': 768}), 'player_loaded=yes')  # ViaProxy backend
 
     def test_classic_protocols_cannot_identify_as_one_another_or_join_tall_maps(self):
-        classic = {751: ('1.16.2',), 753: ('1.16.3',), 754: ('1.16.4', '1.16.5')}
-        self.assertEqual(len({DIGESTS[p] for p in classic}), 3)
+        classic = {735: ('1.16',), 736: ('1.16.1',), 751: ('1.16.2',), 753: ('1.16.3',), 754: ('1.16.4', '1.16.5')}
+        self.assertEqual(len({DIGESTS[p] for p in classic}), len(classic))
         self.assertNotIn(752, PATCHES)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -232,9 +232,33 @@ class NativeProfiles(unittest.TestCase):
                             self.assertRaises(ValueError, stock_source, path, protocol, root, release)
                         else:
                             rendered = stock_source(path, protocol, root, release).read_text('utf8')
-                            version = 'w.b()' if protocol == 754 else 'w.a().getProtocolVersion()'
+                            symbol = 'o' if protocol <= 736 else 'w'
+                            version = 'w.b()' if protocol == 754 else f'{symbol}.a().getProtocolVersion()'
                             self.assertIn(f'{version} == {protocol}', rendered)
-                            self.assertIn('w.a().getName()', rendered)
+                            self.assertIn(f'{symbol}.a().getName()', rendered)
+
+    def test_early_1_16_wire_does_not_alias_newer_names(self):
+        import protocol735
+        import protocol754
+        from protocol765 import packet_report
+
+        self.assertEqual(len(protocol735.WIRE_KEYS), 139)
+        self.assertEqual(protocol735.WIRE_KEYS['ob'], 'section_blocks_update')
+        self.assertEqual(protocol735.WIRE_KEYS['sb'], 'recipe_book')
+        self.assertEqual(protocol754.WIRE_KEYS['sb'], 'accept_teleportation')
+        self.assertNotIn('recipe_book_change_settings', protocol735.WIRE_KEYS.values())
+        self.assertEqual(protocol735.state('minecraft:iron_chain', (('waterlogged', 'true'),)),
+                         ('minecraft:iron_chain', (('axis', 'y'), ('waterlogged', 'true'))))
+        self.assertEqual(protocol735.state('minecraft:lantern', (('hanging', 'false'),)),
+                         ('minecraft:lantern', (('hanging', 'false'), ('waterlogged', 'false'))))
+        self.assertRaises(ValueError, protocol735.state, 'minecraft:iron_chain', (('axis', 'x'),))
+        self.assertRaises(ValueError, protocol735.state, 'minecraft:soul_lantern', (('waterlogged', 'true'),))
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'classes.txt'
+            path.write_text('PLAY SERVERBOUND 0 ra\n', 'ascii')
+            self.assertRaises(ValueError, packet_report, path, 735)
+            path.write_text('PLAY SERVERBOUND 0 ra\nPLAY SERVERBOUND 1 ra\n', 'ascii')
+            self.assertRaises(ValueError, packet_report, path, 736)
 
     def test_stock_source_uses_actual_patch(self):
         with tempfile.TemporaryDirectory() as directory:

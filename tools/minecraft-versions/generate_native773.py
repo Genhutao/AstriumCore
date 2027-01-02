@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 
+import protocol735
 import protocol754
 import protocol756
 import protocol758
@@ -32,6 +33,7 @@ FILENAME = 'protocol-773.bin'
 DIGEST = 'accb5feb99b4b87977848dbc4046bc86e127c18c1dd9560c883736b4336840a5'
 PACKET_DIGESTS = {
     **dict.fromkeys(protocol754.RELEASES, '70160d96e10036168949662f3cb0881b438a16f9638ff29318657eea9444fd2a'),
+    **dict.fromkeys(protocol735.RELEASES, '2439b9957fb16ace8ec1de696152464628250860f236e64ccc1cd853da12f45d'),
     755: '417c059631967e3fc40dfa733da5f4e0aa88803aa5b0ffff158e973f0d5e76cf',
     756: '7b8213c0a47aac7fbf8e7a34be0a8d1d696fd30a69035e6a11d188a217047e7c',
     757: '6666dc84412974e273bbf6dbdd35cd73dfe492395069b38183b8e5f65dffeddf',
@@ -65,6 +67,8 @@ RECIPE_PACKET = {**dict.fromkeys(protocol754.RELEASES, 0x5a), 755: 0x65, 756: 0x
 NAMED_RECIPES = {**dict.fromkeys(protocol754.RELEASES, (859, 785)), 755: (1058, 1000), 756: (1058, 1000), 757: (1058, 1000), 758: (1058, 1000), 759: (1089, 1031), 760: (1089, 1031), 761: (1089, 1031), 762: (1089, 1031), 763: (1174, 1160), 764: (1174, 1160),
                  765: (1174, 1160), 766: (1175, 1161), 767: (1290, 1276)}
 DIGESTS = {
+    735: '9fe38a77d9f8a6428e8d6476d13c57c417ecb4d706c651dd3d7e5a73bfd9e81d',
+    736: '0151c023e762ad842614fd413622cd441e77b5b25d1f3444cf556aa7e492a821',
     751: '77f5a0e0b8acec748e22670b2c6db510211f7bdaf90fc2e287621098030fbd2c',
     753: '6ac4f85834d97da972d956b29c176fa46714b10a9a8834faf05ade27ff7c930b',
     754: 'ad5c4818b8d52fa6ed854c39306e881deea6a558e61ed9e37c3dda93f363e6f3',
@@ -951,8 +955,11 @@ def assemble_earlier(directories, protocol):
     state_count = {754: 17112, 755: 20342, 756: 20342, 757: 20342, 758: 20342, 759: 21448, 760: 21448, 761: 23232, 762: 23725, 763: 24135, 764: 24276, 765: 26644, 766: 26684, 767: 26684, 768: 27318,
                    769: 27866, 770: 27914}.get(protocol, 27946)
     details = {}
+    if wire_protocol in protocol735.RELEASES:
+        state_count = 17104
+        require(tag_counts == [4, 144, 1400], 'unexpected 1.16 tag coverage')
     if protocol <= 758:
-        arguments, dimensions = protocol758.extra_tables(directories[:-1], protocol)
+        arguments, dimensions = protocol758.extra_tables(directories[:-1], wire_protocol)
     for table_name in KEYS:
         key = 'minecraft:' + table_name
         if table_name == 'block_state':
@@ -964,6 +971,8 @@ def assemble_earlier(directories, protocol):
             right = [('minecraft:iron_chain' if k == 'minecraft:chain' else k, props) for k, props in right]
             if protocol == 754:
                 right = [protocol754.state(k, props) for k, props in right]
+                if wire_protocol in protocol735.RELEASES:
+                    right = [protocol735.state(k, props) for k, props in right]
             if protocol <= 764:
                 right = [('minecraft:short_grass' if key == 'minecraft:grass' else key, props)
                          for key, props in right]
@@ -1135,6 +1144,8 @@ def assemble_earlier(directories, protocol):
                                ('container_ack', 'player_combat', 'move_entity', 'world_border', 'set_titles'))
             elif table_name == 'serverbound':
                 missing.add('minecraft:container_ack')
+                if wire_protocol in protocol735.RELEASES:
+                    missing.add('minecraft:recipe_book')
             elif table_name == 'particle_type':
                 missing.discard('minecraft:light')
             elif table_name == 'sound_event':
@@ -1208,6 +1219,11 @@ def generate(args):
     source = SOURCE_765 if target <= 765 else SOURCE_767 if target <= 767 else SOURCE
     if target <= 765:
         report['packet_catalog'] = sha256_file(Path(protocol765.__file__))
+        if target in protocol735.RELEASES:
+            report['classic_catalog'] = sha256_file(Path(protocol735.__file__))
+            # The table includes 79 static biome IDs. Only the dimension
+            # list is serialized in this generation of the registry codec.
+            report.update(dynamic_registries=1, dynamic_entries=4, static_biome_entries=79)
     if target == 766:
         report['packet_catalog'] = sha256_file(CATALOG_766)
     report.update(sha256=digest, inputs=sources, java=version, generator=sha256_file(source))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run original 1.16.2–1.16.5 codecs on explicitly created, exclusively owned worlds."""
+"""Run original 1.16–1.16.5 codecs on explicitly created, exclusively owned worlds."""
 import argparse
 import collections
 import contextlib
@@ -17,6 +17,7 @@ import zipfile
 import zlib
 
 from generate_native773 import DIGESTS, PATCHES, PER_VERSION
+from protocol735 import RELEASES as EARLY
 from protocol754 import RELEASES as CLASSIC
 from release_chunks import MAX_NBT_TAGS, compound, read_chunk, require
 from play393 import _skip_nbt_payload
@@ -42,12 +43,48 @@ TARGET = (8, 4, 10)
 MARKER = '.astrium-flat-754'
 RELEASES = PATCHES[754]
 
+BOOK_KEYS = (
+    b'isGuiOpen', b'isFilteringCraftable',
+    b'isFurnaceGuiOpen', b'isFurnaceFilteringCraftable',
+    b'isBlastingFurnaceGuiOpen', b'isBlastingFurnaceFilteringCraftable',
+    b'isSmokerGuiOpen', b'isSmokerFilteringCraftable',
+)
+BOOK_FLAGS = {OWNER: bytes((1, 0, 0, 1, 1, 1, 0, 0)), GUEST: bytes((0, 1, 1, 0, 0, 0, 1, 1))}
 
-def item(value):
+
+def saved_book(path):
+    # The early client only receives the first two pairs. Verify that the
+    # other two survive a real cold restart by inspecting the saved compound.
+    with gzip.open(path, 'rb') as source:
+        raw = source.read(1 << 20)
+    require(len(raw) < 1 << 20, 'oversized player profile')
+    data = Payload(raw)
+    require(data.read(1) == b'\x0a', 'not a player compound')
+    field_name(data)
+    budget, flags = [MAX_NBT_TAGS], None
+    while tag := data.unpack('>B')[0]:
+        if field_name(data) != b'recipeBook':
+            _skip_nbt_payload(data, tag, 1, budget)
+            continue
+        require(tag == 10 and flags is None, 'duplicate or malformed recipeBook')
+        flags = {}
+        while field := data.unpack('>B')[0]:
+            key = field_name(data)
+            if key not in BOOK_KEYS:
+                _skip_nbt_payload(data, field, 2, budget)
+                continue
+            require(field == 1 and key not in flags, 'invalid recipeBook setting')
+            flags[key] = data.unpack('>B')[0]
+    data.finish()
+    require(flags is not None, 'missing saved recipe book')
+    return bytes(flags.get(key, 0) for key in BOOK_KEYS)
+
+
+def item(value, pickaxe):
     if not value:
         return b'\0'
     # A pristine damageable item is written with Damage=0 by these clients.
-    tag = b'\x0a\0\0\x03\0\x06Damage\0\0\0\0\0' if value[0] == 585 else b'\0'
+    tag = b'\x0a\0\0\x03\0\x06Damage\0\0\0\0\0' if value[0] == pickaxe else b'\0'
     return b'\x01' + encode_varint(value[0]) + bytes((value[1],)) + tag
 
 
@@ -92,6 +129,9 @@ def reject_login(port, protocol, enabled):
 class Peer:
     def __init__(self, stack, directory, profile, port, name, expected=START):
         self.name, self.profile = name, profile
+        # Older clients have a different item order, including the pickaxe
+        # and diamond used during handover between two releases.
+        self.pickaxe, self.diamond = (589, 581) if profile.protocol in EARLY else (585, 578)
         self.path = directory / f'{profile.release}-{name}.bin.gz'
         self.socket = stack.enter_context(socket.create_connection((LOOPBACK, port), timeout=12))
         self.wire = RecordedWire(self.socket, time.monotonic() + 18, stack.enter_context(gzip.open(self.path, 'xb')))
@@ -104,6 +144,7 @@ class Peer:
         self.messages = []
         self.players, self.swings, self.observed = {}, [], None
         self.mode, self.tool_wear = None, []
+        self.book_width, self.books = (4 if profile.protocol in EARLY else 8), []
         login(self.wire, port, profile, name)
         self.send('CLIENT_INFORMATION', encode_string('en_us') + bytes((2, 0, 1, 127, 1)))
         self.until(lambda: self.counts['KEEP_ALIVE'] and self.position and self.join and
@@ -112,8 +153,16 @@ class Peer:
                 f'wrong join pose or game mode {self.position} {self.join}')
         self.login_pos = tuple(self.position[:3])
         require(self.counts['UPDATE_TAGS'] == self.counts['UPDATE_RECIPES'] == 1, 'missing tags/recipes')
+        self.until(lambda: any(action == 0 for action, _ in self.books), 'recipe INIT')
+        expected_flags = (BOOK_FLAGS[name] if expected != START else bytes(8))[:self.book_width]
+        require(self.books[-1][1] == expected_flags, f'wrong recipe settings {self.books}')
         if expected != START:
             self.tp(*START)
+        elif profile.protocol in EARLY:
+            self.send('RECIPE_BOOK', bytes((1,)) + BOOK_FLAGS[name])
+        else:
+            for key in range(4):
+                self.send('RECIPE_BOOK_CHANGE_SETTINGS', bytes((key,)) + BOOK_FLAGS[name][key * 2:key * 2 + 2])
         self.send('MOVE_PLAYER_POS_ROT', struct.pack('>dddff?', 8.625, 4., 8.5, 15., 0., True))
 
     def send(self, name, body):
@@ -137,9 +186,9 @@ class Peer:
     def inventory_stack(self, data, menu, slot, budget):
         start = data.offset
         value = read_stack(data, self.profile.protocol, budget)
-        if value == (585, 1) and (menu, slot) in ((0, 36), (-2, 0)):
+        if value == (self.pickaxe, 1) and (menu, slot) in ((0, 36), (-2, 0)):
             raw = bytes(data.data[start:data.offset])
-            prefix = b'\x01' + encode_varint(585) + b'\x01\x0a\0\0\x03\0\x06Damage'
+            prefix = b'\x01' + encode_varint(self.pickaxe) + b'\x01\x0a\0\0\x03\0\x06Damage'
             require(raw.startswith(prefix) and len(raw) == len(prefix) + 5 and raw[-1] == 0,
                     f'wrong pickaxe tag {raw.hex()}')
             self.tool_wear.append(struct.unpack('>i', raw[-5:-1])[0])
@@ -155,6 +204,17 @@ class Peer:
         if name == 'KEEP_ALIVE':
             self.wire.send(self.profile.sb[name], data.read(8))
             data.finish()
+        elif name == 'RECIPE':
+            action = data.varint()
+            flags = data.read(self.book_width)
+            require(0 <= action <= 2 and max(flags) <= 1, 'invalid recipe book header')
+            for _ in range(2 if action == 0 else 1):
+                count = data.varint()
+                require(0 <= count <= 859, 'oversized recipe list')
+                keys = {data.string() for _ in range(count)}
+                require(len(keys) == count, 'duplicate recipe')
+            data.finish()
+            self.books.append((action, flags))
         elif name == 'LOGIN':
             require(self.join is None, 'duplicate Join Game')
             self.join = read_join(data, self.profile.protocol)
@@ -271,10 +331,17 @@ class Peer:
 
     def boundary_biomes(self):
         data = Payload(self.chunks[0, 0])
-        require(data.unpack('>ii?') == (0, 0, True) and data.varint() <= 65535, 'wrong origin header')
+        require(data.unpack('>ii?') == (0, 0, True), 'wrong origin header')
+        early = self.profile.protocol in EARLY
+        if early:
+            require(data.read(1) == b'\1', 'old chunk data retained')
+        require(data.varint() <= 65535, 'wrong origin mask')
         compound(data, named=True)
-        require(data.varint() == 1024, 'wrong 1.16 biome count')
-        values = [data.varint() for _ in range(1024)]
+        if early:
+            values = data.unpack('>1024i')
+        else:
+            require(data.varint() == 1024, 'wrong 1.16 biome count')
+            values = [data.varint() for _ in range(1024)]
         return values[15], values[1023]
 
     def tp(self, x, y, z):
@@ -287,7 +354,7 @@ class Peer:
         # Creative inventory writes have no success echo. Do not prefill
         # the authoritative cache. Subsequent menu replies and block
         # changes independently establish what the server actually used.
-        self.send('SET_CREATIVE_MODE_SLOT', struct.pack('>h', index) + item(stack))
+        self.send('SET_CREATIVE_MODE_SLOT', struct.pack('>h', index) + item(stack, self.pickaxe))
 
     def changed(self, pos, expected):
         self.until(lambda: self.updates.get(pos) in expected, f'{pos} in {expected}')
@@ -306,7 +373,7 @@ class Peer:
 
     def click(self, menu, slot, button, mode, transaction, stack=None, *, accepted=True):
         n = len(self.receipts)
-        body = struct.pack('>BhBHB', menu, slot, button, transaction, mode) + item(stack)
+        body = struct.pack('>BhBHB', menu, slot, button, transaction, mode) + item(stack, self.pickaxe)
         self.send('CONTAINER_CLICK', body)
         self.until(lambda: len(self.receipts) > n, f'transaction {menu}/{transaction}')
         require(self.receipts[-1] == (menu, transaction, accepted), f'wrong transaction reply {list(self.history)}')
@@ -338,7 +405,8 @@ class Peer:
     def summary(self):
         return dict(player=self.name, release=self.profile.release, trace=self.path.name, login=self.login_pos,
                     observed=self.observed, wear=self.tool_wear, incoming=dict(self.counts),
-                    transactions=self.receipts, breaks=self.acks)
+                    transactions=self.receipts, breaks=self.acks,
+                    books=[(action, list(flags)) for action, flags in self.books])
 
 
 def survival_mine(actor, witness):
@@ -348,7 +416,7 @@ def survival_mine(actor, witness):
     for player in actor, witness:
         player.changed(TARGET, (1,))
     actor.tool_wear.clear()
-    actor.setslot(36, (585, 1))
+    actor.setslot(36, (actor.pickaxe, 1))
     actor.command('gamemode survival @s')
     actor.until(lambda: actor.mode == 0, 'survival mode')
     start = break_stone(actor.profile.protocol, TARGET)
@@ -389,12 +457,12 @@ def scenario(actor, witness, fresh):
         # must still consume a fresh, authoritative revision (754 and 755).
         actor.setslot(36, (1, 5))
         actor.setslot(37, (1, 5))
-        actor.setslot(38, (578, 3))
+        actor.setslot(38, (actor.diamond, 3))
         actor.click(0, 37, 0, 2, 65534)
         actor.click(0, 38, 0, 2, 65535)
-        require(actor.content[0][36:39] == [(578, 3), (1, 5), (1, 5)], 'swap did not commit')
+        require(actor.content[0][36:39] == [(actor.diamond, 3), (1, 5), (1, 5)], 'swap did not commit')
         actor.click(0, 38, 0, 2, 0)
-        require(actor.content[0][36:39] == [(1, 5), (1, 5), (578, 3)], 'wrapped transaction failed')
+        require(actor.content[0][36:39] == [(1, 5), (1, 5), (actor.diamond, 3)], 'wrapped transaction failed')
         actor.put(TARGET, (1,))
         witness.changed(TARGET, (1,))
         actor.dig(TARGET)
@@ -405,20 +473,20 @@ def scenario(actor, witness, fresh):
     slots = actor.open_chest()
     menu = actor.window
     if fresh:
-        require(slots[0] is None and slots[56] == (578, 3), f'wrong chest or inventory {slots}')
-        actor.click(menu, 56, 0, 0, 1, (578, 3))
-        require(actor.cursor == (578, 3) and actor.content[menu][56] is None, 'failed pickup')
+        require(slots[0] is None and slots[56] == (actor.diamond, 3), f'wrong chest or inventory {slots}')
+        actor.click(menu, 56, 0, 0, 1, (actor.diamond, 3))
+        require(actor.cursor == (actor.diamond, 3) and actor.content[menu][56] is None, 'failed pickup')
         actor.click(menu, 0, 0, 0, 2)
-        require(actor.cursor is None and actor.content[menu][0] == (578, 3), 'failed deposit')
-        actor.click(menu, 0, 0, 0, 2, (578, 3), accepted=False)
-        require(actor.cursor is None and actor.content[menu][0] == (578, 3), 'duplicate click mutated chest')
+        require(actor.cursor is None and actor.content[menu][0] == (actor.diamond, 3), 'failed deposit')
+        actor.click(menu, 0, 0, 0, 2, (actor.diamond, 3), accepted=False)
+        require(actor.cursor is None and actor.content[menu][0] == (actor.diamond, 3), 'duplicate click mutated chest')
     else:
-        require(slots[0] == (578, 3) and slots[56] is None, 'duplicate or missing diamond stack after restart')
-        actor.click(menu, 0, 0, 0, 1, (578, 3))
+        require(slots[0] == (actor.diamond, 3) and slots[56] is None, 'duplicate or missing diamond stack after restart')
+        actor.click(menu, 0, 0, 0, 1, (actor.diamond, 3))
         actor.click(menu, 56, 0, 0, 2)
-        require(actor.cursor is None and actor.content[menu][56] == (578, 3), 'failed withdrawal')
+        require(actor.cursor is None and actor.content[menu][56] == (actor.diamond, 3), 'failed withdrawal')
     actor.close_chest()
-    require(witness.open_chest()[0] == ((578, 3) if fresh else None), 'second viewer saw stale chest')
+    require(witness.open_chest()[0] == ((witness.diamond, 3) if fresh else None), 'second viewer saw stale chest')
     witness.close_chest()
     if fresh:
         actor.setslot(36, (1, 5))
@@ -547,12 +615,14 @@ def saved_world(root, full):
         path = root / 'playerdata' / f'{offline_id(actor)}.dat'
         expected = EXCURSION[actor] if full else START
         require(tuple(saved_position(path)) == expected, f'wrong saved position for {actor}')
+        require(saved_book(path) == BOOK_FLAGS[actor], f'wrong saved recipe settings for {actor}')
     with gzip.open(root / 'level.dat') as source:
         raw = source.read(1 << 20)
         require(len(raw) < 1 << 20 and b'\x0a\x00\x0agame_rules' in raw and
                 b'minecraft:advance_time' in raw, 'missing rules after first save')
     return dict(region=sha256_file(root / 'region' / 'r.0.0.mca'), level=sha256_file(root / 'level.dat'),
-                min_y=0, max_y=255, sections=len(sections), diamonds=3 if full else 0)
+                min_y=0, max_y=255, sections=len(sections), diamonds=3 if full else 0,
+                books={actor: list(flags) for actor, flags in BOOK_FLAGS.items()})
 
 
 def rejected_run(args, folder, label, cmd, expected, rc=1):
@@ -594,7 +664,10 @@ def protect(args, job):
     denied('double_selection', root, 'one dedicated directory', extra=('--new-world-754', str(root)))
     if len(args.profiles) > 1:
         # A later invalid table must be rejected before the new world is created.
-        for p, other in ((751, 754), (753, 751), (754, 753)):
+        swaps = [(751, 754), (753, 751), (754, 753)]
+        if set(EARLY).issubset(args.profiles):
+            swaps += [(735, 736), (736, 735)]
+        for p, other in swaps:
             bad = folder / f'table-{p}'
             bad.mkdir()
             target = folder / f'no-world-{p}'
@@ -703,17 +776,26 @@ def main():
         parser.add_argument('--' + name, type=lambda s: Path(s).resolve(), required=True)
     tables = parser.add_mutually_exclusive_group(required=True)
     tables.add_argument('--tables', type=Path, help='single protocol-754.bin directory (1.16.4/5 only)')
-    tables.add_argument('--family', type=Path, help='directory of native{751,753,754}-tables for cross-play')
+    tables.add_argument('--family', type=Path, help='directory of native{751,753,754}-tables and optionally both native{735,736}-tables')
     args = parser.parse_args()
     if args.family:
-        args.profiles = {p: args.family.resolve() / f'native{p}-tables' for p in CLASSIC}
+        has_early = any((args.family / f'native{p}-tables').exists() for p in EARLY)
+        args.profiles = {p: args.family.resolve() / f'native{p}-tables'
+                         for p in CLASSIC if has_early or p not in EARLY}
         # Repeat with a different set of enabled codecs on the same saved world.
         # The owning account must recover its position, diamonds and chest contents.
         runs = [
-            ('mixed', (tuple(CLASSIC), ('1.16.2', '1.16.4')), (tuple(CLASSIC), ('1.16.3', '1.16.5'))),
+            ('mixed', (tuple(args.profiles), ('1.16.2', '1.16.4')), (tuple(args.profiles), ('1.16.3', '1.16.5'))),
             ('pair', ((751, 753), ('1.16.3', '1.16.2')), ((754,), RELEASES[::-1])),
             ('solo', ((751,), ('1.16.2',) * 2), ((753,), ('1.16.3',) * 2)),
         ]
+        if has_early:
+            runs += [
+                ('early', ((735, 736), ('1.16', '1.16.1')), ((735, 736), ('1.16.1', '1.16'))),
+                ('isolated', ((735,), ('1.16',) * 2), ((736,), ('1.16.1',) * 2)),
+                ('share', ((735, 754), ('1.16', '1.16.5')), ((736, 751), ('1.16.2', '1.16.1'))),
+                ('return', ((736, 753), ('1.16.1', '1.16.3')), ((735, 754), ('1.16.4', '1.16'))),
+            ]
     else:
         args.profiles = {754: args.tables.resolve()}
         runs = [('', ((754,), RELEASES), ((754,), RELEASES[::-1]))]
@@ -739,7 +821,8 @@ def main():
     for protocol in args.profiles:
         for version in CLASSIC[protocol]:
             traces = [args.out / s['path'] / p['trace'] for s in sessions for p in s['peers'] if p['release'] == version]
-            count = 4 if protocol in (751, 753) else 2
+            count = sum(versions.count(version) for _, a, b in runs for _, versions in (a, b))
+            require(len(traces) == count and count > 0, f'missing live sessions for {version}')
             report['stock'][version] = official(args.java, args.references, version, traces, args.out,
                                                 expected=(count, 0, count * 2))
     write_json(args.out / 'report.json', report)

@@ -181,11 +181,14 @@ def extra_tables(directories, protocol):
         return rows[0]
 
     parsers = identical('arguments.txt').decode('ascii').splitlines()
-    require(len(parsers) == (44 if protocol <= 757 else 46) and parsers == sorted(set(parsers)),
+    require(len(parsers) == (43 if protocol <= 736 else 44 if protocol <= 757 else 46) and parsers == sorted(set(parsers)),
             'wrong command argument names')
     living = identical('living.bin')
-    require(len(living) == (108 if protocol == 754 else 113) and set(living) == {0, 1}, 'wrong entity spawn kinds')
+    require(len(living) == (107 if protocol <= 736 else 108 if protocol <= 754 else 113) and
+            set(living) == {0, 1}, 'wrong entity spawn kinds')
     tags = bytearray(living)
+    if protocol <= 736:
+        return parsers, tags  # Dimension keys on the wire, not extra NBT.
     for name in ('overworld', 'the_nether', 'the_end'):
         tag = identical(name + '.bin')
         require(3 < len(tag) < 4096 and tag.startswith(b'\x0a\x00\x00') and tag.endswith(b'\x00'),

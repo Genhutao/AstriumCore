@@ -1,15 +1,18 @@
-"""Verified stock codecs and data for dedicated 0..255 worlds on 1.16.2–1.16.5."""
+"""Verified stock codecs and data for dedicated 0..255 worlds on 1.16–1.16.5."""
 from pathlib import Path
 import re
 
+import protocol735
 from release_chunks import require
 
-RELEASES = {751: ('1.16.2',), 753: ('1.16.3',), 754: ('1.16.4', '1.16.5')}
+RELEASES = {**protocol735.RELEASES, 751: ('1.16.2',), 753: ('1.16.3',), 754: ('1.16.4', '1.16.5')}
 
 
 def adapt_source(src, protocol):
     """Compile against each release's own serializers and verify its exact protocol."""
     require(protocol in RELEASES and src.count('w.b() == 754') == 1, 'wrong 1.16 stock source')
+    if protocol in protocol735.RELEASES:
+        return protocol735.adapt_source(src, protocol)
     if protocol == 754:
         return src
     classes = {'abk': 'abi', 'abw': 'abu', 'abz': 'abx', 'aem': 'aek', 'aqe': 'aqb', 'aqm': 'aqj',

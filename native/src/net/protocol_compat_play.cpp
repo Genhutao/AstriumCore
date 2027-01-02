@@ -19,10 +19,11 @@ namespace mc::net::protocol_compat {
 namespace {
 constexpr auto ok = CodecError::none;
 
-// 1.16.2–1.16.5 multiplex border, title and combat messages. The discriminants
-// follow the enum codecs in the official qt, rl and qh packets.
+// 1.16.x multiplexes border, title and combat messages. The combat packet
+// precedes the shift from a chunk-wide update (ob) to per-section updates.
 struct Group754 { int id = -1; std::uint8_t action = 0; };
-constexpr Group754 group754(int type) {
+constexpr Group754 group754(int type, bool early) {
+    const int combat = early ? 0x32 : 0x31;
     switch (type) {
     case 0x58: return {0x3d, 0};
     case 0x57: return {0x3d, 1};
@@ -35,9 +36,9 @@ constexpr Group754 group754(int type) {
     case 0x55: return {0x4f, 2};
     case 0x71: return {0x4f, 3};
     case 0x0e: return {0x4f, 4};
-    case 0x41: return {0x31, 0};
-    case 0x40: return {0x31, 1};
-    case 0x42: return {0x31, 2};
+    case 0x41: return {combat, 0};
+    case 0x40: return {combat, 1};
+    case 0x42: return {combat, 2};
     default: return {};
     }
 }
@@ -1020,7 +1021,8 @@ class Payload {
     void named_header(int action, int count) {
         // 767 INIT(0), ADD(1) and REMOVE(2) all carry the recipe settings.
         out_.append_varint(action);
-        out_.append(settings_->data(), settings_->size());
+        // pl in 1.16/1.16.1 exposes only crafting and furnace settings.
+        out_.append(settings_->data(), tables_.format().early_1_16() ? 4 : settings_->size());
         out_.append_varint(count);
     }
 
@@ -1219,21 +1221,24 @@ class Payload {
     // separate configuration packet. The game modes precede the level set
     // and Respawn puts the keep-data mask *before* the last death location.
     bool embedded_registry(bool respawn) {
-        std::int32_t n{}, dimension{}, cooldown{}, sea{};
-        std::uint8_t mode{}, previous{}, debug{}, flat{}, death{}, keep{};
+        const bool early = tables_.format().early_1_16();
+        std::int32_t n{}, dimension{}, cooldown{}, sea{}, limit{}, distance{};
+        std::uint8_t mode{}, previous{}, debug{}, flat{}, death{}, keep{}, hardcore{};
         std::int64_t seed{}, death_point{};
         std::string level, death_level;
         const std::uint8_t *keys = nullptr, *options = nullptr;
         std::size_t key_bytes{}, option_bytes{}, view_bytes{};
         if (!respawn) {
-            if (!bytes(5)) return false;  // player ID and hardcore
+            if (!bytes(4) || in_.read_u8(hardcore) != ok || hardcore > 1) return false;
+            if (!early) out_.append_u8(hardcore);
             keys = in_.current();
             if (in_.read_varint(n) != ok || n <= 0 || n > 1024) return false;
             std::string name;
             for (int i = 0; i < n; ++i) if (in_.read_string(name, 32767) != ok) return false;
             options = in_.current();
             key_bytes = static_cast<std::size_t>(options - keys);
-            for (int i = 0; i < 2; ++i) if (in_.read_varint(n) != ok || n < 0) return false;
+            if (in_.read_varint(limit) != ok || limit < 0 ||
+                in_.read_varint(distance) != ok || distance < 0) return false;
             view_bytes = static_cast<std::size_t>(in_.current() - options);
             if (in_.read_varint(n) != ok || n < 0) return false;
             std::uint8_t a{}, b{}, limited{};
@@ -1252,15 +1257,19 @@ class Payload {
             (death && (in_.read_string(death_level, 32767) != ok || in_.read_i64(death_point) != ok)) ||
             in_.read_varint(cooldown) != ok || cooldown < 0 || in_.read_varint(sea) != ok ||
             in_.read_u8(keep) != ok || keep > (respawn ? 3 : 0) || !in_.empty()) return false;
+        // ox and pp in 1.16/1.16.1 read an unsigned byte and map 255
+        // (no previous mode) to survival. Write their canonical value.
+        if (early && previous == 255) previous = 0;
         if (!respawn) {
             const auto registry = tables_.join_registry();
             if (registry.empty()) return false;
-            out_.append_u8(mode);
+            // Until 1.16.2 hardcore is the fourth bit of the game mode.
+            out_.append_u8(static_cast<std::uint8_t>(mode | (early && hardcore ? 8 : 0)));
             out_.append_u8(previous);
             out_.append(keys, key_bytes);
             out_.append(registry.data(), registry.size());
         }
-        if (tables_.format().pre_1_19()) {
+        if (tables_.format().pre_1_19() && !early) {
             const auto holder = tables_.dimension_holder(dimension);
             if (holder.empty()) return false;
             out_.append(holder.data(), holder.size());
@@ -1270,6 +1279,11 @@ class Payload {
         if (respawn) {
             out_.append_u8(mode);
             out_.append_u8(previous);
+        } else if (early) {
+            // Unsigned byte display hint only. The host still enforces its actual limit.
+            out_.append_u8(static_cast<std::uint8_t>(std::min(limit, 255)));
+            out_.append_varint(distance);
+            out_.append(options + option_bytes - 2, 2);
         } else if (tables_.format().split_chunk_light()) {
             out_.append(options, view_bytes);  // no distinct simulation distance
             out_.append(options + option_bytes - 2, 2);
@@ -1749,15 +1763,38 @@ class Payload {
 
     bool section_updates() {
         std::int32_t count{};
-        if (!bytes(8)) return false;
-        if (tables_.format().legacy_light_flags()) out_.append_u8(0); // do not suppress edge updates
+        const bool early = tables_.format().early_1_16();
+        unsigned section_y{};
+        if (early) {
+            // Section coordinates are packed as signed X:22, Z:22, Y:20.
+            // Older clients take two full chunk coordinates and absolute
+            // unsigned byte heights. Never fold an out-of-range section.
+            std::int64_t position{};
+            if (in_.read_i64(position) != ok) return false;
+            const auto bits = static_cast<std::uint64_t>(position);
+            section_y = static_cast<unsigned>(bits & 0xfffffU);
+            if (section_y >= 16) return false;
+            const auto coord = [](std::uint64_t value) {
+                return static_cast<int>((value & 0x3fffffU) ^ 0x200000U) - 0x200000;
+            };
+            out_.append_i32(coord(bits >> 42));
+            out_.append_i32(coord(bits >> 20));
+        } else {
+            if (!bytes(8)) return false;
+            if (tables_.format().legacy_light_flags()) out_.append_u8(0); // do not suppress edge updates
+        }
         if (!number(count, 4096)) return false;
         for (int i = 0; i < count; ++i) {
             std::int64_t packed{};
             if (in_.read_varlong(packed) != ok || packed < 0 || packed >= (29671LL << 12)) return false;
             const int id = tables_.client(Registry::state, static_cast<int>(packed >> 12));
             if (id < 0) return false;
-            out_.append_varlong((static_cast<std::int64_t>(id) << 12) | (packed & 4095));
+            if (early) {
+                const auto local = static_cast<unsigned>(packed & 4095);
+                out_.append_u16(static_cast<std::uint16_t>(((local & 0xff0U) << 4) |
+                                                           (section_y << 4) | (local & 15U)));
+                out_.append_varint(id);
+            } else out_.append_varlong((static_cast<std::int64_t>(id) << 12) | (packed & 4095));
         }
         return in_.empty();
     }
@@ -2075,6 +2112,22 @@ public:
     }
 
     bool omit_end_sky() const noexcept { return omit_end_sky_; }
+
+    bool early_recipe(int& id) {
+        // 1.16/1.16.1 have a single RecipeBook packet. A settings update
+        // carries four pairs of flags even though pl sends just two pairs.
+        std::int32_t action{};
+        if (in_.read_varint(action) != ok) return false;
+        if (action == 0) {
+            id = 0x2e;
+            return named_action(false);
+        }
+        if (action != 1 || in_.remaining() != 8) return false;
+        id = kInternalClassicRecipeSettings;
+        std::uint8_t flag{};
+        for (int i = 0; i < 8; ++i) if (!boolean(flag)) return false;
+        return in_.empty();
+    }
 
     bool classic_click(std::uint16_t& action) {
         std::int32_t mode{};
@@ -2623,7 +2676,10 @@ bool Client::incoming(PacketView& packet, std::string& why, int own_entity, floa
     const unsigned menu = legacy_click && packet.payload[0] != 0 ? 1U : 0U;
     int snapshot = legacy_click ? menu_117_[menu].load() : -1;
     bool valid;
-    if (legacy_click && classic_world()) {
+    if (tables_->format().early_1_16() && packet.id == 0x1e) {
+        changed = true;
+        valid = payload.early_recipe(id);
+    } else if (legacy_click && classic_world()) {
         std::uint16_t action{};
         changed = true;
         valid = payload.classic_click(action);
@@ -2749,7 +2805,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
                 return false;
             }
             if (offset != copied) outgoing_.append(data + copied, offset - copied);
-            packet_append(outgoing_, 0x11, frame.payload, frame.length);
+            packet_append(outgoing_, tables_->format().early_1_16() ? 0x12 : 0x11, frame.payload, frame.length);
             copied = input.position();
             continue;
         }
@@ -2882,7 +2938,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             if (frame.id == 0x5e || frame.id == 0x6a) type = 0x14;
             if (frame.id == 0x49 || frame.id == 0x4a) type = 0x48;
         }
-        const auto group = classic_world() ? group754(type) : Group754{};
+        const auto group = classic_world() ? group754(type, tables_->format().early_1_16()) : Group754{};
         const int id = group.id >= 0 ? group.id :
                        tables_->format().pre_1_19() && (type == 0x3f || type == 0x77) ? (classic_world() ? 0x0e : 0x0f) :
                        tables_->format().pre_1_19() && type == kInternalBreakResult ? (classic_world() ? 0x07 : 0x08) :
