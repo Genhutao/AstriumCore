@@ -233,8 +233,8 @@ bool furnace(Kind kind) {
 }
 
 bool hopper_kind(Kind kind) { return kind == Kind::hopper; }
-// 第 45 轮：木桶可被漏斗进出；潜影盒按 vanilla 规则不可被漏斗交互。
-bool hopper_container(Kind kind) { return kind != Kind::none && kind != Kind::shulker_box; }
+// Box insertion is restricted per stack. Extraction is allowed on every side.
+bool hopper_container(Kind kind) { return kind != Kind::none; }
 bool single_chest_window_kind(Kind kind) {
     return kind == Kind::barrel || kind == Kind::shulker_box;
 }
@@ -478,11 +478,30 @@ bool canonical_item_id(const char* in, std::string& out) {
     return valid_id(out);
 }
 
+// Enforce at the shared commit boundary as well as during hopper selection.
+// A box already in a legacy save can still be removed. A new nested box,
+// including a dyed variant or a patched container on another item, cannot enter.
+bool accepts_shulker_item(const Stack& item) {
+    if (item.count == 0) return true;
+    const std::string_view id{item.id};
+    if (id == "minecraft:shulker_box" || id == "shulker_box" || id.ends_with("_shulker_box"))
+        return false;
+    if (!item.payload.empty()) {
+        const auto body = parse(item.payload);
+        if (!body) return false;
+        auto* keys = mc_nbt_find(body.get(), "components");
+        if (keys && (mc_nbt_find(keys, "minecraft:container") || mc_nbt_find(keys, "container")))
+            return false;
+    }
+    return true;
+}
+
 // Select a single changed slot without copying every unrelated item and its NBT.
 // Keep the original image intact until both ends of a transfer have validated.
 std::optional<SlotEdit> insert_one(const Snapshot& snap, const int* allowed, int count,
                                    const Stack& item) {
-    if (item.count <= 0) return std::nullopt;
+    if (item.count <= 0 || (snap.kind == Kind::shulker_box && !accepts_shulker_item(item)))
+        return std::nullopt;
     const int limit = mc::item_limits::by_name(item.id);
     int first_empty = -1;
     for (int i = 0; i < count; ++i) {
@@ -966,6 +985,9 @@ Status update_entity(const Edit& edit, Entry& next) {
         if (brewing_kind(next.snapshot.kind) && !valid_brewing_slot(update.slot, update.after)) {
             return Status::invalid;
         }
+        if (next.snapshot.kind == Kind::shulker_box &&
+            next.snapshot.slots[update.slot] != update.after && !accepts_shulker_item(update.after))
+            return Status::invalid;
         slot_updates[update.slot] = &update.after;
         changed_slots |= next.snapshot.slots[update.slot] != update.after;
     }
@@ -1427,8 +1449,9 @@ int compare_command_data(const mc_chunk_store* store, Kind kind, Position a, Pos
 
 // Keep opaque components and entity-level fields intact. The three coordinates
 // always belong to the destination, including when the template has been rotated.
-static bool decode_command_template(const mc::command::Edit& row, Entry& next) {
+static bool decode_template(const mc::command::Edit& row, Entry& next) {
     const auto bytes = row.template_payload;
+    if (bytes.size() < 4) return false;
     Tag entity = tag(mc_nbt_parse(bytes.data(), bytes.size()));
     if (!entity || bytes[1] != 0 || bytes[2] != 0 || mc_nbt_find(entity.get(), "LootTable")) return false;
     const char* id = mc_nbt_get_string(mc_nbt_find(entity.get(), "id"));
@@ -1469,6 +1492,7 @@ static bool decode_command_template(const mc::command::Edit& row, Entry& next) {
         if (stack.count == 0) continue;
         if (stack.count > 64 || stack.id.size() > 255 || stack.id.find(':') == std::string::npos) return false;
         if (brewing_kind(row.new_kind) && !valid_brewing_slot(slot, stack)) return false;
+        if (row.new_kind == Kind::shulker_box && !accepts_shulker_item(stack)) return false;
     }
     next.status = Status::ok;
     return true;
@@ -1546,7 +1570,7 @@ int commit_command_blocks(mc_chunk_store* store, std::span<const mc::command::Ed
         auto& next = staged.try_emplace(pos).first->second;
         next.snapshot.kind = row.new_kind;
         if (!row.template_payload.empty()) {
-            if (!decode_command_template(row, next)) return cmd::invalid_entity;
+            if (!decode_template(row, next)) return cmd::invalid_entity;
         } else if (row.new_kind != Kind::none) {
             Tag entity = tag();
             const auto* source = row.copy ? resolve(row.source, row.new_kind) : nullptr;
@@ -1819,13 +1843,16 @@ bool preview_chest_action(const mc_chunk_store* store, Position pos, std::uint32
 
 static Status apply_block_locked(mc_chunk_store* store, Position pos, std::uint32_t expected_state,
                    std::uint32_t new_state, std::optional<Revision> expected_generation,
-                   Snapshot* removed, const ChestAction* chest) {
+                   Snapshot* removed, const ChestAction* chest,
+                   std::span<const std::uint8_t> shulker = {}) {
     if (removed) *removed = {};
     if (!loaded(store, pos) || expected_state > 0xFFFFU || new_state > 0xFFFFU) {
         return Status::invalid;
     }
     const Kind before = kind_of_state(expected_state);
     const Kind after = kind_of_state(new_state);
+    if (!shulker.empty() && (after != Kind::shulker_box || before != Kind::none ||
+                            shulker.size() > 2u * 1024u * 1024u)) return Status::invalid;
     Entry* previous = find_entry(store, pos);
     const Revision generation = previous ? previous->snapshot.revision : 0;
     if ((expected_generation && generation != *expected_generation) ||
@@ -1862,7 +1889,15 @@ static Status apply_block_locked(mc_chunk_store* store, Position pos, std::uint3
     next.snapshot.revision = next_revision++;
     next.snapshot.incarnation = next.snapshot.revision;
     next.changed = true;
-    if (after != Kind::none) {
+    if (!shulker.empty()) {
+        // The entity, all of its stacks and metadata are prepared before
+        // publishing the block. A failed slot or coordinate check is atomic.
+        mc::command::Edit data{};
+        data.position = pos;
+        data.new_kind = after;
+        data.template_payload = shulker;
+        if (!decode_template(data, next)) return Status::invalid;
+    } else if (after != Kind::none) {
         next.snapshot.slot_count = container_slots(after);
         Tag entity = new_entity(pos, after);
         if (!entity || !mc_nbt::serialize_to(entity.get(), next.entity)) return Status::unreadable;
@@ -1897,9 +1932,9 @@ static Status apply_block_locked(mc_chunk_store* store, Position pos, std::uint3
 
 Status apply_block(mc_chunk_store* store, Position pos, std::uint32_t expected_state,
                    std::uint32_t new_state, std::optional<Revision> expected_generation,
-                   Snapshot* removed, const ChestAction* chest) {
+                   Snapshot* removed, const ChestAction* chest, std::span<const std::uint8_t> shulker) {
     std::lock_guard guard(repository_mutex);
-    return apply_block_locked(store, pos, expected_state, new_state, expected_generation, removed, chest);
+    return apply_block_locked(store, pos, expected_state, new_state, expected_generation, removed, chest, shulker);
 }
 
 Status block_changed(const mc_chunk_store* store, Position pos, Kind before, Kind after,

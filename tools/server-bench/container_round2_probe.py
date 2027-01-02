@@ -1120,7 +1120,7 @@ def run_gui_protocol(host, region, out, args, ck):
             bot.container_close(whp['window_id'])
             time.sleep(0.3)
 
-        # survival break: barrel drops barrel item + contents; shulker box likewise
+        # A barrel spills its inventory. A portable box keeps the same stacks inside its only drop.
         bot.command('gamemode survival')
         time.sleep(0.5)
 
@@ -1144,10 +1144,23 @@ def run_gui_protocol(host, region, out, args, ck):
         ck.check('barrel.survival_break_drops_contents',
                  brk_b and cnt_b >= 2,
                  f'broke={brk_b} item_entities(type71)={cnt_b} (block item + contents)')
+        mark = len(bot.packets)
         brk_s, cnt_s = break_and_count(5, -59, 1, 62)
-        ck.check('shulker.survival_break_drops_contents',
-                 brk_s and cnt_s >= 2,
-                 f'broke={brk_s} item_entities(type71)={cnt_s} (block item + contents)')
+        spawned = set()
+        for pid, body, _ in bot.packets[mark:]:
+            if pid == 0x01:
+                eid, off = read_vi(body)
+                if read_vi(body, off + 16)[0] == 71:
+                    spawned.add(eid)
+        # Entity metadata slot 8, item serializer 7, one patch containing
+        # minecraft:container, length 1, slot 0 = 3 plain stone.
+        packed = b''.join(vi(n) for n in (8, 7, 1, item_id('SHULKER_BOX'), 1, 0, 73, 1,
+                                            3, STONE, 0, 0)) + bytes([255])
+        match = any(pid == 0x61 and body == vi(eid) + packed
+                    for pid, body, _ in bot.packets[mark:] for eid in spawned)
+        ck.check('shulker.survival_break_packs_contents',
+                 brk_s and cnt_s == 1 and match,
+                 f'broke={brk_s} item_entities(type71)={cnt_s} packed_stone={match}')
         bot.command('gamemode creative')
         time.sleep(0.5)
 

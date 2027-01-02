@@ -63,6 +63,7 @@ public final class ItemComponentCodec {
     static final int GLIDER = 34;
     static final int STORED_ENCHANTMENTS = 41;
     static final int CHARGED_PROJECTILES = 47;
+    static final int CONTAINER = 73;
     static final int POTION_CONTENTS = 49;
     static final int SUSPICIOUS_STEW_EFFECTS = 51;
     static final int TRIM = 54;
@@ -230,6 +231,7 @@ public final class ItemComponentCodec {
         if (Boolean.TRUE.equals(meta.glider)) ++count;
         if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) ++count;
         if (meta.chargedShots != null) ++count;
+        if (meta.containerContents != null) ++count;
         if (meta.potionContents != null) ++count;
         if (meta.stewEffects != null) ++count;
         if (meta.trim != null) ++count;
@@ -310,6 +312,10 @@ public final class ItemComponentCodec {
             writeVarInt(out, TRIM);
             append(out, meta.trim.wire());
         }
+        if (meta.containerContents != null) {
+            writeVarInt(out, CONTAINER);
+            append(out, meta.containerContents.wire());
+        }
         if (removeGlider) writeVarInt(out, GLIDER);
         return out.toByteArray();
     }
@@ -335,10 +341,14 @@ public final class ItemComponentCodec {
         if (patch == null || patch.length == 0) {
             return new ItemMetaImpl();
         }
-        return readPatch(new java.io.DataInputStream(new java.io.ByteArrayInputStream(patch)), false);
+        return readPatch(new java.io.DataInputStream(new java.io.ByteArrayInputStream(patch)), Scope.ROOT);
     }
 
-    static ItemMetaImpl readPatch(final java.io.DataInputStream in, final boolean nested) {
+    // A box can contain a loaded crossbow. Neither a projectile nor an
+    // occupied slot can contain another component that recurses into storage.
+    enum Scope { ROOT, SLOT, PROJECTILE }
+
+    static ItemMetaImpl readPatch(final java.io.DataInputStream in, final Scope scope) {
         try {
             final ItemMetaImpl meta = new ItemMetaImpl();
             final int added = readVarInt(in);
@@ -347,8 +357,8 @@ public final class ItemComponentCodec {
             if (added < 0 || added > in.available() || removed < 0 || removed > 1) {
                 throw new IllegalStateException("Invalid or unsupported component counts " + added + "/" + removed);
             }
-            // All supported additions have ids in 0..63. Reject duplicates
-            // instead of letting a later value silently overwrite the first.
+            // Container (73) is checked separately. Reject duplicate fields
+            // before reading or allocating the next value.
             long seen = 0;
             for (int i = 0; i < added; ++i) {
                 final int id = readVarInt(in);
@@ -363,8 +373,13 @@ public final class ItemComponentCodec {
                     case TRIM:
                         meta.runtimeSetDataComponent(TRIM, ArmorTrimValue.read(in));
                         break;
+                    case CONTAINER:
+                        if (scope != Scope.ROOT || meta.containerContents != null)
+                            throw new java.io.IOException("Nested or duplicate container component");
+                        meta.containerContents = ContainerContents.read(in);
+                        break;
                     case CHARGED_PROJECTILES:
-                        if (nested) throw new java.io.IOException("Nested charged projectiles");
+                        if (scope == Scope.PROJECTILE) throw new java.io.IOException("Nested charged projectiles");
                         meta.chargedShots = ChargedShots.read(in);
                         break;
                     case POTION_CONTENTS:
@@ -440,7 +455,7 @@ public final class ItemComponentCodec {
                                         + "custom_data/max_stack_size/damage/unbreakable/"
                                         + "custom_name/item_name/lore/enchantments/"
                                         + "custom_model_data/repair_cost/"
-                                        + "enchantment_glint_override/intangible_projectile/glider/stored_enchantments/charged_projectiles/potion_contents/suspicious_stew_effects/trim）");
+                                        + "enchantment_glint_override/intangible_projectile/glider/stored_enchantments/charged_projectiles/potion_contents/suspicious_stew_effects/trim/container）");
                 }
             }
             if (removed != 0) {
@@ -449,7 +464,7 @@ public final class ItemComponentCodec {
                 if (meta.glider != null) throw new IllegalStateException("Added and removed glider in one patch");
                 meta.glider = Boolean.FALSE;
             }
-            if (!nested && in.available() != 0) {
+            if (scope == Scope.ROOT && in.available() != 0) {
                 throw new IllegalStateException(
                         "组件补丁解码后有 " + in.available() + " 字节尾随数据");
             }
@@ -589,6 +604,7 @@ public final class ItemComponentCodec {
         if (meta.potionContents != null) root.put("minecraft:potion_contents", meta.potionContents.disk());
         if (meta.stewEffects != null) root.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
         if (meta.trim != null) root.put("minecraft:trim", meta.trim.disk());
+        if (meta.containerContents != null) root.put("minecraft:container", meta.containerContents.disk());
         return toSnbt(root);
     }
 

@@ -389,7 +389,8 @@ Status commit_ticking_menu(const mc_chunk_store* store, Position position, const
 // convert the returned removed snapshot only after success.
 Status apply_block(mc_chunk_store* store, Position position, std::uint32_t expected_state,
                    std::uint32_t new_state, std::optional<Revision> expected_generation = {},
-                   Snapshot* removed = nullptr, const ChestAction* chest = nullptr);
+                   Snapshot* removed = nullptr, const ChestAction* chest = nullptr,
+                   std::span<const std::uint8_t> shulker = {});
 
 // Call synchronously on the authoritative block-write path, after the write and any
 // cancellation/rollback. Real replacements are ordered in that same path. For a delayed

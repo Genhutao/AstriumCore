@@ -72,10 +72,15 @@ bool break_naturally(mc_chunk_store* store, int x, int y, int z, int before, int
         action.generation = snapshot.revision;
         if (mc::containers::chest_kind(kind) && !mc::containers::preview_chest_action(store, action.position,
                 action.before, action.after, action.chest.emplace())) return false;
-        // Even a wrong tool drops the contents of a broken container. A full
-        // pool must leave both the container and its component data intact.
-        encoded = std::make_unique<StoredWindow>();
-        if (!append_container_drops(snapshot, *encoded, entries, size)) return false;
+        if (kind == mc::containers::Kind::shulker_box) {
+            // getDrops already packed all slots into one item at this revision.
+            if (tile && (items.size() != 1 || items[0].count != 1 ||
+                         items[0].item != inventory_network_item_id_of_state(before))) return false;
+        } else {
+            // Even a wrong tool drops the contents of an ordinary container.
+            encoded = std::make_unique<StoredWindow>();
+            if (!append_container_drops(snapshot, *encoded, entries, size)) return false;
+        }
     }
 
     mc_itemdrop_batch drops;

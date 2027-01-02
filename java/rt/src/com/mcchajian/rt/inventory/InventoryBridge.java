@@ -613,7 +613,8 @@ public final class InventoryBridge {
         ItemComponentCodec.LORE, ItemComponentCodec.ENCHANTMENTS, ItemComponentCodec.CUSTOM_MODEL_DATA,
         ItemComponentCodec.REPAIR_COST, ItemComponentCodec.ENCHANTMENT_GLINT_OVERRIDE,
         ItemComponentCodec.INTANGIBLE_PROJECTILE, ItemComponentCodec.STORED_ENCHANTMENTS,
-        ItemComponentCodec.CHARGED_PROJECTILES, ItemComponentCodec.POTION_CONTENTS
+        ItemComponentCodec.CHARGED_PROJECTILES, ItemComponentCodec.POTION_CONTENTS,
+        ItemComponentCodec.CONTAINER
     };
 
     private static void normalizeContainerPatch(final ItemMetaImpl patch, final int prototype) {
@@ -1447,7 +1448,9 @@ public final class InventoryBridge {
                     if (BlockRegistry.blockOfState(resolved) != blockIndex) return 0L;
                     state = resolved;
                 } else if (clickedFace >= 0) {
-                    final int rule = HeadPlacement.stateFor(type, clickedFace, playerYaw);
+                    final int rule = ContainerContents.isShulker(type)
+                            ? ShulkerBoxes.orientation(blockIndex, state, clickedFace)
+                            : HeadPlacement.stateFor(type, clickedFace, playerYaw);
                     if (rule == PlacementStateTable.NOT_PLACEABLE) {
                         PlacementStateTable.noteNotPlaceable();
                         return 0L;
@@ -1613,7 +1616,19 @@ public final class InventoryBridge {
                         entityId);
                 return false;
             }
-            if (!applyManagedPlacement(token)) {
+            boolean applied;
+            if (ContainerContents.isShulker(stack.getType())) {
+                final byte[] contents;
+                try {
+                    contents = ShulkerBoxes.placement(stack);
+                } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
+                    return false;
+                }
+                applied = applyShulkerPlacement(token, contents);
+            } else {
+                applied = applyManagedPlacement(token);
+            }
+            if (!applied) {
                 System.out.printf("[managed] commit rejected: applyManagedPlacement false "
                         + "entity=%d pos=%d%n", entityId, token);
                 return false;
@@ -1654,6 +1669,15 @@ public final class InventoryBridge {
     private static native boolean applyAnimalFood();
 
     private static native boolean applyManagedPlacement(long token);
+    private static native boolean applyShulkerPlacement(long token, byte[] contents);
+
+    private static byte[] shulkerDrop(int dimension, int x, int y, int z, int state, long revision) {
+        try {
+            return ShulkerBoxes.dropPatch(dimension, x, y, z, state, revision);
+        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
+            return null;
+        }
+    }
 
     /** 取 {@link #placeHeldBlock()} 打包结果里的方块 default state（0 = 无）。 */
     public static int placeState(final long packed) {

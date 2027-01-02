@@ -15,6 +15,7 @@ ROOT = HERE.parents[1]
 PROBES = HERE / "geometry"
 TESTS = (
     "inventory.EnderChestSelfTest", "inventory.InventoryFrameSelfTest",
+    "inventory.ContainerContentsSelfTest",
     "inventory.PersistentDataSelfTest", "inventory.ItemStackBytesSelfTest",
     "inventory.ItemMetaSelfTest", "inventory.AnvilRulesSelfTest",
     "inventory.GrindstoneRulesSelfTest", "command.CommandQueueSelfTest",

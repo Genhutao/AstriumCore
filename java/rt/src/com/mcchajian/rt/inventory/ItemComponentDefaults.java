@@ -212,6 +212,7 @@ public final class ItemComponentDefaults {
             return null;
         }
         if (typeId == ItemComponentCodec.CHARGED_PROJECTILES) return ChargedShots.EMPTY;
+        if (typeId == ItemComponentCodec.CONTAINER) return ContainerContents.EMPTY;
         if (typeId == ItemComponentCodec.POTION_CONTENTS) return BasePotionContents.EMPTY;
         if (typeId == ItemComponentCodec.SUSPICIOUS_STEW_EFFECTS) return StewEffects.EMPTY;
         final int kind = BLOB[entry + 1] & 0xFF;
@@ -277,7 +278,8 @@ public final class ItemComponentDefaults {
     /** 该组件是否存在且值对象已实现（诊断/消息用）。 */
     public static boolean isImplemented(final int itemIndex, final int typeId) {
         final int entry = findEntry(itemIndex, typeId);
-        return entry >= 0 && (typeId == ItemComponentCodec.CHARGED_PROJECTILES || typeId == ItemComponentCodec.POTION_CONTENTS
+        return entry >= 0 && (typeId == ItemComponentCodec.CONTAINER
+                || typeId == ItemComponentCodec.CHARGED_PROJECTILES || typeId == ItemComponentCodec.POTION_CONTENTS
                 || typeId == ItemComponentCodec.SUSPICIOUS_STEW_EFFECTS || (BLOB[entry + 1] & 0xFF) != KIND_NONE);
     }
 

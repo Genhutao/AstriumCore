@@ -1446,6 +1446,7 @@ struct InventoryJni {
     jmethodID commit_animal_food = nullptr;
     jmethodID preview_managed_placement = nullptr;
     jmethodID commit_managed_placement = nullptr;
+    jmethodID shulker_drop = nullptr;
     std::uint64_t failures = 0;
     bool failure_logged = false;
     bool unknown_item_logged = false;
@@ -1549,13 +1550,17 @@ jboolean JNICALL apply_animal_food(JNIEnv*, jclass) {
     return commit && mc::mobs::commit_feed(commit->plan, commit->uuid, commit->ticks) ? JNI_TRUE : JNI_FALSE;
 }
 
-jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
+static jboolean commit_placement(jlong token, std::span<const std::uint8_t> shulker) {
     const auto* request = applying_managed_placement;
     if (request == nullptr || token != reinterpret_cast<std::intptr_t>(request)) {
         return JNI_FALSE;
     }
     applying_managed_placement = nullptr;
     try {
+        const bool box = !request->pair && !request->compost &&
+                mc::containers::kind_of_state(request->after) == mc::containers::Kind::shulker_box;
+        const bool has_image = !shulker.empty();
+        if (box != has_image) return JNI_FALSE;
         const auto apply = [&](bool locked) -> bool {
             if (request->pair) {
                 return locked ? request->pair->commit_locked(request->store) : request->pair->commit(request->store);
@@ -1566,7 +1571,7 @@ jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
             }
             const auto status = mc::containers::apply_block(request->store, request->position,
                 request->before, request->after, request->generation, nullptr,
-                request->chest ? &*request->chest : nullptr);
+                request->chest ? &*request->chest : nullptr, shulker);
             if (status != mc::containers::Status::ok) {
                 // 第 147 轮（round 109）：apply_block 失败不再无迹可查。
                 const auto [px, py, pz] = request->position;
@@ -1581,6 +1586,24 @@ jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
         return request->displaced.commit(request->store, apply) ? JNI_TRUE : JNI_FALSE;
     } catch (const std::exception& e) {
         log_net_hot("managed placement commit failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
+    return commit_placement(token, {});
+}
+
+jboolean JNICALL apply_shulker_placement(JNIEnv* env, jclass, jlong token, jbyteArray data) {
+    if (!data) return JNI_FALSE;
+    const auto length = env->GetArrayLength(data);
+    if (length < 4 || length > 2 * 1024 * 1024) return JNI_FALSE;
+    try {
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+        env->GetByteArrayRegion(data, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return JNI_FALSE;
+        return commit_placement(token, bytes);
+    } catch (const std::bad_alloc&) {
         return JNI_FALSE;
     }
 }
@@ -2246,6 +2269,14 @@ bool inventory_jni_ensure() {
         if (env->RegisterNatives(jni.cls, &native, 1) == JNI_OK) {
             jni.preview_managed_placement = preview;
             jni.commit_managed_placement = commit;
+            const auto pack = env->GetStaticMethodID(jni.cls, "shulkerDrop", "(IIIIIJ)[B");
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (pack) {
+                JNINativeMethod box{const_cast<char*>("applyShulkerPlacement"), const_cast<char*>("(J[B)Z"),
+                                    reinterpret_cast<void*>(&apply_shulker_placement)};
+                if (env->RegisterNatives(jni.cls, &box, 1) == JNI_OK) jni.shulker_drop = pack;
+                else inventory_jni_note_exception(env, "RegisterNatives(applyShulkerPlacement)");
+            }
             jni.allow_block_open = env->GetStaticMethodID(jni.cls, "allowBlockOpen", "(IIIIIIIFFF)Z");
             if (env->ExceptionCheck()) env->ExceptionClear();
             // The original eight-argument entry never returns an unconsumed preview.
@@ -13778,15 +13809,36 @@ struct OpenAttempt {
     ~OpenAttempt();
 };
 
+// The lid sweeps only the nearest half of the cell in front of the box.
+// An opposite slab may touch the boundary without intersecting it.
+static bool shulker_can_open(const mc::net::PlayUseItemOn& use, std::uint32_t state) {
+    const auto facing = mc::net::beds::property(state, "facing");
+    const int dx = (facing == "east") - (facing == "west");
+    const int dy = (facing == "up") - (facing == "down");
+    const int dz = (facing == "south") - (facing == "north");
+    if (!(dx || dy || dz)) return false;
+    const int x = use.x + dx, y = use.y + dy, z = use.z + dz;
+    auto* store = mc_store_current();
+    if (!store || !mc_store_chunk_is_loaded(store, x >> 4, z >> 4)) return false;
+    const auto other = mc::net::play_store_read_block(store, x, y, z);
+    const auto lower = [](int d) { return d < 0 ? .5 : 0.; };
+    const auto upper = [](int d) { return d > 0 ? .5 : 1.; };
+    return !mc::collision::bounds(other, x, y, z).overlaps(
+            x + lower(dx), y + lower(dy), z + lower(dz), x + upper(dx), y + upper(dy), z + upper(dz));
+}
+
 bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
                        const mc::net::PlayUseItemOn& use, std::uint32_t chest_state) {
     if (!runtime.slot || runtime.slot->entity_id <= 0) {
         return false;
     }
+    const auto kind = mc::containers::kind_of_state(chest_state);
+    const bool shulker = kind == mc::containers::Kind::shulker_box;
+    if (shulker && !shulker_can_open(use, chest_state)) return false;
     OpenAttempt opening;
     if (!opening.begin(runtime, use, chest_state, is_ender_state(chest_state) ? kOpenWindowEnder : kOpenWindowChest)) return false;
     std::lock_guard menu_guard(runtime.menu_mutex);
-    if (!opening.valid(runtime, use, chest_state)) return false;
+    if (!opening.valid(runtime, use, chest_state) || (shulker && !shulker_can_open(use, chest_state))) return false;
     if (!settle_menu_items(runtime)) return false;
     mc::net::PlayInventoryItem inv[mc::net::kPlayInventorySyncSlots];
     if (!inventory_read_snapshot(inv)) {
@@ -13837,7 +13889,6 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
         publish_ender_lid(runtime, true);
         return true;
     }
-    const auto kind = mc::containers::kind_of_state(chest_state);
     StoredWindow contents;
     const auto status = mc::containers::read_chest(mc_store_current(), {use.x, use.y, use.z}, kind,
                                                    contents.chest, contents.storage, contents.second);
@@ -13853,7 +13904,6 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
     constexpr std::int32_t kGeneric9x6 = 5;  // MenuType.java: generic_9x1..generic_9x6
     // B1a：木桶 = generic_9x3 / container.barrel；潜影盒 = MenuType 20 / container.shulkerBox。
     const bool barrel = kind == mc::containers::Kind::barrel;
-    const bool shulker = kind == mc::containers::Kind::shulker_box;
     constexpr std::int32_t kShulkerBoxMenuType = 20;  // MenuType.java 注册序号：SHULKER_BOX
     const auto type = contents.second ? kGeneric9x6
         : (shulker ? kShulkerBoxMenuType : mc::net::kPlayMenuTypeGeneric9x3);
@@ -17478,6 +17528,14 @@ bool handle_play_player_action(std::uint64_t conn_index,
         if (runtime.slot) (void)play_slot_send_frame(runtime.slot, correction);
         return finish_break(false);
     }
+    // A legacy host cannot convert a portable box safely without the managed callback.
+    if (mc::containers::kind_of_state(old_state) == mc::containers::Kind::shulker_box) {
+        ++runtime.break_rejected;
+        WriteBuffer correction;
+        mc::net::append_play_block_update(correction, action.x, action.y, action.z, old_state);
+        if (runtime.slot) (void)play_slot_send_frame(runtime.slot, correction);
+        return finish_break(false);
+    }
     // task-193：破坏容器（hopper/dispenser/brewing 等）时先记录内容物；survival 破块
     // 的掉落路径（deferred 确认 / 无事件通道立即路径）会将其生成掉落物实体；creative
     // 维持既有"无掉落"口径（不登记）。
@@ -18304,7 +18362,9 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
             !place_store_fail_injected()) {
             ManagedPlacement request{store, pos, generation, target_state, state,
                 runtime.slot->entity_id, managed_face, use.sequence, preview, instabuild};
-            if (mc::signs::ordinary(state)) request.held_preview |= kPlaceCheckSupport;
+            if (mc::signs::ordinary(state) ||
+                mc::containers::kind_of_state(state) == mc::containers::Kind::shulker_box)
+                request.held_preview |= kPlaceCheckSupport;
             if (mc::containers::chest_kind(mc::containers::kind_of_state(state))) {
                 auto& chest = request.chest.emplace();
                 chest.yaw = runtime.position.yaw;
@@ -20027,6 +20087,8 @@ static bool append_container_drops(const mc::containers::Snapshot& snapshot, Sto
     return true;
 }
 
+#include "shulker_drops.inl"
+
 static bool apply_managed_break(const ManagedPlacement& request, int decision,
                                 mc::containers::Snapshot&& snapshot) {
     if (decision == 0 || mc::containers::block_generation(request.store, request.position) !=
@@ -20034,7 +20096,9 @@ static bool apply_managed_break(const ManagedPlacement& request, int decision,
     const auto [x, y, z] = request.position;
     const auto revision = snapshot.revision;
     mc_itemdrop_batch drops;
-    if (decision == 2) {
+    if (decision == 2 && snapshot.kind == mc::containers::Kind::shulker_box) {
+        if (!reserve_shulker(request, snapshot, drops)) return false;
+    } else if (decision == 2) {
         std::array<mc_itemdrop_batch_entry, 2 * mc::containers::kMaxSlots + 1> entries;
         std::uint32_t size = 0;
         // round 140：doTileDrops=false —— managed 容器破坏路径同样只抑制容器本体掉落；
@@ -20053,7 +20117,7 @@ static bool apply_managed_break(const ManagedPlacement& request, int decision,
         StoredWindow encoded;
         if (!append_container_drops(snapshot, encoded, entries, size)) return false;
         if (drops.reserve(x + 0.5, y + 0.25, z + 0.5, entries.data(), size,
-                          registered_drop_extension) != MC_ITEMDROP_OK) {
+                          registered_drop_extension, mc_store_dimension(request.store)) != MC_ITEMDROP_OK) {
             return false;
         }
     }

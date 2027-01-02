@@ -1,0 +1,11 @@
+name: ShulkerProbe
+version: "1.0"
+main: probe.ShulkerProbe
+api-version: "1.21"
+commands:
+  shulkerprobe:
+    description: Verify the portable inventory and observe the event order
+    permission: shulkerprobe.admin
+permissions:
+  shulkerprobe.admin:
+    default: op

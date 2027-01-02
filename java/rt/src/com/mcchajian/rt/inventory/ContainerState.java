@@ -137,6 +137,12 @@ public abstract class ContainerState extends McBlockState implements Container {
         return TileInventory.create(this, live, true);
     }
 
+    @Override public java.util.Collection<ItemStack> getDrops(ItemStack tool, org.bukkit.entity.Entity entity) {
+        if (!snapshot || type != InventoryType.SHULKER_BOX || !isPlaced()) return super.getDrops(tool, entity);
+        return java.util.List.of(ShulkerBoxes.pack(getType(), image.first.nbt(), name,
+                stored == null ? image.copy() : stored.slots));
+    }
+
     @Override public Inventory getInventory() { return placed(false); }
     @Override public Inventory getSnapshotInventory() {
         if (!snapshot) return placed(false);

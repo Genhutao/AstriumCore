@@ -551,6 +551,11 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
 
     final java.util.List<ItemStack> dropsAt(int state, ItemStack tool, org.bukkit.entity.Entity entity) {
         var result = new java.util.ArrayList<ItemStack>(2);
+        if (world instanceof McWorld live && com.mcchajian.rt.inventory.ContainerContents.isShulker(
+                com.mcchajian.rt.BlockRegistry.materialOfState(state))) {
+            result.add(com.mcchajian.rt.inventory.ShulkerBoxes.drop(live, x, y, z, state));
+            return result;
+        }
         BlockBehavior.collectDrops(state, tool, entity, result, this);
         return result;
     }

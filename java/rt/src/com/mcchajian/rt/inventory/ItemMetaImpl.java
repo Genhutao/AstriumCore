@@ -71,6 +71,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
     Boolean glintOverride;
     boolean intangibleProjectile;
     ChargedShots chargedShots;
+    ContainerContents containerContents;
     BasePotionContents potionContents;
     StewEffects stewEffects;
     /** {@code trim}（盔甲纹饰；null = 无）。 */
@@ -124,6 +125,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         copy.glintOverride = glintOverride;
         copy.intangibleProjectile = intangibleProjectile;
         copy.chargedShots = chargedShots;
+        copy.containerContents = containerContents;
         copy.potionContents = potionContents;
         copy.stewEffects = stewEffects;
         copy.trim = trim;
@@ -138,7 +140,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 && storedEnchantments == null
                 && damage == null && !unbreakable && glider == null
                 && customModelData == null && maxStackSize == null
-                && !intangibleProjectile && chargedShots == null
+                && !intangibleProjectile && chargedShots == null && containerContents == null
                 && repairCost == null && glintOverride == null && potionContents == null
                 && stewEffects == null && trim == null
                 && (customData == null || customData.isEmpty());
@@ -983,6 +985,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         if (glider != null) result.put("glider", glider);
         if (intangibleProjectile) result.put("intangible-projectile", Boolean.TRUE);
         if (chargedShots != null) result.put("charged-projectiles", chargedShots.projectiles());
+        if (containerContents != null) result.put("container", containerContents.contents());
         if (customModelData != null) {
             result.put("custom-model-data", customModelData);
         }
@@ -1024,6 +1027,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 && java.util.Objects.equals(glintOverride, other.glintOverride)
                 && intangibleProjectile == other.intangibleProjectile
                 && java.util.Objects.equals(chargedShots, other.chargedShots)
+                && java.util.Objects.equals(containerContents, other.containerContents)
                 && java.util.Objects.equals(potionContents, other.potionContents)
                 && java.util.Objects.equals(stewEffects, other.stewEffects)
                 && java.util.Objects.equals(trim, other.trim)
@@ -1098,6 +1102,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         hash = 31 * hash + java.util.Objects.hashCode(storedEnchantments);
         hash = 31 * hash + (intangibleProjectile ? 1 : 0);
         hash = 31 * hash + java.util.Objects.hashCode(chargedShots);
+        hash = 31 * hash + java.util.Objects.hashCode(containerContents);
         hash = 31 * hash + java.util.Objects.hashCode(potionContents);
         hash = 31 * hash + java.util.Objects.hashCode(stewEffects);
         hash = 31 * hash + java.util.Objects.hashCode(trim);
@@ -1188,6 +1193,8 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 return intangibleProjectile ? Boolean.TRUE : null;
             case ItemComponentCodec.CHARGED_PROJECTILES:
                 return chargedShots;
+            case ItemComponentCodec.CONTAINER:
+                return containerContents;
             case ItemComponentCodec.POTION_CONTENTS:
                 return potionContents;
             case ItemComponentCodec.SUSPICIOUS_STEW_EFFECTS:
@@ -1286,6 +1293,12 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 break;
             case ItemComponentCodec.INTANGIBLE_PROJECTILE:
                 intangibleProjectile = Boolean.TRUE.equals(value);
+                break;
+            case ItemComponentCodec.CONTAINER:
+                if (value == null || value instanceof ContainerContents) containerContents = (ContainerContents) value;
+                else if (value instanceof io.papermc.paper.datacomponent.item.ItemContainerContents contents)
+                    containerContents = ContainerContents.of(contents.contents());
+                else throw new IllegalArgumentException("unsupported container contents");
                 break;
             case ItemComponentCodec.CHARGED_PROJECTILES:
                 if (value == null || value instanceof ChargedShots) chargedShots = (ChargedShots) value;

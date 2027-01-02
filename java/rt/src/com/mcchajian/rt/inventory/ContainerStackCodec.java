@@ -218,6 +218,7 @@ public final class ContainerStackCodec {
                 || !Objects.equals(meta.glintOverride, restored.glintOverride)
                 || meta.intangibleProjectile != restored.intangibleProjectile
                 || !Objects.equals(meta.chargedShots, restored.chargedShots)
+                || !Objects.equals(meta.containerContents, restored.containerContents)
                 || !Objects.equals(meta.potionContents, restored.potionContents)
                 || !Objects.equals(meta.stewEffects, restored.stewEffects)
                 || !Objects.equals(meta.trim, restored.trim)
@@ -293,6 +294,7 @@ public final class ContainerStackCodec {
             putInt(components, "minecraft:repair_cost", meta.repairCost);
             if (meta.intangibleProjectile) components.put("minecraft:intangible_projectile", new CompoundTag());
             if (meta.chargedShots != null) components.put("minecraft:charged_projectiles", meta.chargedShots.disk());
+            if (meta.containerContents != null) components.put("minecraft:container", meta.containerContents.disk());
             if (meta.potionContents != null) {
                 components.put("minecraft:potion_contents", meta.potionContents.disk());
             }
@@ -452,6 +454,7 @@ public final class ContainerStackCodec {
                         case CUSTOM_MODEL_DATA -> wire = customModelDataValue(value);
                         case ENCHANTMENT_GLINT_OVERRIDE -> wire = boolValue(bool(value));
                         case CHARGED_PROJECTILES -> wire = chargedShots(nbt, value).wire();
+                        case CONTAINER -> wire = containerContents(nbt, value).wire();
                         case POTION_CONTENTS -> wire = potionContents(value).wire();
                         case SUSPICIOUS_STEW_EFFECTS -> wire = stewEffects(value).wire();
                         case TRIM -> wire = trimValue(value).wire();
@@ -504,29 +507,48 @@ public final class ContainerStackCodec {
         return -1;
     }
 
+    private static ItemStack nestedStack(DiskNbt nbt, Value entry, boolean projectile) {
+        var fields = entry.compound();
+        var count = fields.get("count");
+        var patch = fields.get("components");
+        if (!fields.containsKey("id") || fields.size() != 1 + (count == null ? 0 : 1) + (patch == null ? 0 : 1))
+            throw invalid("unexpected nested stack fields");
+        byte[] payload = NO_PAYLOAD;
+        if (patch != null) {
+            for (var name : patch.compound().keySet()) {
+                var key = vanillaPath(name.startsWith("!") ? name.substring(1) : name);
+                if (key.equals("container") || (projectile && key.equals("charged_projectiles")))
+                    throw invalid("nested storage or projectile");
+            }
+            var root = new CompoundTag().put("components", Nbt.fromBytes(nbt.networkTag(patch)));
+            payload = Nbt.toNamedBytes(root, "");
+        }
+        return decodeDiskStack(fields.get("id").string(), count == null ? 1 :
+                rangedInt(count, 1, 99, "nested stack count"), payload);
+    }
+
     private static ChargedShots chargedShots(DiskNbt nbt, Value value) {
         if (value.type() != TAG_LIST || value.list().size() > ChargedShots.LIMIT)
             throw invalid("invalid charged projectile list");
         var shots = new ArrayList<ItemStack>(value.list().size());
+        for (var entry : value.list()) shots.add(nestedStack(nbt, entry, true));
+        return new ChargedShots(shots);
+    }
+
+    private static ContainerContents containerContents(DiskNbt nbt, Value value) {
+        if (value.type() != TAG_LIST || value.list().size() > ContainerContents.MAX_SIZE)
+            throw invalid("invalid container list");
+        var slots = new ArrayList<ItemStack>(value.list().size());
         for (var entry : value.list()) {
             var fields = entry.compound();
-            var count = fields.get("count");
-            var patch = fields.get("components");
-            if (!fields.containsKey("id") || fields.size() != 1 + (count == null ? 0 : 1) + (patch == null ? 0 : 1))
-                throw invalid("unexpected charged projectile fields");
-            byte[] payload = NO_PAYLOAD;
-            if (patch != null) {
-                for (var name : patch.compound().keySet()) {
-                    if (vanillaPath(name.startsWith("!") ? name.substring(1) : name).equals("charged_projectiles"))
-                        throw invalid("nested charged projectiles");
-                }
-                var root = new CompoundTag().put("components", Nbt.fromBytes(nbt.networkTag(patch)));
-                payload = Nbt.toNamedBytes(root, "");
-            }
-            shots.add(decodeDiskStack(fields.get("id").string(), count == null ? 1 :
-                    rangedInt(count, 1, 99, "charged projectile count"), payload));
+            if (fields.size() != 2 || !fields.containsKey("slot") || !fields.containsKey("item"))
+                throw invalid("unexpected container slot fields");
+            int slot = rangedInt(fields.get("slot"), 0, ContainerContents.MAX_SIZE - 1, "container slot");
+            while (slots.size() <= slot) slots.add(ItemStack.empty());
+            if (!slots.get(slot).isEmpty()) throw invalid("duplicate container slot");
+            slots.set(slot, nestedStack(nbt, fields.get("item"), false));
         }
-        return new ChargedShots(shots);
+        return ContainerContents.of(slots);
     }
 
     private static StewEffects stewEffects(Value value) {

@@ -50,7 +50,14 @@ final class NaturalBlockBreak {
                     props.get("facing").equals(other.get("facing"));
             if (vertical || bed) lootState = sibling;
         }
-        List<ItemStack> loot = harvest ? block.dropsAt(lootState, tool, null) : List.of();
+        final List<ItemStack> loot;
+        try {
+            loot = harvest ? block.dropsAt(lootState, tool, null) : List.of();
+        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException unsupported) {
+            // A stale or unrepresentable portable inventory must stay in the world.
+            if (com.mcchajian.rt.inventory.ContainerContents.isShulker(material)) return false;
+            throw unsupported;
+        }
         int xp = harvest && experience ? BlockExperience.sample(material, tool) : 0;
         int event = 0;
         if (force || (harvest && effects)) {

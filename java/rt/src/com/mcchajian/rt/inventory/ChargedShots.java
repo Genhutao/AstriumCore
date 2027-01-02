@@ -32,7 +32,7 @@ public final class ChargedShots implements ChargedProjectiles {
         for (var shot : source) {
             if (shot == null || shot.isModItem() || !supported(shot.getType()) ||
                     shot.getAmount() <= 0 || shot.getAmount() > shot.getMaxStackSize() ||
-                    shot.hasData(DataComponentTypes.CHARGED_PROJECTILES))
+                    shot.hasData(DataComponentTypes.CHARGED_PROJECTILES) || shot.hasData(DataComponentTypes.CONTAINER))
                 throw new IllegalArgumentException("Invalid or nested crossbow ammunition");
             entries.add(shot.clone());
         }
@@ -72,7 +72,7 @@ public final class ChargedShots implements ChargedProjectiles {
             for (var type : TYPES) if (ItemRegistryIds.idOf(type) == id) material = type;
             if (material == null || count < 1 || count > 99) throw new IOException("Invalid charged projectile");
             var shot = new ItemStack(material, count);
-            if (!shot.setItemMeta(ItemComponentCodec.readPatch(in, true))) throw new IOException("Invalid shot metadata");
+            if (!shot.setItemMeta(ItemComponentCodec.readPatch(in, ItemComponentCodec.Scope.PROJECTILE))) throw new IOException("Invalid shot metadata");
             result.add(shot);
         }
         return new ChargedShots(result);
@@ -100,7 +100,7 @@ public final class ChargedShots implements ChargedProjectiles {
         for (Object entry : entries) {
             if (entry instanceof ItemStack stack) result.add(stack);
             else if (entry instanceof Map<?,?> map && !(map.get("meta") instanceof Map<?,?> meta &&
-                    meta.containsKey("charged-projectiles"))) {
+                    (meta.containsKey("charged-projectiles") || meta.containsKey("container")))) {
                 result.add(ItemStack.deserialize((Map<String,Object>) map));
             } else throw new IllegalArgumentException("Invalid or nested charged projectile");
         }
