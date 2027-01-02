@@ -324,7 +324,7 @@ else
   fi
   PAPER_CHECKS=(spawn_terrain worldgen_structure_protocol
                 grindstone managed_dimension dimension_light chunk_api inhabited_time world_query persistent_api checkpoint recipe_api
-                ray world_handle tag_api blockdata dig_progress placement_support vertical_placement offhand_placement
+                ray world_handle tag_api blockdata dig_progress join_footing placement_support vertical_placement offhand_placement
                 bucket cauldron ender_chest craft_batch shulker_craft drop_keys menu_api merchant tile_api oven_api breeding natural_dimension
                 dragon_battle eye_of_ender end_crystal dragon_interactions dragon_collision end_gateway ghast_fireball
                 difficulty spawner_lifecycle)

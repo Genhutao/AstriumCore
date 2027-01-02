@@ -21470,6 +21470,18 @@ std::uint32_t standing_support(mc_chunk_store* store, const PlayPosition& pos,
     return 0;
 }
 
+// A player may dig immediately after confirming the first teleport, before
+// sending a movement packet. Test the saved position after loading the join
+// chunks. Reuse the same fractional collision surfaces as the survival tick.
+static bool join_position_supported(mc_chunk_store* store, const PlayPosition& pos) {
+    if (!store || !(pos.y >= -64 && pos.y <= 320) ||
+        !(std::abs(pos.x) <= 30000000 && std::abs(pos.z) <= 30000000)) return false;
+    const int x = static_cast<int>(std::floor(pos.x));
+    const int y = static_cast<int>(std::floor(pos.y));
+    const int z = static_cast<int>(std::floor(pos.z));
+    return standing_support(store, pos, x, y, z, play_store_read_block(store, x, y, z)) != 0;
+}
+
 bool survival_is_water(std::string_view n) {
     return n == "water" || n == "bubble_column" || n == "flowing_water";
 }
@@ -24308,6 +24320,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     slot->gamemode = play_session.gamemode;
                     // P0：Add Entity 的不变前缀（帧长/包 ID/entity_id/UUID/type）
                     // 在这里预计算一次；之后每次生成实体只填 pos/rot。
+                    play_runtime.position.on_ground = join_position_supported(join_store, play_runtime.position);
                     slot->position = play_runtime.position;
                     // 实体追踪基线：Add Entity(0x01) 携带的就是这组 spawn 坐标/朝向，
                     // 相对位移（0x33）的基准必须与客户端收到的那份逐位一致。
