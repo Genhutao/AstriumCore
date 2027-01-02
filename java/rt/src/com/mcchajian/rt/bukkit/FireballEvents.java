@@ -125,13 +125,16 @@ public final class FireballEvents {
         McWorld.requireEntityThread();
         lastStrike = null;
         if (mob <= 0 || !(amount > 0) || !Float.isFinite((float) amount)) return -1;
-        boolean environmental = type == 6 || type == 27 || type == 31;
+        // Host code 127 distinguishes instant/command magic from poison.
+        // The two have the same registry damage type but different Bukkit causes.
+        boolean environmental = type == 6 || type == 27 || type == 31 || type == 48 || type == 127;
         if (environmental ? wire != 0 : wire <= 0) return -1;
         var damageType = switch (type) {
             case 0 -> DamageType.ARROW;
             case 6 -> DamageType.DROWN;
             case 23 -> DamageType.INDIRECT_MAGIC;
-            case 27 -> DamageType.MAGIC;
+            case 27, 127 -> DamageType.MAGIC;
+            case 48 -> DamageType.WITHER;
             case 31 -> DamageType.ON_FIRE;
             case 14 -> DamageType.FIREBALL;
             case 46 -> DamageType.UNATTRIBUTED_FIREBALL;
@@ -161,7 +164,8 @@ public final class FireballEvents {
         } else if (direct != null) builder.withCausingEntity(direct);
         var cause = switch (type) {
             case 6 -> DamageCause.DROWNING;
-            case 23 -> DamageCause.MAGIC;
+            case 23, 127 -> DamageCause.MAGIC;
+            case 48 -> DamageCause.WITHER;
             case 27 -> DamageCause.POISON;
             case 31 -> DamageCause.FIRE_TICK;
             case 9, 35 -> DamageCause.ENTITY_EXPLOSION;

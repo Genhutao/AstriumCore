@@ -1772,6 +1772,7 @@ public final class ExecuteCommand implements BuiltinCommand {
         commands.put("particle", ParticleCommand.class);
         commands.put("playsound", PlaysoundCommand.class);
         commands.put("stopsound", StopsoundCommand.class);
+        commands.put("effect", EffectCommand.class);
         DIMENSION_HELP = String.join(", ", commands.keySet());
         DIMENSION_COMMANDS = Map.copyOf(commands);
     }

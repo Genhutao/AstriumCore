@@ -30,7 +30,7 @@ import org.bukkit.util.Vector;
 
 /** One finite, native-persisted lingering cloud. Reapplication history is session-local. */
 @SuppressWarnings("deprecation")
-final class PotionCloudView implements InvocationHandler, AutoCloseable {
+public final class PotionCloudView implements InvocationHandler, AutoCloseable {
     static final int LINGERING = 1, CLOUD = 2;
     private static final int STRIDE = 22, MAX_AGE = 72_000;
     private static final int STEP = 9, ON_USE = 10, SCALE = 11, RADIUS = 12, AGE = 15,
@@ -121,6 +121,23 @@ final class PotionCloudView implements InvocationHandler, AutoCloseable {
     private boolean same(long[] source, int first) {
         return source[first] == wire && source[first+1] == world.dimensionId()
                 && source[first+2] == uuid.getMostSignificantBits() && source[first+3] == uuid.getLeastSignificantBits();
+    }
+
+    /** One revision for all fields read by a data command, including the
+     * duration scale which is persisted but not exposed by AreaEffectCloud. */
+    public record Snapshot(int age, int duration, int waitTime, int reapplicationDelay, int durationOnUse,
+                           float radius, float radiusOnUse, float radiusPerTick, float durationScale,
+                           UUID owner, PotionType potion) {}
+
+    public static Snapshot snapshot(AreaEffectCloud cloud) {
+        McWorld.requireEntityThread();
+        if (!Proxy.isProxyClass(cloud.getClass()) ||
+                !(Proxy.getInvocationHandler(cloud) instanceof PotionCloudView view) ||
+                view.reserved || !view.refresh()) return null;
+        return new Snapshot((int)view.row[AGE], (int)view.row[DURATION], (int)view.row[WAIT],
+                (int)view.row[REAPPLY], (int)view.row[DURATION_ON_USE], (float)view.number(RADIUS),
+                (float)view.number(ON_USE), (float)view.number(STEP), (float)view.number(SCALE),
+                view.owner(), view.base());
     }
 
     private boolean refresh() {

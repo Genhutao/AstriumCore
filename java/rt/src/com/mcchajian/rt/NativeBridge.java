@@ -793,6 +793,10 @@ public final class NativeBridge {
     public static native int reserveArrow();
     /** Packed registry ID, amplifier, remaining ticks (8/8/16). No allocation for untreated mobs. */
     public static native int[] mobPotionEffects(int wire);
+    /** Effect ID (48..55), flags (40..42), amplifier (32..39) and signed duration. */
+    public static native long mobPotionState(int dimension, int wire, int effect);
+    public static native long[] mobPotionStates(int dimension, int wire);
+    public static native boolean updateMobPotion(int dimension, int wire, int effect, long expected, long next);
     /** A plugin explicitly shattered a live thrown potion. Emit once, before removal. */
     public static native boolean splashPotion(int wire);
     /** Nonnegative registry ID, -1 instant healing or -2 instant harm. Rechecks both handles. */

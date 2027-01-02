@@ -1,0 +1,11 @@
+name: MobEffectProbe
+version: "1.0"
+main: probe.MobEffectProbe
+api-version: "1.21"
+commands:
+  mobfx:
+    description: Observe mob status effects, expiry and attributed damage
+    permission: mobfx.admin
+permissions:
+  mobfx.admin:
+    default: op

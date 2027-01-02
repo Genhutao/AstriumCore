@@ -383,6 +383,13 @@ def persist(admin, player, rows, has_pen):
     rows['mob_speed'] = expect(timed, speed=0, mamp=1, amp=1)
     rows['cloud_saved'] = throw(admin, player, 'persist', LINGER, 'STRENGTH')
     expect(rows['cloud_saved'], wait=800, strength=0)
+    cloud = '@e[type=area_effect_cloud,limit=1]'
+    command(admin, '/execute if entity ' + cloud, 'Test passed, count: 1')
+    command(admin, '/data get entity ' + cloud + ' WaitTime 1', 'factor of 1.00 is 800')
+    command(admin, '/data get entity ' + cloud + ' potion_duration_scale 100', 'factor of 100.00 is 25')
+    command(admin, '/execute if data entity ' + cloud + ' Owner', 'Test passed')
+    command(admin, '/data get entity ' + cloud + ' potion_contents.potion', 'minecraft:strength')
+    command(admin, '/effect give ' + cloud + ' speed', 'No living entity was found')
 
 
 def reload(out, args, rows):
@@ -396,16 +403,20 @@ def reload(out, args, rows):
         check(int(row['age']) > int(saved['age']), 'age', saved, row)
         check(0 < int(row['mspeed']) < int(saved['mspeed']), 'mob effect lost', saved, row)
         rows['cloud_loaded'] = row
+        command(admin, '/data get entity ' + row['uuid'] + ' potion_contents.potion', 'minecraft:strength')
         paper(admin, 'release')
         rows['cloud_applied'] = expect(await_state(admin, lambda r: int(r['strength']) > 0),
                                         cause='AREA_EFFECT_CLOUD', duration=900)
         rows['bottle_saved'] = throw(admin, player, 'freeze', SPLASH, 'SWIFTNESS')
+        command(admin, '/data get entity @n[type=splash_potion] Item.id', 'minecraft:splash_potion')
+        command(admin, '/execute unless entity @e[type=lingering_potion]', 'Test passed')
     with server(out, args, 'flying', WATCH) as (admin, join):
         player = scene(admin, join, True)
         saved = rows['bottle_saved']
         row = paper(admin, tag='SWIFTNESS', uuid=saved['uuid'], flying=1, clouds=0)
         check(int(row['age']) > int(saved['age']), 'flying timer reset', row, saved)
         rows['bottle_loaded'] = row
+        command(admin, '/data get entity ' + row['uuid'] + ' Item.id', 'minecraft:splash_potion')
         paper(admin, 'release')
         rows['bottle_landed'] = expect(await_state(admin, lambda r: int(r['speed']) > 0),
                                        hits=1, splash=1, flying=0, cause='POTION_SPLASH')

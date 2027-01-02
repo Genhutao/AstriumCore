@@ -7574,7 +7574,7 @@ void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
 namespace fireball_tick {
 bool mark_fire(mc_mob_view& mob,mc_chunk_store* store,std::uint64_t now);
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now);
-void tick_potions(int dim,const mc_mob_view& mob);
+void tick_potions(int dim);
 void detonate(int dim,const mc_mob_view& mob);
 bool deflect(const PlaySlotPtr& player, int wire);
 void launch(const mc_mob_attack_event& ev,int dim,const PlaySlotPtr& target);
@@ -8420,7 +8420,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     if (dimension==0 && world_time &&
         sunlight::apply(*world_time,store,{buffer,static_cast<std::size_t>(vn)},now))
         vn=mc::mobs::snapshot(dimension,buffer,mc::mobs::kCapacity);
-    bool fire_damage=false, detonate=false, potion_tick=false;
+    bool fire_damage=false, detonate=false;
     for (int i=0;i<vn;++i) fire_damage|=fireball_tick::mark_fire(buffer[i],store,now);
     if (dying) {
         // The dead dragon is visual only. It cannot be targeted again or
@@ -8468,7 +8468,6 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
             mob_views::append_enderman(changed,v);
         if (!created && ((tr.flags ^ v.flags) & mob_views::bow_flags))
             mob_views::append_bow_pose(changed,v);
-        if (v.flags & (MC_MOB_FLAG_POISON_HIT | MC_MOB_FLAG_REGEN_HIT)) potion_tick=true;
         if (v.net_type==mc::mobs::creeper::type) {
             if (!created && ((tr.flags ^ v.flags) & mob_views::creeper_flags)) mob_views::append_creeper(changed,v);
             if ((v.flags & MC_MOB_FLAG_PRIMED_NOW) && !(tr.flags & MC_MOB_FLAG_PRIMED_NOW))
@@ -8491,7 +8490,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
             mc::net::append_play_mob_age(changed,static_cast<std::int32_t>(v.wire_id),
                     (v.flags & MC_MOB_FLAG_BABY) != 0);
         }
-        if (!created && ((tr.flags ^ v.flags) & (MC_MOB_FLAG_GLOWING | MC_MOB_FLAG_BURNING))) {
+        if (!created && ((tr.flags ^ v.flags) & mob_views::entity_flag_mask)) {
             mc::net::append_play_entity_flags(changed,static_cast<std::int32_t>(v.wire_id),
                                              mob_views::entity_flags(v.flags));
         }
@@ -8512,8 +8511,8 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         if (created || turned) tr.yaw = v.yaw;
         if (v.net_type == mc::mobs::kDragonType) {
             const auto hp = static_cast<float>(v.health);
-            const auto phase = v.flags >> MC_MOB_DRAGON_PHASE_SHIFT;
-            if (!created && (hp != tr.health || phase != (tr.flags >> MC_MOB_DRAGON_PHASE_SHIFT)))
+            const auto phase = mob_views::dragon_phase(v.flags);
+            if (!created && (hp != tr.health || phase != mob_views::dragon_phase(tr.flags)))
                 append_play_dragon(changed, static_cast<int>(v.wire_id), hp, static_cast<int>(phase));
             tr.health = hp;
         }
@@ -8586,7 +8585,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     if (detonate) for (const auto& v : views)
         if (v.flags & MC_MOB_FLAG_DETONATE) fireball_tick::detonate(dimension,v);
     if (fire_damage) for (const auto& v : views) fireball_tick::burn(dimension,v,now);
-    if (potion_tick) for (const auto& v : views) fireball_tick::tick_potions(dimension,v);
+    fireball_tick::tick_potions(dimension);
 }
 
 thread_local const std::vector<std::int32_t>* dragon_viewers = nullptr;
@@ -9891,6 +9890,8 @@ struct ClientStateJni {
     jmethodID potion_impact = nullptr;
     jmethodID potion_cloud = nullptr;
     jmethodID potion_regain = nullptr;
+    jmethodID mob_potion_tick = nullptr;
+    jmethodID mob_potion_expired = nullptr;
     jmethodID arrow_damage = nullptr;
     jmethodID arrow_pickup = nullptr;
     jmethodID xp_method = nullptr;
@@ -10341,6 +10342,8 @@ bool client_state_actions_ensure(std::string& why) {
     jni.potion_impact = optional("networkPotionImpact", "(IIIIII)I");
     jni.potion_cloud = optional("networkPotionCloud", "(I)V");
     jni.potion_regain = optional("networkPotionRegain", "(II)D");
+    jni.mob_potion_tick = optional("networkMobPotionTick", "(IIJ)D");
+    jni.mob_potion_expired = optional("networkMobPotionExpired", "(IIJ)V");
     jni.arrow_damage = optional("networkArrowDamage", "(IIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.arrow_pickup = optional("networkArrowPickup", "(II)Z");
     jni.xp_method = optional("networkPlayerPickupExperience", "(IIIIDDDJJJJI)J");
@@ -10812,7 +10815,9 @@ bool prepare_mob_death(HostActionCall& call, jobject hit, const mc_mob_view& mob
             }
         }
     }
-    const auto result = static_cast<jbyteArray>((ranged_source || damage_type==31 || damage_type==6) ? env->CallStaticObjectMethod(
+    // Only melee provides a PlayerMelee handle. Anonymous effect ticks
+    // (including instant harm and wither) have a cause but no projectile.
+    const auto result = static_cast<jbyteArray>((ranged_source || damage_type != 0) ? env->CallStaticObjectMethod(
         call.jni.bootstrap_cls, call.jni.fireball_death, dimension, ranged_source,
         static_cast<jint>(mob.wire_id), damage_type, loot, static_cast<jboolean>(drops),
         static_cast<jboolean>(type->hostile != 0), static_cast<jboolean>(xp_capacity), fallback) :

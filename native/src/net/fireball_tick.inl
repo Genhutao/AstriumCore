@@ -146,7 +146,7 @@ struct Cause {
     bool valid() const {
         if (kind==1 || kind==3) return active(wire);
         if (kind==4) return mc::mobs::creeper::active(dimension,wire);
-        if (kind==5 || kind==7 || kind==8) return wire==0;
+        if (kind==5 || kind==7 || kind==8 || kind==10) return wire==0;
         if (kind==9) {
             const auto* a=projectiles::by_id(wire);
             return a && !a->removed && a->potion() && a->dimension==dimension;
@@ -191,7 +191,7 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
     };
     if (!contact()) return 0;
     HostActionCall call;
-    const bool events=call.env && call.jni.fireball_damage && (cause.wire || type==31 || cause.kind==7 || cause.kind==8);
+    const bool events=call.env && call.jni.fireball_damage && (cause.wire || type==31 || cause.kind==7 || cause.kind==8 || cause.kind==10);
     if (events) {
         amount=call.env->CallStaticDoubleMethod(call.jni.bootstrap_cls,call.jni.fireball_damage,
                                                 dim,cause.wire,target,type,amount);
@@ -362,21 +362,53 @@ void detonate(int dim,const mc_mob_view& m) {
     creeper::finish(dim,wire,true);
 }
 
-void tick_potions(int dim,const mc_mob_view& mob) {
-    if ((mob.flags & MC_MOB_FLAG_POISON_HIT) && mob.health>1.)
-        (void)damage_mob({dim,0,7,0,false},mob,27,1.,0.,{});
-    if (!(mob.flags & MC_MOB_FLAG_REGEN_HIT)) return;
-    mc_mob_view current{};
-    int world = -1;
-    if (!mc::mobs::lookup(mob.wire_id,world,current) || world != dim || current.pool_slot != mob.pool_slot) return;
-    double amount=1.;
+void tick_potions(int dim) {
+    using Timers = mc::mobs::PotionTimers;
+    const auto& queue = mc::mobs::potion_pulses(dim);
+    if (queue.empty()) return;
     HostActionCall call;
-    if (call.env && call.jni.potion_regain) {
-        amount = call.env->CallStaticDoubleMethod(call.jni.bootstrap_cls,call.jni.potion_regain,
-            dim,static_cast<int>(mob.wire_id));
-        if (call.failed("networkPotionRegain")) return;
+    for (const auto& pulse : queue) {
+        const auto& effect = pulse.effect;
+        const auto target = static_cast<int>(pulse.wire);
+        const auto unchanged = [&] {
+            return mc::mobs::potion_state(dim,pulse.wire,effect.id) ==
+                   static_cast<std::int64_t>(effect.after_tick());
+        };
+        if (!unchanged()) continue;
+        const auto row = static_cast<jlong>(effect.pack());
+        if (pulse.apply) {
+            const bool poison = effect.id == Timers::poison;
+            double amount = effect.id == Timers::regeneration ? 1. :
+                            (poison || effect.id == Timers::wither) ? -1. : 0.;
+            if (call.env && call.jni.mob_potion_tick) {
+                amount = call.env->CallStaticDoubleMethod(call.jni.bootstrap_cls,call.jni.mob_potion_tick,
+                                                         dim,target,row);
+                if (call.failed("networkMobPotionTick")) amount = 0.;
+            } else if (call.env && call.jni.potion_regain && effect.id == Timers::regeneration) {
+                amount = call.env->CallStaticDoubleMethod(call.jni.bootstrap_cls,call.jni.potion_regain,
+                                                         dim,target);
+                if (call.failed("networkPotionRegain")) amount = 0.;
+            }
+            // Re-read the current mob. A plugin can modify its health, remove
+            // the effect, or kill and replace the mob while handling the tick.
+            mc_mob_view current{};
+            int dimension = -1;
+            if (amount != 0 && std::isfinite(amount) && unchanged() &&
+                mc::mobs::lookup(pulse.wire,dimension,current) && dimension == dim && current.pool_slot == pulse.slot) {
+                if (amount > 0) (void)mc::mobs::potion_heal(current,amount);
+                else {
+                    // 127 selects MAGIC separately from the POISON cause on
+                    // the Java bridge. Neither receives projectile/XP credit.
+                    const int type = poison ? 27 : effect.id == Timers::wither ? 48 : 127;
+                    (void)damage_mob({dim,0,poison ? 7 : 10,0,false},current,type,-amount,0.,{});
+                }
+            }
+        }
+        if ((effect.ticks == 0 || effect.ticks == 1) && call.env && call.jni.mob_potion_expired && unchanged()) {
+            call.env->CallStaticVoidMethod(call.jni.bootstrap_cls,call.jni.mob_potion_expired,dim,target,row);
+            (void)call.failed("networkMobPotionExpired");
+        }
     }
-    (void)mc::mobs::potion_heal(current,amount);
 }
 
 void burn(int dim,const mc_mob_view& mob,std::uint64_t now) {

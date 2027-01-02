@@ -52,6 +52,7 @@ final class WorldEntityQuery {
         // exclude families which cannot be native living-mob handles.
         if (!Item.class.isAssignableFrom(type) && !ExperienceOrb.class.isAssignableFrom(type)
                 && !org.bukkit.entity.EnderCrystal.class.isAssignableFrom(type)
+                && !org.bukkit.entity.AreaEffectCloud.class.isAssignableFrom(type)
                 && !org.bukkit.entity.Projectile.class.isAssignableFrom(type)) result |= MOBS;
         return result;
     }

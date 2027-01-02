@@ -114,6 +114,7 @@ struct MobWorld {
     mc_chunk_store* store = nullptr;
     std::uint64_t rng = 0;
     std::vector<mc_mob_attack_event> attacks;
+    std::vector<mc::mobs::PotionPulse> potions;
     std::vector<mc::mobs::enderman::Request> attention;
     mc::mobs::SkyConditions weather;
     std::vector<mc::mobs::Record> pending;
@@ -265,7 +266,7 @@ void remove_mob_at(MobWorld& world, int index) {
     const bool erased = wire_index.erase_swap(world.dimension, index, last, m.wire_id, world.mobs[last].wire_id);
     if (m.dragon_parts) --active_dragons;
     if (m.pool_slot >= 0) mc_entity_despawn(m.pool_slot);
-    if (index != last) m = world.mobs[last];
+    if (index != last) m = std::move(world.mobs[last]);
     world.mobs[last] = Mob{};
     --world.count;
     if (!erased) {
@@ -1059,6 +1060,7 @@ void mc_mobs_shutdown(void) {
     for (auto& world : worlds) {
         while (world.count > 0) remove_mob_at(world, world.count - 1);
         world.attacks.clear();
+        world.potions.clear();
         world.pending.clear();
         world.births.clear();
         world.breeding = {};
@@ -2060,7 +2062,9 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
                 (m.pending_spawn && wanted != m.wire_id)) return;
         rows.push_back(pair(m.wire_id, static_cast<std::uint32_t>(m.pool_slot)));
         // Preserve the original low bit. Remaining ticks fit in 31 bits.
-        const auto flags = (static_cast<std::uint32_t>(m.glow_ticks) << 1) | (m.on_ground ? 1u : 0u);
+        const auto* glow = m.tipped.get(PotionTimers::glowing);
+        const int remaining = glow ? (glow->ticks < 0 ? (std::numeric_limits<int>::max)() : glow->ticks) : m.glow_ticks;
+        const auto flags = (static_cast<std::uint32_t>(remaining) << 1) | (m.on_ground ? 1u : 0u);
         rows.push_back(pair(static_cast<std::uint32_t>(m.def->id), flags));
         // The earlier seven-word bridge carried hatch data in the unused
         // target-ID field of passive mobs. The extended row also preserves
@@ -2214,11 +2218,69 @@ int potion_snapshot(std::uint32_t wire, std::int32_t* result, int capacity) {
     if (!mob || !result || mob->pending_spawn || mob->health <= 0) return 0;
     int n = 0;
     const auto& effects = mob->tipped;
-    for (auto bits = effects.active; bits && n < capacity; bits &= bits - 1) {
-        const int id = std::countr_zero(bits);
-        result[n++] = (id << 24) | (effects.amplifier[id] << 16) | effects.ticks[id];
+    for (const auto& row : effects.entries) {
+        if (n >= capacity) break;
+        const int remaining = row.ticks < 0 ? 65535 : (std::min)(65535, row.ticks);
+        result[n++] = (row.id << 24) | (row.amplifier << 16) | remaining;
     }
     return n;
+}
+
+namespace {
+Mob* potion_target(int dimension, std::uint32_t wire) {
+    auto found = locate(wire);
+    if (!found.world || found.world->dimension != dimension) return nullptr;
+    auto& mob = found.world->mobs[found.index];
+    return mob.pending_spawn || mob.health <= 0 ? nullptr : &mob;
+}
+
+std::uint64_t potion_value(const Mob& mob, int id) {
+    if (id == PotionTimers::glowing && mob.glow_ticks > 0) {
+        return PotionState{PotionTimers::glowing,0,PotionState::defaults,mob.glow_ticks}.pack();
+    }
+    return mob.tipped.query(id);
+}
+} // namespace
+
+std::int64_t potion_state(int dimension, std::uint32_t wire, int effect) {
+    const auto* mob = potion_target(dimension,wire);
+    if (!mob) return -1;
+    return static_cast<std::int64_t>(potion_value(*mob,effect));
+}
+
+int potion_states(int dimension, std::uint32_t wire, std::int64_t* result, int capacity) {
+    const auto* mob = potion_target(dimension,wire);
+    if (!mob || !result) return 0;
+    int n = 0;
+    if (mob->glow_ticks > 0 && n < capacity)
+        result[n++] = static_cast<std::int64_t>(potion_value(*mob,PotionTimers::glowing));
+    for (const auto& row : mob->tipped.entries) {
+        if (n >= capacity) break;
+        result[n++] = static_cast<std::int64_t>(row.pack());
+    }
+    return n;
+}
+
+bool update_potion(int dimension, std::uint32_t wire, int effect, std::uint64_t expected, std::uint64_t next) {
+    auto* mob = potion_target(dimension, wire);
+    if (!mob || !mob->def || mob->def->id == kDragonType || !PotionTimers::supported(effect) ||
+        potion_value(*mob, effect) != expected || (!next && !expected)) return false;
+    if (next) {
+        const auto entry = PotionState::unpack(next);
+        if (entry.id != effect || entry.pack() != next || !mob->tipped.set(entry)) return false;
+    } else mob->tipped.erase(effect);
+    // The original spectral arrow timer and the extended row represent one
+    // effect. They must never survive in parallel after a plugin mutation.
+    if (effect == PotionTimers::glowing) {
+        mob->glow_added_this_tick = false;
+        mob->glow_ticks = 0;
+    }
+    return true;
+}
+
+const std::vector<PotionPulse>& potion_pulses(int dimension) {
+    static const std::vector<PotionPulse> empty;
+    return valid_dimension(dimension) ? worlds[dimension].potions : empty;
 }
 
 bool mark_glowing(const mc_mob_view& expected, int duration) {
@@ -2226,6 +2288,7 @@ bool mark_glowing(const mc_mob_view& expected, int duration) {
     if (!found.world || duration <= 0) return false;
     auto& mob = found.world->mobs[found.index];
     if (mob.pool_slot != expected.pool_slot || mob.health <= 0) return false;
+    mob.tipped.erase(PotionTimers::glowing);
     mob.glow_ticks = duration;
     mob.glow_added_this_tick = true;
     return true;
@@ -2280,7 +2343,8 @@ int snapshot(int dimension, mc_mob_view* out, int max) {
         if (m.def != nullptr && m.def->hostile) v.flags |= MC_MOB_FLAG_HOSTILE;
         if (m.hurt_this_tick) v.flags |= MC_MOB_FLAG_HURT;
         if (m.health <= 0.0) v.flags |= MC_MOB_FLAG_DEAD;
-        if (m.glow_ticks > 0) v.flags |= MC_MOB_FLAG_GLOWING;
+        if (m.glow_ticks > 0 || m.tipped.has(PotionTimers::glowing)) v.flags |= MC_MOB_FLAG_GLOWING;
+        if (m.tipped.has(PotionTimers::invisibility)) v.flags |= MC_MOB_FLAG_INVISIBLE;
         if (m.growth_ticks) v.flags |= MC_MOB_FLAG_BABY;
         if (m.hatched == 2) v.flags |= MC_MOB_FLAG_COLD_CHICKEN;
         if (m.hatched == 3) v.flags |= MC_MOB_FLAG_WARM_CHICKEN;
@@ -2320,6 +2384,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
           const TargetState* targets, SpawnGate gate, bool peaceful, int difficulty, SkyConditions sky) {
     if (!valid_dimension(dimension)) return;
     auto& world = worlds[dimension];
+    world.potions.clear();
     if (store == nullptr) return;
     world.store = store;
     world.attacks.clear();
@@ -2392,17 +2457,23 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (m.hurt_ticks > 0) --m.hurt_ticks;
         if (m.attack_cooldown > 0 && !m.flight) --m.attack_cooldown;
         if (m.glow_added_this_tick) m.glow_added_this_tick = false;
-        else if (m.glow_ticks > 0) --m.glow_ticks;
-        int slowed=0, swiftness=0, weak=0, strength=0;
+        else if (m.glow_ticks > 0 && --m.glow_ticks == 0) {
+            world.potions.push_back({m.wire_id,m.pool_slot,{PotionTimers::glowing,0,PotionState::defaults,1},false});
+        }
+        int slowed=0, swiftness=0, weak=0, strength=0, jump=0, lift=0;
+        bool slow_fall=false;
         m.poison_hit = m.regen_hit = false;
         if (m.tipped.active) {
             slowed = m.tipped.level(PotionTimers::slowness);
             swiftness = m.tipped.level(PotionTimers::speed);
             weak = m.tipped.level(PotionTimers::weakness);
             strength = m.tipped.level(PotionTimers::strength);
-            m.poison_hit = m.health > 1. && m.tipped.due(PotionTimers::poison,25);
-            m.regen_hit = m.health < m.def->max_health && m.tipped.due(PotionTimers::regeneration,50);
-            m.tipped.advance();
+            jump = m.tipped.level(PotionTimers::jump_boost);
+            lift = m.tipped.level(PotionTimers::levitation);
+            slow_fall = m.tipped.has(PotionTimers::slow_falling);
+            m.poison_hit = m.health > 1. && m.tipped.due(PotionTimers::poison,25,m.age_ticks);
+            m.regen_hit = m.health < m.def->max_health && m.tipped.due(PotionTimers::regeneration,50,m.age_ticks);
+            m.tipped.advance(m.wire_id,m.pool_slot,m.age_ticks,m.poison_hit,m.regen_hit,world.potions);
         }
 
         if (m.origin == Origin::end_battle) {
@@ -2686,11 +2757,16 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             }
         }
 
-        if (slowed || swiftness) speed *= (std::max)(0., (1. - .15 * slowed) * (1. + .2 * swiftness));
+        if (slowed || swiftness) speed = std::clamp(speed * (1. - .15 * slowed) * (1. + .2 * swiftness), 0., 3.2);
         const double old_x = m.x, old_z = m.z;
         if (is_blaze && !m.on_ground && m.vy < 0.) m.vy *= .6;
-        if (!m.flight && !motion::move(store, size, m, move_dx * speed, move_dz * speed) &&
-                m.on_ground) m.wander_ticks = 0;
+        if (!m.flight) {
+            const double dx = move_dx * speed, dz = move_dz * speed;
+            const bool moved = jump || slow_fall || lift
+                ? motion::move<true>(store, size, m, dx, dz, jump, slow_fall, lift)
+                : motion::move(store, size, m, dx, dz);
+            if (!moved && m.on_ground) m.wander_ticks = 0;
+        }
         if (!m.flight && !volley && !swelling && !m.bow.seen && !freeze && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
         if (!m.bow.seen && (speed > 0.0 || m.flight || volley || swelling || freeze) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
             m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);

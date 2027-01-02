@@ -24,7 +24,7 @@ import org.bukkit.util.BoundingBox;
 import org.bukkit.util.Vector;
 
 /**
- * Read-only world and event handle. Recheck the pool ID before reading a mob.
+ * World and event handle. Recheck the pool ID before reading or changing a mob.
  * A retained damage event must never start referring to a later slot occupant.
  */
 public final class CombatMob implements InvocationHandler {
@@ -199,6 +199,11 @@ public final class CombatMob implements InvocationHandler {
 
     private PotionEffect effect(PotionEffectType type) {
         if (type == null) return null;
+        if (dying) return null;
+        if (MobPotionEffects.available() && world instanceof McWorld level) {
+            var live = MobPotionEffects.get(level, id, type);
+            if (MobPotionEffects.available()) return live;
+        }
         if (type == PotionEffectType.GLOWING)
             return refresh() && glowTicks > 0 ? new PotionEffect(type, glowTicks, 0) : null;
         var all = potionEffects();
@@ -222,6 +227,11 @@ public final class CombatMob implements InvocationHandler {
     }
 
     private java.util.List<PotionEffect> activeEffects() {
+        if (dying) return java.util.List.of();
+        if (MobPotionEffects.available() && world instanceof McWorld level) {
+            var live = MobPotionEffects.all(level, id);
+            if (MobPotionEffects.available()) return live;
+        }
         if (!refresh()) return java.util.List.of();
         var all = potionEffects();
         long arrows = potionEffectsAvailable ? 0L : arrowEffects();
@@ -398,7 +408,8 @@ public final class CombatMob implements InvocationHandler {
             }
             case "getTicksLived" -> { refresh(); yield age; }
             case "isOnGround" -> refresh() && onGround;
-            case "isGlowing" -> refresh() && glowTicks > 0;
+            case "isGlowing" -> effect(PotionEffectType.GLOWING) != null;
+            case "isInvisible" -> effect(PotionEffectType.INVISIBILITY) != null;
             case "shouldBurnInDay" -> SkeletonEquipment.burnFlag(api, 2);
             case "setShouldBurnInDay" -> {
                 SkeletonEquipment.burnFlag(api, (boolean)args[0] ? 4 : 3);
@@ -422,6 +433,16 @@ public final class CombatMob implements InvocationHandler {
                 yield held == 0 ? 0 : 72000 - held;
             }
             case "getActiveItemHand", "getHandRaised" -> org.bukkit.inventory.EquipmentSlot.HAND;
+            case "addPotionEffect" -> MobPotionEffects.give(api, (PotionEffect)args[0],
+                    org.bukkit.event.entity.EntityPotionEffectEvent.Cause.PLUGIN);
+            case "addPotionEffects" -> MobPotionEffects.addAll(api, (java.util.Collection<?>)args[0]);
+            case "removePotionEffect" -> {
+                MobPotionEffects.clear(api, java.util.Objects.requireNonNull((PotionEffectType)args[0]),
+                        org.bukkit.event.entity.EntityPotionEffectEvent.Cause.PLUGIN);
+                yield null;
+            }
+            case "clearActivePotionEffects" -> MobPotionEffects.clear(api, null,
+                    org.bukkit.event.entity.EntityPotionEffectEvent.Cause.PLUGIN);
             case "hasPotionEffect" -> effect((PotionEffectType)args[0]) != null;
             case "getPotionEffect" -> effect((PotionEffectType)args[0]);
             case "getActivePotionEffects" -> activeEffects();

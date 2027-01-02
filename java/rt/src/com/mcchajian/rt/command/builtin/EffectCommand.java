@@ -1,5 +1,7 @@
 package com.mcchajian.rt.command.builtin;
 
+import com.mcchajian.rt.command.CommandResults;
+import com.mcchajian.rt.entity.MobPotionEffects;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -7,7 +9,9 @@ import java.util.Locale;
 import java.util.Set;
 
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
+import org.bukkit.event.entity.EntityPotionEffectEvent.Cause;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 
@@ -15,21 +19,9 @@ import org.bukkit.potion.PotionEffectType;
  * {@code /effect give <targets> <effect> [seconds|infinite] [amplifier] [hideParticles]}
  * 与 {@code /effect clear [targets] [effect]} —— 真实状态效果。
  *
- * <p><b>真实数据源 / 效果落地</b>：
- * <ul>
- *   <li>效果类型来自真实注册表 {@link PotionEffectType#values()}（40 项，
- *       {@code getByName} 解析 {@code speed}/{@code minecraft:speed} 等 id）；</li>
- *   <li>{@code give} 写入 {@link Player#addPotionEffect(PotionEffect, boolean)}
- *       （{@code McPlayer}：真实 ext 侧车效果槽 + 到期 tick + 客户端 0x82/0x4C 同步）；
- *       时长/放大倍率/粒子参数按 vanilla 换算（非瞬时：秒 × 20，默认 30 秒；
- *       {@code infinite} → 无限；amplifier 0..255；hideParticles 反转 showParticles）；</li>
- *   <li>{@code clear} 走 {@link Player#clearActivePotionEffects()} /
- *       {@link Player#removePotionEffect(PotionEffectType)}（真实释放效果槽 → 0x4C）。</li>
- * </ul>
- *
- * <p>瞬时效果按 tick 计时（省略时为一 tick），经玩家效果结算和事件派发。
- *
- * <p>权限：{@code minecraft.command.effect}（默认 OP；vanilla 权限等级 2）。
+ * <p>Names, UUIDs and selectors share the living-entity query path. A command
+ * reports only committed changes, including partial success after event vetoes.
+ * Player effects use live player slots. Mobs use the native simulation clock.
  */
 public final class EffectCommand implements BuiltinCommand {
 
@@ -76,6 +68,21 @@ public final class EffectCommand implements BuiltinCommand {
                 + " (expected give|clear)");
     }
 
+    private static List<LivingEntity> targets(CommandSender sender, String token) {
+        // Select first. A limit on an entity selector applies before /effect
+        // filters out items and other entities that cannot receive an effect.
+        var result = new ArrayList<LivingEntity>();
+        for (var entity : EntityQueries.find(sender, token)) {
+            if (entity instanceof LivingEntity living) result.add(living);
+        }
+        if (result.isEmpty()) {
+            String reason = token.startsWith("@e") || token.startsWith("@n") || token.length() == 36
+                    ? "No living entity was found: " : "Player not found: ";
+            throw new IllegalArgumentException(reason + token);
+        }
+        return result;
+    }
+
     private boolean give(final CommandSender sender, final String[] args) {
         if (args.length < 3 || args.length > 6) {
             return CommandSupport.usage(sender, this);
@@ -117,23 +124,24 @@ public final class EffectCommand implements BuiltinCommand {
                         + args[5]);
             }
         }
-        final List<Player> targets;
+        final List<LivingEntity> targets;
         try {
-            targets = CommandSupport.playerTargets(sender, args[1]);
+            targets = targets(sender, args[1]);
         } catch (IllegalArgumentException ex) {
             return CommandSupport.error(sender, ex.getMessage());
-        }
-        if (targets.isEmpty()) {
-            return CommandSupport.error(sender, "Player not found: " + args[1]);
         }
         final boolean showParticles = !hideParticles;
         int applied = 0;
         String failureDetail = null;
-        for (final Player target : targets) {
-            final PotionEffect effect = new PotionEffect(type, durationTicks, amplifier,
-                    false, showParticles, true);
+        final PotionEffect effect = new PotionEffect(type, durationTicks, amplifier,
+                false, showParticles, showParticles);
+        for (final LivingEntity target : targets) {
             try {
-                if (target.addPotionEffect(effect, true)) {
+                // Player packets historically keep the status icon when only
+                // particles are hidden. Mob timers use the vanilla visibility bits.
+                var next = target instanceof Player && hideParticles
+                        ? new PotionEffect(type, durationTicks, amplifier, false, false, true) : effect;
+                if (MobPotionEffects.give(target, next, Cause.COMMAND)) {
                     applied++;
                 }
             } catch (RuntimeException ex) {
@@ -145,6 +153,7 @@ public final class EffectCommand implements BuiltinCommand {
                     + "(target is either immune to effects, or has something stronger)"
                     + (failureDetail == null ? "" : " [" + failureDetail + "]"));
         }
+        CommandResults.report(applied);
         if (targets.size() == 1) {
             CommandSupport.send(sender, "Applied effect " + effectName(type) + " to "
                     + targets.get(0).getName());
@@ -159,7 +168,7 @@ public final class EffectCommand implements BuiltinCommand {
         if (args.length > 3) {
             return CommandSupport.usage(sender, this);
         }
-        final List<Player> targets;
+        final List<LivingEntity> targets;
         if (args.length == 1) {
             final Player self = CommandSupport.senderPlayer(sender);
             if (self == null) {
@@ -169,12 +178,9 @@ public final class EffectCommand implements BuiltinCommand {
             targets = List.of(self);
         } else {
             try {
-                targets = CommandSupport.playerTargets(sender, args[1]);
+                targets = targets(sender, args[1]);
             } catch (IllegalArgumentException ex) {
                 return CommandSupport.error(sender, ex.getMessage());
-            }
-            if (targets.isEmpty()) {
-                return CommandSupport.error(sender, "Player not found: " + args[1]);
             }
         }
         if (args.length == 3) {
@@ -183,15 +189,13 @@ public final class EffectCommand implements BuiltinCommand {
                 return CommandSupport.error(sender, "Unknown effect: " + args[2]);
             }
             int removed = 0;
-            for (final Player target : targets) {
-                if (target.hasPotionEffect(type)) {
-                    target.removePotionEffect(type);
-                    removed++;
-                }
+            for (final LivingEntity target : targets) {
+                if (MobPotionEffects.clear(target, type, Cause.COMMAND)) removed++;
             }
             if (removed == 0) {
                 return CommandSupport.error(sender, "Target doesn't have the requested effect");
             }
+            CommandResults.report(removed);
             if (targets.size() == 1) {
                 CommandSupport.send(sender, "Removed effect " + effectName(type) + " from "
                         + targets.get(0).getName());
@@ -202,14 +206,15 @@ public final class EffectCommand implements BuiltinCommand {
             return true;
         }
         int removed = 0;
-        for (final Player target : targets) {
-            if (target.clearActivePotionEffects()) {
+        for (final LivingEntity target : targets) {
+            if (MobPotionEffects.clear(target, null, Cause.COMMAND)) {
                 removed++;
             }
         }
         if (removed == 0) {
             return CommandSupport.error(sender, "Target has no effects to remove");
         }
+        CommandResults.report(removed);
         if (targets.size() == 1) {
             CommandSupport.send(sender, "Removed every effect from " + targets.get(0).getName());
         } else {
@@ -261,7 +266,12 @@ public final class EffectCommand implements BuiltinCommand {
             return List.of("give", "clear");
         }
         if (args.length == 2) {
-            return CommandSupport.tabPlayerTargets(sender);
+            var targets = new ArrayList<>(CommandSupport.tabPlayerTargets(sender));
+            if (CommandSupport.canUseSelectors(sender)) {
+                targets.add("@e");
+                targets.add("@n");
+            }
+            return targets;
         }
         if (args.length == 3) {
             return effectNames();

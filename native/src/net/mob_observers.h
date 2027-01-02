@@ -62,8 +62,16 @@ inline void append_blaze_charging(WriteBuffer& frame, std::int32_t wire, bool ch
     packet_append(frame,kPlayClientboundSetEntityData,payload.data(),payload.size());
 }
 
+inline constexpr std::uint32_t entity_flag_mask =
+    MC_MOB_FLAG_GLOWING | MC_MOB_FLAG_BURNING | MC_MOB_FLAG_INVISIBLE;
+
+inline constexpr std::uint32_t dragon_phase(std::uint32_t flags) noexcept {
+    return (flags >> MC_MOB_DRAGON_PHASE_SHIFT) & 255u;
+}
+
 inline std::uint8_t entity_flags(std::uint32_t flags) noexcept {
     return static_cast<std::uint8_t>(((flags & MC_MOB_FLAG_GLOWING) ? kPlayEntityFlagGlowing : 0) |
+                                     ((flags & MC_MOB_FLAG_INVISIBLE) ? kPlayEntityFlagInvisible : 0) |
                                      ((flags & MC_MOB_FLAG_BURNING) ? kPlayEntityFlagOnFire : 0));
 }
 
@@ -135,7 +143,7 @@ inline bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_vie
     mc::net::append_play_add_entity(frame, tpl, v.x, v.y, v.z, v.yaw, v.pitch);
     if (v.net_type == 43) {
         append_play_dragon(frame, static_cast<int>(v.wire_id), static_cast<float>(v.health),
-                           static_cast<int>(v.flags >> MC_MOB_DRAGON_PHASE_SHIFT));
+                           static_cast<int>(dragon_phase(v.flags)));
     }
     if (v.net_type==mc::mobs::enderman::type && (v.flags & enderman_flags))
         append_enderman(frame,v);

@@ -177,6 +177,7 @@ public final class DataCommand implements BuiltinCommand {
     static Nbt.CompoundTag playerNbt(final Player player, final String key, final InventoryMode mode) {
         final Nbt.CompoundTag root = new Nbt.CompoundTag();
         if (key == null || "id".equals(key)) root.putString("id", "minecraft:player");
+        EntityQueries.putEffects(root, player, key);
         if (key == null || "playerGameType".equals(key)) {
             root.putInt("playerGameType", player.getGameMode().getValue());
         }

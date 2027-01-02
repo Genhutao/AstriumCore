@@ -3966,6 +3966,40 @@ jintArray JNICALL mc_jni_mobPotionEffects(JNIEnv* env,jclass,jint wire) {
     MC_JNI_GUARD_END(env,"mc_jni_mobPotionEffects",nullptr)
 }
 
+jlong JNICALL mc_jni_mobPotionState(JNIEnv* env, jclass, jint dimension, jint wire, jint id) {
+    MC_JNI_GUARD_BEGIN
+    if (wire <= 0 || !world_data_for_java(env,"mobPotionState")) return -1;
+    return mc::mobs::potion_state(dimension, static_cast<std::uint32_t>(wire), id);
+    MC_JNI_GUARD_END(env,"mc_jni_mobPotionState",-1)
+}
+
+jlongArray JNICALL mc_jni_mobPotionStates(JNIEnv* env, jclass, jint dimension, jint wire) {
+    MC_JNI_GUARD_BEGIN
+    if (wire <= 0 || !world_data_for_java(env,"mobPotionStates")) return nullptr;
+    std::int64_t rows[mc::mobs::PotionTimers::count]{};
+    const int size = mc::mobs::potion_states(dimension,static_cast<std::uint32_t>(wire),rows,
+                                             static_cast<int>(std::size(rows)));
+    if (size <= 0) return nullptr;
+    auto result = env->NewLongArray(size);
+    if (result) {
+        jlong values[std::size(rows)]{};
+        std::copy_n(rows,size,values);
+        env->SetLongArrayRegion(result,0,size,values);
+    }
+    return result;
+    MC_JNI_GUARD_END(env,"mc_jni_mobPotionStates",nullptr)
+}
+
+jboolean JNICALL mc_jni_updateMobPotion(JNIEnv* env, jclass, jint dimension, jint wire, jint id,
+                                       jlong expected, jlong next) {
+    MC_JNI_GUARD_BEGIN
+    return wire > 0 && world_data_for_java(env,"updateMobPotion") &&
+        mc::mobs::update_potion(dimension,static_cast<std::uint32_t>(wire),id,
+                               static_cast<std::uint64_t>(expected),static_cast<std::uint64_t>(next))
+        ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env,"mc_jni_updateMobPotion",JNI_FALSE)
+}
+
 jint JNICALL mc_jni_reserveArrow(JNIEnv* env, jclass) {
     MC_JNI_GUARD_BEGIN
     return world_data_for_java(env, "reserveArrow") ? mc::projectiles::reserve() : 0;
@@ -5562,6 +5596,18 @@ bool JvmHost::bind_bridge(std::string& error) {
         } else {
             env_->ExceptionClear(); // Older runtime with tipped arrows only.
         }
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local, "mobPotionState", "(III)J") &&
+            env_->GetStaticMethodID(local, "mobPotionStates", "(II)[J") &&
+            env_->GetStaticMethodID(local, "updateMobPotion", "(IIIJJ)Z")) {
+            JNINativeMethod effects[] = {
+                {const_cast<char*>("mobPotionState"),const_cast<char*>("(III)J"),to_jni_fn(&mc_jni_mobPotionState)},
+                {const_cast<char*>("mobPotionStates"),const_cast<char*>("(II)[J"),to_jni_fn(&mc_jni_mobPotionStates)},
+                {const_cast<char*>("updateMobPotion"),const_cast<char*>("(IIIJJ)Z"),to_jni_fn(&mc_jni_updateMobPotion)},
+            };
+            rc = env_->RegisterNatives(local,effects,static_cast<jint>(std::size(effects)));
+        } else env_->ExceptionClear();
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {
         if (env_->GetStaticMethodID(local, "reserveArrow", "()I")) {

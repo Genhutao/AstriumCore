@@ -74,6 +74,9 @@ enum {
     MC_MOB_FLAG_REGEN_HIT = 1u << 30
 };
 
+// Keep bit 31 outside the C enum so its underlying type stays portable.
+#define MC_MOB_FLAG_INVISIBLE UINT32_C(0x80000000)
+
 typedef struct mc_mob_attack_event {
     uint32_t wire_id;                  // 攻击者 mob 的 wire id
     int32_t  pool_slot;                // 攻击者 mob 的实体池槽

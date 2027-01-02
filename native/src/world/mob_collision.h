@@ -184,12 +184,19 @@ inline double length_sq(double x, double z) noexcept { return x * x + z * z; }
 inline bool changed(double a, double b) noexcept { return std::abs(a - b) > tolerance; }
 
 // Returns false when a wandering mob should choose a new heading.
-inline bool move(const mc_chunk_store* store, Size size, State& mob, double dx, double dz) {
+template <bool Effects = false>
+inline bool move(const mc_chunk_store* store, Size size, State& mob, double dx, double dz,
+                 int jump_level = 0, bool slow_fall = false, int levitation = 0) {
     // Avoid an unbounded broad phase for malformed mod registrations.
     if (!(size.radius <= 16 && size.height <= 32)) return false;
     const double vx = std::clamp(mob.vx, -3.2, 3.2);
     const double vz = std::clamp(mob.vz, -3.2, 3.2);
-    double dy = mob.vy == 0 ? -0.0784 : std::clamp(mob.vy, -1.2, 0.42);
+    // A large plugin amplifier must not produce an unbounded collision sweep.
+    const double jump = Effects ? (std::min)(3.2, .42 + .1 * jump_level) : .42;
+    double dy = mob.vy == 0 ? (Effects && slow_fall ? -.0098 : -.0784) : std::clamp(mob.vy, -1.2, jump);
+    if constexpr (Effects) {
+        if (levitation) dy = std::clamp(mob.vy + (.05 * levitation - mob.vy) * .2, -1.2, 3.2);
+    }
     const bool walking = length_sq(dx, dz) > tolerance * tolerance;
     const bool climb = walking && mob.on_ground && dy <= 0;
     Box body = size.body(mob.x, mob.y, mob.z);
@@ -197,7 +204,7 @@ inline bool move(const mc_chunk_store* store, Size size, State& mob, double dx, 
                    body.y0 + (std::min)(dy, 0.0),
                    body.z0 + (std::min)(vz, 0.0) + (std::min)(dz, 0.0),
                    body.x1 + (std::max)(vx, 0.0) + (std::max)(dx, 0.0),
-                   body.y1 + (climb ? 1.0 : (std::max)(dy, 0.0)),
+                   body.y1 + (climb ? (std::max)(1.0,jump) : (std::max)(dy, 0.0)),
                    body.z1 + (std::max)(vz, 0.0) + (std::max)(dz, 0.0)};
     const Obstacles obstacles(store, area);
     double ix = vx, iz = vz;
@@ -230,7 +237,7 @@ inline bool move(const mc_chunk_store* store, Size size, State& mob, double dx, 
                     walk_z = sz;
                 } else {
                     jumped = true;
-                    dy = .42;
+                    dy = jump;
                 }
                 break;
             }
@@ -239,7 +246,8 @@ inline bool move(const mc_chunk_store* store, Size size, State& mob, double dx, 
     const double vertical = obstacles.advance<Axis::y>(body, dy);
     const bool collision = changed(vertical, dy);
     mob.on_ground = dy < 0 && collision;
-    mob.vy = collision ? 0 : (std::max)(-1.2, (dy - .08) * .98);
+    const double gravity = !Effects ? .08 : levitation ? 0. : slow_fall && dy <= 0 ? .01 : .08;
+    mob.vy = collision ? 0 : (std::max)(-1.2, (dy - gravity) * .98);
     mob.x += ix + walk_x;
     mob.y = body.y0;
     mob.z += iz + walk_z;

@@ -9,11 +9,11 @@ import tempfile
 import zlib
 
 
-def world_file(version, *states):
+def world_file(version, *states, position=(97.5, 172., 61.5)):
     data = bytearray(version + struct.pack('<iBI', 0, 5, len(states)))
     for state in states:
-        # Fixed living cow well outside loaded chunks: the tick cannot alter the test record.
-        data.extend(struct.pack('<H3si7d2fiiBiiHBB3H16si', 3, b'cow', 30, 97.5, 172., 61.5,
+        # Storage fixtures default to an unloaded chunk. The tick benchmark overrides the location.
+        data.extend(struct.pack('<H3si7d2fiiBiiHBB3H16si', 3, b'cow', 30, *position,
                                 0., 0., 0., 10., 0., 0., 450, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, bytes(16), 0))
         data.extend(state)
     return bytes(data) + struct.pack('<I', zlib.crc32(data))
@@ -21,6 +21,10 @@ def world_file(version, *states):
 
 def effect(key, amplifier, ticks):
     return struct.pack('<BBH', key, amplifier, ticks)
+
+
+def command_effect(key, amplifier, flags, ticks):
+    return struct.pack('<BBBi', key, amplifier, flags, ticks)
 
 
 def storage(library: Path, out: Path):
@@ -35,7 +39,14 @@ def storage(library: Path, out: Path):
     arrow = struct.pack('<BHHH', 2, 600, 100, 599)
     fast = effect(0, 1, 1800)
     stronger = b'\x10\x03' + fast + effect(1, 3, 400) + effect(18, 1, 433)
+    wide = b'MCMOB13\n'
+    infinite = command_effect(0, 255, 1, -1)
+    custom = b'\x20\x03' + infinite + command_effect(23, 0, 2, -1) + command_effect(25, 9, 6, 18000000)
     good = {
+        'deferred': (1, world_file(wide, b'\x20\x01' + command_effect(6, 3, 14, 0))),
+        'extended_mixed': (4, world_file(wide, arrow, stronger, b'\x00', custom)),
+        'extended_limits': (1, world_file(wide, b'\x20\x01' + command_effect(18, 0, 4, 2147483647))),
+        'instant_timed': (1, world_file(wide, b'\x20\x01' + command_effect(6, 0, 6, 1))),
         'tipped': (1, world_file(legacy, arrow)),
         'combined': (3, world_file(latest, arrow, stronger, b'\x00')),
         'long': (1, world_file(latest, b'\x10\x01' + effect(11, 0, 9600))),
@@ -43,6 +54,18 @@ def storage(library: Path, out: Path):
     # CRC-correct malformed inputs must fail before publication. Failure
     # also disables saves to that dimension until a valid file is loaded.
     bad = {
+        'wide_in_v12': world_file(latest, custom),
+        'wide_in_v9': world_file(legacy, custom),
+        'wide_duplicate_form': world_file(wide, b'\x30' + custom[1:] + stronger[1:]),
+        'wide_duplicate_key': world_file(wide, b'\x20\x02' + infinite * 2),
+        'wide_truncated': world_file(wide, custom[:-1]),
+        'wide_empty': world_file(wide, b'\x20\x00'),
+        'wide_overflow': world_file(wide, b'\x20\xff'),
+        'wide_zero_ticks': world_file(wide, b'\x20\x01' + command_effect(1, 0, 6, 0)),
+        'wide_negative_ticks': world_file(wide, b'\x20\x01' + command_effect(1, 0, 6, -2)),
+        'wide_unrecognized': world_file(wide, b'\x20\x01' + command_effect(255, 0, 6, -1)),
+        'wide_bad_flags': world_file(wide, b'\x20\x01' + command_effect(1, 0, 8, -1)),
+        'wide_bad_legacy_row': world_file(wide, custom, b'\x10\x01' + effect(6, 0, 1)),
         'not_supported_by_old_loader': world_file(legacy, stronger),
         'old_overflow': world_file(legacy, struct.pack('<BHHH', 2, 601, 1, 1)),
         'duplicate_form': world_file(latest, bytes([18]) + arrow[1:] + stronger[1:]),

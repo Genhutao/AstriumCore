@@ -5,6 +5,7 @@
 #include <vector>
 #include "mobs.h"
 #include "mob_lifecycle.h"
+#include "mob_potions.h"
 
 namespace mc::projectiles { struct Arrow; }
 
@@ -98,6 +99,10 @@ std::uint64_t arrow_effects(std::uint32_t wire);
 bool potion_effect(const mc_mob_view& expected, int effect, int duration, int amplifier);
 bool potion_heal(const mc_mob_view& expected, double amount);
 int potion_snapshot(std::uint32_t wire, std::int32_t* result, int capacity);
+int potion_states(int dimension, std::uint32_t wire, std::int64_t* result, int capacity);
+std::int64_t potion_state(int dimension, std::uint32_t wire, int effect);
+bool update_potion(int dimension, std::uint32_t wire, int effect, std::uint64_t expected, std::uint64_t next);
+const std::vector<PotionPulse>& potion_pulses(int dimension);
 // C++-only parallel data keeps mc_mob_player and the exported mc_mobs_tick ABI intact.
 struct TargetState {
     double eye_height;

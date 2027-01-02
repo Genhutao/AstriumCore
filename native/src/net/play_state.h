@@ -1464,6 +1464,7 @@ inline constexpr std::uint8_t kPlayEntityFlagOnFire = 1U << 0;     // flag 0
 inline constexpr std::uint8_t kPlayEntityFlagSneaking = 1U << 1;   // flag 1
 inline constexpr std::uint8_t kPlayEntityFlagSprinting = 1U << 3;  // flag 3
 inline constexpr std::uint8_t kPlayEntityFlagSwimming = 1U << 4;
+inline constexpr std::uint8_t kPlayEntityFlagInvisible = 1U << 5;
 inline constexpr std::uint8_t kPlayEntityFlagGlowing = 1U << 6;
 inline constexpr std::uint8_t kPlayEntityFlagGliding = 1U << 7;     // flag 7
 /** Pose.id（BY_ID / STREAM_CODEC 的 VarInt 值）。 */

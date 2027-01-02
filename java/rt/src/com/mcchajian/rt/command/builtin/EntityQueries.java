@@ -6,6 +6,7 @@ import com.mcchajian.rt.mixin.RealShadowRuntime;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.AbstractArrow;
+import org.bukkit.entity.AreaEffectCloud;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.ExperienceOrb;
@@ -26,7 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
-/** Only read paths use this resolver. Never pass its targets to player inventory or account commands. */
+/** Read queries and explicitly entity-aware commands. Player inventory and account commands use playerTargets. */
 final class EntityQueries {
     private EntityQueries() {}
 
@@ -65,7 +66,7 @@ final class EntityQueries {
         return entity instanceof Item || entity instanceof LivingEntity || entity instanceof ExperienceOrb
                 || entity instanceof AbstractArrow || entity instanceof ThrowableProjectile
                 || entity instanceof org.bukkit.entity.FishHook
-                || entity instanceof EnderCrystal || entity instanceof SizedFireball;
+                || entity instanceof EnderCrystal || entity instanceof SizedFireball || entity instanceof AreaEffectCloud;
     }
 
     // Select one native pool before taking entity snapshots. Inverted-only
@@ -79,6 +80,8 @@ final class EntityQueries {
             case "minecraft:fireball" -> LargeFireball.class;
             case "minecraft:small_fireball" -> SmallFireball.class;
             case "minecraft:arrow", "minecraft:spectral_arrow" -> AbstractArrow.class;
+            case "minecraft:area_effect_cloud" -> AreaEffectCloud.class;
+            case "minecraft:splash_potion", "minecraft:lingering_potion" -> org.bukkit.entity.ThrownPotion.class;
             case "minecraft:ender_pearl", "minecraft:experience_bottle", "minecraft:egg", "minecraft:snowball"
                     -> ThrowableProjectile.class;
             default -> LivingEntity.class;
@@ -158,6 +161,28 @@ final class EntityQueries {
         return entity;
     }
 
+    static void putEffects(Nbt.CompoundTag root, LivingEntity living, String key) {
+        if (key != null && !"active_effects".equals(key)) return;
+        try {
+            var effects = living.getActivePotionEffects();
+            if (effects.isEmpty()) return;
+            var list = new ArrayList<Nbt.Tag>(effects.size());
+            for (var effect : effects) {
+                var row = new Nbt.CompoundTag();
+                row.putString("id", effect.getType().getKey().toString());
+                row.putInt("amplifier", effect.getAmplifier());
+                row.putInt("duration", effect.getDuration());
+                row.putByte("ambient", (byte)(effect.isAmbient() ? 1 : 0));
+                row.putByte("show_particles", (byte)(effect.hasParticles() ? 1 : 0));
+                row.putByte("show_icon", (byte)(effect.hasIcon() ? 1 : 0));
+                list.add(row);
+            }
+            root.put("active_effects", new Nbt.ListTag(Nbt.TAG_COMPOUND, list));
+        } catch (IllegalStateException | UnsupportedOperationException missing) {
+            if (key != null) throw new IllegalArgumentException("Entity effects unavailable", missing);
+        }
+    }
+
     static Nbt.CompoundTag nbt(Entity entity, String key) {
         if (entity instanceof com.mcchajian.rt.bukkit.McPlayer player) return DataCommand.playerNbt(player, key);
         try {
@@ -183,6 +208,7 @@ final class EntityQueries {
                 root.put("Motion", vector(v.getX(), v.getY(), v.getZ()));
             }
             if (key == null || "OnGround".equals(key)) root.putByte("OnGround", (byte) (entity.isOnGround() ? 1 : 0));
+            if (entity instanceof LivingEntity active) putEffects(root, active, key);
             if (entity instanceof LivingEntity mob && (key == null || "Health".equals(key))) {
                 root.put("Health", new Nbt.FloatTag((float) mob.getHealth()));
             }
@@ -209,6 +235,8 @@ final class EntityQueries {
             }
             if (entity instanceof Ghast ghast && (key == null || "ExplosionPower".equals(key)))
                 root.putByte("ExplosionPower", (byte) ghast.getExplosionPower());
+            if (entity instanceof AreaEffectCloud cloud && (key == null || CLOUD_FIELDS.contains(key)))
+                cloudTags(root, cloud);
             if (entity instanceof Item dropped) itemTags(root, dropped, key);
             if (entity instanceof Projectile projectile) projectileTags(root, projectile, key);
             if (entity instanceof ExperienceOrb orb) {
@@ -220,6 +248,27 @@ final class EntityQueries {
         } catch (IllegalStateException | UnsupportedOperationException unavailable) {
             throw new IllegalArgumentException("Entity data unavailable: " + unavailable.getMessage(), unavailable);
         }
+    }
+
+    private static final java.util.Set<String> CLOUD_FIELDS = java.util.Set.of(
+            "Age", "Duration", "WaitTime", "ReapplicationDelay", "DurationOnUse",
+            "Radius", "RadiusOnUse", "RadiusPerTick", "Owner", "potion_duration_scale", "potion_contents");
+
+    private static void cloudTags(Nbt.CompoundTag root, AreaEffectCloud cloud) {
+        var snapshot = com.mcchajian.rt.bukkit.PotionCloudView.snapshot(cloud);
+        if (snapshot == null) throw new IllegalArgumentException("Cloud is no longer available");
+        root.putInt("Age", snapshot.age());
+        root.putInt("Duration", snapshot.duration());
+        root.putInt("WaitTime", snapshot.waitTime());
+        root.putInt("ReapplicationDelay", snapshot.reapplicationDelay());
+        root.putInt("DurationOnUse", snapshot.durationOnUse());
+        root.put("Radius", new Nbt.FloatTag(snapshot.radius()));
+        root.put("RadiusOnUse", new Nbt.FloatTag(snapshot.radiusOnUse()));
+        root.put("RadiusPerTick", new Nbt.FloatTag(snapshot.radiusPerTick()));
+        root.put("potion_duration_scale", new Nbt.FloatTag(snapshot.durationScale()));
+        if (snapshot.owner() != null) root.put("Owner", uuid(snapshot.owner()));
+        if (snapshot.potion() != null) root.put("potion_contents",
+                new Nbt.CompoundTag().putString("potion", snapshot.potion().getKey().toString()));
     }
 
     private static Nbt.IntArrayTag uuid(UUID id) {

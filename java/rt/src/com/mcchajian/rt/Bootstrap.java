@@ -2236,6 +2236,14 @@ public final class Bootstrap {
         return com.mcchajian.rt.bukkit.PotionImpacts.regeneration(dimension, target);
     }
 
+    public static double networkMobPotionTick(int dimension, int wire, long state) {
+        return com.mcchajian.rt.entity.MobPotionEffects.tick(dimension, wire, state);
+    }
+
+    public static void networkMobPotionExpired(int dimension, int wire, long state) {
+        com.mcchajian.rt.entity.MobPotionEffects.expired(dimension, wire, state);
+    }
+
     public static void networkPotionCloud(int wire) {
         com.mcchajian.rt.bukkit.PotionImpacts.cloud(wire);
     }
