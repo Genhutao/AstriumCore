@@ -199,6 +199,9 @@ public final class PlayerMenus {
     // Negative replies never enter the native transaction planner. A completed
     // write-through drop may have already sent the authoritative window state.
     private static final long ALREADY_SYNCED = -2;
+    // The player-inventory debit succeeded without changing the window state.
+    // Ask native code to publish it once and confirm the legacy transaction.
+    private static final long COMMITTED_NEEDS_SYNC = -3;
 
     static long beforeClick(int entity, int window, int state, int slot, int button, int mode) {
         if (!TradeMenu.observes(entity, slot) && !MenuActions.needsDrop(slot, mode) &&
@@ -243,7 +246,8 @@ public final class PlayerMenus {
             if (MenuActions.needsDrop(raw, mode)) {
                 if (mode == 4 && raw < 0) return -1;
                 boolean dropped = MenuActions.drop(view, raw, button, revision);
-                return dropped && view.image.state != state ? ALREADY_SYNCED : -1;
+                if (!dropped) return -1;
+                return view.image.state != state ? ALREADY_SYNCED : COMMITTED_NEEDS_SYNC;
             }
             return revision;
         } finally { view.callbacks--; }

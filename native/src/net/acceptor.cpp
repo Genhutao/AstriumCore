@@ -16446,7 +16446,11 @@ bool handle_play_window_click(std::uint64_t conn_index,
     // purchase or drop and published the authoritative window. Count that
     // change here on the connection thread for 1.16 transaction receipts.
     // Another correction would invalidate the state the client just saw.
-    if (permission == -2) {
+    // A player-slot drop commits through PlayerHands without writing the
+    // window. Send that result before acknowledging it, never plan it twice.
+    constexpr std::int64_t already_synced = -2, committed_needs_sync = -3;
+    if (permission == already_synced || permission == committed_needs_sync) {
+        if (permission == committed_needs_sync) refresh_inventory_view(runtime.slot, -1);
         ++runtime.window_click_set_slots;
         return true;
     }
