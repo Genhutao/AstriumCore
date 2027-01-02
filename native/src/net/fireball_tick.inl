@@ -218,6 +218,8 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
             return 0;
         }
     }
+    const auto resident = death.xp > 0 && m.net_type == mc::mobs::villager::type
+            ? mc::mobs::villager::appearance(m.wire_id) : mc::mobs::villager::Appearance{};
     bool infested=false;
     const int rc=mc::mobs::impact_hit(mc_bridge_current(),dim,m,cause.pool(),amount,impulse,
                                       direction.x,direction.z,death.handled,death.revive,&infested);
@@ -225,7 +227,8 @@ int damage_mob(const Cause& cause, const mc_mob_view& m, int type, double amount
     if (rc<=0) return 0;
     if (rc==2 && death.xp>0) {
         std::uint8_t uuid[16]{};
-        mob_views::mob_entity_uuid(m.wire_id,uuid);
+        if (resident.id) resident.uuid(uuid);
+        else mob_views::mob_entity_uuid(m.wire_id,uuid);
         if (!reward.commit_mob(death.xp,uuid)) log_net("projectile XP delivery failed target=%d",target);
     }
     WriteBuffer frame;

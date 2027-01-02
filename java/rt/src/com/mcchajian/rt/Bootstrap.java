@@ -1129,6 +1129,7 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.PlayerTeleports.tick();
         com.mcchajian.rt.bukkit.Fishing.tick();
         com.mcchajian.rt.bukkit.TrialEffects.tick(tickCount);
+        com.mcchajian.rt.inventory.VillagerTrades.tick(tickCount);
         com.mcchajian.rt.bukkit.FireballEvents.reset();
         com.mcchajian.rt.scheduler.McScheduler.instance().tick(tick);
         // 数据包函数：/schedule 到期执行 + #minecraft:load（首个 tick 一次）/ #minecraft:tick。
@@ -2092,12 +2093,24 @@ public final class Bootstrap {
         com.mcchajian.rt.bukkit.McDragonBattle.tick();
     }
 
+    public static int networkVillagerCareer(int dimension, int wire, int job) {
+        return com.mcchajian.rt.entity.VillagerActions.career(dimension,wire,job);
+    }
+
+    public static void networkVillagerWork(int dimension, int wire, boolean restock) {
+        com.mcchajian.rt.entity.VillagerActions.work(dimension,wire,restock);
+    }
+
     public static int networkEndermanStare(int dimension, int wire, int player) {
         return com.mcchajian.rt.bukkit.EndermanActions.stare(dimension, wire, player);
     }
 
     public static double[] networkEndermanTeleport(int dimension, int wire, int reason, double x, double y, double z) {
         return com.mcchajian.rt.bukkit.EndermanActions.teleport(dimension, wire, reason, x, y, z);
+    }
+
+    public static int networkVillagerUse(int dimension, int wire, int actor, int hand) {
+        return com.mcchajian.rt.inventory.VillagerTrades.interact(dimension, wire, actor, hand);
     }
 
     public static int networkCreeperUse(int dimension, int wire, int actor, int hand) {

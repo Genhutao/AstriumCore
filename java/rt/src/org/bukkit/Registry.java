@@ -43,9 +43,13 @@ public interface Registry<T extends Keyed> extends Iterable<T> {
     Registry<org.bukkit.inventory.meta.trim.TrimPattern> TRIM_PATTERN = McRegistry.constants(RegistryKey.TRIM_PATTERN, org.bukkit.inventory.meta.trim.TrimPattern.class);
     Registry<org.bukkit.damage.DamageType> DAMAGE_TYPE = McRegistry.constants(RegistryKey.DAMAGE_TYPE, org.bukkit.damage.DamageType.class);
     Registry<org.bukkit.JukeboxSong> JUKEBOX_SONG = McRegistry.constants(RegistryKey.JUKEBOX_SONG, org.bukkit.JukeboxSong.class);
-    Registry<org.bukkit.entity.Villager.Profession> VILLAGER_PROFESSION = null;
-    Registry<org.bukkit.entity.Villager.Type> VILLAGER_TYPE = null;
-    Registry<org.bukkit.entity.memory.MemoryKey<?>> MEMORY_MODULE_TYPE = null;
+    Registry<org.bukkit.entity.Villager.Profession> VILLAGER_PROFESSION =
+            McRegistry.of(RegistryKey.VILLAGER_PROFESSION, org.bukkit.entity.Villager.Profession::values);
+    Registry<org.bukkit.entity.Villager.Type> VILLAGER_TYPE =
+            McRegistry.of(RegistryKey.VILLAGER_TYPE, org.bukkit.entity.Villager.Type::values);
+    Registry<org.bukkit.entity.memory.MemoryKey<?>> MEMORY_MODULE_TYPE =
+            McRegistry.of(RegistryKey.MEMORY_MODULE_TYPE, () -> org.bukkit.entity.memory.MemoryKey.values()
+                    .toArray(org.bukkit.entity.memory.MemoryKey<?>[]::new));
     Registry<org.bukkit.Fluid> FLUID = McRegistry.of(RegistryKey.FLUID, Fluid::values);
     Registry<org.bukkit.entity.Frog.Variant> FROG_VARIANT = null;
     Registry<org.bukkit.entity.Wolf.Variant> WOLF_VARIANT = null;

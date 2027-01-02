@@ -1,0 +1,7 @@
+name: VillagerTradeProbe
+version: '1.0'
+main: probe.VillagerTradeProbe
+api-version: '1.21.11'
+commands:
+  resident:
+    description: Inspect in-world villager trades

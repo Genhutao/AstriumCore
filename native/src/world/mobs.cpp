@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -48,6 +49,10 @@
 #include "mob_index.h"
 #include "chunk_extras.h"
 #include "worldgen.h"
+#include "villager_sites.h"
+#include "structure_starts.h"
+#include "mcchajian/registry/state.h"
+#include "nbt.h"
 #include <limits>
 #include "store.h"
 
@@ -124,6 +129,8 @@ struct MobWorld {
     bool writable = true;
     mc::mobs::end::Battle battle;
     mc::mobs::end::Arena arena;
+    mc::mobs::villager::Settlements settlements;
+    mc::mobs::villager::District district;
 };
 
 MobWorld worlds[mc::mobs::WireIndex::dimensions];
@@ -546,6 +553,8 @@ void spawn_drops_for(MobWorld& world, Mob& m, int looting, int smelts_loot) {
     }
 }
 
+#include "villager_init.inl"
+
 int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
                 bool raw, bool restoring = false, bool medium_slime = false) {
     if (type == nullptr || *type == '\0') {
@@ -600,6 +609,11 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
         set_error("mob capacity reached");
         return -2;
     }
+    std::shared_ptr<mc::mobs::villager::Profile> resident;
+    if (def->id == mc::mobs::villager::type && !restoring) {
+        resident = new_villager(world,x,y,z);
+        if (!resident) { set_error("villager identity exhausted"); return -2; }
+    }
     const bool multipart = def->id == mc::mobs::kDragonType;
     auto parts = multipart ? std::make_shared<mc::mobs::dragon::Pose>() : nullptr;
     auto flight = def->id == mc::mobs::kGhastType ? std::make_shared<mc::mobs::ghast::Flight>() : nullptr;
@@ -623,6 +637,7 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
     m.pool_slot = slot;
     m.def = def;
     m.flight = std::move(flight);
+    m.villager_data = std::move(resident);
     if (multipart) {
         m.dragon_parts = std::move(parts);
         ++active_dragons;
@@ -664,6 +679,9 @@ int authorize_spawn(MobWorld& world, int wire, mc::mobs::Origin origin, mc::mobs
     set_error("");
     return wire;
 }
+
+#include "villager_houses.inl"
+#include "villager_ai.inl"
 
 // Java 1.21.11 biome spawn_costs. Warped forests charge endermen 1.0
 // with a 0.12 budget. Charged mobs across a soul-sand valley boundary
@@ -1042,7 +1060,7 @@ int save_world(const char* root, const MobWorld& world) {
         std::erase_if(clean.breaths,[](const auto& b){return b.removed;});
         arena = &clean;
     }
-    if (!mc::mobs::save_records(path, world.dimension, records, world.battle.defeated, arena)) return -1;
+    if (!mc::mobs::save_records(path, world.dimension, records, world.battle.defeated, arena, &world.settlements)) return -1;
     return static_cast<int>(records.size());
 }
 }  // namespace
@@ -1076,6 +1094,8 @@ void mc_mobs_shutdown(void) {
         world.attacks.clear();
         world.potions.clear();
         world.pending.clear();
+        world.settlements = {};
+        world.district = {};
         world.births.clear();
         world.breeding = {};
         world.battle = {};
@@ -1112,8 +1132,16 @@ int mc_mobs_load(const char* world_dir) {
         try {
             auto path = mc::mobs::save_path(world_dir, world.dimension);
             world.writable = mc::mobs::load_records(path, world.dimension, world.pending,
-                                                     &world.battle.defeated, &world.arena);
+                                                     &world.battle.defeated, &world.arena, &world.settlements);
             if (world.writable) {
+                for (auto& row : world.pending) {
+                    if (row.name != "villager") continue;
+                    auto& live = row.state;
+                    // Migrate even cold command villagers before the next save.
+                    if (!live.villager_data) live.villager_data = new_villager(world,live.x,live.y,live.z);
+                    if (!live.villager_data) { world.writable=false; break; }
+                    live.villager_data->revision = villager_revision();
+                }
                 for (auto& c : world.arena.crystals) c.wire = static_cast<int>(mc_entity_alloc_id());
                 for (auto& b : world.arena.breaths) b.wire = static_cast<int>(mc_entity_alloc_id());
                 if (world.arena.death.remaining)
@@ -1575,6 +1603,7 @@ int summon(int dimension, const char* type, double x, double y, double z, SpawnG
 }
 
 #include "trial_spawns.inl"
+#include "villager_state.inl"
 
 int begin_hatch(int dimension, const char* type, double x, double y, double z, float yaw,
                 int face, bool ageable, std::uint8_t variant) {
@@ -2095,13 +2124,14 @@ void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64
         rows.push_back(std::bit_cast<std::int64_t>(m.vy));
         rows.push_back(std::bit_cast<std::int64_t>(m.vz));
         if (traits) {
-            const auto status = life | (static_cast<std::uint32_t>(m.origin) << 19) |
+            const auto status = life | ((static_cast<std::uint32_t>(m.origin) & 7u) << 19) |
                     (static_cast<std::uint32_t>(m.love_ticks) << 22);
             // Bits 32..47 carry the unsigned breeding cooldown. No bits are
             // borrowed from the full-width glowing timer or hostile target ID.
             const auto extra=(m.charging() ? 1u<<16 : 0u) | (m.bow.seen ? 1u<<17 : 0u) |
                     (static_cast<std::uint32_t>(m.bow.draw)<<18) |
-                    (m.focus.screaming ? 1u<<23 : 0u) | (m.focus.stared ? 1u<<24 : 0u);
+                    (m.focus.screaming ? 1u<<23 : 0u) | (m.focus.stared ? 1u<<24 : 0u) |
+                    (m.origin == Origin::village ? 1u<<25 : 0u);
             rows.push_back(pair(extra | m.cooldown, status));
         }
     };
@@ -2403,6 +2433,12 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     if (!valid_dimension(dimension)) return;
     auto& world = worlds[dimension];
     world.potions.clear();
+    world.district.tasks.clear();
+    world.district.first_slot=world.district.next_slot;
+    world.district.next_slot=kMaxMobs;
+    world.district.scan_budget=2;
+    world.district.time=day_time;
+    world.district.tick=tick_index;
     if (store == nullptr) return;
     world.store = store;
     world.attacks.clear();
@@ -2425,6 +2461,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     }
 
     if (!peaceful && dimension == 1) tick_spawners(world,players,player_count,gate);
+    if (dimension == 0 && g_natural_spawning) residents::discover(world,players,player_count,tick_index,gate);
     // 1) 自然刷怪（受上限约束；默认 20 tick 一次；fast 模式每 tick）。
     const bool surface=dimension==0 && !g_spawn_fast && sky.light;
     if (g_natural_spawning && players && player_count > 0 && world.count < kTotalCap &&
@@ -2469,6 +2506,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         if (!m.active || m.pending_spawn || !loaded(world, m.x, m.z)) continue;
         if (m.origin == Origin::end_battle && (!players || !player_count)) continue;
         if (m.age_ticks < (std::numeric_limits<int>::max)()) ++m.age_ticks;
+        if (m.villager_data && m.villager_data->shake) --m.villager_data->shake;
         breeding::age(m);
         if (!m.love_ticks && m.court.partner) stop_courtship(m);
         m.hurt_this_tick = false;
@@ -2716,6 +2754,12 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             // resolved by motion::move, including ceilings and knockback.
             if (target_y + target_eye > m.y + blaze::eye + .5)
                 m.vy += (.3 - m.vy) * .3;
+        } else if (m.villager_data) {
+            const auto heading=residents::step(world,m,players,player_count,tick_index,day_time,path_budget,i);
+            world.path_cursor=path_budget.next;
+            move_dx=heading.x;
+            move_dz=heading.z;
+            speed=heading.speed;
         } else if (mate) {
             const auto heading = navigation::steer(store, size, m, mate->x, mate->y, mate->z,
                                                    m.route, path_budget, m.wire_id, i);
@@ -2785,7 +2829,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 : motion::move(store, size, m, dx, dz);
             if (!moved && m.on_ground) m.wander_ticks = 0;
         }
-        if (!m.flight && !volley && !swelling && !m.bow.seen && !freeze && (target_id != 0 || mate)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
+        if (!m.flight && !volley && !swelling && !m.bow.seen && !freeze && (target_id != 0 || mate || m.villager_data)) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
         if (!m.bow.seen && (speed > 0.0 || m.flight || volley || swelling || freeze) && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
             m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);
         }

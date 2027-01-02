@@ -46,6 +46,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../world/mob_identity.h"
 #include "../world/skeleton.h"
 #include "../world/mob_worlds.h"
+#include "../world/villager.h"
 #include "../world/blast_exposure.h"
 #include "../world/blast_trace.h"
 #include "mcchajian/registry/state.h"
@@ -3230,6 +3231,7 @@ jint JNICALL mc_jni_trialOffspring(JNIEnv* env, jclass, jint dimension, jint lim
 }
 
 #include "trial_wind.inl"
+#include "villager_bridge.inl"
 
 jstring JNICALL mc_jni_worldLastError(JNIEnv* env, jclass) {
     MC_JNI_GUARD_BEGIN
@@ -5674,6 +5676,26 @@ bool JvmHost::bind_bridge(std::string& error) {
                 {const_cast<char*>("updateMobPotion"),const_cast<char*>("(IIIJJ)Z"),to_jni_fn(&mc_jni_updateMobPotion)},
             };
             rc = env_->RegisterNatives(local,effects,static_cast<jint>(std::size(effects)));
+        } else env_->ExceptionClear();
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local,"villagerMemory","(IIIIJ)J")) {
+            JNINativeMethod method{const_cast<char*>("villagerMemory"),const_cast<char*>("(IIIIJ)J"),
+                                   to_jni_fn(&mc_jni_villagerMemory)};
+            rc=env_->RegisterNatives(local,&method,1);
+        } else env_->ExceptionClear();
+    }
+    if (rc == JNI_OK && !env_->ExceptionCheck()) {
+        if (env_->GetStaticMethodID(local,"villagerInfo","(II)[J")) {
+            JNINativeMethod residents[] = {
+                {const_cast<char*>("villagerInfo"),const_cast<char*>("(II)[J"),to_jni_fn(&mc_jni_villagerInfo)},
+                {const_cast<char*>("villagerWire"),const_cast<char*>("(IJJ)I"),to_jni_fn(&mc_jni_villagerWire)},
+                {const_cast<char*>("villagerBook"),const_cast<char*>("(IIJ)[B"),to_jni_fn(&mc_jni_villagerBook)},
+                {const_cast<char*>("villagerEdit"),const_cast<char*>("(IIJIIIII[B)J"),to_jni_fn(&mc_jni_villagerEdit)},
+                {const_cast<char*>("villagerShake"),const_cast<char*>("(II)Z"),to_jni_fn(&mc_jni_villagerShake)},
+                {const_cast<char*>("villagerTrading"),const_cast<char*>("(III)Z"),to_jni_fn(&mc_jni_villagerTrading)}
+            };
+            rc=env_->RegisterNatives(local,residents,static_cast<jint>(std::size(residents)));
         } else env_->ExceptionClear();
     }
     if (rc == JNI_OK && !env_->ExceptionCheck()) {

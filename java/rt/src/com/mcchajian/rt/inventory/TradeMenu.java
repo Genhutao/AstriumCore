@@ -31,6 +31,7 @@ final class TradeMenu extends PlayerMenu implements MerchantView {
     final McMerchant book;
     final Merchant merchant;
     final boolean force;
+    boolean reachable = true;
     int selected;
 
     TradeMenu(McPlayer player, Merchant merchant, Component title, boolean force) {
@@ -55,7 +56,8 @@ final class TradeMenu extends PlayerMenu implements MerchantView {
     }
     boolean active() {
         return ACTIVE.get(entity) == this && !closed && PlayerRegistry.get(entity) == player
-                && player.isOnline() && !player.isDead() && player.getGameMode() != GameMode.SPECTATOR;
+                && player.isOnline() && !player.isDead() && player.getGameMode() != GameMode.SPECTATOR
+                && (book.resident == null || !reachable || book.resident.reachable(this));
     }
     static boolean observes(int id, int slot) { return slot == 2 && ACTIVE.containsKey(id); }
 
@@ -174,7 +176,9 @@ final class TradeMenu extends PlayerMenu implements MerchantView {
         @Override public MerchantView build(HumanEntity human) {
             if (!(human instanceof McPlayer player)) throw new IllegalArgumentException("Expected a server player");
             if (merchant == null) merchant = new McMerchant(title);
-            return new TradeMenu(player, merchant, title, false);
+            var view = new TradeMenu(player, merchant, title, false);
+            view.reachable = reachable;
+            return view;
         }
     }
 }

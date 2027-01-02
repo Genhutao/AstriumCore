@@ -1,0 +1,11 @@
+name: VillagerProbe
+version: "1.0"
+main: probe.VillagerProbe
+api-version: "1.21"
+commands:
+  villageprobe:
+    description: Verify villager identity, work and storage
+    permission: villageprobe.admin
+permissions:
+  villageprobe.admin:
+    default: op

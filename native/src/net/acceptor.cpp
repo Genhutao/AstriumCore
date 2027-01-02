@@ -7625,6 +7625,7 @@ bool attack_crystal(const PlaySlotPtr& attacker, int target, const projectiles::
 namespace {
 
 void interact_mob(const PlaySlotPtr&, int, int, int);
+void settle_villagers(int dimension);
 void settle_breeding(int dimension);
 
 struct PendingEntityAttack {
@@ -8446,6 +8447,7 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
                   published_weather.rain*published_weather.thunder>.9f,
                   world_time ? mc_worldtime_full_time(world_time)/24000 : 0,
                   {home.x,home.y,home.z}});
+    settle_villagers(dimension);
     settle_breeding(dimension);
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
@@ -8550,6 +8552,16 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
             if (!created && (hp != tr.health || phase != mob_views::dragon_phase(tr.flags)))
                 append_play_dragon(changed, static_cast<int>(v.wire_id), hp, static_cast<int>(phase));
             tr.health = hp;
+        }
+        if (v.net_type == mc::mobs::villager::type) {
+            const auto current = mc::mobs::villager::appearance(v.wire_id);
+            const auto& prev = tr.resident;
+            // Clients tick the unhappy counter locally. Only restart or clear
+            // the animation on a change and preserve the exact late-join value.
+            if (!created && (current.kind != prev.kind || current.job != prev.job || current.level != prev.level ||
+                    current.shake > prev.shake || (!current.shake && prev.shake)))
+                mob_views::append_villager(changed,v.wire_id,current);
+            tr.resident = current;
         }
         if (tr.head || (v.flags & MC_MOB_FLAG_HEAD)) {
             auto head = mc::mobs::head_item(v.wire_id);
@@ -9911,12 +9923,15 @@ struct ClientStateJni {
     jmethodID fireball_launch = nullptr, fireball_hit = nullptr, fireball_prime = nullptr;
     jmethodID fireball_combust = nullptr, mob_sunlight = nullptr;
     jmethodID creeper_prime = nullptr, creeper_use = nullptr;
+    jmethodID villager_use = nullptr;
     jmethodID fireball_deflect = nullptr, fireball_damage = nullptr, fireball_death = nullptr;
     jmethodID fireball_death_applied = nullptr, block_explosion = nullptr, blast_ignite = nullptr;
     jmethodID dragon_egg = nullptr;
     jmethodID dragon_crystal = nullptr;
     jmethodID dragon_melee = nullptr;
     jmethodID dragon_arrow = nullptr;
+    jmethodID villager_career = nullptr;
+    jmethodID villager_work = nullptr;
     jmethodID animal_love = nullptr;
     jmethodID animal_breed = nullptr;
     jmethodID creature_spawn = nullptr;
@@ -10353,6 +10368,7 @@ bool client_state_actions_ensure(std::string& why) {
     jni.fireball_combust = optional("networkFireballCombust","(IIII)I");
     jni.creeper_prime = optional("networkCreeperPrime","(IIF)J");
     jni.creeper_use = optional("networkCreeperUse","(IIII)I");
+    jni.villager_use = optional("networkVillagerUse","(IIII)I");
     jni.fireball_deflect = optional("networkFireballDeflect","(III)Z");
     jni.fireball_damage = optional("networkFireballDamage","(IIIID)D");
     jni.fireball_death = optional("networkFireballDeath","(IIIIIZZZ[I)[B");
@@ -10369,6 +10385,8 @@ bool client_state_actions_ensure(std::string& why) {
     jni.dragon_melee = optional("networkPlayerMeleeMobPart",
             "(IIIIILjava/lang/String;DI)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     jni.dragon_arrow = optional("networkArrowDamagePart", "(IIIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
+    jni.villager_career = optional("networkVillagerCareer","(III)I");
+    jni.villager_work = optional("networkVillagerWork","(IIZ)V");
     jni.animal_love = optional("networkAnimalLove", "(IIII)I");
     jni.animal_breed = optional("networkAnimalBreed", "(IIIIJJII)I");
     jni.creature_spawn = optional("networkCreatureSpawn", "(III)Z");
@@ -10631,12 +10649,13 @@ void animal_status(int dimension, int wire, std::uint8_t status) {
     broadcast_visible_mob(frame, dimension, wire);
 }
 
-struct CreeperUse {
+struct MobInteractionCheck {
     int wire, actor;
     void* context;
     bool (*current)(void*);
 };
-thread_local const CreeperUse* pending_creeper=nullptr;
+thread_local const MobInteractionCheck* pending_creeper=nullptr;
+thread_local const MobInteractionCheck* pending_villager=nullptr;
 
 void interact_mob(const PlaySlotPtr& slot, int pool, int wire, int hand) {
     const int id = slot->entity_id;
@@ -10662,9 +10681,24 @@ void interact_mob(const PlaySlotPtr& slot, int pool, int wire, int hand) {
     auto& inv = inventory_jni();
     HostActionCall call;
     auto* env = call.env;
+    if (view.net_type == mc::mobs::villager::type) {
+        if (!env || !call.jni.villager_use || (mode != 0 && mode != 1 && mode != 2)) return;
+        MobInteractionCheck check{wire, id, &valid, [](void* ctx) { return (*static_cast<decltype(valid)*>(ctx))(); }};
+        const auto* previous = pending_villager;
+        pending_villager = &check;
+        const int rc = env->CallStaticIntMethod(call.jni.bootstrap_cls, call.jni.villager_use,
+                                                dimension, wire, id, hand);
+        pending_villager = previous;
+        if (call.failed("networkVillagerUse") || !rc || !valid()) return;
+        WriteBuffer sound;
+        append_play_sound_effect(sound, rc > 0 ? 1634 : 1632, view.x, view.y, view.z,
+                                 1.f, 1.f, kPlaySoundSourceNeutral);
+        (void)broadcast_visible_mob(sound, dimension, wire);
+        return;
+    }
     if (view.net_type==mc::mobs::creeper::type) {
         if (!env || !call.jni.creeper_use || (mode!=0 && mode!=1 && mode!=2)) return;
-        CreeperUse use{wire,id,&valid,[](void* ctx) { return (*static_cast<decltype(valid)*>(ctx))(); }};
+        MobInteractionCheck use{wire,id,&valid,[](void* ctx) { return (*static_cast<decltype(valid)*>(ctx))(); }};
         const auto* previous=pending_creeper;
         pending_creeper=&use;
         const int rc=env->CallStaticIntMethod(call.jni.bootstrap_cls,call.jni.creeper_use,dimension,wire,id,hand);
@@ -10700,6 +10734,22 @@ void interact_mob(const PlaySlotPtr& slot, int pool, int wire, int hand) {
             animal_status(dimension, wire, plan.baby ? 7 : 18);
     }
     (void)inventory_sync_slot_to_player(id, inventory_place_slot(preview), "animal food");
+}
+
+void settle_villagers(int dimension) {
+    mc::mobs::villager::settle(dimension,[](int dim,int wire,int job) {
+        HostActionCall call;
+        if (!call.jni.villager_career) return job;
+        if (!call.env) return -1;
+        const auto result=call.env->CallStaticIntMethod(call.jni.bootstrap_cls,call.jni.villager_career,dim,wire,job);
+        return call.failed("networkVillagerCareer") ? -1 : static_cast<int>(result);
+    },[](int dim,int wire,bool restock) {
+        HostActionCall call;
+        if (!call.jni.villager_work || !call.env) return;
+        call.env->CallStaticVoidMethod(call.jni.bootstrap_cls,call.jni.villager_work,dim,wire,
+                                      static_cast<jboolean>(restock));
+        (void)call.failed("networkVillagerWork");
+    });
 }
 
 void settle_breeding(int dimension) {
@@ -11018,13 +11068,16 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
             !valid() || mc_mobs_pool_slot_of_wire(mob.wire_id) != mob.pool_slot ||
             mc_entity_health(mob.pool_slot) != before) return 0;
     }
+    const auto resident = death.xp > 0 && mob.net_type == mc::mobs::villager::type
+            ? mc::mobs::villager::appearance(mob.wire_id) : mc::mobs::villager::Appearance{};
     bool infested = false;
     const int rc = mc::mobs::player_hit(bridge, mob.wire_id, attacker_slot, damage,
         ax, ay, az, impulse, loot & 0xff, (loot & 0x100) ? 1 : 0, &health, &killed, &out_slot,
         death.handled, death.revive, eye(), arrow, part,attacker->entity_id,attacker->uuid,&infested);
     if (rc > 0 && killed && death.xp > 0) {
         std::uint8_t source[16]{};
-        mob_views::mob_entity_uuid(mob.wire_id, source);
+        if (resident.id) resident.uuid(source);
+        else mob_views::mob_entity_uuid(mob.wire_id, source);
         if (bound) {
             auto& d = mc::mobs::end::arena().death;
             d.xp = death.xp;

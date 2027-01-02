@@ -53,8 +53,14 @@ def decode(body):
         patch = {}
         for _ in range(added):
             kind = vi()
-            check(kind == 3, 'unexpected component', kind)
-            patch[kind] = vi()
+            check(kind not in patch, 'duplicate component', kind)
+            if kind in (13, 41):
+                size = vi()
+                patch[kind] = {vi(): vi() for _ in range(size)}
+                check(len(patch[kind]) == size, 'duplicate enchantment')
+            else:
+                check(kind == 3, 'unexpected component', kind)
+                patch[kind] = vi()
         return count, key, patch
 
     window = vi()
@@ -405,10 +411,10 @@ class Capture:
         self.records[bot] = packets
         return lambda direction, data: packets.append((direction, data))
 
-    def verify(self, bot, root, java, directory):
+    def verify(self, bot, root, java, directory, movements=0, name='merchant', minimum=3):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'minecraft-versions'))
         from verify_native773 import official
-        trace = root / 'merchant.bin.gz'
+        trace = root / (name + '.bin.gz')
         count = 0
         frames = self.records[bot]
         with gzip.open(trace, 'xb', compresslevel=1) as stream:
@@ -418,8 +424,8 @@ class Capture:
                 stream.write(data[off:])
                 if direction == b'C' and pid == 0x32:
                     count += 1
-        check(count >= 3 and not bot.error, 'missing completed offers', count, bot.error)
-        summary = official(java, directory, '1.21.11', [trace], root, expected=(1, 0, 0))
+        check(count >= minimum and not bot.error, 'missing completed offers', count, bot.error)
+        summary = official(java, directory, '1.21.11', [trace], root, expected=(1, 0, movements))
         check(summary['frames'] == len(frames), 'incomplete replay', summary)
         print('PASS stock 1.21.11', summary, flush=True)
         return dict(official=summary, offers=count, trace=hashlib.sha256(trace.read_bytes()).hexdigest())

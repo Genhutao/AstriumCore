@@ -351,6 +351,9 @@ bool title_packet(JNIEnv* env, jbyteArray title, int window, int protocol, Write
 jboolean JNICALL open_custom_menu(JNIEnv* env, jclass, jint entity, jlong expected,
                                    jint protocol, jbyteArray title) {
     try {
+        if (protocol == mc::net::kPlayMenuTypeMerchant && pending_villager &&
+            pending_villager->actor == entity && !pending_villager->current(pending_villager->context))
+            return JNI_FALSE;
         menu_bridge::Access access;
         if (!access.begin(entity)) return JNI_FALSE;
         const InventoryEntityScope scope(entity);

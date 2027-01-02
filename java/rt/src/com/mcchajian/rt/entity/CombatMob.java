@@ -75,7 +75,7 @@ public final class CombatMob implements InvocationHandler {
         this.maxHealth = health;
         EntityType known = EntityType.fromName(name);
         this.type = known == null ? EntityType.UNKNOWN : known;
-        this.uuid = WireEntityUuid.MOB.encode(id);
+        this.uuid = identity(world,type,id);
         var defaults = EntityDefaults.forType(type);
         this.width = defaults.width();
         this.height = defaults.height();
@@ -83,7 +83,20 @@ public final class CombatMob implements InvocationHandler {
         this.api = proxy();
     }
 
+    private static UUID identity(World world, EntityType type, int id) {
+        if (type == EntityType.VILLAGER && world instanceof com.mcchajian.rt.bukkit.McWorld level) {
+            try {
+                VillagerState state = VillagerState.read(level.dimensionId(),id);
+                if (state != null) return state.uuid();
+            } catch (UnsatisfiedLinkError oldHost) {
+                // A legacy host still publishes the wire-derived UUID.
+            }
+        }
+        return WireEntityUuid.MOB.encode(id);
+    }
+
     private static Class<?> apiClass(EntityType type) {
+        if (type == EntityType.VILLAGER) return org.bukkit.entity.Villager.class;
         if (type == EntityType.UNKNOWN || type == EntityType.PLAYER) return LivingEntity.class;
         var api = type.getEntityClass();
         return api != null && api.isInterface() && LivingEntity.class.isAssignableFrom(api)
@@ -131,7 +144,7 @@ public final class CombatMob implements InvocationHandler {
         long traits = row[i + 7];
         pendingSpawn = (traits & 0x40000) != 0;
         hatchVariant = (int)(traits >>> 16) & 3;
-        spawnOrigin = (int)(traits >>> 19) & 7;
+        spawnOrigin = (traits & (1L << 57)) != 0 ? 8 : (int)(traits >>> 19) & 7;
         growthTicks = (int)traits & 0xffff;
         cooldown = (int)(traits >>> 32) & 0xffff;
         charging = (traits & (1L << 48)) != 0;
@@ -494,7 +507,11 @@ public final class CombatMob implements InvocationHandler {
                     Proxy.getInvocationHandler(args[0]) instanceof CombatMob other && other.matches(world, id));
             case "hashCode" -> uuid.hashCode();
             case "toString" -> "Mob[" + name + ",id=" + id + "]";
-            default -> throw new UnsupportedOperationException("Read-only mob handle: " + operation);
+            default -> {
+                if (api instanceof org.bukkit.entity.Villager villager)
+                    yield VillagerActions.invoke(villager,operation,args);
+                throw new UnsupportedOperationException("Read-only mob handle: " + operation);
+            }
         };
     }
 }

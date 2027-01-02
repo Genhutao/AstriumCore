@@ -83,9 +83,28 @@ public final class MobViews {
 
     public static LivingEntity byUuid(McWorld world, UUID uuid) {
         int wire = WireEntityUuid.MOB.decode(uuid);
-        if (wire == 0) return null;
-        var result = snapshot(world, wire);
-        return result.isEmpty() ? null : result.getFirst();
+        if (wire == 0 && uuid != null && uuid.getMostSignificantBits() ==
+                (0x4d4356494c4c4000L | world.dimensionId()) && available(world)) {
+            try {
+                wire = NativeBridge.villagerWire(world.dimensionId(),uuid.getMostSignificantBits(),
+                        uuid.getLeastSignificantBits());
+            } catch (UnsatisfiedLinkError oldHost) {
+                return null;
+            }
+        }
+        if (wire <= 0) return null;
+        var result = snapshot(world,wire);
+        return result.isEmpty() || !result.getFirst().getUniqueId().equals(uuid) ? null : result.getFirst();
+    }
+
+    public static org.bukkit.entity.Villager villager(int dimension, int wire) {
+        if (wire <= 0 || dimension < 0 || dimension > 2) return null;
+        var world = BukkitBridge.world(dimension);
+        if (world == null) return null;
+        var result = snapshot(world,wire);
+        if (!result.isEmpty() && result.getFirst() instanceof org.bukkit.entity.Villager villager)
+            return villager;
+        return null;
     }
 
     private static long[] query(McWorld world, int wire) {
@@ -144,6 +163,7 @@ public final class MobViews {
             case 5 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT; // initial End dragon
             case 6 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.SPAWNER;
             case 7 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.POTION_EFFECT;
+            case 8 -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN;
             default -> org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT;
         };
     }
@@ -254,11 +274,12 @@ public final class MobViews {
         if (world == null || wire <= 0 || spawnDepth >= 32) return false;
         long[] row = query(world, wire);
         if (row == null || row.length != STRIDE || (int)(row[0] >>> 32) != wire ||
-                (row[7] & PENDING) == 0 || ((row[7] >>> 19) & 7) != reason) return false;
+                (row[7] & PENDING) == 0 || ((row[7] & (1L << 57)) != 0 ? 8 : (row[7] >>> 19) & 7) != reason) return false;
         var type = TYPES.computeIfAbsent((int)(row[1] >>> 32), MobViews::describe);
         if (!type.living()) return reason == 2; // preserve non-living /summon entries
         if (reason == 5 && (dimension != 2 || type.entity != EntityType.ENDER_DRAGON)) return false;
         if (reason == 7 && type.entity != EntityType.SILVERFISH && type.entity != EntityType.SLIME) return false;
+        if (reason == 8 && (dimension != 0 || type.entity != EntityType.VILLAGER)) return false;
         CombatMob mob = CombatMob.resolve(world,wire,(int)row[0],type.name,type.maxHealth);
         if (mob == null) return false;
         var entity = mob.update(row,0,NativeBridge.unsafeTicks(),type);

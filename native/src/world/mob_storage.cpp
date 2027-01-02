@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <set>
 
 #include "miniz.h"
 
@@ -37,6 +38,7 @@ constexpr char kCommands[] = "MCMOB13\n";
 // Version 14 reserves origin 7 for verified potion offspring. The shape of
 // each row is unchanged. Never reinterpret an invalid earlier origin as valid.
 constexpr char kTrial[] = "MCMOB14\n";
+constexpr char kVillagers[] = "MCMOB15\n";
 constexpr char kPotions[] = "MCMOB12\n";
 constexpr char kHead[] = "MCMOB11\n";
 constexpr char kAngry[] = "MCMOB10\n";
@@ -52,6 +54,9 @@ constexpr char kLegacy[] = "MCMOBS1\n";
 constexpr std::size_t kMagicBytes = 8;
 constexpr std::size_t kNameLimit = 4096;
 constexpr std::size_t kMaxSize = 128 + (kNameLimit + 164 + 7 * PotionTimers::count + max_head_bytes) * kCapacity + 26 * end::kMaxCrystals + 56 * end::kMaxBreaths;
+
+constexpr std::size_t kMaxVillageSize = kMaxSize + 12 + villager::max_sites * 9 +
+        kCapacity * (villager::max_book + 64);
 
 struct Reader {
     const std::uint8_t* current;
@@ -75,6 +80,8 @@ void append(Bytes& bytes, const T& value) {
     bytes.insert(bytes.end(), data, data + sizeof(T));
 }
 
+#include "villager_storage.inl"
+
 bool valid(const Record& record) {
     const auto& s = record.state;
     return !record.name.empty() && record.name.size() <= kNameLimit &&
@@ -89,7 +96,9 @@ bool valid(const Record& record) {
         s.age_ticks >= 0 && s.attack_cooldown >= 0 && s.out_of_range_ticks >= 0 && s.glow_ticks >= 0 &&
         s.fire_ticks >= 0 && s.head.valid() && s.tipped.valid() && s.explosive.valid() && (!s.explosive.changed() || record.name=="creeper") &&
         s.growth_ticks <= breeding::growth && (!s.growth_ticks || s.hatched) && s.hatched <= 3 &&
-        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::potion &&
+        (s.hatched <= 1 || record.name == "chicken") && s.origin <= Origin::village &&
+        (s.origin != Origin::village || (record.name == "villager" && record.net_type == villager::type &&
+            !s.hatched && !s.love_ticks && !s.cooldown)) &&
         (s.origin != Origin::potion || (!s.hatched && !s.cooldown && !s.love_ticks &&
             ((record.name == "silverfish" && record.net_type == 114 && s.health <= 8) ||
              (record.name == "slime" && record.net_type == 117 && s.health <= 4)))) &&
@@ -264,16 +273,22 @@ std::filesystem::path save_path(const char* world_directory, int dimension) {
 }
 
 bool load_records(const std::filesystem::path& path, int dimension, std::vector<Record>& records, bool* defeated,
-                  end::Arena* arena) {
+                  end::Arena* arena, villager::Settlements* settlements) {
     if (path.empty() || !records.empty()) return false;
     if (!std::filesystem::exists(path)) return true;
     const auto size = std::filesystem::file_size(path);
-    if (size < kMagicBytes + 4 || size > kMaxSize) return false;
-    Bytes bytes(static_cast<std::size_t>(size));
+    if (size < kMagicBytes + 4 || size > kMaxVillageSize) return false;
     std::ifstream input(path, std::ios::binary);
+    if (size > kMaxSize) {
+        char magic[kMagicBytes];
+        if (!input.read(magic,kMagicBytes) || std::memcmp(magic,kVillagers,kMagicBytes)) return false;
+        input.seekg(0);
+    }
+    Bytes bytes(static_cast<std::size_t>(size));
     if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
     const bool legacy = !std::memcmp(bytes.data(), kLegacy, kMagicBytes);
-    const bool trial = !std::memcmp(bytes.data(), kTrial, kMagicBytes);
+    const bool village = !std::memcmp(bytes.data(), kVillagers, kMagicBytes);
+    const bool trial = village || !std::memcmp(bytes.data(), kTrial, kMagicBytes);
     const bool commands = trial || !std::memcmp(bytes.data(), kCommands, kMagicBytes);
     const bool potions = commands || !std::memcmp(bytes.data(), kPotions, kMagicBytes);
     const bool gear = potions || !std::memcmp(bytes.data(), kHead, kMagicBytes);
@@ -311,7 +326,11 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
     for (std::uint32_t i = 0; i < count; ++i) {
         if (!decode(reader, legacy, effects, hatches, traits, combat, tipped, angry, gear, potions, commands, staged.emplace_back())) return false;
         if (!trial && staged.back().state.origin == Origin::potion) return false;
+        if (!village && staged.back().state.origin == Origin::village) return false;
+        if (village && !read_villager(reader,staged.back())) return false;
     }
+    villager::Settlements houses;
+    if (village && (!settlements || !read_houses(reader,houses) || !valid_villagers(staged,dimension,houses))) return false;
     end::Arena staged_arena;
     if (extended && !decode_arena(reader, staged_arena)) return false;
     if (reader.remaining) return false;
@@ -332,12 +351,13 @@ bool load_records(const std::filesystem::path& path, int dimension, std::vector<
         }
     }
     if (defeated) *defeated = killed != 0;
+    if (settlements) *settlements = std::move(houses);
     records.swap(staged);
     return true;
 }
 
 bool save_records(const std::filesystem::path& path, int dimension, const std::vector<Record>& records, bool defeated,
-                  const end::Arena* arena) {
+                  const end::Arena* arena, const villager::Settlements* settlements) {
     if (path.empty() || records.size() > kCapacity) return false;
     const auto bound = std::count_if(records.begin(), records.end(), [](const Record& r) {
         return r.state.origin == Origin::end_battle;
@@ -350,7 +370,9 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
     if (!battle && records.empty() && dimension && !std::filesystem::exists(path)) return true;
     Bytes bytes;
     bytes.reserve(20 + records.size() * 100);
-    const bool trial = std::any_of(records.begin(), records.end(), [](const Record& row) {
+    const bool village = settlements && settlements->persistent();
+    if (village && !valid_villagers(records,dimension,*settlements)) return false;
+    const bool trial = village || std::any_of(records.begin(), records.end(), [](const Record& row) {
         return row.state.origin == Origin::potion;
     });
     const bool commands = trial || std::any_of(records.begin(), records.end(), [](const Record& row) {
@@ -379,14 +401,14 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
             [](const Record& row){ return row.state.hatched != 0; });
     const bool effects = hatches || std::any_of(records.begin(),records.end(),
             [](const Record& row){ return row.state.glow_ticks > 0; });
-    const char* magic = trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
+    const char* magic = village ? kVillagers : trial ? kTrial : commands ? kCommands : potions ? kPotions : gear ? kHead : angry ? kAngry : tipped ? kTipped : combat ? kCombat : extended ? kArena : battle ? kBattle : traits ? kTraits : hatches ? kHatched : effects ? kEffects : kMagic;
     bytes.insert(bytes.end(), magic, magic + kMagicBytes);
     append(bytes, dimension);
     if (combat) append(bytes,static_cast<std::uint8_t>(extended ? 7 : battle ? 6 : 5));
     if (battle) append(bytes, static_cast<std::uint8_t>(defeated));
     append(bytes, static_cast<std::uint32_t>(records.size()));
     for (const auto& row : records) {
-        if (!valid(row)) return false;
+        if (!valid(row) || (!village && (row.state.villager_data || row.state.origin == Origin::village))) return false;
         encode(bytes, row);
         if (effects) append(bytes, row.state.glow_ticks);
         if (hatches) {
@@ -439,7 +461,9 @@ bool save_records(const std::filesystem::path& path, int dimension, const std::v
                 if (head.item) bytes.insert(bytes.end(),head.item->begin(),head.item->end());
             }
         }
+        if (row.state.villager_data) write_villager(bytes,*row.state.villager_data);
     }
+    if (village) write_houses(bytes,*settlements);
     if (extended) encode_arena(bytes,*arena);
     append(bytes, static_cast<std::uint32_t>(mz_crc32(MZ_CRC32_INIT, bytes.data(), bytes.size())));
     std::filesystem::create_directories(path.parent_path());

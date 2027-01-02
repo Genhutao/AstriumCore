@@ -69,7 +69,7 @@ struct Search {
     int open = 0, total = 0, expanded = 0;
 
     bool plan(const mc_chunk_store* store, motion::Size size, const State& mob,
-              double target_x, double target_y, double target_z, Route& path) {
+              double target_x, double target_y, double target_z, Route& path, bool adjacent = false) {
         open = total = expanded = 0;
         path.cursor = path.count = path.stall = 0;
         if (!(size.radius <= 1 && size.height <= 4)) return false;
@@ -101,7 +101,11 @@ struct Search {
             const Node& n = nodes[current];
             if (best[index(n.x, n.z)] != current) continue;
             ++expanded;
-            if (n.x == gx && n.z == gz && std::abs(n.y - target_y) <= 1.25) {
+            // A worker uses a block from the side. The centre of a job site
+            // (e.g. the inside of a composter) may have no reachable footing.
+            const bool at_goal=n.x==gx && n.z==gz;
+            const bool beside=adjacent && std::abs(n.x-gx)+std::abs(n.z-gz)==1;
+            if ((at_goal || beside) && std::abs(n.y - target_y) <= 1.25) {
                 int count = 0;
                 for (int i = current; i >= 0; i = nodes[i].parent) {
                     if (count == Route::capacity) return false;
@@ -163,7 +167,7 @@ struct Heading {
 
 inline Heading steer(const mc_chunk_store* store, motion::Size size, const State& mob,
                      double x, double y, double z, Route& path, Budget& budget,
-                     std::uint32_t id, int slot) {
+                     std::uint32_t id, int slot, bool adjacent = false) {
     path.track(mob, x, y, z);
     if (motion::length_sq(x - mob.x, z - mob.z) <= 1.000001 && std::abs(y - mob.y) <= 1.25) {
         path.cancel();
@@ -171,7 +175,7 @@ inline Heading steer(const mc_chunk_store* store, motion::Size size, const State
     }
     if (mob.on_ground && path.stall >= 4 && !path.active() && !path.retry && budget.start(slot)) {
         static thread_local Search scratch;
-        const bool found = scratch.plan(store, size, mob, x, y, z, path);
+        const bool found = scratch.plan(store, size, mob, x, y, z, path, adjacent);
         budget.expanded += scratch.expanded;
         path.retry = found ? 6 : 24 + static_cast<int>(id % 11);
     }

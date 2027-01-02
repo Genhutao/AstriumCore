@@ -485,6 +485,16 @@ public final class NativeBridge {
     /** As worldSummon, with a validated command-source dimension (0, 1, 2). */
     public static native int worldSummonInDimension(String type, double x, double y, double z, int dimension);
 
+    /** revision, stable UUID high/low, appearance, profession, level, XP, restocks. */
+    public static native long[] villagerInfo(int dimension, int wire);
+    public static native long villagerMemory(int dimension, int wire, int key, int action, long position);
+    public static native boolean villagerShake(int dimension, int wire);
+    public static native boolean villagerTrading(int dimension, int wire, int playerWire);
+    public static native int villagerWire(int dimension, long uuidHigh, long uuidLow);
+    public static native byte[] villagerBook(int dimension, int wire, long revision);
+    public static native long villagerEdit(int dimension, int wire, long revision, int appearance, int profession,
+                                           int level, int experience, int restocks, byte[] book);
+
     /** Infested on an accepted hit (limit -1), or Oozing on death (max entity cramming). */
     public static native int trialOffspring(int dimension, int limit, double x, double y, double z,
                                             double width, double height, float yaw, float pitch);

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include "mob_lifecycle.h"
 #include "mob_head.h"
+#include "villager.h"
 #include "mob_potions.h"
 #include "creeper.h"
 #include "end_arena.h"
@@ -31,6 +32,7 @@ struct State {
     // entity uses combat_state::fire_until_tick, shared with Bukkit.
     int fire_ticks = 0;
     HeadState head;
+    std::shared_ptr<villager::Profile> villager_data;
     creeper::Settings explosive;
     // Newborns (egg or breeding) keep their remaining loaded growth ticks.
     // Chickens additionally remember their cold/temperate/warm variant.
@@ -54,8 +56,8 @@ struct Record {
 
 std::filesystem::path save_path(const char* world_directory, int dimension);
 bool load_records(const std::filesystem::path& path, int dimension, std::vector<Record>& records, bool* defeated = nullptr,
-                  end::Arena* arena = nullptr);
+                  end::Arena* arena = nullptr, villager::Settlements* settlements = nullptr);
 bool save_records(const std::filesystem::path& path, int dimension, const std::vector<Record>& records, bool defeated = false,
-                  const end::Arena* arena = nullptr);
+                  const end::Arena* arena = nullptr, const villager::Settlements* settlements = nullptr);
 
 } // namespace mc::mobs

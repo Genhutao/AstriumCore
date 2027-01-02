@@ -28,7 +28,8 @@ final class TradePlan {
     private ItemStack[] items;
     private long blocked;
     private ItemStack cursor;
-    private int selected, increase, experience;
+    private int selected, increase, experience, villagerXP, completed;
+    private VillagerBook.Purchase purchase;
     private MerchantRecipe source;
     private boolean committed;
 
@@ -168,8 +169,9 @@ final class TradePlan {
             primary = match.primary();
             source = match.recipe();
             offer = new MerchantRecipe(source);
+            // The permanent recipe omits the current player's discount.
+            offer.setSpecialPrice(source.getSpecialPrice());
         }
-        int completed = 0;
         do {
             if (offer.getUses() >= offer.getMaxUses() || !TradeMenu.matches(offer, inputs, primary)) break;
             if (!fits(button, mode, offer.getResult())) break;
@@ -195,8 +197,12 @@ final class TradePlan {
                 ++increase;
                 offer.setUses(offer.getUses() + 1);
             }
+            int priceXP = Math.max(0, accepted.getVillagerExperience());
+            if (priceXP > Integer.MAX_VALUE - villagerXP) return false;
+            villagerXP += priceXP;
             if (event.isRewardingExp()) {
-                int xp = Math.max(0, accepted.getVillagerExperience());
+                int xp = view.book.resident == null ? priceXP
+                        : java.util.concurrent.ThreadLocalRandom.current().nextInt(3, 7);
                 if (xp > Integer.MAX_VALUE - experience) return false;
                 experience += xp;
             }
@@ -216,7 +222,19 @@ final class TradePlan {
             MenuImage.writeStack(out, 0, inputs[0]);
             MenuImage.writeStack(out, 1, inputs[1]);
             MenuImage.writeStack(out, MenuImage.CURSOR, cursor);
-            return InventoryBridge.exchange(view.entity, before.bytes, bytes.toByteArray(), this, experience);
+            var resident = view.book.resident;
+            int reward = experience;
+            if (resident != null && completed > 0) {
+                purchase = resident.prepare(view, source, increase, villagerXP, completed);
+                if (purchase == null) return false;
+                int threshold = VillagerCatalog.threshold(resident.state.level());
+                if (experience > 0 && resident.state.level() < 5 && resident.state.experience() < threshold &&
+                        purchase.xp() >= threshold) reward += 5;
+            }
+            boolean paid = InventoryBridge.exchange(view.entity, before.bytes, bytes.toByteArray(), this, reward);
+            if (paid && resident != null && completed > 0)
+                view.player.playSound(resident.actor.getLocation(), "minecraft:entity.villager.trade", 1f, 1f);
+            return paid;
         } catch (IOException problem) {
             throw new UncheckedIOException(problem);
         }
@@ -241,9 +259,10 @@ final class TradePlan {
                         changed |= 1L << i;
                     }
                     if (!inventory.unchangedContainerAliases(borrowed, changed)) return false;
+                    if (purchase != null && !purchase.commit()) return false;
                     inventory.publishContainerItems(items, changed);
                     view.selected = selected;
-                    if (increase > 0) source.setUses(source.getUses() + increase);
+                    if (completed > 0) view.book.charge(source, increase);
                     committed = true;
                     return true;
                 } finally { inventory.restoreContainerAliases(borrowed, committed ? changed : 0); }

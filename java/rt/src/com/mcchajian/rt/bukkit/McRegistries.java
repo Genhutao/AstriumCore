@@ -28,6 +28,9 @@ public enum McRegistries implements RegistryAccess {
         if (type.equals(org.bukkit.loot.LootTables.class)) return (Registry<T>) Registry.LOOT_TABLES;
         if (type.equals(org.bukkit.Material.class)) return (Registry<T>) Registry.MATERIAL;
         if (type.equals(org.bukkit.Particle.class)) return (Registry<T>) Registry.PARTICLE_TYPE;
+        if (type.equals(org.bukkit.entity.memory.MemoryKey.class)) return (Registry<T>) Registry.MEMORY_MODULE_TYPE;
+        if (type.equals(org.bukkit.entity.Villager.Type.class)) return (Registry<T>) Registry.VILLAGER_TYPE;
+        if (type.equals(org.bukkit.entity.Villager.Profession.class)) return (Registry<T>) Registry.VILLAGER_PROFESSION;
         if (type.equals(org.bukkit.Sound.class)) return (Registry<T>) Registry.SOUND_EVENT;
         if (type.equals(org.bukkit.Statistic.class)) return (Registry<T>) Registry.STATISTIC;
         if (type.equals(org.bukkit.attribute.Attribute.class)) return (Registry<T>) Registry.ATTRIBUTE;
@@ -56,6 +59,9 @@ public enum McRegistries implements RegistryAccess {
         if (key.equals(RegistryKey.GAME_RULE)) return (Registry<T>) Registry.GAME_RULE;
         if (key.equals(RegistryKey.JUKEBOX_SONG)) return (Registry<T>) Registry.JUKEBOX_SONG;
         if (key.equals(RegistryKey.PARTICLE_TYPE)) return (Registry<T>) Registry.PARTICLE_TYPE;
+        if (key.equals(RegistryKey.MEMORY_MODULE_TYPE)) return (Registry<T>) Registry.MEMORY_MODULE_TYPE;
+        if (key.equals(RegistryKey.VILLAGER_TYPE)) return (Registry<T>) Registry.VILLAGER_TYPE;
+        if (key.equals(RegistryKey.VILLAGER_PROFESSION)) return (Registry<T>) Registry.VILLAGER_PROFESSION;
         if (key.equals(RegistryKey.SOUND_EVENT)) return (Registry<T>) Registry.SOUND_EVENT;
         if (key.equals(RegistryKey.ATTRIBUTE)) return (Registry<T>) Registry.ATTRIBUTE;
         if (key.equals(RegistryKey.BIOME)) return (Registry<T>) Registry.BIOME;

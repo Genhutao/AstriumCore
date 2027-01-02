@@ -23,6 +23,7 @@
 #include "end_layout.h"
 #include "nether_fortress.h"
 #include "worldgen_sites.h"
+#include "villager_sites.h"
 #include "structure_starts.h"
 #include "nearest_site.h"
 #include "../bridge/attrs.h"
@@ -511,6 +512,8 @@ struct BlockPalette {
     std::uint16_t prismarine_bricks = 0;
     std::uint16_t dark_prismarine = 0;
     std::uint16_t sea_lantern = 0;
+    std::uint16_t village_head = 0, village_foot = 0;
+    std::uint16_t jobs[std::size(mc::mobs::villager::stations)]{};
     bool ok = false;
 };
 
@@ -536,6 +539,17 @@ const BlockPalette& palette() {
     static const BlockPalette p = [] {
         BlockPalette out;
         out.bedrock = default_state_of("bedrock");
+        {
+            const char* keys[] = {"facing","occupied","part"};
+            const char* vals[] = {"north","false","foot"};
+            out.village_foot = state_with("red_bed",keys,vals,3,0);
+            vals[2] = "head";
+            out.village_head = state_with("red_bed",keys,vals,3,0);
+            for (std::size_t i=0; i<std::size(out.jobs); ++i) {
+                const auto* key = mc::mobs::villager::stations[i];
+                if (key) out.jobs[i] = default_state_of(key);
+            }
+        }
         out.stone = default_state_of("stone");
         out.dirt = default_state_of("dirt");
         out.grass = default_state_of("grass_block");
@@ -2133,6 +2147,17 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
         // 6) 室内火把（中心地板上方 1 格）。
         emit_at(clx, by + 1, clz, p.torch);
+        // Furnish the side aisles without changing the entrance, central
+        // walkway or any crops. Older saved houses are never rewritten.
+        if (terrain.structure_protocol >= 477 && p.village_head && p.village_foot) {
+            constexpr auto& crafts = mc::mobs::villager::craftsmen;
+            auto other = crafts[terrain.roll(47,617)%crafts.size()];
+            for (int side : {-1,1}) {
+                emit_at(clx+side,by+1,clz-1,p.village_head);
+                emit_at(clx+side,by+1,clz,p.village_foot);
+                emit_at(clx+side,by+1,clz+1,p.jobs[side < 0 ? 5 : other]);
+            }
+        }
         // 7) 农田：clx+3..clx+4 × clz-3..clz+3（2x7）；水格 (clx+3, by, clz)；
         //    其余为湿润耕地（moisture=7）；dx=0 列 6 格成熟小麦（age=7）；
         //    dx=1 列按 dz 分带：胡萝卜（dz -3..-1，age=7）、马铃薯（dz 0..1，age=7）、
