@@ -11,8 +11,8 @@
 
 namespace mob_fixture {
 inline bool warped = false;
-inline std::shared_ptr<const mc::chunkdata::Spawners> cages;
-inline unsigned writes = 0;
+inline std::shared_ptr<const mc::chunkdata::Spawners> cages, adjacent;
+inline unsigned writes = 0, lookups = 0;
 inline std::shared_ptr<const mc::chunkdata::Bytes> end_city;
 }
 
@@ -37,20 +37,39 @@ bool read(const mc_chunk_store* store, int x, int z, Snapshot& out) {
     return true;
 }
 bool has_spawners(const mc_chunk_store* s) noexcept {
-    return s && mob_fixture::cages;
+    return s && (mob_fixture::cages || mob_fixture::adjacent);
 }
 std::shared_ptr<const Spawners> spawners_in(const mc_chunk_store* s, int x, int z, bool) {
-    if (x || z || !has_spawners(s) || !mc_store_chunk_is_loaded(s,x,z)) return {};
-    return mob_fixture::cages;
+    ++mob_fixture::lookups;
+    if (x<0 || x>1 || z || !has_spawners(s) || !mc_store_chunk_is_loaded(s,x,z)) return {};
+    return x ? mob_fixture::adjacent : mob_fixture::cages;
 }
 bool set_spawner_delay(mc_chunk_store* store, const Spawner& expected, int delay) {
-    const auto before = spawners_in(store,0,0);
-    if (!before || before->front().data != expected.data || before->front().delay != expected.delay)
-        return false;
-    auto next = std::make_shared<Spawners>(*before);
-    next->front().delay = delay;
-    mob_fixture::cages = std::move(next);
+    auto& before=(expected.x>>4) ? mob_fixture::adjacent : mob_fixture::cages;
+    if (!store || !before) return false;
+    for (std::size_t i=0; i<before->size(); ++i) {
+        const auto& row=(*before)[i];
+        if (row.data!=expected.data || row.delay!=expected.delay || row.instance!=expected.instance) continue;
+        auto next=std::make_shared<Spawners>(*before);
+        (*next)[i].delay=delay;
+        before=std::move(next);
+        ++mob_fixture::writes;
+        return true;
+    }
+    return false;
+}
+void advance_spawners(mc_chunk_store*, int x, int, const Spawners& expected,
+                      std::span<const std::uint16_t> indices) {
+    auto& before=x ? mob_fixture::adjacent : mob_fixture::cages;
+    if (!before) return;
+    auto next=std::make_shared<Spawners>(*before);
+    for (auto i : indices) {
+        const auto& old=expected.at(i);
+        auto& row=next->at(i);
+        if (row.instance==old.instance && row.data==old.data && row.delay==old.delay && row.delay>0)
+            --row.delay;
+    }
+    before=std::move(next);
     ++mob_fixture::writes;
-    return true;
 }
 } // namespace mc::chunkdata

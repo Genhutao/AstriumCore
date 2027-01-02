@@ -116,6 +116,16 @@ struct Mob : mc::mobs::State {
     bool pending_spawn = false;
 };
 
+// Storage is reused, but membership is rebuilt from this tick's players.
+// Keep a coordinate cursor instead of retaining stale tile handles.
+struct CageSweep {
+    using Chunk = std::pair<int,int>;
+    std::vector<Chunk> centers, nearby;
+    Chunk resume{};
+    std::size_t row{};
+    bool paused{};
+};
+
 struct MobWorld {
     Mob mobs[kMaxMobs];
     int spawn_protocol = 774;
@@ -128,6 +138,7 @@ struct MobWorld {
     std::vector<mc::mobs::PotionPulse> potions;
     std::vector<mc::mobs::enderman::Request> attention;
     mc::mobs::SkyConditions weather;
+    CageSweep cages;
     std::vector<mc::mobs::Record> pending;
     std::vector<std::pair<std::uint32_t,std::uint32_t>> births;
     mc::mobs::Breed breeding;
@@ -909,14 +920,10 @@ bool cage_range(const mc::chunkdata::Spawner& row, const mc_mob_player& player) 
 // Bound the work by the active players' 16-block neighbourhood, never load
 // remote chunks and keep no pointers to mobs across synchronous listeners.
 void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_player* players,
-               int count, mc::mobs::SpawnGate gate) {
+               int count, mc::mobs::SpawnGate gate, int& attempts) {
     using namespace mc::mobs;
     using namespace mc::mobs::motion;
     auto* store = world.store;
-    if (row.delay > 0) {
-        (void)mc::chunkdata::set_spawner_delay(store,row,row.delay-1);
-        return;
-    }
     const auto* def = mc_mob_type_by_id(row.entity_type);
     if (!def) return;
     const auto reset = [&] {
@@ -945,7 +952,8 @@ void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_
     const int lower = tall ? -64 : 0;
     const int upper = tall ? 320 : 256;
     bool reserved = false;
-    for (int attempt=0;attempt<row.count && world.count<kTotalCap;++attempt) {
+    for (int attempt=0;attempt<row.count && attempts>0 && world.count<kTotalCap;++attempt) {
+        --attempts;
         const auto random_axis = [&](int origin) {
             const double left = rng_unit(world), right = rng_unit(world);
             return origin + .5 + radius * (left-right);
@@ -981,29 +989,7 @@ void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_
     }
 }
 
-void tick_spawners(MobWorld& world, const mc_mob_player* players, int count, mc::mobs::SpawnGate gate) {
-    if (!players || count<=0 || !world.writable || !mc::chunkdata::has_spawners(world.store) ||
-        !mc::rules::enabled(mc::rules::Id::SpawnMonsters)) return;
-    for (int i=0;i<count;++i) {
-        const auto& p = players[i];
-        if (!(std::abs(p.x)<30000016 && std::abs(p.z)<30000016)) continue;
-        const int px = static_cast<int>(std::floor(p.x))>>4, pz = static_cast<int>(std::floor(p.z))>>4;
-        for (int cx=px-1;cx<=px+1;++cx) for (int cz=pz-1;cz<=pz+1;++cz) {
-            auto rows = mc::chunkdata::spawners_in(world.store,cx,cz,true);
-            if (!rows) continue;
-            for (const auto& row : *rows) {
-                if (!row.data || row.delay < -1 || row.entity_type < 0 ||
-                    (row.x>>4)!=cx || (row.z>>4)!=cz || !cage_range(row,p))
-                    continue;
-                // Two viewers advance a shared timer only once.
-                if (std::any_of(players,players+i,[&](const auto& other) { return cage_range(row,other); }))
-                    continue;
-                tick_cage(world,row,players,count,gate);
-            }
-        }
-    }
-}
-
+#include "spawner_tick.inl"
 #include "land_spawn.inl"
 
 // The standalone C probe uses its original deterministic clock-only policy.
@@ -1169,6 +1155,7 @@ void mc_mobs_shutdown(void) {
         world.pending.clear();
         world.settlements = {};
         world.district = {};
+        world.cages = {};
         world.city = {};
         world.unanchored.clear();
         world.wither_events.clear();

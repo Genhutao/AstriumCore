@@ -22,7 +22,7 @@ inline constexpr int kType = 9; // 774 block_entity_type minecraft:mob_spawner
 inline constexpr char kId[] = "minecraft:mob_spawner";
 inline constexpr char kBlaze[] = "minecraft:blaze";
 inline constexpr int kBlazeType = 14, kEmptyType = -1, kUnsupported = -2;
-inline constexpr std::size_t kMaxRows = 256;
+inline constexpr std::size_t kMaxRows = chunkdata::kMaxSpawnerRows;
 inline constexpr char kList[] = "block_entities";
 
 bool read(const mc_chunk_store*, Pos, Bytes&);

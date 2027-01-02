@@ -51,7 +51,8 @@ void check(bool ok, const char* text, int line) {
 void reset() {
     mob_fixture::cages.reset();
     mob_fixture::warped = false;
-    mob_fixture::writes = 0;
+    mob_fixture::adjacent.reset();
+    mob_fixture::writes = mob_fixture::lookups = 0;
     for (auto& w : worlds) w = {};
     CHECK(mc_mobs_init(worlds) == 0);
     mc_mobs_set_natural_spawning(0);
@@ -280,6 +281,76 @@ void cages(const char* dir) {
     CHECK(mc_mobs_load(dir)==1);
     step();
     CHECK(!candidates && only(14).wire_id!=spawned.wire_id);
+}
+
+void cage_batches() {
+    using namespace mc::chunkdata;
+    reset();
+    const auto rows=[](int size,int delay) {
+        auto out=std::make_shared<Spawners>();
+        for (int i=0;i<size;++i) {
+            auto& row=out->emplace_back();
+            row.x=i%16; row.y=65; row.z=i/16;
+            row.delay=delay; row.entity_type=14;
+            row.data=std::make_shared<Bytes>(3);
+        }
+        return out;
+    };
+    auto& active=mob_fixture::cages;
+    active=rows(256,200);
+    std::vector<mc_mob_player> people(512);
+    for (int i=0;i<512;++i) people[i]={i+1,8.5,67.,8.5};
+    int now=0;
+    const auto step=[&] {
+        tick(1,++now,&worlds[1],people.data(),static_cast<int>(people.size()),6000);
+    };
+    step();
+    CHECK(mob_fixture::lookups==9 && mob_fixture::writes==1);
+    for (const auto& row : *active) CHECK(row.delay==199);
+
+    // Viewers on both sides of a boundary must see a single timer, and a
+    // full stack of ready cages cannot suppress a lone adjacent one forever.
+    people.back().x=16.5;
+    auto adjacent=rows(1,80);
+    adjacent->front().x=16;
+    mob_fixture::adjacent=adjacent;
+    mob_fixture::lookups=0;
+    step();
+    CHECK(mob_fixture::lookups==12 && mob_fixture::writes==3);
+    CHECK(mob_fixture::adjacent->front().delay==79);
+    for (const auto& row : *active) CHECK(row.delay==198);
+    active=rows(256,-1);
+    for (int round=1;round<=4;++round) {
+        step();
+        CHECK(std::count_if(active->begin(),active->end(),[](const auto& row){return row.delay>0;})==round*64);
+    }
+    CHECK(mob_fixture::adjacent->front().delay==78);
+    step();
+    CHECK(mob_fixture::adjacent->front().delay==77);
+
+    // An event changes a later timer in the same chunk. Previously queued
+    // timers are visible to the callback and a stale row must be ignored.
+    auto group=rows(5,100);
+    group->at(2).delay=0;
+    group->at(2).x=8;
+    group->at(2).z=8;
+    active=group;
+    mob_fixture::adjacent.reset();
+    people.resize(1);
+    people[0].z=12.5;
+    for (int i=0;i<24 && !candidates;++i) {
+        tick(1,++now,&worlds[1],people.data(),1,6000,nullptr,[](int,int,int) {
+            ++candidates;
+            const auto before=mob_fixture::cages;
+            CHECK(before->at(0).delay==before->at(3).delay-1);
+            auto next=std::make_shared<Spawners>(*before);
+            next->at(3).data=std::make_shared<Bytes>(4);
+            next->at(3).delay=492;
+            mob_fixture::cages=next;
+            return false;
+        });
+    }
+    CHECK(candidates==1 && active->at(3).delay==492 && active->at(4).delay==active->at(0).delay);
 }
 
 void archers() {
@@ -679,6 +750,7 @@ int main(int argc, char** argv) {
     packs();
     shorelines();
     cages(argv[1]);
+    cage_batches();
     archers();
     combat(argv[1]);
     fuses(argv[1]);

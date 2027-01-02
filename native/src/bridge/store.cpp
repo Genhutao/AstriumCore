@@ -2466,10 +2466,33 @@ bool mc::chunkdata::set_spawner_delay(mc_chunk_store* store, const Spawner& expe
     auto& row = (*next)[static_cast<std::size_t>(it - extra.spawners->begin())];
     row.delay = delay;
     row.changed = true;
-    if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store),p.x>>4,p.z>>4) != MC_WS_OK) return false;
-    extra.spawners = std::move(next);
-    extra.replace_spawners = true;
-    return true;
+    return publish_spawner_timers(store,p.x>>4,p.z>>4,extra,std::move(next));
+}
+
+// A listener can replace a neighbour while the simulation holds an older
+// snapshot. Compare each requested row and skip only the cells that changed.
+void mc::chunkdata::advance_spawners(mc_chunk_store* store, int cx, int cz, const Spawners& expected,
+                                     std::span<const std::uint16_t> indices) {
+    auto* chunk = store ? lookup_chunk(store,cx,cz) : nullptr;
+    if (!chunk || indices.empty()) return;
+    std::unique_lock guard(store->metadata.mutex);
+    auto& extra = chunk->extras;
+    if (extra.invalid_spawners || !extra.spawners) return;
+    std::shared_ptr<Spawners> next;
+    for (const auto i : indices) {
+        if (i >= expected.size() || i >= extra.spawners->size()) continue;
+        const auto& before = expected[i];
+        const auto& row = next ? (*next)[i] : (*extra.spawners)[i];
+        if (row.delay <= 0 || row.entity_type < 0 || row.instance != before.instance ||
+            row.delay != before.delay || !row.data || row.data != before.data ||
+            (row.x>>4) != cx || (row.z>>4) != cz ||
+            mc_store_get(store,row.x,row.y,row.z) != spawners::state()) continue;
+        if (!next) next = std::make_shared<Spawners>(*extra.spawners);
+        auto& changed = (*next)[i];
+        --changed.delay;
+        changed.changed = true;
+    }
+    if (next) (void)publish_spawner_timers(store,cx,cz,extra,std::move(next));
 }
 
 bool mc::chunkdata::set_values(mc_chunk_store* store, int cx, int cz, Bytes bytes) {

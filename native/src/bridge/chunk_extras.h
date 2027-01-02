@@ -69,6 +69,7 @@ struct Spawner {
     std::uint64_t instance = next_tile_instance();
 };
 using Spawners = std::vector<Spawner>;
+inline constexpr std::size_t kMaxSpawnerRows = 256;
 
 // Lives with store_chunk, including lazy chunks. The save plan retains immutable
 // bytes after it releases the store lock. Invalid source fields stay opaque.
@@ -127,6 +128,8 @@ bool set_gateway(mc_chunk_store* store, int x, int y, int z, std::uint64_t insta
                  const Bytes& expected, Bytes proposal);
 bool set_gateway(mc_chunk_store* store, int x, int y, int z, const Bytes& expected, Bytes proposal);
 bool set_spawner_delay(mc_chunk_store* store, const Spawner& expected, int delay);
+void advance_spawners(mc_chunk_store* store, int cx, int cz, const Spawners& expected,
+                      std::span<const std::uint16_t> indices);
 bool has_spawners(const mc_chunk_store* store) noexcept;
 std::shared_ptr<const Spawners> spawners_in(const mc_chunk_store* store, int cx, int cz, bool active_only = false);
 bool set_time(mc_chunk_store* store, int cx, int cz, std::int64_t ticks);

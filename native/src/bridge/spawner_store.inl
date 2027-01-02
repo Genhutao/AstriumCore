@@ -83,3 +83,11 @@ void note_spawner_change(mc_chunk_store& store, store_chunk& chunk, mc::spawners
     extra.spawners = std::move(rows);
     index_spawners(store,chunk);
 }
+
+bool publish_spawner_timers(mc_chunk_store* store, int cx, int cz, mc::chunkdata::Snapshot& extra,
+                            std::shared_ptr<mc::chunkdata::Spawners> rows) {
+    if (mc_world_dirty_mark_chunk_dim(mc_store_dimension(store),cx,cz) != MC_WS_OK) return false;
+    extra.spawners = std::move(rows);
+    extra.replace_spawners = true;
+    return true;
+}
