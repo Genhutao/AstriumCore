@@ -125,6 +125,10 @@ def body_has(body: bytes, text: str) -> bool:
 
 
 class Bot(threading.Thread):
+    # A load driver may consume a run of complete, fixed-size frames directly.
+    # All other probes still see individual frames, including partial TCP reads.
+    frame_batch = None
+
     def __init__(self, port: int, index: int, name: str, log: list):
         super().__init__(daemon=True)
         self.port = port
@@ -160,21 +164,48 @@ class Bot(threading.Thread):
     def send(self, pid: int, body: bytes = b''):
         self.send_raw(vi(pid) + body)
 
+    def open_session(self):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=1)
+                break
+            except (ConnectionRefusedError, TimeoutError):
+                time.sleep(0.05)
+        else:
+            raise RuntimeError('host not ready')
+        self.sock.settimeout(0.2)
+        name = self.name.encode()
+        self.send(0, vi(PROTOCOL) + mcstr('localhost') + struct.pack('>HB', self.port, 2))
+        self.send(0, vi(len(name)) + name + offline_uuid(self.name))
+
+    def consume_buffer(self, buf):
+        # Received batches can contain hundreds of entity frames. Keep
+        # the unread suffix once per recv, not once per decoded packet.
+        consumed = 0
+        while consumed < len(buf):
+            if self.frame_batch is not None:
+                end = self.frame_batch(buf, consumed)
+                if end > consumed:
+                    consumed = end
+                    continue
+            try:
+                size, off = read_vi(buf, consumed)
+            except EOFError:
+                break  # incomplete outer VarInt
+            if size <= 0 or size > 8 * 1024 * 1024:
+                raise ValueError('frame size')
+            if len(buf) < off + size:
+                break  # incomplete frame body
+            consumed = off + size
+            self.handle_frame(buf[off:consumed])
+            if self.stop_evt.is_set():
+                break
+        return buf[consumed:]
+
     def run(self):
         try:
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                try:
-                    self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=1)
-                    break
-                except (ConnectionRefusedError, TimeoutError):
-                    time.sleep(0.05)
-            else:
-                raise RuntimeError('host not ready')
-            self.sock.settimeout(0.2)
-            name = self.name.encode()
-            self.send(0, vi(PROTOCOL) + mcstr('localhost') + struct.pack('>HB', self.port, 2))
-            self.send(0, vi(len(name)) + name + offline_uuid(self.name))
+            self.open_session()
             buf = b''
             while not self.stop_evt.is_set():
                 try:
@@ -183,24 +214,7 @@ class Bot(threading.Thread):
                     continue
                 if not chunk:
                     break
-                buf += chunk
-                # Received batches can contain hundreds of entity frames. Keep
-                # the unread suffix once per recv, not once per decoded packet.
-                consumed = 0
-                while consumed < len(buf):
-                    try:
-                        size, off = read_vi(buf, consumed)
-                    except EOFError:
-                        break  # incomplete outer VarInt
-                    if size <= 0 or size > 8 * 1024 * 1024:
-                        raise ValueError('frame size')
-                    if len(buf) < off + size:
-                        break  # incomplete frame body
-                    consumed = off + size
-                    self.handle_frame(buf[off:consumed])
-                    if self.stop_evt.is_set():
-                        break
-                buf = buf[consumed:]
+                buf = self.consume_buffer(buf + chunk)
         except Exception as exc:  # noqa: BLE001 - reported through JSON
             self.error = repr(exc)
             self.ready.set()

@@ -7,6 +7,8 @@ import math
 import multiprocessing
 import os
 import re
+import select
+import queue
 import statistics
 import struct
 import subprocess
@@ -91,6 +93,15 @@ def signed(n):
     return n if n < 2**31 else n - 2**32
 
 
+# Compiled repeats count contiguous relative movement frames without Python
+# callbacks for every tracked pair. Each iteration matches exactly one complete
+# wire frame, never a partial suffix, control message or compressed payload.
+_MOVE_RUNS = {(size, compressed): re.compile(
+    b'(?:' + re.escape(bytes([size]) + (b'\0' if compressed else b'')) +
+    rb'[\x33\x34\x36\x51].{%d})+' % (size - 1 - compressed), re.DOTALL)
+    for size in range(3, 17) for compressed in (0, 1)}
+
+
 class Player(fp.Bot):
     """Use the protocol probes' login, teleport, chunk ACK and heartbeat code.
 
@@ -99,6 +110,7 @@ class Player(fp.Bot):
     """
     def __init__(self, port, index, reference):
         super().__init__(port, index, f'Load{index:03d}', [])
+        self.reader = None
         self.started_at = 0
         self.initial_ms = self.join_ms = None
         self.down_bytes = self.play_packets = self.keepalives = self.batches = 0
@@ -116,6 +128,20 @@ class Player(fp.Bot):
     def run(self):
         self.started_at = now()
         super().run()
+
+    def frame_batch(self, buf, start):
+        size = buf[start]
+        if self.state != 'play' or not 3 <= size <= 16:
+            return start
+        match = _MOVE_RUNS[size, self.threshold is not None].match(buf, start)
+        if not match:
+            return start
+        length = match.end() - start
+        packets = length // (size + 1)
+        self.down_bytes += length
+        self.relative_packets += packets
+        self.play_packets += packets
+        return match.end()
 
     def handle_frame(self, raw):
         size = len(raw)
@@ -176,8 +202,67 @@ class Player(fp.Bot):
             self.complete.set()
 
     def check(self):
-        if self.error or self.kicked or not self.is_alive():
+        if self.reader is not None and self.reader.error:
+            raise RuntimeError(self.reader.error)
+        if self.error or self.kicked or not (self.reader or self).is_alive():
             raise RuntimeError((self.name, self.state, self.error, self.kicked, self.chunks))
+
+    def close(self):
+        if self.reader is None:
+            super().close()
+        else:
+            self.stop_evt.set()
+            if self.sock:
+                self.sock.close()
+
+
+class SharedReader(threading.Thread):
+    """One reader per driver. Every socket retains its own decoder, ACKs and heartbeat."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.pending = queue.SimpleQueue()
+        self.done = threading.Event()
+        self.error = None
+
+    def add(self, bot):
+        bot.reader = self
+        bot.started_at = now()
+        bot.open_session()
+        self.pending.put(bot)
+
+    def run(self):
+        clients = {}
+        tails = {}
+        try:
+            while not self.done.is_set():
+                while not self.pending.empty():
+                    bot = self.pending.get_nowait()
+                    clients[bot.sock] = bot
+                    tails[bot.sock] = b''
+                if not clients:
+                    self.done.wait(.001)
+                    continue
+                # Windows select supports up to 512 sockets. Load001 keeps a
+                # dedicated thread to complete the final stop handshake.
+                active, _, _ = select.select(list(clients), [], [], .005)
+                for sock in active:
+                    bot = clients[sock]
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        raise ConnectionError((bot.name, 'early EOF', bot.state))
+                    tails[sock] = bot.consume_buffer(tails[sock] + chunk)
+                    if bot.error or bot.kicked or bot.stop_evt.is_set():
+                        raise RuntimeError((bot.name, bot.error, bot.kicked))
+        except Exception:
+            self.error = traceback.format_exc()
+
+    def finish(self):
+        self.done.set()
+        if self.ident is not None:
+            self.join(timeout=3)
+            if self.is_alive():
+                raise TimeoutError('reader did not terminate')
+
 
 
 def freeze_random_ticks(folder):
@@ -254,14 +339,20 @@ def drive(conn, shard, port, folder, args):
     lo = shard * args.players // args.drivers
     hi = (shard + 1) * args.players // args.drivers
     bots = [Player(port, i + 1, reference) for i in range(lo, hi)]
+    reader = SharedReader() if args.poll_readers else None
     try:
         conn.send(('ready', None))
         joining = conn.recv()
+        if reader:
+            reader.start()
         for bot in bots:
             due = joining + (bot.index - 1) * args.join_gap_ms / 1000
             if due > now():
                 time.sleep(max(0, due - now()))
-            bot.start()
+            if reader and bot.index != 1:
+                reader.add(bot)
+            else:
+                bot.start()
         for bot in bots:
             while not bot.complete.wait(.05):
                 bot.check()
@@ -298,6 +389,7 @@ def drive(conn, shard, port, folder, args):
             paths.append((*bot.pos, dx, dz))
         origin = [len(b.centers) for b in bots]
         drift, dispatch = [], []
+        cpu_start = time.process_time()
         for tick in range(1, args.seconds * 20 + 1):
             due = start + tick / 20
             time.sleep(max(0, due - now()))
@@ -306,6 +398,7 @@ def drive(conn, shard, port, folder, args):
                 bot.check()
                 bot.move(x + dx * tick * .24, y, z + dz * tick * .24)
             dispatch.append((now() - due) * 1000)
+        cpu_seconds = time.process_time() - cpu_start
         conn.send(('moved', now()))
         distance = args.seconds * 20 * .24
         targets = [(math.floor((x + dx * distance) / 16), math.floor((z + dz * distance) / 16))
@@ -334,9 +427,14 @@ def drive(conn, shard, port, folder, args):
                 raise AssertionError(('no streaming after movement', row))
             if row['compression'] != (None if args.compression < 0 else args.compression):
                 raise AssertionError(('compression negotiation', row['compression']))
-        conn.send(('verified', dict(players=players, drift=drift, dispatch=dispatch)))
+        conn.send(('verified', dict(players=players, drift=drift, dispatch=dispatch,
+                                    cpu_seconds=cpu_seconds)))
         if conn.recv() != 'drain':
             return
+        if reader:
+            reader.finish()
+            if reader.error:
+                raise RuntimeError(reader.error)
         # Load001 remains online until the parent has verified the global count.
         for b in bots[int(shard == 0):]:
             b.close()
@@ -350,8 +448,10 @@ def drive(conn, shard, port, folder, args):
     except Exception:
         conn.send(('failed', traceback.format_exc()))
     finally:
+        if reader:
+            reader.finish()
         for bot in bots:
-            if bot.ident is not None:
+            if bot.ident is not None or bot.reader is not None:
                 bot.close()
         conn.close()
 
@@ -478,6 +578,7 @@ def run(args, folder, result):
         dispatch = worst_tick(groups, 'dispatch', args.seconds * 20)
         misses = sum(x > 50 for x in dispatch)
         result['movement'] = dict(host=sample_metrics(pre_move, post_move, end - start),
+                                  driver_cpu_s=round(sum(g['cpu_seconds'] for g in groups), 3),
                                   driver_lag_ms=distribution(drift), dispatch_ms=distribution(dispatch),
                                   driver_deadline_misses=misses, moves_per_client=len(drift),
                                   new_chunks=sum(row['chunks'] for row in players) - sum(initial))
@@ -532,6 +633,8 @@ def main():
     parser.add_argument('--players', type=int, default=8)
     parser.add_argument('--drivers', type=int, default=1,
                         help='independent client processes, sharing a monotonic movement schedule')
+    parser.add_argument('--poll-readers', action='store_true',
+                        help='multiplex client reception per driver instead of one thread per socket')
     parser.add_argument('--strict-drivers', action='store_true',
                         help='fail if the final move of any tick is dispatched over 50 ms late')
     parser.add_argument('--seconds', type=int, default=15)
@@ -546,9 +649,9 @@ def main():
     parser.add_argument('--verify-payloads', action='store_true',
                         help='disable random ticks in the staged copy and require identical initial chunks')
     args = parser.parse_args()
-    if not (1 <= args.players <= 256 and 5 <= args.seconds <= 600 and 2 <= args.view <= 12
+    if not (1 <= args.players <= 512 and 5 <= args.seconds <= 600 and 2 <= args.view <= 12
             and -1 <= args.compression <= 65535):
-        parser.error('players 1..256, seconds 5..600, view 2..12, compression -1..65535')
+        parser.error('players 1..512, seconds 5..600, view 2..12, compression -1..65535')
     if not 1 <= args.drivers <= min(32, args.players):
         parser.error('drivers 1..32 and no more than the player count')
     if args.join_gap_ms < 0 or (args.players - 1) * args.join_gap_ms > 60000:
@@ -558,7 +661,7 @@ def main():
     result = dict(protocol=fp.PROTOCOL, players_requested=args.players, seconds=args.seconds, route=args.route,
                   compression=args.compression, view=args.view, lite=args.lite, join_gap_ms=args.join_gap_ms,
                   chunk_cache_mib=args.chunk_cache_mib, light_cache_mib=args.light_cache_mib,
-                  drivers=args.drivers, strict_drivers=args.strict_drivers,
+                  drivers=args.drivers, strict_drivers=args.strict_drivers, poll_readers=args.poll_readers,
                   verify_payloads=args.verify_payloads,
                   host=hashlib.sha256(binary.read_bytes()).hexdigest())
     for library in ('mcchajian_bridge.dll', 'libmcchajian_bridge.so', 'libmcchajian_bridge.dylib'):
