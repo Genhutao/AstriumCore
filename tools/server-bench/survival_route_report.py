@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import csv
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -201,7 +202,10 @@ def read_attempt(journal):
              read_json(journal.parent / event['directory'] / 'results.json')) for event in entries]
     report = dict(attempt=first['id'], origin=first['origin'], source=first['source'],
                   status={0: 'complete', 3: 'failed', 4: 'open'}[status], runtime=runtime_key(first),
+                  journal_sha256=hashlib.sha256(raw).hexdigest(),
                   stages=[e['stage'] for e in entries], elapsed_s=events[-1].get('seconds', 0))
+    if status == 4:
+        report['unfinished'] = {k: events[-1].get(k) for k in ('event', 'leg', 'stage', 'directory')}
     if status == 3:
         report['failure'] = {k: events[-1].get(k) for k in ('stage', 'reason', 'detail')}
     return events, report, status, runs
@@ -221,7 +225,9 @@ def check_link(previous, following, origin):
           'journey requirements changed on resume')
 
 
-def audit(journal, *, previous=(), readbacks=None, tables=None, references=None, java=None):
+def audit(journal, *, previous=(), allow_interrupted=False, readbacks=None, tables=None,
+          references=None, java=None):
+    check(not allow_interrupted or previous, '--allow-interrupted needs at least one --previous journal')
     runs, attempts, seen = [], [], set()
     last_save = origin = None
     if previous and readbacks:
@@ -236,7 +242,11 @@ def audit(journal, *, previous=(), readbacks=None, tables=None, references=None,
             check(not previous or first['origin'] == 'fresh' and first['journey'],
                   'start a combined report at the fresh journey')
         else:
-            check(last_save and attempts[-1]['status'] == 'failed', 'expected a failed attempt with a checkpoint')
+            prior = attempts[-1]
+            interrupted = (allow_interrupted and prior['status'] == 'open'
+                           and prior['unfinished']['event'] == 'begin')
+            check(last_save and (prior['status'] == 'failed' or interrupted),
+                  'expected a failed attempt with a checkpoint, or an explicitly permitted interrupted leg')
             check_link(last_save, events, origin)
         runs.extend(new_runs)
         attempts.append(summary)
@@ -245,8 +255,8 @@ def audit(journal, *, previous=(), readbacks=None, tables=None, references=None,
                 last_save = entry
     report = dict(summary, performance=summarize_cpu(runs))
     if previous:
-        # Keep previous failures and the final resume explicit. These attempts
-        # must never be reported as a single unbroken fresh journey.
+        # Keep failed and interrupted attempts distinct. Neither is an
+        # uninterrupted fresh journey, even after a successful final resume.
         report.update(attempts=attempts, elapsed_s=sum(a['elapsed_s'] for a in attempts),
                       stages=[stage for a in attempts for stage in a['stages']])
     if runs:
@@ -260,6 +270,11 @@ def audit(journal, *, previous=(), readbacks=None, tables=None, references=None,
             report['stock'] = stock_rows(runs, readbacks, tables, references, java, siblings=bool(previous))
         else:
             check(not any((readbacks, tables, references, java)), 'this attempt has no archived wire data')
+    # Even with opt-in, earlier journals must be stable throughout the
+    # potentially lengthy stock readback. Do not close or rewrite any log.
+    for path, prior in zip(previous, attempts):
+        check(hashlib.sha256(path.read_bytes()).hexdigest() == prior['journal_sha256'],
+              'earlier journal changed during the combined audit', path)
     return report, status
 
 
@@ -269,6 +284,9 @@ def main():
     parser.add_argument('--previous', action='append', default=[], type=Path, metavar='JOURNAL',
                         help='Earlier failed attempts in order from the fresh world. '
                              'Use the same sibling readback directory name in every run.')
+    parser.add_argument('--allow-interrupted', action='store_true',
+                        help='Permit a prior journal that ends mid-leg. Keep it marked open and '
+                             'accept only the most recent verified save as the next source.')
     parser.add_argument('--out', required=True, type=Path, help='New report JSON file')
     for key in ('readbacks', 'tables', 'references', 'java'):
         parser.add_argument('--' + key, type=Path)
@@ -276,15 +294,21 @@ def main():
     if bool(args.java) != bool(args.references):
         parser.error('--java and --references must be specified together')
     check(not args.out.exists(), 'report already exists', args.out)
-    paths = {k: p.resolve() if p else None for k, p in vars(args).items() if k not in ('out', 'previous')}
-    report, status = audit(previous=[p.resolve() for p in args.previous], **paths)
+    if args.allow_interrupted and not args.previous:
+        parser.error('--allow-interrupted requires --previous')
+    paths = {k: p.resolve() if p else None for k, p in vars(args).items()
+             if k not in ('out', 'previous', 'allow_interrupted')}
+    report, status = audit(previous=[p.resolve() for p in args.previous],
+                           allow_interrupted=args.allow_interrupted, **paths)
     args.out.parent.mkdir(exist_ok=True, parents=True)
     with args.out.open('x', encoding='utf8') as output:
         json.dump(report, output, indent=2)
         output.write('\n')
     print('Verified', len(report['stages']), 'saves, attempt', report['status'], 'report', args.out)
     if 'attempts' in report:
-        print('Resumed journey, earlier failed attempts:', len(report['attempts']) - 1)
+        statuses = Counter(a['status'] for a in report['attempts'][:-1])
+        print('Resumed journey, earlier failed attempts:', statuses['failed'],
+              'earlier open attempts:', statuses['open'])
     if 'stock' in report:
         print('Stock readback', report['stock']['release'], report['stock']['totals'])
     if report['performance']:

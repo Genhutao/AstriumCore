@@ -19,7 +19,8 @@ from survival_route_entities import EntityPackets
 from survival_route_legacy import LegacyAdapter, LegacyClient
 from survival_route_metrics import REPORT, TICKS, tick_summary, validate
 from survival_route_probe import Route
-from survival_route_report import CombatEvidence, check_link
+from survival_route_report import CombatEvidence, audit, check_link
+from survival_supplies import worksite_targets
 from survival_wing import Guard, hall_targets, lane_targets, lane_hunt
 from viaproxy import encode_string
 
@@ -59,6 +60,57 @@ class JourneyPackets(unittest.TestCase):
         for change in ({'previous': 'f' * 64}, {'eyes': 5}, {'health': 20.}):
             with self.assertRaises(AssertionError):
                 check_link(last, [resumed, dict(first, **change)], start)
+
+    def test_interrupted_requires_explicit_permission_and_unfinished_leg(self):
+        with tempfile.TemporaryDirectory() as folder, patch('survival_route_report.verify_attempt') as verify:
+            root = Path(folder)
+            first, resumed = root / 'one.jsonl', root / 'two.jsonl'
+            start = dict(event='start', origin='fresh', id='one', source=None, journey=True,
+                         runtime={k: 'a' * 64 for k in ('host', 'bridge', 'classes', 'demo')})
+            state = dict(pos=[39.5, 67, -13.5], health=20., food=19, eyes=5)
+            save = dict(state, event='saved', directory='supply', stage='stock', digest='b' * 64)
+            begin = dict(state, event='begin', stage='shields', previous=save['digest'], leg=2)
+            (root / 'supply').mkdir()
+            data = dict(items={'ENDER_EYE': 5}, blaze_kills=4, enderman_kills=10, health=20.)
+            (root / 'supply' / 'results.json').write_text(json.dumps(data), encoding='utf8')
+            next_start = dict(start, id='two', origin='resume', source='supply')
+            resumed.write_text('\n'.join(map(json.dumps, (next_start, dict(begin, leg=1)))), encoding='utf8')
+            original = '\n'.join(map(json.dumps, (start, save, begin)))
+            first.write_text(original, encoding='utf8')
+            verify.return_value = 4
+            with self.assertRaises(AssertionError):
+                audit(resumed, previous=[first])
+            with self.assertRaises(AssertionError):
+                audit(resumed, allow_interrupted=True)
+            report, status = audit(resumed, previous=[first], allow_interrupted=True)
+            self.assertEqual(status, 4)
+            self.assertEqual(report['origin'], 'resume')
+            self.assertEqual(report['stages'], ['stock'])
+            self.assertEqual(report['attempts'][0]['unfinished']['stage'], 'shields')
+            self.assertEqual(report['attempts'][0]['status'], 'open')
+            self.assertEqual(first.read_text(encoding='utf8'), original)
+            with patch('survival_route_report.summarize_cpu',
+                       side_effect=lambda _: first.write_text(original + '\n', encoding='utf8')):
+                with self.assertRaisesRegex(AssertionError, 'earlier journal changed'):
+                    audit(resumed, previous=[first], allow_interrupted=True)
+            first.write_text('\n'.join(map(json.dumps, (start, save))), encoding='utf8')
+            for prior in (0, 4):
+                verify.side_effect = [prior, 4]
+                with self.assertRaisesRegex(AssertionError, 'expected a failed attempt'):
+                    audit(resumed, previous=[first], allow_interrupted=True)
+
+    def test_furnace_high_ground_blocks_melee_but_permits_shielding_archer(self):
+        encounter = Encounter.__new__(Encounter)
+        encounter.r = SimpleNamespace(pos=(39.5, 67., -13.5))
+        encounter.actors = {17: dict(type=115, x=28.55, y=74., z=-11.09),
+                            4: dict(type=150, x=37., y=70., z=-14.)}
+        melee, block = worksite_targets(encounter)
+        self.assertIsNone(melee[1])
+        self.assertEqual(block[1], 17)
+        encounter.actors[4]['y'] = 67.
+        self.assertEqual([uid for _, uid in worksite_targets(encounter)], [4, 4])
+        encounter.actors[7] = dict(type=32, x=38., y=69., z=-12.)
+        self.assertEqual([uid for _, uid in worksite_targets(encounter)], [7, 7])
 
     def test_recorded_attack_needs_death_and_removal_in_one_spawn_lifetime(self):
         a = codec(755).adapter

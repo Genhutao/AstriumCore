@@ -84,6 +84,20 @@ def branch(r):
     result('four iron ore drops collected in the extended original mine')
 
 
+def worksite_targets(fight):
+    """Return a reachable melee target and a threat worth facing with the shield."""
+    # Vertical separation rules out most melee hits at the rim of a crater.
+    # It does not stop skeletons shooting into the exposed furnace clearing.
+    screened = {uid for uid, mob in fight.actors.items() if abs(mob['y'] - fight.r.pos[1]) > 1.5}
+    creeper = fight.nearest(32)
+    if creeper[0] <= 4.:
+        return creeper, creeper
+    melee = min((fight.nearest(kind, screened) for kind in (150, 115, 32, 124)), key=lambda x: x[0])
+    archer = fight.nearest(115)
+    danger = archer if archer[0] <= 16. and melee[0] >= 3. else melee
+    return melee, danger
+
+
 def clear_worksite(r, minimum=1.2):
     # Stay at the workbench. Let approaching mobs enter legal melee reach,
     # and wait for the server's hurt and removal packets before opening a menu.
@@ -99,19 +113,11 @@ def clear_worksite(r, minimum=1.2):
     while time.monotonic() < ready:
         fight.scan()
         settle(r)
-        # A mob on the lip of a two-block crater may be close but its
-        # body can be completely occluded by the upper wall.
-        screened = {uid for uid, mob in fight.actors.items() if abs(mob['y'] - r.pos[1]) > 1.5}
-        # A primed creeper on a ledge remains dangerous even when we cannot
-        # reach it with a sword. Prioritise the blast over melee attackers.
-        distance, uid = fight.nearest(32)
-        if distance > 4.:
-            targets = [fight.nearest(kind, screened) for kind in (150, 115, 32, 124)]
-            distance, uid = min(targets, key=lambda x: x[0])
+        (distance, uid), (risk, threat) = worksite_targets(fight)
         now = time.monotonic()
-        if guard and distance <= 18:
-            guard.species = fight.actors[uid]['type']
-            guard.target = uid
+        if guard and risk <= 18:
+            guard.species = fight.actors[threat]['type']
+            guard.target = threat
             guard.raise_shield()
         if distance < 3.0 and now - fight.last_hit > .68:
             actor = fight.actors[uid]
@@ -121,7 +127,7 @@ def clear_worksite(r, minimum=1.2):
             if guard:
                 guard.release()
             if fight.swing(uid, .65 if actor['type'] == 124 else 1.25):
-                result(f"defended the workbench against hostile type {actor['type']}")
+                result(f"defended the worksite at {r.pos} against hostile type {actor['type']}")
             ready = max(ready, now + 1.6)
         time.sleep(.04)
     if guard:
