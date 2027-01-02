@@ -1,10 +1,12 @@
 #pragma once
 
 #include "../bridge/chunk_extras.h"
+#include "spawner_types.h"
 #include "../bridge/nbt.h"
 #include "mcchajian/registry/api.h"
 #include "mcchajian/registry/state.h"
 #include <algorithm>
+#include <string>
 #include <string_view>
 
 // A genuine Minecraft mob_spawner row. An explicit empty template is inert.
@@ -20,8 +22,6 @@ struct Pos {
 };
 inline constexpr int kType = 9; // 774 block_entity_type minecraft:mob_spawner
 inline constexpr char kId[] = "minecraft:mob_spawner";
-inline constexpr char kBlaze[] = "minecraft:blaze";
-inline constexpr int kBlazeType = 14, kEmptyType = -1, kUnsupported = -2;
 inline constexpr std::size_t kMaxRows = chunkdata::kMaxSpawnerRows;
 inline constexpr char kList[] = "block_entities";
 
@@ -70,8 +70,7 @@ inline int template_type(mc_nbt_tag* data) {
     const auto* key = mc_nbt_get_string(mc_nbt_find(entity, "id"));
     // Never execute Position, passengers, equipment, custom lighting rules or
     // any other non-default template unless explicitly supported.
-    return mc_nbt_count(entity) == 1 && key &&
-        (std::string_view(key) == kBlaze || std::string_view(key) == "blaze") ? kBlazeType : kUnsupported;
+    return mc_nbt_count(entity) == 1 && key ? plain_type(key) : kUnsupported;
 }
 inline bool decode(mc_nbt_tag* tag, Spawner& row) {
     const int type = template_type(mc_nbt_find(tag, "SpawnData"));
@@ -128,9 +127,14 @@ inline bool put(Spawners& rows, Pos p, const Bytes& proposal) {
 inline bool spawn_data(mc_nbt_tag* root, int type) {
     Tag data(mc_nbt_new_compound("SpawnData"),mc_nbt_free);
     Tag entity(mc_nbt_new_compound("entity"),mc_nbt_free);
-    return data && entity && (type == kEmptyType ||
-           (type == kBlazeType && append(entity.get(),mc_nbt_new_string("id",kBlaze)))) &&
-           append(data.get(),entity.release()) && append(root,data.release());
+    if (!data || !entity) return false;
+    if (type != kEmptyType) {
+        const auto* def = mc_mob_type_by_id(type);
+        if (!def || rule(type)==Rule::unsupported) return false;
+        const std::string id = std::string("minecraft:") + def->name;
+        if (!append(entity.get(),mc_nbt_new_string("id",id.c_str()))) return false;
+    }
+    return append(data.get(),entity.release()) && append(root,data.release());
 }
 inline bool initial(Pos p, Spawners& rows, int type) {
     if (rows.size() >= kMaxRows && locate(rows,p) == rows.end()) return false;

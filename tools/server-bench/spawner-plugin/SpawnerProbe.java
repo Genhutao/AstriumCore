@@ -113,7 +113,7 @@ public final class SpawnerProbe extends JavaPlugin implements Listener {
             check(false, "bounds");
         } catch (IllegalArgumentException expected) { }
         try {
-            live.setSpawnedType(EntityType.ZOMBIE);
+            live.setSpawnedType(EntityType.ENDER_DRAGON);
             check(false, "unhandled-type");
         } catch (UnsupportedOperationException expected) { }
         check(state(block).getSpawnedType() == EntityType.BLAZE, "type-changed");

@@ -44,6 +44,8 @@
 #include "melee_reach.h"
 #include "mob_worlds.h"
 #include "spawn_rules.h"
+#include "spawner_light.h"
+#include "blast_resistance.h"
 #include "sky_exposure.h"
 #include "dragon_parts.h"
 #include "mob_breeding.h"
@@ -916,16 +918,47 @@ bool cage_range(const mc::chunkdata::Spawner& row, const mc_mob_player& player) 
     return dx*dx + dy*dy + dz*dz < row.activation * row.activation;
 }
 
+bool cage_site(MobWorld& world, mc::spawners::Rule rule, int x, int y, int z, int& light_budget) {
+    using mc::spawners::Rule;
+    if (rule == Rule::any_light) return true;
+    if (rule == Rule::pasture || rule == Rule::piglin) {
+        const auto floor = mc_store_get(world.store,x,y-1,z);
+        const auto* key = mc_reg_block_name(mc_reg_block_of_state(floor));
+        if (!key) return false;
+        const std::string_view block(key);
+        if (rule == Rule::piglin) return block!="nether_wart_block";
+        if (block!="grass_block") return false;
+    }
+    const auto& sky = world.weather;
+    if (!sky.light) return false;
+    const int light = sky.light(world.store,x,y,z,light_budget);
+    const auto random = rule == Rule::dark ? static_cast<unsigned>(rng_next(world)) : 0u;
+    return mc::spawners::lit(rule,world.dimension,light,sky.darkening,sky.storm,random);
+}
+
+bool cage_dry(mc_chunk_store* store, const mc::mobs::motion::Box& box) {
+    const auto lo=[](double axis) { return static_cast<int>(std::floor(axis)); };
+    const auto hi=[](double axis) { return static_cast<int>(std::floor(axis-mc::mobs::motion::tolerance)); };
+    for (int x=lo(box.x0); x<=hi(box.x1); ++x)
+        for (int y=lo(box.y0); y<=hi(box.y1); ++y)
+            for (int z=lo(box.z0); z<=hi(box.z1); ++z) {
+                const auto state = mc_store_get(store,x,y,z);
+                if (!mc::blast::known(state) || mc::blast::has_fluid(state)) return false;
+            }
+    return true;
+}
+
 // A cage is independent of the ordinary per-player natural monster cap.
 // Bound the work by the active players' 16-block neighbourhood, never load
 // remote chunks and keep no pointers to mobs across synchronous listeners.
 void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_player* players,
-               int count, mc::mobs::SpawnGate gate, int& attempts) {
+               int count, mc::mobs::SpawnGate gate, int& attempts, int& light_budget) {
     using namespace mc::mobs;
     using namespace mc::mobs::motion;
     auto* store = world.store;
     const auto* def = mc_mob_type_by_id(row.entity_type);
-    if (!def) return;
+    const auto policy = mc::spawners::rule(row.entity_type);
+    if (!def || policy==mc::spawners::Rule::unsupported) return;
     const auto reset = [&] {
         const int span = row.max_delay - row.min_delay;
         const int delay = row.min_delay + (span > 0 ?
@@ -964,7 +997,7 @@ void tick_cage(MobWorld& world, const mc::chunkdata::Spawner& row, const mc_mob_
         const auto box = Size(*def).body(x,y,z);
         if (!Obstacles(store,box).empty()) continue;
         const int bx = static_cast<int>(std::floor(x)), bz = static_cast<int>(std::floor(z));
-        if (mc_store_get(store,bx,y,bz) || mc_store_get(store,bx,y+1,bz)) continue;
+        if (!cage_dry(store,box) || !cage_site(world,policy,bx,y,bz,light_budget)) continue;
         bool occupied = false;
         for (int i=0;i<world.count && !occupied;++i) {
             const auto& mob = world.mobs[i];
@@ -2579,7 +2612,9 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         return;  // 无玩家、无 mob：零成本
     }
 
-    if (!peaceful) tick_spawners(world,players,player_count,gate);
+    // Cages and ordinary spawns share the same per-dimension cache-miss budget.
+    int light_budget=1;
+    tick_spawners(world,players,player_count,gate,peaceful,light_budget);
     if (dimension == 0 && g_natural_spawning) residents::discover(world,players,player_count,tick_index,gate);
     if (dimension==2 && players && player_count>0) {
         city_residents::discover_frame(world,tick_index);
@@ -2589,7 +2624,6 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     const bool surface=dimension==0 && !g_spawn_fast && sky.light;
     if (g_natural_spawning && players && player_count > 0 && world.count < kTotalCap &&
         (surface || g_spawn_fast || (tick_index % 20u) == 0u)) {
-        int light_budget=1;
         for (int pi = 0; pi < player_count; ++pi) {
             const mc_mob_player& p = players[pi];
             // Spread work over the second, including the cold lighting budget.

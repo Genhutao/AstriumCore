@@ -22,9 +22,10 @@ void cage_chunks(CageSweep& sweep, const mc_mob_player* players, int count) {
     if (sweep.centers.size()>1) deduplicate(sweep.nearby);
 }
 
-void tick_spawners(MobWorld& world, const mc_mob_player* players, int count, mc::mobs::SpawnGate gate) {
-    if (!players || count<=0 || !world.writable || !mc::chunkdata::has_spawners(world.store) ||
-        !mc::rules::enabled(mc::rules::Id::SpawnMonsters)) return;
+void tick_spawners(MobWorld& world, const mc_mob_player* players, int count, mc::mobs::SpawnGate gate,
+                   bool peaceful, int& light_budget) {
+    if (!players || count<=0 || !world.writable || !mc::chunkdata::has_spawners(world.store)) return;
+    const bool monsters = !peaceful && mc::rules::enabled(mc::rules::Id::SpawnMonsters);
     auto& sweep = world.cages;
     cage_chunks(sweep,players,count);
     const auto& chunks = sweep.nearby;
@@ -67,6 +68,8 @@ void tick_spawners(MobWorld& world, const mc_mob_player* players, int count, mc:
             const auto& row = (*rows)[i];
             if (!row.data || row.delay < -1 || row.entity_type < 0 ||
                 (row.x>>4)!=cx || (row.z>>4)!=cz) continue;
+            if (!mc::spawners::visible_type(row.entity_type,world.spawn_protocol) ||
+                (!monsters && mc::spawners::rule(row.entity_type)!=mc::spawners::Rule::pasture)) continue;
             if (std::none_of(players,players+count,[&](const auto& p) { return cage_range(row,p); })) continue;
             if (row.delay>0) {
                 pending[n++]=static_cast<std::uint16_t>(i);
@@ -75,7 +78,7 @@ void tick_spawners(MobWorld& world, const mc_mob_player* players, int count, mc:
             // Preserve read-after-write ordering for reentrant listeners.
             publish();
             if (!ready-- || !attempts) { pause(i); return; }
-            tick_cage(world,row,players,count,gate,attempts);
+            tick_cage(world,row,players,count,gate,attempts,light_budget);
         }
         publish();
     }

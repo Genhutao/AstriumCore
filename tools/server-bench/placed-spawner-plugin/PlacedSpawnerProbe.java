@@ -17,6 +17,7 @@ public final class PlacedSpawnerProbe extends JavaPlugin implements Listener {
     private String mode = "none", order = "-", errors = "-";
     private Block cage;
     private Entity candidate;
+    private EntityType expected=EntityType.BLAZE;
 
     @Override public void onEnable() {
         getServer().getPluginManager().registerEvents(this,this);
@@ -87,7 +88,34 @@ public final class PlacedSpawnerProbe extends JavaPlugin implements Listener {
         check(write.update(),"save blank");
     }
 
+    private void select(Block block, String operation) {
+        String[] values=operation.split(":",2);
+        mode=values[0];
+        expected=EntityType.valueOf(values[1]);
+        if (block.getType()!=Material.SPAWNER) block.setType(Material.SPAWNER,false);
+        cage=block;
+        order="-";
+        candidate=null;
+        var state=view(block,true);
+        state.setSpawnedType(expected);
+        var selected=state.getSpawnedEntity();
+        check(selected.getEntityType()==expected && selected.getAsString().contains(expected.getKey().toString()),
+              "template");
+        state.setPotentialSpawns(List.of(new SpawnerEntry(selected,5,null)));
+        state.setDelay(mode.equals("type") ? 10000 : 1);
+        state.setMaxSpawnDelay(800);
+        state.setMinSpawnDelay(600);
+        state.setSpawnRange(3);
+        state.setSpawnCount(mode.equals("sample") ? 8 : 1);
+        check(state.update(),"select");
+        var saved=view(block,true);
+        var pool=saved.getPotentialSpawns();
+        check(saved.getSpawnedType()==expected && pool.size()==1 && pool.getFirst().getSpawnWeight()==5 &&
+              pool.getFirst().getSnapshot().getEntityType()==expected,"pool read");
+    }
+
     private void arm(Block block,String operation) {
+        expected=EntityType.BLAZE;
         mode=operation;
         cage=block;
         candidate=null;
@@ -102,8 +130,8 @@ public final class PlacedSpawnerProbe extends JavaPlugin implements Listener {
         var source=event.getSpawner();
         if (source==null || cage==null || !source.getLocation().equals(cage.getLocation())) return;
         candidate=event.getEntity();
-        if (!order.equals("-") || candidate.isValid() || candidate.getType()!=EntityType.BLAZE ||
-                source.getSpawnedType()!=EntityType.BLAZE || source.getSpawnCount()!=1) errors="candidate";
+        if (!order.equals("-") || candidate.isValid() || candidate.getType()!=expected ||
+                source.getSpawnedType()!=expected || source.getSpawnCount()!=(mode.equals("sample") ? 8 : 1)) errors="candidate";
         order="S";
         if (mode.equals("cancel")) event.setCancelled(true);
         if (mode.equals("clear")) view(cage,false).setSpawnedType(null);
@@ -117,7 +145,7 @@ public final class PlacedSpawnerProbe extends JavaPlugin implements Listener {
         if (candidate!=event.getEntity()) return;
         if (event.getSpawnReason()!=CreatureSpawnEvent.SpawnReason.SPAWNER || !order.equals("S")) errors="spawn";
         order+="C";
-        if (mode.equals("deny")) event.setCancelled(true);
+        if (mode.equals("deny") || mode.equals("sample")) event.setCancelled(true);
     }
 
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
@@ -125,7 +153,8 @@ public final class PlacedSpawnerProbe extends JavaPlugin implements Listener {
             var world=((Player)sender).getWorld();
             var block=world.getBlockAt(Integer.parseInt(args[1]),Integer.parseInt(args[2]),Integer.parseInt(args[3]));
             String op=args[0];
-            switch (op) {
+            if (op.startsWith("type:") || op.startsWith("sample:") || op.startsWith("spawn:")) select(block,op);
+            else switch (op) {
                 case "setup" -> setup(block);
                 case "hold","cancel","clear","replace","deny","allow" -> arm(block,op);
                 case "empty" -> {
@@ -148,6 +177,9 @@ public final class PlacedSpawnerProbe extends JavaPlugin implements Listener {
                 default -> throw new IllegalArgumentException(op);
             }
             var value=view(block,true);
+            if (candidate!=null && candidate.isValid())
+                check(candidate.getType()==expected && candidate.getWorld()==world &&
+                      candidate.getEntitySpawnReason()==CreatureSpawnEvent.SpawnReason.SPAWNER,"spawned");
             int spawned=0;
             for (var mob : world.getEntitiesByClass(Blaze.class))
                 if (mob.isValid() && mob.getEntitySpawnReason()==CreatureSpawnEvent.SpawnReason.SPAWNER) spawned++;

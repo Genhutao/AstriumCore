@@ -22,6 +22,7 @@
 #include "enderman.h"
 #include "mob_worlds.h"
 #include "mob_spawn_fixture.h"
+#include "spawner_light.h"
 
 struct mc_chunk_store {
     bool loaded = true, wall = false, short_room = false, fluid = false, bricks = false;
@@ -281,6 +282,50 @@ void cages(const char* dir) {
     CHECK(mc_mobs_load(dir)==1);
     step();
     CHECK(!candidates && only(14).wire_id!=spawned.wire_id);
+}
+
+void cage_types() {
+    using namespace mc::spawners;
+    constexpr const char* accepted[] = {
+        "blaze", "silverfish", "zombified_piglin", "bogged", "cave_spider", "creeper",
+        "enderman", "husk", "parched", "skeleton", "spider", "stray", "witch",
+        "wither_skeleton", "zombie", "zombie_villager", "cow", "pig", "chicken", "sheep"
+    };
+    int supported=0;
+    for (int i=0;i<256;++i) if (rule(i)!=Rule::unsupported) ++supported;
+    CHECK(supported==static_cast<int>(std::size(accepted)));
+    for (auto name : accepted) {
+        const int id=plain_type(name);
+        CHECK(id>=0 && mc_mob_type_by_id(id) && std::string_view(mc_mob_type_by_id(id)->name)==name);
+        CHECK(plain_type((std::string("minecraft:")+name).c_str())==id);
+        CHECK(plain_type((std::string("mod:")+name).c_str())==kUnsupported);
+    }
+    for (auto name : {"", "COW", "minecraft:ZOMBIE", "minecraft:minecraft:blaze",
+                      "player", "ender_dragon", "item", "wither", "drowned", "armor_stand"})
+        CHECK(plain_type(name)==kUnsupported);
+    CHECK(!visible_type(16,766) && visible_type(16,767));
+    CHECK(!visible_type(97,773) && visible_type(97,774));
+    CHECK(visible_type(150,735) && visible_type(154,735));
+    CHECK(lit(Rule::any_light,0,255,0,false,0));
+    CHECK(lit(Rule::piglin,1,-1,0,false,0));
+    for (int level=0;level<=15;++level) {
+        const int block=16*level;
+        CHECK(lit(Rule::pasture,0,level,11,false,0)==(level>=9));
+        CHECK(lit(Rule::pasture,1,block,0,false,0)==(level>=9));
+        CHECK(lit(Rule::dark,0,block,0,false,255)==(level==0));
+        CHECK(lit(Rule::dark,0,level,0,false,255)==(level<=7));
+        CHECK(lit(Rule::dark,1,block,0,false,255)==(level<=7));
+        CHECK(lit(Rule::dark,2,block,0,false,255)==(level==0));
+        CHECK(lit(Rule::dark,2,level,0,false,255));
+        CHECK(lit(Rule::dark,2,level,0,false,0)==(level==0));
+    }
+    for (int dim=0;dim<3;++dim) {
+        CHECK(!lit(Rule::dark,dim,-1,0,false,255));
+        CHECK(!lit(Rule::pasture,dim,-1,0,false,255));
+        CHECK(!lit(Rule::unsupported,dim,0,0,false,255));
+    }
+    CHECK(lit(Rule::dark,0,15,0,true,255));
+    CHECK(!lit(Rule::dark,0,15,0,true,0));
 }
 
 void cage_batches() {
@@ -750,6 +795,7 @@ int main(int argc, char** argv) {
     packs();
     shorelines();
     cages(argv[1]);
+    cage_types();
     cage_batches();
     archers();
     combat(argv[1]);
