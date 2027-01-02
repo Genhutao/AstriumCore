@@ -12,7 +12,7 @@ from arrow_checks import arrow_spawns, meta, removed
 from command_probe import wait_until
 from dragon_battle_probe import check
 from entity_exposure_checks import weather
-from nether_portal_checks import hands, tp
+from nether_portal_checks import hands, inventory_contents, tp
 from paper_probe_host import arguments, command, compile_plugin, server, stage
 from player_death_probe import experience, orb_values
 
@@ -52,7 +52,12 @@ def use(player, off=False, pitch=23.):
 
 
 def cast(admin, player, mode, *, off=False, pitch=23., veto=False):
+    setup = len(player.packets)
     paper(admin, 'setup ' + mode + (' off' if off else ''), bobber=False, rod='FISHING_ROD')
+    if mode == 'creative':
+        expected = [(1, fp.item_id('ENCHANTED_BOOK'), {41: {23: 1}}), (1, fp.item_id('POTION'), {49: 0})]
+        check(wait_until(lambda: (inventory_contents(player, setup) or [])[9:11] == expected, 4),
+              'missing stored enchantments or water', inventory_contents(player, setup))
     start = len(admin.packets)
     before = use(player, off, pitch)
     if veto:

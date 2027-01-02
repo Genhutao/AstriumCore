@@ -25,6 +25,9 @@ import org.bukkit.event.player.PlayerItemBreakEvent;
 import org.bukkit.event.player.PlayerItemDamageEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.EnchantmentStorageMeta;
+import org.bukkit.inventory.meta.PotionMeta;
+import org.bukkit.potion.PotionType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.util.Vector;
 
@@ -77,6 +80,20 @@ public final class FishingProbe extends JavaPlugin implements Listener {
         inventory.setHeldItemSlot(0);
         inventory.setItemInMainHand(off ? new ItemStack(Material.APPLE, 4) : rod);
         inventory.setItemInOffHand(off ? rod : new ItemStack(Material.APPLE, 3));
+        // A delayed pickup from an earlier cast can land next to the rod.
+        // Exercise both possible component formats regardless of the loot roll.
+        if (mode.equals("creative")) {
+            var book = new ItemStack(Material.ENCHANTED_BOOK);
+            var stored = (EnchantmentStorageMeta) book.getItemMeta();
+            stored.addStoredEnchant(Enchantment.MENDING, 1, true);
+            check(book.setItemMeta(stored), "book");
+            inventory.setItem(9, book);
+            var bottle = new ItemStack(Material.POTION);
+            var water = (PotionMeta) bottle.getItemMeta();
+            water.setBasePotionType(PotionType.WATER);
+            check(bottle.setItemMeta(water), "water");
+            inventory.setItem(10, bottle);
+        }
         player.updateInventory();
     }
 

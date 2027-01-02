@@ -56,16 +56,21 @@ def stack(reader):
             patch[kind] = tag
         elif kind == 4:
             patch[kind] = True
-        elif kind == 13:
+        elif kind in (13, 41):  # enchantments and stored enchantments
             size = reader.vi()
+            check(0 <= size <= 256, 'invalid enchantment count', size)
             patch[kind] = {reader.vi(): reader.vi() for _ in range(size)}
             check(len(patch[kind]) == size, 'duplicate enchantment')
+        elif kind == 49:  # plain potion, including a water bottle from fishing
+            check(reader.take(1) == b'\x01', 'missing base potion')
+            patch[kind] = reader.vi()
+            check(reader.take(3) == bytes(3), 'unexpected potion color, effects or key')
         else:
             raise AssertionError(('unexpected component', kind, item))
     return count, item, patch
 
 
-def hands(bot, start):
+def inventory_contents(bot, start):
     for pid, body, _ in reversed(bot.packets[start:]):
         if pid != 0x12:
             continue
@@ -76,8 +81,14 @@ def hands(bot, start):
         slots = [stack(reader) for _ in range(reader.vi())]
         stack(reader)
         reader.end()
-        return slots[36], slots[45]
+        check(len(slots) == 46, 'invalid player inventory size', len(slots))
+        return slots
     return None
+
+
+def hands(bot, start):
+    slots = inventory_contents(bot, start)
+    return (slots[36], slots[45]) if slots else None
 
 
 def click(bot, at, face, hand, sequence):
