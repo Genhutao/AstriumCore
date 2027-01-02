@@ -34,11 +34,11 @@ STARS = {755: 959, 756: 959, 757: 959, 758: 959, 759: 1002, 760: 1002, 761: 1036
 STAR_NAME = b'minecraft:nether_star'
 # The 256-high 1.16 profile has an exclusive listener and its own world.
 # Keep it out of both the tall-world matrix and the mixed-version hosts.
-TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items() if p != 754} |
+TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items() if p >= 755} |
           {p: (v.filename, v.digest) for p, v in PROFILES.items()})
 TARGET = {p: versions[-1] for p, versions in PATCHES.items() if p in TABLES} | {p: v.version for p, v in PROFILES.items()}
-RELEASE_PROTOCOL = {v: p for v, p in PER_VERSION.items() if p != 754} | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
-EXTRA_RELEASES = {p: names[:-1] for p, names in PATCHES.items() if p not in (754, 773)} | {775: ('26.1', '26.1.1')}
+RELEASE_PROTOCOL = {v: p for v, p in PER_VERSION.items() if p >= 755} | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
+EXTRA_RELEASES = {p: names[:-1] for p, names in PATCHES.items() if p >= 755 and p != 773} | {775: ('26.1', '26.1.1')}
 NEIGHBOURS = {755: (754, 756, 773), 756: (755, 757, 773), 757: (756, 758, 773), 758: (757, 759, 773), 759: (758, 760, 773), 760: (759, 761, 773), 761: (760, 762, 773), 762: (761, 763, 773), 763: (762, 764, 773),
               764: (763, 765, 773), 765: (764, 766, 773),
               766: (765, 767, 773), 767: (766, 768, 773),

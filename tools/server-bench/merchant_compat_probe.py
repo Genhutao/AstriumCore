@@ -26,6 +26,7 @@ from release_chunks import boolean, read_chunk, require
 from release_gameplay import field_name
 from release_wire import (RecordedWire, configure, login, offline_id, read_join, read_position,
                           settings, system_text, teleport_ack, unsigned_command)
+from protocol754 import RELEASES as CLASSIC
 from run_classic754 import environment
 from run_native773 import EXTRA_RELEASES, TABLES, TARGET, profile_for
 from run_play393_dual import sha256_file, tree_snapshot, write_json
@@ -33,7 +34,7 @@ from run_release_play import free_ports
 from verify_native773 import official
 from viaproxy import LOOPBACK, Payload, encode_varint as vi
 
-VERSIONS = {754: '1.16.5', **TARGET, 774: '1.21.11'}
+VERSIONS = {**{p: names[-1] for p, names in CLASSIC.items()}, **TARGET, 774: '1.21.11'}
 ENCHANTMENTS = {'minecraft:mending': 23, 'minecraft:sharpness': 33}
 EMERALD, BOOK, DIAMOND, TOME, SWORD = map(item_id, ('EMERALD', 'BOOK', 'DIAMOND', 'ENCHANTED_BOOK', 'DIAMOND_SWORD'))
 GEAR = (1, SWORD, {3: 17, 13: {33: 2}})
@@ -52,7 +53,7 @@ def registry(folder, p):
     if p == 774:
         return {key: range(size) for key, size in zip(KEYS,
                 (1505, 157, 0, 104, 0, 0, 0, 43, 0, 0, 0, 25))}
-    name, digest = (('protocol-754.bin', DIGESTS[754]) if p == 754 else TABLES[p])
+    name, digest = ((f'protocol-{p}.bin', DIGESTS[p]) if p in CLASSIC else TABLES[p])
     table = folder / name
     require(sha256_file(table) == digest, f'bad table {p}')
     data = Payload(table.read_bytes())
@@ -167,7 +168,7 @@ class Decoder:
         row = None
         while (index := data.unpack('>B')[0]) != 255:
             kind = data.varint()
-            if p == 754 and index >= 7:
+            if p in CLASSIC and index >= 7:
                 index += 1
             if index == 18:
                 require(kind == expected and row is None, 'wrong VillagerData serializer')
@@ -338,9 +339,9 @@ class Trader:
         action()
         self.wait(lambda: self.contents > base and (self.p >= 756 or self.cursors > carried) and
                   (not updates or self.counts['MERCHANT_OFFERS'] > offers) and
-                  (self.p != 754 or accepted is None or len(self.receipts) > acknowledgements),
+                  (self.p not in CLASSIC or accepted is None or len(self.receipts) > acknowledgements),
                   'authoritative merchant snapshot')
-        if self.p == 754 and accepted is not None:
+        if self.p in CLASSIC and accepted is not None:
             require(self.receipts[-1] == (self.window, self.transaction, accepted),
                     f'wrong transaction outcome {self.receipts[-1]}')
 
@@ -354,7 +355,7 @@ class Trader:
         # the tooltip flag or the legacy NBT, on vetoes as well as sales.
         if self.p < 770 and self.slots[2]:
             self.predictions += 1
-        if self.p == 754:
+        if self.p in CLASSIC:
             body = struct.pack('>BhBHB', self.window, 2, 0, self.transaction, 1) + self.result
         else:
             state = vi(32767 if stale else self.state) if self.p >= 756 else b''
@@ -584,7 +585,7 @@ def main():
     targets = []
     for p in protocols:
         names = PATCHES.get(p, (*EXTRA_RELEASES.get(p, ()), VERSIONS[p]))
-        targets.extend((p, release) for release in (names if args.all_releases or p == 754 else (VERSIONS[p],)))
+        targets.extend((p, release) for release in (names if args.all_releases or p in CLASSIC else (VERSIONS[p],)))
     if not args.readback:
         require(all((args.host, args.classes, args.demo, args.deps_cp, args.java, args.tables, args.world)),
                 'missing host, Java or data inputs')
@@ -604,14 +605,14 @@ def main():
         result.update(host=sha256_file(args.host), bridge=sha256_file(args.host.with_name('mcchajian_bridge.dll')),
                       classes=tree_snapshot(args.classes), source=before, plugin=sha256_file(plugin))
         for group, classic in (('classic', True), ('tall', False)):
-            rows = [t for t in targets if (t[0] == 754) == classic]
+            rows = [t for t in targets if (t[0] in CLASSIC) == classic]
             if rows:
                 result['live'][group] = session(args, group, rows, plugin)
         require(before == tree_snapshot(args.world), 'input world changed')
         write_json(args.out / 'live.json', result)
     if args.references:
         for p, release in targets:
-            root = source / ('classic' if p == 754 else 'tall')
+            root = source / ('classic' if p in CLASSIC else 'tall')
             row = json.loads((root / (release + '.json')).read_text('utf8'))
             trace = root / (release + '.bin.gz')
             require(row['trace_sha256'] == sha256_file(trace) and row['protocol'] == p and

@@ -18,7 +18,7 @@ namespace mc::net::protocol_compat {
 namespace {
 constexpr auto ok = CodecError::none;
 
-// 1.16.4/5 multiplex border, title and combat messages. The discriminants
+// 1.16.2–1.16.5 multiplex border, title and combat messages. The discriminants
 // follow the enum codecs in the official qt, rl and qh packets.
 struct Group754 { int id = -1; std::uint8_t action = 0; };
 constexpr Group754 group754(int type) {
@@ -2468,7 +2468,7 @@ public:
 }  // namespace
 
 bool Client::incoming(PacketView& packet, std::string& why, int own_entity, float yaw, float pitch) {
-    if (protocol() == 754 && packet.id == 0x07) {
+    if (classic_world() && packet.id == 0x07) {
         Reader ack(packet.payload, packet.length);
         std::uint8_t window{}, accepted{};
         std::uint16_t action{};
@@ -2495,7 +2495,7 @@ bool Client::incoming(PacketView& packet, std::string& why, int own_entity, floa
     const unsigned menu = legacy_click && packet.payload[0] != 0 ? 1U : 0U;
     int snapshot = legacy_click ? menu_117_[menu].load() : -1;
     bool valid;
-    if (legacy_click && protocol() == 754) {
+    if (legacy_click && classic_world()) {
         std::uint16_t action{};
         changed = true;
         valid = payload.classic_click(action);
@@ -2590,7 +2590,7 @@ bool Client::classic_entity(const PacketView& frame, int& tracked) {
 }
 
 void Client::confirm_classic_click(WriteBuffer& frames, bool committed) {
-    if (protocol() != 754 || action_754_ < 0) return;
+    if (!classic_world() || action_754_ < 0) return;
     WriteBuffer body;
     body.append_u8(static_cast<std::uint8_t>(action_754_ >> 16));
     body.append_u16(static_cast<std::uint16_t>(action_754_));
@@ -2613,7 +2613,7 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             why = "invalid internal PLAY frame before protocol conversion";
             return false;
         }
-        if (protocol() == 754 && frame.id == kInternalContainerAck) {
+        if (classic_world() && frame.id == kInternalContainerAck) {
             if (frame.length != 4 || frame.payload[0] > 127 || frame.payload[3] > 1) {
                 why = "invalid internal 1.16 transaction response";
                 return false;
@@ -2752,10 +2752,10 @@ bool Client::outgoing(const std::uint8_t*& data, std::size_t& length, std::strin
             if (frame.id == 0x5e || frame.id == 0x6a) type = 0x14;
             if (frame.id == 0x49 || frame.id == 0x4a) type = 0x48;
         }
-        const auto group = protocol() == 754 ? group754(type) : Group754{};
+        const auto group = classic_world() ? group754(type) : Group754{};
         const int id = group.id >= 0 ? group.id :
-                       tables_->format().pre_1_19() && (type == 0x3f || type == 0x77) ? (protocol() == 754 ? 0x0e : 0x0f) :
-                       tables_->format().pre_1_19() && type == kInternalBreakResult ? (protocol() == 754 ? 0x07 : 0x08) :
+                       tables_->format().pre_1_19() && (type == 0x3f || type == 0x77) ? (classic_world() ? 0x0e : 0x0f) :
+                       tables_->format().pre_1_19() && type == kInternalBreakResult ? (classic_world() ? 0x07 : 0x08) :
                        tables_->format().full_tables() ? tables_->client(Registry::clientbound, type) : type;
         if (tables_->format().json_components()) {
             // A thrown pearl was silent on arrival in 1.20.2. Only the

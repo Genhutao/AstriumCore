@@ -23868,7 +23868,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 ok = !adapter || adapter->incoming(packet, why,
                     play_runtime.slot ? play_runtime.slot->entity_id : -1,
                     play_runtime.position.yaw, play_runtime.position.pitch);
-                const bool classic = adapter && adapter->protocol() == 754;
+                const bool classic = adapter && adapter->classic_world();
                 if (ok && classic && packet.id == mc::net::kPlayServerboundWindowClick) {
                     const auto before = play_runtime.window_click_set_slots;
                     const auto rejected = play_runtime.window_click_rejected;
@@ -24845,6 +24845,9 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                              NetCodec* codec) {
     const auto adapter = adapter_for(offered_protocol);
     const bool login_session = adapter && adapter->format().session_id();
+    // Host validation keeps this sorted list entirely classic or entirely ordinary.
+    const auto* dedicated = !compatibility_.empty() && compatibility_.back() &&
+        compatibility_.back()->format().classic_world() ? compatibility_.back().get() : nullptr;
     switch (state) {
         case ConnectionState::handshaking: {
             HandshakeInfo info;
@@ -24875,10 +24878,11 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                     ? legacy_players_.load(std::memory_order_relaxed)
                     : g_admitted_players.load(std::memory_order_acquire);
                 StatusConfig status = status_;
-            if (const auto dedicated = adapter_for(754)) {
-                status.protocol = 754;
-                status.version_name = dedicated->format().display;
-            } else if (legacy_world_ && legacy340::for_protocol(legacy_world_, offered_protocol)) {
+                if (dedicated) {
+                    const auto* match = adapter ? adapter.get() : dedicated;
+                    status.protocol = match->protocol();
+                    status.version_name = match->format().display;
+                } else if (legacy_world_ && legacy340::for_protocol(legacy_world_, offered_protocol)) {
                     status.protocol = offered_protocol;
                     status.version_name = legacy340::version_name(offered_protocol);
                 } else if (adapter && supports_vanilla_adapter()) {
@@ -24912,8 +24916,14 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
             return false;
         }
         case ConnectionState::login: {
-            if (!adapter && adapter_for(754)) {
-                append_login_disconnect(out, "This dedicated world accepts Minecraft 1.16.4/1.16.5 (754) only.");
+            if (!adapter && dedicated) {
+                std::string allowed;
+                for (const auto& tables : compatibility_) {
+                    if (!allowed.empty()) allowed += ", ";
+                    allowed += tables->format().display;
+                    allowed += " (" + std::to_string(tables->protocol()) + ")";
+                }
+                append_login_disconnect(out, "This dedicated world accepts Minecraft " + allowed + " only.");
                 close_after = true;
                 return true;
             }

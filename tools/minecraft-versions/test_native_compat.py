@@ -6,7 +6,7 @@ import struct
 import tempfile
 import unittest
 
-from generate_native773 import (DIGESTS, KEYS, NAMED_RECIPES, PATCHES, SOURCE, SOURCE_767, canonical_tags, named_recipes,
+from generate_native773 import (DIGESTS, KEYS, NAMED_RECIPES, PATCHES, RECIPE_PACKET, SOURCE, SOURCE_767, canonical_tags, named_recipes,
                                 pairing, stock_source)
 from native_stations import CHEST, chest_contents, click as menu_click
 from release_wire import player_loaded_marker
@@ -214,6 +214,28 @@ class NativeProfiles(unittest.TestCase):
         self.assertEqual(player_loaded_marker(dict(direct, protocol=769)), 'player_loaded=yes')
         self.assertEqual(player_loaded_marker({'protocol': 768}), 'player_loaded=yes')  # ViaProxy backend
 
+    def test_classic_protocols_cannot_identify_as_one_another_or_join_tall_maps(self):
+        classic = {751: ('1.16.2',), 753: ('1.16.3',), 754: ('1.16.4', '1.16.5')}
+        self.assertEqual(len({DIGESTS[p] for p in classic}), 3)
+        self.assertNotIn(752, PATCHES)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for protocol, names in classic.items():
+                self.assertEqual(PATCHES[protocol], names)
+                self.assertNotIn(protocol, TABLES)
+                self.assertNotIn(protocol, TARGET)
+                self.assertEqual(RECIPE_PACKET[protocol], 0x5a)
+                for release in (v for group in classic.values() for v in group):
+                    self.assertNotIn(release, RELEASE_PROTOCOL)
+                    for path in SOURCE, SOURCE.with_name('protocol765_mojang.java'):
+                        if release not in names:
+                            self.assertRaises(ValueError, stock_source, path, protocol, root, release)
+                        else:
+                            rendered = stock_source(path, protocol, root, release).read_text('utf8')
+                            version = 'w.b()' if protocol == 754 else 'w.a().getProtocolVersion()'
+                            self.assertIn(f'{version} == {protocol}', rendered)
+                            self.assertIn('w.a().getName()', rendered)
+
     def test_stock_source_uses_actual_patch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -251,7 +273,7 @@ class NativeProfiles(unittest.TestCase):
             for version in versions:
                 folder = version / 'registry'
                 folder.mkdir(parents=True)
-                kind = {764: b'\x6f', 765: b'\x73'}.get(protocol, b'\x77')
+                kind = encode_varint(RECIPE_PACKET[protocol])
                 (folder / 'recipes.bin').write_bytes(kind + encode_varint(count))
                 (folder / 'recipes.txt').write_text('minecraft:chain\n' * count, encoding='ascii')
             self.assertRaisesRegex(ValueError, f'invalid {protocol} recipe catalog', named_recipes, versions, protocol)

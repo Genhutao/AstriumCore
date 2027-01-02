@@ -1,10 +1,24 @@
-"""Verified stock codecs and data for dedicated 0..255 worlds on 1.16.4/5."""
+"""Verified stock codecs and data for dedicated 0..255 worlds on 1.16.2–1.16.5."""
 from pathlib import Path
 import re
 
 from release_chunks import require
 
-# Bind the class names from both JARs. packet_report verifies that each
+RELEASES = {751: ('1.16.2',), 753: ('1.16.3',), 754: ('1.16.4', '1.16.5')}
+
+
+def adapt_source(src, protocol):
+    """Compile against each release's own serializers and verify its exact protocol."""
+    require(protocol in RELEASES and src.count('w.b() == 754') == 1, 'wrong 1.16 stock source')
+    if protocol == 754:
+        return src
+    classes = {'abk': 'abi', 'abw': 'abu', 'abz': 'abx', 'aem': 'aek', 'aqe': 'aqb', 'aqm': 'aqj',
+               'bmb': 'bly', 'boq': 'bon', 'brk': 'brh', 'cgi': 'cgf', 'chd': 'cha'}
+    src = re.sub(r'(?<!\.)\b(?:' + '|'.join(classes) + r')\b', lambda m: classes[m.group()], src)
+    return src.replace('w.b() == 754', f'w.a().getProtocolVersion() == {protocol}')
+
+
+# Bind the class names from all four JARs. packet_report verifies that each
 # symbol has exactly one numeric binding in the indicated wire direction.
 WIRE_KEYS = dict(entry.split(':') for entry in """
     sb:accept_teleportation sc:block_entity_tag_query sd:change_difficulty se:chat sf:client_command

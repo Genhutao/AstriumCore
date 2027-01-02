@@ -1706,13 +1706,16 @@ int main(int argc, char** argv) {
         opt.modern_preview_sessions_given || opt.modern_preview_presence || !opt.modern_preview_build.empty() ||
         !opt.modern_preview_263.empty();
     std::vector<std::shared_ptr<const mc::net::protocol_compat::Tables>> compatibility;
-    const bool dedicated = opt.compatibility_directories.contains(754);
+    const auto classic_count = static_cast<std::size_t>(std::count_if(
+        opt.compatibility_directories.begin(), opt.compatibility_directories.end(),
+        [](const auto& entry) { return mc::net::protocol_compat::classic_protocol(entry.first); }));
+    const bool dedicated = classic_count != 0;
     if (dedicated != !opt.classic_world.empty() ||
-        (dedicated && (opt.compatibility_directories.size() != 1 || !opt.store_attach.empty() ||
+        (dedicated && (opt.compatibility_directories.size() != classic_count || !opt.store_attach.empty() ||
             !opt.load_world.empty() || !opt.store_load.empty() || !opt.region_write_dir.empty() ||
             !opt.astrium_plugins_dir.empty() || !opt.mods_dir.empty() ||
             !opt.datapack_dir.empty() || opt.store_emit || opt.probe || opt.world_probe || opt.astrium_demo))) {
-        std::fprintf(stderr, "[754] --compat-754 requires exactly one --new-world-754 or --open-world-754 "
+        std::fprintf(stderr, "[754] --compat-751/753/754 requires exactly one --new-world-754 or --open-world-754 "
                              "directory and cannot share a regular store, registry extension, or listener profile\n");
         return 1;
     }
@@ -1737,26 +1740,31 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[%d] %s\n", protocol, why.c_str());
             return 1;
         }
-        if (tables->format().classic_world()) {
-            std::error_code err;
-            auto root = std::filesystem::absolute(opt.classic_world, err).lexically_normal();
-            if (err || root.empty()) {
-                std::fprintf(stderr, "[754] invalid world path\n");
-                return 1;
-            }
-            classic_lease = mc::classic754::open_world(root.string(), opt.create_classic, why);
-            if (!classic_lease) {
-                std::fprintf(stderr, "[754] %s\n", why.c_str());
-                return 1;
-            }
-            opt.no_probe = true;
-            opt.store_attach = (root / "region").string();
-            std::printf("[754] exclusive %s listener, dedicated flat world y=0..255\n", tables->format().display);
-        } else {
+        if (!dedicated) {
             std::printf("[%d] enabled local %s compatibility on the writable 774 world\n",
                         protocol, tables->format().display);
         }
         compatibility.emplace_back(std::move(tables));
+    }
+    // Validate every selected codec before creating or locking the one shared world.
+    if (dedicated) {
+        std::error_code err;
+        auto root = std::filesystem::absolute(opt.classic_world, err).lexically_normal();
+        if (err || root.empty()) {
+            std::fprintf(stderr, "[754] invalid world path\n");
+            return 1;
+        }
+        std::string why;
+        classic_lease = mc::classic754::open_world(root.string(), opt.create_classic, why);
+        if (!classic_lease) {
+            std::fprintf(stderr, "[754] %s\n", why.c_str());
+            return 1;
+        }
+        opt.no_probe = true;
+        opt.store_attach = (root / "region").string();
+        for (const auto& tables : compatibility)
+            std::printf("[%d] exclusive %s listener, dedicated flat world y=0..255\n",
+                        tables->protocol(), tables->format().display);
     }
     if (modern_preview) {
         return run_modern_world(opt, server_props);

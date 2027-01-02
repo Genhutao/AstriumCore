@@ -31,7 +31,7 @@ TABLES = ('item', 'entity_type', 'sound_event', 'data_component_type', 'custom_s
 FILENAME = 'protocol-773.bin'
 DIGEST = 'accb5feb99b4b87977848dbc4046bc86e127c18c1dd9560c883736b4336840a5'
 PACKET_DIGESTS = {
-    754: '70160d96e10036168949662f3cb0881b438a16f9638ff29318657eea9444fd2a',
+    **dict.fromkeys(protocol754.RELEASES, '70160d96e10036168949662f3cb0881b438a16f9638ff29318657eea9444fd2a'),
     755: '417c059631967e3fc40dfa733da5f4e0aa88803aa5b0ffff158e973f0d5e76cf',
     756: '7b8213c0a47aac7fbf8e7a34be0a8d1d696fd30a69035e6a11d188a217047e7c',
     757: '6666dc84412974e273bbf6dbdd35cd73dfe492395069b38183b8e5f65dffeddf',
@@ -53,15 +53,20 @@ PACKET_DIGESTS = {
     773: '27c63f68e35f7a2662fd633b7f50ae7d321824f64d07f4fb2b2b7e1d3c63cbf8',
     774: '53db6f160d5546bf7dd7a2a121ed21cbf56164665d01353789c670b9e974baf3',
 }
-PATCHES = {754: ('1.16.4', '1.16.5'), 755: ('1.17',), 756: ('1.17.1',), 757: ('1.18', '1.18.1'), 758: ('1.18.2',), 759: ('1.19',), 760: ('1.19.1', '1.19.2'), 761: ('1.19.3',), 762: ('1.19.4',), 763: ('1.20', '1.20.1'), 764: ('1.20.2',),
+PATCHES = {**protocol754.RELEASES, 755: ('1.17',), 756: ('1.17.1',), 757: ('1.18', '1.18.1'), 758: ('1.18.2',), 759: ('1.19',), 760: ('1.19.1', '1.19.2'), 761: ('1.19.3',), 762: ('1.19.4',), 763: ('1.20', '1.20.1'), 764: ('1.20.2',),
            765: ('1.20.3', '1.20.4'), 766: ('1.20.5', '1.20.6'),
            767: ('1.21', '1.21.1'), 768: ('1.21.2', '1.21.3'),
            769: ('1.21.4',), 770: ('1.21.5',),
            771: ('1.21.6',), 772: ('1.21.7', '1.21.8'), 773: OLD}
 PER_VERSION = {release: p for p, group in PATCHES.items() for release in group} | {'1.21.11': 774}
-NAMED_RECIPES = {754: (859, 785), 755: (1058, 1000), 756: (1058, 1000), 757: (1058, 1000), 758: (1058, 1000), 759: (1089, 1031), 760: (1089, 1031), 761: (1089, 1031), 762: (1089, 1031), 763: (1174, 1160), 764: (1174, 1160),
+RECIPE_PACKET = {**dict.fromkeys(protocol754.RELEASES, 0x5a), 755: 0x65, 756: 0x65, 757: 0x66, 758: 0x66,
+                 759: 0x67, 760: 0x6a, 761: 0x69, 762: 0x6d, 763: 0x6d, 764: 0x6f, 765: 0x73,
+                 766: 0x77, 767: 0x77}
+NAMED_RECIPES = {**dict.fromkeys(protocol754.RELEASES, (859, 785)), 755: (1058, 1000), 756: (1058, 1000), 757: (1058, 1000), 758: (1058, 1000), 759: (1089, 1031), 760: (1089, 1031), 761: (1089, 1031), 762: (1089, 1031), 763: (1174, 1160), 764: (1174, 1160),
                  765: (1174, 1160), 766: (1175, 1161), 767: (1290, 1276)}
 DIGESTS = {
+    751: '77f5a0e0b8acec748e22670b2c6db510211f7bdaf90fc2e287621098030fbd2c',
+    753: '6ac4f85834d97da972d956b29c176fa46714b10a9a8834faf05ade27ff7c930b',
     754: 'ad5c4818b8d52fa6ed854c39306e881deea6a558e61ed9e37c3dda93f363e6f3',
     755: 'e42852d45037f4bab06d2f94929623bde7da8dc794e71532e8d2cd3a7961d165',
     756: '531d2b616fc00b7ec6c4c0d6e20838fd59f9764a340c596540a5ae375794fbee',
@@ -477,11 +482,11 @@ def stock_source_759(path, work):
 
 
 def stock_source(path, protocol, work, release=None):
-    if protocol == 754:
-        require(release in PATCHES[754], 'wrong 1.16.x release')
+    if protocol in protocol754.RELEASES:
+        require(release in PATCHES[protocol], 'wrong 1.16.x release')
         parent = stock_source(path, 755, work, '1.17')
         source = protocol754.registry_source if path == SOURCE else protocol754.replay_source
-        parent.write_text(source(parent.read_text('utf8')), encoding='utf8')
+        parent.write_text(protocol754.adapt_source(source(parent.read_text('utf8')), protocol), encoding='utf8')
         return parent
     if protocol in (755, 756):
         require(release in PATCHES[protocol], 'wrong 1.17.x release')
@@ -760,7 +765,7 @@ def named_recipes(directories, protocol=767):
     names = identical('recipes.txt').decode('ascii').splitlines()
     stream = Payload(packet)
     count, mapped = NAMED_RECIPES[protocol]
-    require(stream.varint() == ({754: 0x5a, 755: 0x65, 756: 0x65, 757: 0x66, 758: 0x66, 759: 0x67, 760: 0x6a, 761: 0x69, 762: 0x6d, 763: 0x6d, 764: 0x6f, 765: 0x73}.get(protocol, 0x77)) and
+    require(stream.varint() == RECIPE_PACKET[protocol] and
             stream.varint() == len(names) == count and names == sorted(set(names)),
             f'invalid {protocol} recipe catalog')
     require(sha256_file(DISPLAY_CAPTURE) == '2ebf414f6b9c36414a84450bc7df6eeaab76f41099e27789b463abd027722099',
@@ -796,6 +801,11 @@ def assemble_earlier(directories, protocol):
     """Complete backend-to-wire tables. Missing IDs stay unrepresentable."""
     require(protocol in PATCHES and protocol < 773 and len(directories) == len(PATCHES[protocol]) + 1,
             'wrong source group')
+    # These releases share the same registry/recipe layout. Each export still uses
+    # its own pinned JAR, packet catalog, binary header and full-table digest.
+    wire_protocol = protocol
+    if protocol in protocol754.RELEASES:
+        protocol = 754
     old, new = directories[0] / 'dump/reports', directories[-1] / 'dump/reports'
     payloads = []
     for name in (('full', 'tags') if protocol <= 765 else ('full', 'known', 'tags')):
@@ -937,7 +947,7 @@ def assemble_earlier(directories, protocol):
             continue
         require(a['minecraft:' + key]['entries'] == b['minecraft:' + key]['entries'],
                 f'unexpected {key} changes')
-    result = bytearray(f'ASTR{protocol}\x01', 'ascii')
+    result = bytearray(f'ASTR{wire_protocol}\x01', 'ascii')
     state_count = {754: 17112, 755: 20342, 756: 20342, 757: 20342, 758: 20342, 759: 21448, 760: 21448, 761: 23232, 762: 23725, 763: 24135, 764: 24276, 765: 26644, 766: 26684, 767: 26684, 768: 27318,
                    769: 27866, 770: 27914}.get(protocol, 27946)
     details = {}
@@ -1164,7 +1174,7 @@ def assemble_earlier(directories, protocol):
         result.extend(struct.pack('>I', len(payload)))
         result.extend(payload)
     if protocol <= 767:
-        recipes, details['named_recipes'] = named_recipes(directories[:-1], protocol)
+        recipes, details['named_recipes'] = named_recipes(directories[:-1], wire_protocol)
         result.extend(recipes)
     return bytes(result), {'registries': details, 'tag_counts': tag_counts, 'block_states': state_count,
                            'dynamic_registries': len(earlier), 'dynamic_entries': entries}

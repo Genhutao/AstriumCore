@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise both official 754 releases on a newly created, exclusively owned world."""
+"""Run original 1.16.2–1.16.5 codecs on explicitly created, exclusively owned worlds."""
 import argparse
 import collections
 import contextlib
@@ -16,11 +16,12 @@ import time
 import zipfile
 import zlib
 
-from generate_native773 import DIGESTS, PATCHES
+from generate_native773 import DIGESTS, PATCHES, PER_VERSION
+from protocol754 import RELEASES as CLASSIC
 from release_chunks import MAX_NBT_TAGS, compound, read_chunk, require
 from play393 import _skip_nbt_payload
 from release_chest_storage import read_origin
-from release_gameplay import break_stone, field_name, place_stone, read_items, read_menu, read_stack
+from release_gameplay import break_stone, field_name, place_stone, read_items, read_stack
 from release_wire import RecordedWire, login, login_start, offline_id, read_join, teleport_ack
 from run_native773 import profile_for
 from run_play393_dual import sha256_file, write_json
@@ -43,7 +44,11 @@ RELEASES = PATCHES[754]
 
 
 def item(value):
-    return (b'\x01' + encode_varint(value[0]) + bytes((value[1], 0))) if value else b'\0'
+    if not value:
+        return b'\0'
+    # A pristine damageable item is written with Damage=0 by these clients.
+    tag = b'\x0a\0\0\x03\0\x06Damage\0\0\0\0\0' if value[0] == 585 else b'\0'
+    return b'\x01' + encode_varint(value[0]) + bytes((value[1],)) + tag
 
 
 def point(data):
@@ -56,7 +61,21 @@ def point(data):
     return signed(raw >> 38, 26), signed(raw, 12), signed(raw >> 12, 26)
 
 
-def reject_login(port, protocol):
+def status(port, requested, enabled):
+    with socket.create_connection((LOOPBACK, port), timeout=6) as sock:
+        wire = Wire(sock, time.monotonic() + 6)
+        wire.send(0, encode_varint(requested) + encode_string(LOOPBACK) + struct.pack('>HB', port, 1))
+        wire.send(0, b'')
+        kind, data = wire.receive()
+        version = json.loads(data.string())['version']
+        data.finish()
+        expected = requested if requested in enabled else max(enabled)
+        require(kind == 0 and version['protocol'] == expected and
+                version['name'] == '/'.join(CLASSIC[expected]), f'wrong status for {requested}: {version}')
+        return version
+
+
+def reject_login(port, protocol, enabled):
     with socket.create_connection((LOOPBACK, port), timeout=6) as sock:
         wire = Wire(sock, time.monotonic() + 6)
         wire.send(0, encode_varint(protocol) + encode_string(LOOPBACK) + struct.pack('>HB', port, 2))
@@ -65,7 +84,8 @@ def reject_login(port, protocol):
         require(kind == 0, f'unexpected login stage for {protocol}')
         message = data.string()
         data.finish()
-        require('754' in message and '1.16.4' in message, f'unexpected rejection {message}')
+        for p, names in CLASSIC.items():
+            require(('/'.join(names) + f' ({p})' in message) == (p in enabled), f'wrong whitelist {message}')
         return message
 
 
@@ -82,6 +102,8 @@ class Peer:
         self.pending, self.lit = None, set()
         self.history = collections.deque(maxlen=12)
         self.messages = []
+        self.players, self.swings, self.observed = {}, [], None
+        self.mode, self.tool_wear = None, []
         login(self.wire, port, profile, name)
         self.send('CLIENT_INFORMATION', encode_string('en_us') + bytes((2, 0, 1, 127, 1)))
         self.until(lambda: self.counts['KEEP_ALIVE'] and self.position and self.join and
@@ -112,6 +134,17 @@ class Peer:
             raise AssertionError(f'{self.name}: waiting for {label}: {list(self.history)}') from error
         raise AssertionError(f'missing {label}')
 
+    def inventory_stack(self, data, menu, slot, budget):
+        start = data.offset
+        value = read_stack(data, self.profile.protocol, budget)
+        if value == (585, 1) and (menu, slot) in ((0, 36), (-2, 0)):
+            raw = bytes(data.data[start:data.offset])
+            prefix = b'\x01' + encode_varint(585) + b'\x01\x0a\0\0\x03\0\x06Damage'
+            require(raw.startswith(prefix) and len(raw) == len(prefix) + 5 and raw[-1] == 0,
+                    f'wrong pickaxe tag {raw.hex()}')
+            self.tool_wear.append(struct.unpack('>i', raw[-5:-1])[0])
+        return value
+
     def process(self):
         kind, data = self.wire.receive()
         name = self.kind[kind]
@@ -124,7 +157,7 @@ class Peer:
             data.finish()
         elif name == 'LOGIN':
             require(self.join is None, 'duplicate Join Game')
-            self.join = read_join(data, 754)
+            self.join = read_join(data, self.profile.protocol)
         elif name == 'PLAYER_POSITION':
             # Flight and falling are allowed outside the block storage
             # range. Every position here has an explicit expected value.
@@ -134,10 +167,10 @@ class Peer:
             require(flags <= 31 and all(map(math.isfinite, values)), 'invalid position')
             base = self.position or (0.,) * 5
             self.position = [v + base[i] if flags & (1 << i) else v for i, v in enumerate(values)]
-            self.wire.send(self.profile.sb['ACCEPT_TELEPORTATION'], teleport_ack(754, tx, self.position))
+            self.wire.send(self.profile.sb['ACCEPT_TELEPORTATION'], teleport_ack(self.profile.protocol, tx, self.position))
         elif name == 'LEVEL_CHUNK':
             raw = bytes(data.data[data.offset:])
-            chunk = read_chunk(data, 754)
+            chunk = read_chunk(data, self.profile.protocol)
             require(chunk['full'] and chunk['biome_entries'] == 1024, 'non-classic chunk')
             self.pending = (chunk['x'], chunk['z'])
             self.chunks[self.pending] = raw
@@ -156,6 +189,37 @@ class Peer:
                     require(data.varint() == 2048, 'light length')
                     data.read(2048)
             data.finish()
+        elif name == 'GAME_EVENT':
+            event, value = data.unpack('>Bf')
+            data.finish()
+            if event == 3:
+                self.mode = value
+        elif name == 'ADD_PLAYER':
+            entity, uid = data.varint(), bytes(data.read(16))
+            pos = data.unpack('>ddd')
+            data.read(2)
+            data.finish()
+            require(entity not in self.players and uid != offline_id(self.name).bytes, 'duplicate player')
+            self.players[entity] = (uid, pos)
+        elif name in ('MOVE_ENTITY_POS', 'MOVE_ENTITY_POS_ROT', 'TELEPORT_ENTITY'):
+            entity = data.varint()
+            absolute = name == 'TELEPORT_ENTITY'
+            delta = data.unpack('>ddd' if absolute else '>hhh')
+            if name != 'MOVE_ENTITY_POS':
+                data.read(2)
+            require(data.unpack('>B')[0] in (0, 1), 'wrong on-ground flag')
+            data.finish()
+            if entity in self.players:
+                uid, pos = self.players[entity]
+                new = delta if absolute else tuple(val + d / 4096 for val, d in zip(pos, delta))
+                self.players[entity] = (uid, new)
+        elif name == 'REMOVE_ENTITIES':
+            for _ in range(data.varint()):
+                self.players.pop(data.varint(), None)
+            data.finish()
+        elif name == 'ANIMATE':
+            self.swings.append((data.varint(), data.unpack('>B')[0]))
+            data.finish()
         elif name == 'BLOCK_UPDATE':
             pos, state = point(data), data.varint()
             data.finish()
@@ -171,11 +235,14 @@ class Peer:
             require(self.window in range(1, 128) and data.varint() == 2 and data.string(), 'wrong generic 9x3 menu')
             data.finish()
         elif name == 'CONTAINER_SET_CONTENT':
-            menu = data.data[data.offset]
-            self.content[menu] = read_menu(data, 754, menu, 63 if menu else 46)[1]
+            menu, size = data.unpack('>Bh')
+            require(size == (63 if menu else 46), 'wrong inventory size')
+            budget = [MAX_NBT_TAGS]
+            self.content[menu] = [self.inventory_stack(data, menu, i, budget) for i in range(size)]
+            data.finish()
         elif name == 'CONTAINER_SET_SLOT':
             menu, slot = data.unpack('>bh')
-            value = read_stack(data, 754, [MAX_NBT_TAGS])
+            value = self.inventory_stack(data, menu, slot, [MAX_NBT_TAGS])
             data.finish()
             self.history.append((menu, slot, value))
             if menu == -1 and slot == -1:
@@ -200,7 +267,7 @@ class Peer:
 
     def sample(self, pos):
         data = Payload(self.chunks[pos[0] // 16, pos[2] // 16])
-        return read_chunk(data, 754, sample_at=pos)['sample_state']
+        return read_chunk(data, self.profile.protocol, sample_at=pos)['sample_state']
 
     def boundary_biomes(self):
         data = Payload(self.chunks[0, 0])
@@ -228,12 +295,12 @@ class Peer:
 
     def put(self, pos, expected):
         self.updates.pop(pos, None)
-        self.send('USE_ITEM_ON', place_stone(754, pos))
+        self.send('USE_ITEM_ON', place_stone(self.profile.protocol, pos))
         return self.changed(pos, expected)
 
     def dig(self, pos, success=True):
         start = len(self.acks)
-        self.send('PLAYER_ACTION', break_stone(754, pos))
+        self.send('PLAYER_ACTION', break_stone(self.profile.protocol, pos))
         self.until(lambda: len(self.acks) > start, f'break result {pos}')
         require(self.acks[-1] == (pos, 0, 0, success), f'unexpected break acknowledgement {self.acks[-1]}')
 
@@ -248,7 +315,7 @@ class Peer:
 
     def open_chest(self):
         self.window = None
-        self.send('USE_ITEM_ON', place_stone(754, (CHEST[0], CHEST[1] + 1, CHEST[2])))
+        self.send('USE_ITEM_ON', place_stone(self.profile.protocol, (CHEST[0], CHEST[1] + 1, CHEST[2])))
         self.until(lambda: self.window is not None and self.window in self.content, 'chest')
         return self.content[self.window]
 
@@ -257,11 +324,57 @@ class Peer:
         del self.content[self.window]
         self.window = None
 
+    def observe(self, other, hand):
+        uid = offline_id(other.name).bytes
+        self.until(lambda: any(value[0] == uid for value in self.players.values()), f'{other.name} entity')
+        entity, = [k for k, value in self.players.items() if value[0] == uid]
+        target = (8.25 if hand else 8.75, 4., 8.5)
+        other.send('MOVE_PLAYER_POS_ROT', struct.pack('>dddff?', *target, 30., 0., True))
+        other.send('SWING', encode_varint(hand))
+        self.until(lambda: self.players.get(entity) == (uid, target) and (entity, 3 if hand else 0) in self.swings,
+                   f'{other.name} motion and swing')
+        self.observed = dict(name=other.name, uuid=uid.hex(), id=entity, move=target, swing=hand)
+
     def summary(self):
         return dict(player=self.name, release=self.profile.release, trace=self.path.name, login=self.login_pos,
-                    incoming=dict(self.counts), transactions=self.receipts, breaks=self.acks)
+                    observed=self.observed, wear=self.tool_wear, incoming=dict(self.counts),
+                    transactions=self.receipts, breaks=self.acks)
+
+
+def survival_mine(actor, witness):
+    # A wooden pickaxe breaks stone after 23 ticks. STOP alone, even
+    # followed by an immediate START/STOP pair, must not consume the tool.
+    actor.command('setblock 8 4 10 stone')
+    for player in actor, witness:
+        player.changed(TARGET, (1,))
+    actor.tool_wear.clear()
+    actor.setslot(36, (585, 1))
+    actor.command('gamemode survival @s')
+    actor.until(lambda: actor.mode == 0, 'survival mode')
+    start = break_stone(actor.profile.protocol, TARGET)
+    stop = b'\x02' + start[1:]
+    n = len(actor.acks)
+    for body in (stop, start, stop):
+        actor.send('PLAYER_ACTION', body)
+    actor.until(lambda: len(actor.acks) >= n + 3, 'early break correction')
+    require(actor.acks[n:] == [(TARGET, 1, 2, False), (TARGET, 1, 0, True), (TARGET, 1, 2, False)]
+            and not any(actor.tool_wear), f'wrong rejected break {actor.acks[n:]}')
+    actor.send('PLAYER_ACTION', start)
+    actor.until(lambda: len(actor.acks) == n + 4, 'break start')
+    require(actor.acks[-1] == (TARGET, 1, 0, True), 'wrong START result')
+    time.sleep(1.35)
+    actor.send('PLAYER_ACTION', stop)
+    actor.until(lambda: len(actor.acks) == n + 5 and 1 in actor.tool_wear, 'break commit and pickaxe wear')
+    require(actor.acks[-1] == (TARGET, 0, 2, True) and max(actor.tool_wear) == 1, 'wrong STOP result')
+    for player in actor, witness:
+        player.changed(TARGET, (0,))
+    actor.command('gamemode creative @s')
+    actor.until(lambda: actor.mode == 1, 'restore creative mode')
+
 
 def scenario(actor, witness, fresh):
+    witness.observe(actor, 0)
+    actor.observe(witness, 1)
     for peer in (actor, witness):
         require(peer.sample((8, 3, 8)) == 9 and peer.sample((8, 2, 8)) == 10, 'terrain changed')
         require(peer.sample((8, 0, 8)) == 33 and peer.sample((8, 255, 8)) == 0, 'wrong height bounds')
@@ -321,12 +434,13 @@ def scenario(actor, witness, fresh):
         actor.put(HIGH, (1,))
         witness.changed(HIGH, (1,))
         actor.dig((9, 256, 8), success=False)
-        actor.send('USE_ITEM_ON', place_stone(754, (9, 256, 8)))
+        actor.send('USE_ITEM_ON', place_stone(actor.profile.protocol, (9, 256, 8)))
         actor.tp(*START)
         require(actor.updates.get((9, 256, 8), 0) == 0, 'out-of-height placement')
     else:
         actor.tp(*START)
     witness.tp(*START)
+    survival_mine(actor, witness)
 
 
 def install_probe(args):
@@ -368,11 +482,13 @@ def environment(java):
     return env
 
 
-def arguments(args, port, root, fresh):
+def arguments(args, port, root, fresh, enabled=None):
     cp = os.pathsep.join((str(args.classes), str(args.demo), args.deps_cp.read_text('utf-8').strip()))
     return [str(args.host), '40', '--fast', '--no-probe', '--classes', cp,
             '--bind-ip', LOOPBACK, '--net-port', str(port), '--store-area', '2', '--hold-seconds', '120',
-            '--compat-754', str(args.tables), '--new-world-754' if fresh else '--open-world-754', str(root)]
+            *(part for p in (enabled or args.profiles)
+              for part in (f'--compat-{p}', str(args.profiles[p]))),
+            '--new-world-754' if fresh else '--open-world-754', str(root)]
 
 
 def saved_world(root, full):
@@ -466,16 +582,28 @@ def protect(args, job):
         original = manifest(path)
         cmd = arguments(args, free_ports()[0], path, new)
         if ordinary:
-            cmd = cmd[:-4] + ['--store-attach', str(path / 'region')]
+            cmd = cmd[:-2 * (len(args.profiles) + 1)] + ['--store-attach', str(path / 'region')]
         results[label] = rejected_run(args, folder, label, [*cmd, *extra], expected, 14 if ordinary else 1)
         require(manifest(path) == original, f'{label} changed a protected file')
 
     denied('new_existing', root, 'nonexistent directory', new=True)
     denied('ordinary_attach', root, 'dedicated 754 store and world profile disagree', ordinary=True)
-    denied('mixed_listener', root, 'requires exactly one', extra=('--compat-755', str(args.tables)))
+    denied('mixed_listener', root, 'requires exactly one', extra=('--compat-755', str(args.profiles[754])))
     denied('foreign_store', root, 'requires exactly one', extra=('--store-attach', str(root / 'region')))
     denied('external_output', root, 'requires exactly one', extra=('--region-write', str(folder)))
     denied('double_selection', root, 'one dedicated directory', extra=('--new-world-754', str(root)))
+    if len(args.profiles) > 1:
+        # A later invalid table must be rejected before the new world is created.
+        for p, other in ((751, 754), (753, 751), (754, 753)):
+            bad = folder / f'table-{p}'
+            bad.mkdir()
+            target = folder / f'no-world-{p}'
+            shutil.copyfile(args.profiles[other] / f'protocol-{other}.bin', bad / f'protocol-{p}.bin')
+            cmd = arguments(args, free_ports()[0], target, True)
+            cmd[cmd.index(f'--compat-{p}') + 1] = str(bad)
+            key = f'wrong_table_{p}'
+            results[key] = rejected_run(args, folder, key, cmd, f'protocol-{p}.bin SHA-256 mismatch')
+            require(not target.exists(), 'invalid codec created a new world')
     # Only edit isolated copies created by this probe.
     copy = folder / 'without-marker'
     (copy / 'region').mkdir(parents=True)
@@ -512,7 +640,7 @@ def protect(args, job):
     return results
 
 
-def start(args, job, fresh):
+def start(args, job, fresh, enabled, releases):
     port = free_ports()[0]
     phase = 'create' if fresh else 'reopen'
     path = job / phase
@@ -525,9 +653,9 @@ def start(args, job, fresh):
         write_json(job / 'ops.json', [dict(name=name, uuid=str(offline_id(name)), level=4, bypassesPlayerLimit=False)
                                       for name in (OWNER, GUEST)])
     log = path / 'host.log'
-    command = arguments(args, port, job / 'world', fresh)
+    command = arguments(args, port, job / 'world', fresh, enabled)
     if args.events:
-        command.extend(('--plugins', str(job / 'plugins')))
+        command.extend(('--plugins', str(args.out / 'plugins')))
     with log.open('xb') as stream:
         host = subprocess.Popen(command, cwd=job, env=environment(args.java), stdout=stream, stderr=subprocess.STDOUT)
     try:
@@ -540,10 +668,11 @@ def start(args, job, fresh):
             raise TimeoutError(f'host not ready: {log}')
         lease = rejected_run(args, path, 'second_host', arguments(args, free_ports()[0], job / 'world', False),
                              '754 world already in use')
-        rejected = {p: reject_login(port, p) for p in (755, 774)}
-        releases = RELEASES if fresh else RELEASES[::-1]
+        queries = (*CLASSIC, 752, 755, 774)
+        statuses = {p: status(port, p, enabled) for p in queries}
+        rejected = {p: reject_login(port, p, enabled) for p in queries if p not in enabled}
         with contextlib.ExitStack() as stack:
-            players = [Peer(stack, path, profile_for(args.tables, v), port, user,
+            players = [Peer(stack, path, profile_for(args.profiles[PER_VERSION[v]], v), port, user,
                             START if fresh else EXCURSION[user])
                        for v, user in zip(releases, (OWNER, GUEST), strict=True)]
             scenario(*players, fresh)
@@ -557,7 +686,8 @@ def start(args, job, fresh):
         require('[world] handle=McWorld name=world min=0 max=256' in text and
                 'encode failed' not in text and '写回失败' not in text and 'Exception in thread' not in text,
                 f'bad runtime or persistence: {log}')
-        return {'path': phase, 'rejected': rejected, 'lease': lease, 'plugin': plugin,
+        return {'path': str(path.relative_to(args.out)), 'status': statuses, 'enabled': enabled,
+                'rejected': rejected, 'lease': lease, 'plugin': plugin,
                 'disk': saved_world(job / 'world', fresh),
                 'peers': [player.summary() for player in players]}
     finally:
@@ -569,25 +699,51 @@ def start(args, job, fresh):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--events', action='store_true', help='also compile and run the bundled Paper API probe')
-    for name in ('host', 'classes', 'demo', 'deps-cp', 'tables', 'java', 'references', 'out'):
+    for name in ('host', 'classes', 'demo', 'deps-cp', 'java', 'references', 'out'):
         parser.add_argument('--' + name, type=lambda s: Path(s).resolve(), required=True)
+    tables = parser.add_mutually_exclusive_group(required=True)
+    tables.add_argument('--tables', type=Path, help='single protocol-754.bin directory (1.16.4/5 only)')
+    tables.add_argument('--family', type=Path, help='directory of native{751,753,754}-tables for cross-play')
     args = parser.parse_args()
-    require(sha256_file(args.tables / 'protocol-754.bin') == DIGESTS[754], 'unverified 754 table')
+    if args.family:
+        args.profiles = {p: args.family.resolve() / f'native{p}-tables' for p in CLASSIC}
+        # Repeat with a different set of enabled codecs on the same saved world.
+        # The owning account must recover its position, diamonds and chest contents.
+        runs = [
+            ('mixed', (tuple(CLASSIC), ('1.16.2', '1.16.4')), (tuple(CLASSIC), ('1.16.3', '1.16.5'))),
+            ('pair', ((751, 753), ('1.16.3', '1.16.2')), ((754,), RELEASES[::-1])),
+            ('solo', ((751,), ('1.16.2',) * 2), ((753,), ('1.16.3',) * 2)),
+        ]
+    else:
+        args.profiles = {754: args.tables.resolve()}
+        runs = [('', ((754,), RELEASES), ((754,), RELEASES[::-1]))]
+    for p, path in args.profiles.items():
+        require(sha256_file(path / f'protocol-{p}.bin') == DIGESTS[p], f'unverified {p} table')
     args.out.mkdir(parents=True, exist_ok=False)
     if args.events:
         install_probe(args)
     sessions = []
-    for fresh in (True, False):
-        session = start(args, args.out, fresh)
-        sessions.append(session)
-        write_json(args.out / session['path'] / 'test.json', session)
+    for label, create, reopen in runs:
+        job = args.out / label
+        if label:
+            job.mkdir()
+        for fresh, (enabled, releases) in ((True, create), (False, reopen)):
+            session = start(args, job, fresh, enabled, releases)
+            sessions.append(session)
+            write_json(args.out / session['path'] / 'test.json', session)
+            print('PASS', session['path'], releases, 'shared players, height, chest, blocks and persistence', flush=True)
     report = {'schema': 'astrium.classic-754.v1', 'table': DIGESTS[754],
-              'host': sha256_file(args.host), 'sessions': sessions, 'stock': {}, 'refusals': protect(args, args.out)}
-    for version in RELEASES:
-        traces = [args.out / s['path'] / p['trace'] for s in sessions for p in s['peers'] if p['release'] == version]
-        report['stock'][version] = official(args.java, args.references, version, traces, args.out, expected=(2, 0, 2))
+              'tables': {p: DIGESTS[p] for p in args.profiles},
+              'host': sha256_file(args.host), 'sessions': sessions, 'stock': {},
+              'refusals': protect(args, args.out / runs[0][0])}
+    for protocol in args.profiles:
+        for version in CLASSIC[protocol]:
+            traces = [args.out / s['path'] / p['trace'] for s in sessions for p in s['peers'] if p['release'] == version]
+            count = 4 if protocol in (751, 753) else 2
+            report['stock'][version] = official(args.java, args.references, version, traces, args.out,
+                                                expected=(count, 0, count * 2))
     write_json(args.out / 'report.json', report)
-    print('PASS dedicated protocol 754', json.dumps(report['stock']))
+    print('PASS dedicated protocols', *args.profiles, json.dumps(report['stock']))
 
 
 if __name__ == '__main__':

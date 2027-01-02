@@ -17,6 +17,10 @@
 
 namespace mc::net::protocol_compat {
 
+constexpr bool classic_protocol(int protocol) noexcept {
+    return protocol == 751 || protocol == 753 || protocol == 754;
+}
+
 struct Format {
     int protocol;
     std::string_view option;
@@ -25,7 +29,7 @@ struct Format {
     int registries, entries;
     std::uint8_t chunk_packet;
     constexpr bool full_tables() const noexcept { return protocol != 773; }
-    constexpr bool classic_world() const noexcept { return protocol == 754; }
+    constexpr bool classic_world() const noexcept { return classic_protocol(protocol); }
     constexpr bool split_chunk_light() const noexcept { return protocol < 757; }
     constexpr bool menu_state() const noexcept { return protocol >= 756; }
     constexpr bool pre_1_19() const noexcept { return protocol < 759; }
@@ -54,6 +58,8 @@ struct Format {
 };
 
 inline constexpr std::array formats{
+    Format{751, "--compat-751", "1.16.2", "1.16.2", 2, 83, 0x20},
+    Format{753, "--compat-753", "1.16.3", "1.16.3", 2, 83, 0x20},
     Format{754, "--compat-754", "1.16.5", "1.16.4/1.16.5", 2, 83, 0x20},
     Format{755, "--compat-755", "1.17", "1.17", 2, 85, 0x22},
     Format{756, "--compat-756", "1.17.1", "1.17.1", 2, 85, 0x22},
@@ -173,6 +179,7 @@ class Client {
 public:
     explicit Client(std::shared_ptr<const Tables> tables) : tables_(std::move(tables)) {}
     int protocol() const noexcept { return tables_->protocol(); }
+    bool classic_world() const noexcept { return tables_->format().classic_world(); }
     std::uint8_t chunk_packet() const noexcept { return tables_->format().chunk_packet; }
 
     // Assigned before PLAY is published. The owner thread uses incoming()

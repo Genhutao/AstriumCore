@@ -14,9 +14,12 @@ struct Profile {
     std::string_view digest, magic;
     std::array<int, static_cast<unsigned>(Registry::count)> counts;
 };
+constexpr decltype(Profile::counts) classic_counts{
+    976, 108, 992, 0, 74, 32, 0, 38, 763, 17112, 33, 24, 13, 72, 0, 44, 174, 92, 48};
 constexpr std::array profiles{
-    Profile{754, 251265, "ad5c4818b8d52fa6ed854c39306e881deea6a558e61ed9e37c3dda93f363e6f3", "ASTR754\x01",
-        {976, 108, 992, 0, 74, 32, 0, 38, 763, 17112, 33, 24, 13, 72, 0, 44, 174, 92, 48}},
+    Profile{751, 251265, "77f5a0e0b8acec748e22670b2c6db510211f7bdaf90fc2e287621098030fbd2c", "ASTR751\x01", classic_counts},
+    Profile{753, 251265, "6ac4f85834d97da972d956b29c176fa46714b10a9a8834faf05ade27ff7c930b", "ASTR753\x01", classic_counts},
+    Profile{754, 251265, "ad5c4818b8d52fa6ed854c39306e881deea6a558e61ed9e37c3dda93f363e6f3", "ASTR754\x01", classic_counts},
     Profile{755, 291001, "e42852d45037f4bab06d2f94929623bde7da8dc794e71532e8d2cd3a7961d165", "ASTR755\x01",
         {1100, 113, 1190, 0, 75, 32, 0, 38, 898, 20342, 34, 24, 13, 89, 0, 44, 176, 103, 48}},
     Profile{756, 291041, "531d2b616fc00b7ec6c4c0d6e20838fd59f9764a340c596540a5ae375794fbee", "ASTR756\x01",
@@ -204,7 +207,7 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(size_nbt) != ok || size_nbt < 4 || size_nbt > 1048576 ||
             input.read_bytes(static_cast<unsigned>(size_nbt), data) != ok ||
             data[0] != 10 || data[1] || data[2] || data[size_nbt - 1] ||
-            !frames(input, result->tags_, version == 754 ? 0x5b : version <= 756 ? 0x66 : version <= 758 ? 0x67 : version == 759 ? 0x68 : version == 760 ? 0x6b :
+            !frames(input, result->tags_, format->classic_world() ? 0x5b : version <= 756 ? 0x66 : version <= 758 ? 0x67 : version == 759 ? 0x68 : version == 760 ? 0x6b :
                     version == 761 ? 0x6a : 0x6e, 1))
             return {};
         result->full_.assign(data, data + size_nbt);
@@ -227,12 +230,12 @@ std::shared_ptr<const Tables> Tables::open(int version, const std::filesystem::p
         if (input.read_i32(length) != ok || length < 1 || static_cast<std::size_t>(length) >= kMaxPacketLength ||
             input.read_bytes(static_cast<std::size_t>(length), start) != ok) return {};
         Reader recipe(start, static_cast<std::size_t>(length));
-        const int expected = version == 754 ? 859 : version <= 758 ? 1058 : version <= 762 ? 1089 :
+        const int expected = format->classic_world() ? 859 : version <= 758 ? 1058 : version <= 762 ? 1089 :
                              version <= 765 ? 1174 : version == 766 ? 1175 : 1290;
         if (recipe.read_varint(count) != ok || count != expected) return {};
         result->recipe_catalog_.assign(start, start + length);
         std::uint16_t pairs{};
-        if (input.read_u16(pairs) != ok || pairs != (version == 754 ? 785 : version <= 762 ? expected - 58 : expected - 14)) return {};
+        if (input.read_u16(pairs) != ok || pairs != (format->classic_world() ? 785 : version <= 762 ? expected - 58 : expected - 14)) return {};
         result->recipe_names_.resize(1459);
         result->recipe_displays_.reserve(pairs);
         for (unsigned i = 0; i < pairs; ++i) {

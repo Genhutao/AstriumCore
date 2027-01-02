@@ -561,7 +561,8 @@ WIRE_KEYS_755 = {**WIRE_KEYS_756, 'rs': 'remove_entity'}
 
 
 def packet_report(path, protocol=765):
-    symbols = {754: protocol754.WIRE_KEYS, 755: WIRE_KEYS_755, 756: WIRE_KEYS_756, 757: WIRE_KEYS_757, 758: WIRE_KEYS_758,
+    symbols = {**dict.fromkeys(protocol754.RELEASES, protocol754.WIRE_KEYS),
+               755: WIRE_KEYS_755, 756: WIRE_KEYS_756, 757: WIRE_KEYS_757, 758: WIRE_KEYS_758,
                759: WIRE_KEYS_759, 760: WIRE_KEYS_760, 761: WIRE_KEYS_761, 762: WIRE_KEYS_762, 763: WIRE_KEYS_763,
                764: WIRE_KEYS_764, 765: WIRE_KEYS}[protocol]
     report = {}

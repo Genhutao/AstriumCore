@@ -433,7 +433,7 @@ void check_merchant(std::shared_ptr<const Tables> tables) {
     if (p >= 770) return;
     const auto click = id(Registry::serverbound, 0x11);
     const auto creative = id(Registry::serverbound, 0x37);
-    const auto prefix = p == 754 ? Bytes{5,0,2,0,0,1,1}
+    const auto prefix = classic_protocol(p) ? Bytes{5,0,2,0,0,1,1}
                       : p == 755 ? Bytes{5,0,2,0,1,0} : Bytes{5,8,0,2,0,1,0};
     const auto expected = fields({5, p <= 755 ? -1 : 8, 0,2,0,1,0,0});
     const auto valid = [&](const Bytes& data) { inbound(client, click, join(prefix, data), 0x11, expected); };
@@ -1538,7 +1538,7 @@ void compare_frames(Client& client, const WriteBuffer& input, const WriteBuffer&
 }
 
 void check_villager(Client& client, int protocol, int metadata) {
-    const auto wire = [&] (int index) { return index - (protocol == 754 ? 1 : 0); };
+    const auto wire = [&] (int index) { return index - (classic_protocol(protocol) ? 1 : 0); };
     const int flag = protocol <= 760 ? 7 : 8;
     const int data = protocol <= 760 ? 16 : protocol == 761 ? 17 : protocol >= 766 && protocol < 773 ? 19 : 18;
     const Bytes body{72, 16,8,1, 17,1,40, 18,18,6,14,5, 255};
@@ -1550,12 +1550,13 @@ void check_villager(Client& client, int protocol, int metadata) {
                      Bytes{72,18,18,0,0,6,255}, Bytes{72,18,18,0,0,1}}) convert(client, 0x61, bad, -1);
 }
 
-void check_classic(const std::filesystem::path& directory) {
+void check_classic(const std::filesystem::path& directory, int protocol) {
+    require(classic_protocol(protocol), "unsupported dedicated protocol");
     std::string error;
-    auto tables = Tables::open(754, directory, error);
+    auto tables = Tables::open(protocol, directory, error);
     if (!tables) throw std::runtime_error(error);
     Client client(tables);
-    check_villager(client, 754, 0x44);
+    check_villager(client, protocol, 0x44);
     check_merchant(tables);
     const auto publish = [&](int window, int revision) {
         require(convert(client, 0x14, join(fields({window,revision}), {0,9,0}), 0x15) ==
@@ -1615,7 +1616,7 @@ void check_classic(const std::filesystem::path& directory) {
     convert(client, kInternalContainerAck, {128,0,0,0}, -1);
     convert(client, kInternalContainerAck, {0,0,0,2}, -1);
     convert(client, kInternalContainerAck, {0,0,0}, -1);
-    std::cout << "754 dedicated transactions, grouped packets, metadata and guards OK\n";
+    std::cout << protocol << " dedicated transactions, grouped packets, metadata and guards OK\n";
 }
 
 void check_menu_117(Client& client) {
@@ -2196,8 +2197,8 @@ void test(const char* path, const char* recipes, const char* output) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 3 && std::string_view(argv[1]) == "--classic") {
-            check_classic(argv[2]);
+        if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--classic") {
+            check_classic(argv[2], argc == 4 ? std::stoi(argv[3]) : 754);
             return 0;
         }
         if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--end") {
