@@ -145,7 +145,7 @@ int spawn(MobWorld& world,const mc_mob_player& player,const mc_mob_player* playe
         const auto pool=hostile ? at.region->monsters : at.region->creatures;
         const int room=hostile ? hostile_left : passive_left;
         if (!pool.total || room<=0) continue;
-        const auto* kind=rules::choose(pool,static_cast<unsigned>(rng_next(world)%pool.total));
+        const auto* kind=rules::choose_natural(pool,rng_next(world),world.spawn_protocol);
         if (!kind) continue;
         const int result=attempt.pack(at,*kind,hostile,room,gate);
         if (result>=0) return result; // a veto consumes this cycle

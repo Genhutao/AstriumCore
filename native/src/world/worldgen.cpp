@@ -1002,14 +1002,6 @@ int env_switch() {
 
 bool env_enabled() { return env_switch() != 0; }
 
-int env_structure_protocol() noexcept {
-    const char* raw = std::getenv("MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL");
-    if (!raw || raw[0] != '7' || raw[1] < '0' || raw[1] > '9' ||
-        raw[2] < '0' || raw[2] > '9' || raw[3] != '\0') return 774;
-    const int protocol = 700 + (raw[1] - '0') * 10 + (raw[2] - '0');
-    return (protocol >= 755 && protocol <= 766) ? protocol : 774;
-}
-
 bool env_seed(std::int64_t* out) {
     if (out == nullptr) return false;
     const char* raw = std::getenv("MCCHAJIAN_WORLDGEN_SEED");

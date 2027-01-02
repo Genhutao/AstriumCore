@@ -33,6 +33,47 @@ inline constexpr const index::Entry* choose(index::Pool pool,unsigned roll) noex
     return nullptr;
 }
 
+// Derived from the enabled entity mappings, not merely registry presence.
+// In particular, camel and bogged were behind feature flags before release.
+inline constexpr auto first_protocol = [] {
+    std::array<int, std::size(index::names)> result{};
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        const std::string_view key = index::names[i];
+        result[i] = key == "frog" ? 759 : key == "camel" ? 763 :
+                    key == "armadillo" ? 766 : key == "bogged" ? 767 :
+                    key == "parched" ? 774 : 755;
+    }
+    return result;
+}();
+
+// Only an explicitly selected compatibility palette filters new spawns.
+// Keep one RNG draw and the original relative weights of eligible species.
+// The default path preserves the exact old roll and result for every pool.
+inline constexpr const index::Entry* choose_natural(index::Pool pool, std::uint64_t random, int protocol) noexcept {
+    if (!pool.total) return nullptr;
+    if (protocol < 755 || protocol >= 774)
+        return choose(pool, static_cast<unsigned>(random % pool.total));
+    const auto end = static_cast<unsigned>(pool.start) + pool.count;
+    unsigned total = 0, previous = 0;
+    for (unsigned i = pool.start; i < end; ++i) {
+        const auto& entry = index::entries[i];
+        if (first_protocol[entry.species] <= protocol) total += entry.cumulative - previous;
+        previous = entry.cumulative;
+    }
+    if (!total) return nullptr;
+    auto roll = static_cast<unsigned>(random % total);
+    previous = 0;
+    for (unsigned i = pool.start; i < end; ++i) {
+        const auto& entry = index::entries[i];
+        const unsigned weight = entry.cumulative - previous;
+        previous = entry.cumulative;
+        if (first_protocol[entry.species] > protocol) continue;
+        if (roll < weight) return &entry;
+        roll -= weight;
+    }
+    return nullptr;
+}
+
 inline constexpr bool dark(int light,int darkening,bool storm,unsigned sun_roll,unsigned threshold) noexcept {
     if (light<0 || light>255 || darkening<0 || darkening>15 || sun_roll>=32 || threshold>=8) return false;
     // Overworld monster_spawn_block_light_limit=0. A full thunderstorm uses

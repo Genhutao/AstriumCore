@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <span>
 #include <vector>
@@ -87,10 +88,16 @@ struct Config {
 // 返回值：-1 = 自动（默认），0 = 关闭，1 = 强制开启。
 int env_switch();
 bool env_enabled();                       // env_switch() != 0
-// MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL=755..766 opts new Overworld chunks
-// into a smaller structure palette. Unset or malformed keeps the 774 default.
-// Never inferred from connected players. Existing region data is unaffected.
-int env_structure_protocol() noexcept;
+// Explicit 755..773 palette for new Overworld land mobs and newly generated
+// structures. 767..773 retain every 774 structure. Malformed or unset means 774.
+// Never inferred from connected players. Existing entities and regions are untouched.
+inline int env_structure_protocol() noexcept {
+    const char* raw = std::getenv("MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL");
+    if (!raw || raw[0] != '7' || raw[1] < '0' || raw[1] > '9' ||
+        raw[2] < '0' || raw[2] > '9' || raw[3] != '\0') return 774;
+    const int protocol = 700 + (raw[1] - '0') * 10 + (raw[2] - '0');
+    return (protocol >= 755 && protocol <= 773) ? protocol : 774;
+}
 bool env_seed(std::int64_t* out);         // MCCHAJIAN_WORLDGEN_SEED（十进制/0x 十六进制）
 bool is_overworld_region(const char* region_dir); // 排除 DIM-1 / DIM1
 // flat_world = (flat_preset.data_version != 0)。种子优先级：

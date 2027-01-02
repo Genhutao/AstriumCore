@@ -114,6 +114,7 @@ struct Mob : mc::mobs::State {
 
 struct MobWorld {
     Mob mobs[kMaxMobs];
+    int spawn_protocol = 774;
     int dimension = 0;
     int count = 0;
     int path_cursor = (std::numeric_limits<int>::max)();
@@ -1077,6 +1078,7 @@ int mc_mobs_init(struct mc_chunk_store* store) {
     for (int i = 0; i < mc::mobs::WireIndex::dimensions; ++i) {
         auto& world = worlds[i];
         world.dimension = i;
+        world.spawn_protocol = i == 0 ? mc::worldgen::env_structure_protocol() : 774;
         world.store = i == 0 ? store : mc_store_dimension_store(i);
         world.rng = 0x9E3779B97F4A7C15ULL ^ (static_cast<std::uint64_t>(i) << 32);
         world.writable = true;
