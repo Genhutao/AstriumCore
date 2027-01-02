@@ -175,8 +175,11 @@ void legacy_rollback(int dim,int x,int y,int z,int expected,int prior) {
     if (enabled.load(std::memory_order_acquire)) return;
     std::lock_guard guard(mutex);
     const auto cell=cells.find({dim,x,y,z});
-    if (cell==cells.end()) return;
-    auto& action=pending.at(cell->second);
+    // Zero is a multi-cell reservation, not an event ring sequence.
+    if (cell==cells.end() || !cell->second) return;
+    const auto receipt=pending.find(cell->second);
+    if (receipt==pending.end()) return;
+    auto& action=receipt->second;
     if (action.legacy && action.written_state==static_cast<std::uint32_t>(expected) &&
         action.restore_state==static_cast<std::uint32_t>(prior))
         action.result=Result::restored;

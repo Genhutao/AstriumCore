@@ -33,9 +33,13 @@ struct Reservation {
     std::array<Position,9> positions{};
     bool held{};
     bool acquire() {
+        // Allocate all nine nodes before publication. After the conflict
+        // check, merge splices those nodes without allocating under the lock.
+        decltype(block_actions::cells) staged;
+        for (const auto& pos:positions) staged.emplace(pos,0);
         std::lock_guard guard(block_actions::mutex);
         for (const auto& pos:positions) if (block_actions::cells.contains(pos)) return false;
-        for (const auto& pos:positions) block_actions::cells.emplace(pos,0);
+        block_actions::cells.merge(staged);
         held=true;
         return true;
     }
@@ -43,7 +47,10 @@ struct Reservation {
         if (!held) return;
         {
             std::lock_guard guard(block_actions::mutex);
-            for (const auto& pos:positions) block_actions::cells.erase(pos);
+            for (const auto& pos:positions) {
+                const auto it=block_actions::cells.find(pos);
+                if (it!=block_actions::cells.end() && !it->second) block_actions::cells.erase(it);
+            }
         }
         block_actions::cell_available.notify_all();
     }

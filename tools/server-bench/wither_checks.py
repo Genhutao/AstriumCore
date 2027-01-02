@@ -100,23 +100,33 @@ def co_build(admin, runner, join):
     command(admin, '/gamemode survival WitherHelper', 'Survival')
     tp(admin, helper, (17.5,-59.,.5), ADMIN)
     tp(admin, runner, (15.5,-59.,.5), ADMIN)
-    paper(admin,'setup together x',altar='asa/sss/aaa',held=6)
-    paper(admin,'arm',helper=6)
-    start = len(runner.packets)
-    runner.use_item_on(16,-58,3,1,621)
-    await_state(admin,lambda r:r['placed']=='1')
-    # Publish both outer heads without waiting for either event or receipt.
-    runner.use_item_on(15,-58,3,1,622)
-    helper.use_item_on(17,-58,3,1,623)
-    ack(runner,start,622)
-    ack(helper,0,623)
-    await_state(admin,lambda r:r['viewers']=='3')
-    row = paper(admin,attempts=1,bosses=1,placed=3,held=4,helper=5,altar=EMPTY)
-    check(len(arrow_spawns(runner,start,145))==1,'duplicate boss',row)
-    purge(admin)
+    histories=[]
+    for n,mode in enumerate(('veto','edit','together','veto','together')):
+        paper(admin,'setup '+mode+' x',altar='asa/sss/aaa',held=6)
+        paper(admin,'arm',helper=6)
+        start=len(runner.packets)
+        other=len(helper.packets)
+        seq=750+3*n
+        runner.use_item_on(16,-58,3,1,seq)
+        await_state(admin,lambda r:r['placed']=='1')
+        # Publish both outer heads without waiting for either event or receipt.
+        runner.use_item_on(15,-58,3,1,seq+1)
+        helper.use_item_on(17,-58,3,1,seq+2)
+        ack(runner,start,seq+1)
+        ack(helper,other,seq+2)
+        ok=mode=='together'
+        state=await_state(admin,lambda r:int(r['attempts'])>=1 and (not ok or r['viewers']=='3'))
+        await_state(admin,lambda r:int(r['tick'])>=int(state['tick'])+3)
+        row=paper(admin,attempts=1,bosses=int(ok),placed=3,held=4,helper=5,
+                  altar=EMPTY if ok else 'ast/sss/hhh' if mode=='edit' else FULL)
+        for client,offset in ((runner,start),(helper,other)):
+            check(len(arrow_spawns(client,offset,145))==int(ok),'duplicate boss',row)
+        histories.append(row)
+        if ok:
+            purge(admin)
     helper.close()
     await_state(admin,lambda r:r['helper']=='-1')
-    return row
+    return histories
 
 
 def bar_state(bot, start, *, gone=False):
