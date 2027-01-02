@@ -1,0 +1,11 @@
+name: NaturalBreakProbe
+main: probe.NaturalBreakProbe
+version: "1.0"
+api-version: "1.21"
+commands:
+  breakprobe:
+    description: Check tool and snapshot drops
+    permission: breakprobe.admin
+permissions:
+  breakprobe.admin:
+    default: op

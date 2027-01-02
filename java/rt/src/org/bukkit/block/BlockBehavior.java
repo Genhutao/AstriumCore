@@ -3,12 +3,10 @@
 //
 //  数据来自同包生成物 {@link BlockBehaviorData}（build-time 由
 //  tools/codegen/lootgen/gen_java.py 从「客户端 jar 原版掉落表 + Paper NMS 探针」
-//  编译而成）。本类只做**求值**：0 JNI、0 反射、0 运行期 JSON 解析。
+//  编译而成）。真实世界和工具上下文使用与生存采集相同的战利品表求值器。
 //
 //  实现的切片（全部逐项对照 vanilla 1.21.11 / Paper 语义）：
-//    * Block#getDrops()/getDrops(tool)/getDrops(tool,entity)：loot table 求值；
-//      确定性方块走 STATIC 配方（一次数组读 + ItemStack 分配），含随机/state/实体
-//      条件的方块走扁平程序（池→组→叶→函数 + 后缀条件表达式）。
+//    * Block#getDrops 使用传入的状态、工具和实体，未挂载存档的算术世界保留编译期数据。
 //    * Block#isBurnable()：= BlockState.ignitedByLava()（逐方块常量，NMS 导出）。
 //    * Block#isCollidable()：= BlockBehaviour.hasCollision（逐方块常量，NMS 导出）。
 //    * Block#isSolid()：= BlockState.blocksMotion()（**逐 state**，NMS 导出）。
@@ -17,8 +15,6 @@
 //    * Block#getCollisionShape() 与 Block#getBoundingBox() 通过逐状态几何表还原多盒形状和位置偏移。
 //
 //  明确否决（抛 UOE 并在消息里点名缺什么，绝不返回半对结果）：
-//    * 工具影响：精准采集（silk_touch）、时运（fortune）、剪刀、正确工具门槛
-//      —— 一律按“无工具、无附魔”求值（getDrops(tool) 的 tool **不参与**计算）。
 //    * `minecraft:dynamic` 掉落、依赖方块实体内容的 getDrops 重写（moving_piston）、
 //      逐 state 属性系统的 copy_state（铜傀儡雕像）。
 //    * `location_check`（需要邻居 state 上下文：tall_grass / large_fern）。
@@ -39,6 +35,9 @@ package org.bukkit.block;
 import com.mcchajian.rt.BlockRegistry;
 import com.mcchajian.rt.WorldView;
 import com.mcchajian.rt.bukkit.BukkitBridge;
+import com.mcchajian.rt.bukkit.McBlock;
+import com.mcchajian.rt.bukkit.McWorld;
+import com.mcchajian.rt.command.builtin.BukkitLootTable;
 import com.mcchajian.rt.bukkit.BlockShapes;
 import com.mcchajian.rt.store.StoreView;
 
@@ -198,13 +197,22 @@ public final class BlockBehavior {
     /**
      * {@code Block#getDrops(...)} 的求值入口：把结果追加进 {@code out}。
      *
-     * <p>{@code tool} <b>不参与计算</b>（工具影响明确否决，见文件头）；{@code entity}
-     * 只参与 {@code minecraft:entity_properties}（空 predicate → “实体在场”，1.21.11
-     * 仅 snow/chorus_flower 使用）。
+     * Live queries use active datapacks, including a tool and optional breaker.
+     * An unbound, tool-free query uses the compiled fallback below.
      */
     public static void collectDrops(final int state, final ItemStack tool,
                                     final Entity entity, final Collection<ItemStack> out,
                                     final NeighborStates neighbors) {
+        final McBlock block = neighbors instanceof McBlock b ? b : null;
+        final boolean live = block != null && block.getWorld() instanceof McWorld && StoreView.isAttached();
+        if (live || tool != null) {
+            var items = BukkitLootTable.blockDrops(state, tool, entity,
+                    live ? block.getLocation().add(.5, .5, .5) : null);
+            if (items != null) {
+                out.addAll(items);
+                return;
+            }
+        }
         final int blockIndex = blockIndexOfState(state);
         final int kind = BlockBehaviorData.LOOT_KIND[blockIndex];
         if (kind == LOOT_EMPTY) {
@@ -567,9 +575,10 @@ public final class BlockBehavior {
         check(dropsCheck("oak_door(default half=lower)", Material.OAK_DOOR, "OAK_DOOR x1"));
         check(dropsCheck("oak_slab(default type=bottom)", Material.OAK_SLAB, "OAK_SLAB x1"));
         check(dropsCheck("wheat(age=0)", Material.WHEAT, "WHEAT_SEEDS x1"));
-        // 工具参数被明确忽略（同“无工具”结果）：
+        // 石头需要合格的镐。显式传入不合格的工具时掉落为空。
         check(dropsWithToolCheck("stone+DIAMOND_PICKAXE", Material.STONE,
                 Material.DIAMOND_PICKAXE, "COBBLESTONE x1"));
+        check(dropsWithToolCheck("stone+WOODEN_AXE", Material.STONE, Material.WOODEN_AXE, ""));
         // 明确否决：
         // location_check 现已由邻居 state 求值支持：默认 64³ 世界里上方/下方不是
         // tall_grass/large_fern 的另一半 → 条件为假 → 无掉落（不再抛 UOE）。

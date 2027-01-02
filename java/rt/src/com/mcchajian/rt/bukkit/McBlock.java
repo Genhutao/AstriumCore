@@ -12,6 +12,7 @@ import org.bukkit.block.BlockBehavior;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.SimplePluginManager;
 
 /**
@@ -539,41 +540,24 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         throw new UnsupportedOperationException(
                 "not implemented: McBlock.applyBoneMeal（缺骨粉系统实现）");
     }
-    /**
-     * {@code Block#getDrops()} —— 真实掉落表求值（P1-03）。
-     *
-     * <p>数据源 = 客户端 jar 原版 loot table（构建期编译成 {@code BlockBehaviorData}
-     * 常量表）；无工具上下文（等价 {@code getDrops(null)}）。
-     */
-    public  java.util.Collection<org.bukkit.inventory.ItemStack> getDrops() {
+    @Override public java.util.Collection<ItemStack> getDrops() {
         return getDrops(null, null);
     }
 
-    /**
-     * {@code Block#getDrops(ItemStack tool)} —— 真实掉落表求值。
-     *
-     * <p><b>工具影响明确否决</b>：{@code tool} 不参与计算（附魔/精准采集/时运/
-     * 剪刀/正确工具门槛全部按“无工具、无附魔”求值，见 {@code BlockBehavior} 文件头）。
-     */
-    public  java.util.Collection<org.bukkit.inventory.ItemStack> getDrops(org.bukkit.inventory.ItemStack p0) {
-        return getDrops(p0, null);
+    @Override public java.util.Collection<ItemStack> getDrops(ItemStack tool) {
+        return getDrops(tool, null);
     }
 
-    /**
-     * {@code Block#getDrops(ItemStack tool, Entity entity)} —— 真实掉落表求值。
-     *
-     * <p>{@code tool} 不参与计算（明确否决工具影响）；{@code entity} 只用于
-     * {@code minecraft:entity_properties}（1.21.11 仅 snow/chorus_flower 使用，
-     * 空 predicate = “实体在场”）。
-     *
-     * @throws UnsupportedOperationException 该方块掉落需要明确否决的语义
-     *         （dynamic 掉落 / 方块实体内容 / location_check / copy_state）
-     */
-    public  java.util.Collection<org.bukkit.inventory.ItemStack> getDrops(org.bukkit.inventory.ItemStack p0, org.bukkit.entity.Entity p1) {
-        final java.util.ArrayList<org.bukkit.inventory.ItemStack> out = new java.util.ArrayList<>(2);
-        BlockBehavior.collectDrops(stateId(), p0, p1, out, this);
-        return out;
+    @Override public java.util.Collection<ItemStack> getDrops(ItemStack tool, org.bukkit.entity.Entity entity) {
+        return dropsAt(stateId(), tool, entity);
     }
+
+    final java.util.List<ItemStack> dropsAt(int state, ItemStack tool, org.bukkit.entity.Entity entity) {
+        var result = new java.util.ArrayList<ItemStack>(2);
+        BlockBehavior.collectDrops(state, tool, entity, result, this);
+        return result;
+    }
+
     @Override public boolean isPreferredTool(org.bukkit.inventory.ItemStack tool) {
         return BlockMining.preferred(getType(), tool);
     }

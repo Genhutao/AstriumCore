@@ -287,8 +287,7 @@ public class McBlockState implements BlockState {
     public java.util.Collection<org.bukkit.inventory.ItemStack> getDrops(
             final org.bukkit.inventory.ItemStack tool, final org.bukkit.entity.Entity entity) {
         requirePlaced("getDrops");
-        throw nie("getDrops", "缺方块掉落系统实现：blocks.json 的 drops 表"
-                + "尚未进生成器，无掉落数据源");
+        return new McBlock(world, x, y, z).dropsAt(stateId, tool, entity);
     }
 
     @Override

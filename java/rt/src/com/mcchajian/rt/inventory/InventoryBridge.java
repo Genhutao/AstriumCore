@@ -2296,7 +2296,8 @@ public final class InventoryBridge {
                     snapshot != null ? com.mcchajian.rt.command.LootTables.ToolInfo.of(snapshot.original())
                             : entityId > 0 ? heldToolInfo(entityId) : null;
             final java.util.List<ItemStack> loot = com.mcchajian.rt.command.LootTables
-                    .evaluateBlock(blockId, props, tool, propsKnown);
+                    .evaluateBlock(blockId, props, tool, propsKnown,
+                            entityId > 0 ? "minecraft:player" : null, false, null);
             if (loot == null) {
                 return null;
             }

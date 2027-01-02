@@ -347,6 +347,21 @@ public final class LootTables {
                                                 final java.util.Map<String, String> blockProps,
                                                 final ToolInfo tool,
                                                 final boolean propsKnown) {
+        return evaluateBlockInContext(rawBlockId, blockProps, tool, propsKnown, null, false, COMMAND_CONTEXT.get(),
+                new Evaluation());
+    }
+
+    /** The block is a snapshot. The entity and neighboring cells are
+     * independent inputs, never inherited from an enclosing fishing/loot roll. */
+    public static List<ItemStack> evaluateBlock(String rawBlockId, Map<String, String> blockProps,
+            ToolInfo tool, boolean propsKnown, String entity, boolean burning, Predicate<JsonObject> location) {
+        return evaluateBlockInContext(rawBlockId, blockProps, tool, propsKnown, entity, burning,
+                location == null ? null : new CommandContext(tool, location, 0, null),
+                new Evaluation(CommandFunctions.resourceGeneration(), null));
+    }
+
+    private static List<ItemStack> evaluateBlockInContext(String rawBlockId, Map<String, String> blockProps,
+            ToolInfo tool, boolean propsKnown, String entity, boolean burning, CommandContext context, Evaluation work) {
         final String block = CommandFunctions.normalizeId(rawBlockId);
         if (block == null) {
             return null;
@@ -360,12 +375,22 @@ public final class LootTables {
         if (tableId == null) return List.of();
         final List<ItemStack> out = new ArrayList<ItemStack>();
         final BlockContext prev = BLOCK_CONTEXT.get();
+        final EntityContext previousEntity = ENTITY_CONTEXT.get();
+        final CommandContext previousCommand = COMMAND_CONTEXT.get();
         BLOCK_CONTEXT.set(new BlockContext(block, blockProps, tool, propsKnown));
+        if (entity == null) ENTITY_CONTEXT.remove();
+        else ENTITY_CONTEXT.set(new EntityContext(entity, false, 0, burning, false));
+        if (context == null) COMMAND_CONTEXT.remove();
+        else COMMAND_CONTEXT.set(context);
         try {
-            if (!evaluateTable(tableId, ThreadLocalRandom.current(), out, new Evaluation(), 0, null)) {
+            if (!evaluateTable(tableId, ThreadLocalRandom.current(), out, work, 0, null)) {
                 return null;
             }
         } finally {
+            if (previousCommand == null) COMMAND_CONTEXT.remove();
+            else COMMAND_CONTEXT.set(previousCommand);
+            if (previousEntity == null) ENTITY_CONTEXT.remove();
+            else ENTITY_CONTEXT.set(previousEntity);
             if (prev == null) {
                 BLOCK_CONTEXT.remove();
             } else {

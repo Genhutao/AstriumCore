@@ -3,6 +3,7 @@ package com.mcchajian.rt.command.builtin;
 import com.mcchajian.rt.bukkit.McWorld;
 import com.mcchajian.rt.command.CommandFunctions;
 import com.mcchajian.rt.command.LootTables;
+import com.mcchajian.rt.inventory.BlockHarvest;
 import com.mcchajian.rt.inventory.LootInventory;
 import com.mcchajian.rt.inventory.PlayerInventoryImpl;
 import java.util.Collection;
@@ -75,6 +76,30 @@ public final class BukkitLootTable implements LootTable {
     private static void leave(int previous) {
         if (previous == 0) DEPTH.remove();
         else DEPTH.set(previous);
+    }
+
+    /** A null tool bypasses the tier check, as in CraftBlock and CraftBlockState.
+     * Explicit air, a real empty hand or the wrong tier can still fail it. */
+    public static boolean canHarvest(int state, ItemStack tool) {
+        if (tool == null) return true;
+        String id = BlockStates.blockIdOfState(state);
+        return id != null && BlockHarvest.isCorrectTool(id, state, BlockHarvest.heldOf(tool));
+    }
+
+    /** Match the queried snapshot, even when its live position has changed. */
+    public static List<ItemStack> blockDrops(int state, ItemStack tool, Entity entity,
+                                             org.bukkit.Location origin) {
+        if (BlockStates.isAir(state) || !canHarvest(state, tool)) return List.of();
+        int previous = enter();
+        try {
+            int dimension = origin != null && origin.getWorld() instanceof McWorld live ? live.dimensionId() : 0;
+            return LootTables.evaluateBlock(BlockStates.blockIdOfState(state), BlockStates.statePropsOf(state),
+                    LootTables.ToolInfo.forCommand(tool), BlockStates.statePropsKnown(state),
+                    entity == null ? null : EntityQueries.type(entity), burning(entity),
+                    origin == null ? null : condition -> PredicateLocation.matchesLoot(condition, dimension, origin));
+        } finally {
+            leave(previous);
+        }
     }
 
     /** A game catch uses the actual tool and the open-water history of this approach. */
