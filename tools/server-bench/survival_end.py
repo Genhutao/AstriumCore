@@ -182,6 +182,11 @@ class Battle:
         check(self.r.bot.is_alive() and not self.r.bot.kicked and time.monotonic() - self.start < 430,
               'fight timeout or disconnect', self.r.bot.error, self.phase, self.hp, self.shots, self.r.pos)
 
+    def look_down(self):
+        # Alert endermen can approach the podium with their eyes in line
+        # with the dragon's head. Keep that aim only for the actual swing.
+        self.r.bot.send(0x1f, struct.pack('>ffB', 90., 65., 1))
+
     def strike(self):
         r = self.r
         check(self.visible and self.phase in (5, 6, 7), 'not perched', self.phase)
@@ -201,6 +206,8 @@ class Battle:
         initial = self.hp
         r.bot.send(0x19, fp.vi(self.dragon + 1) + fp.vi(1) + b'\0')
         limit = time.monotonic() + .67
+        time.sleep(.075)
+        self.look_down()
         while time.monotonic() < limit:
             self.scan()
             time.sleep(.035)
@@ -222,7 +229,7 @@ class Battle:
         # The perch cloud reaches the north side of z=-5. Cross the arena
         # one row further south, alternating the two fireball landing sites.
         r = self.r
-        r.bot.send(0x1f, struct.pack('>ffB', 90., 65., 1))
+        self.look_down()
         r.step(2, 64, -4)
         stride = 1 if endpoint > 2 else -1
         for x in range(2 + stride, endpoint + stride, stride):
@@ -243,8 +250,12 @@ class Battle:
 def fight(r):
     from dragon_battle_probe import bars, metadata
     check(r.dimension == 2 and r.pos == (2.5, 64., -4.5), 'wrong perch approach', r.pos)
-    r.select('STONE_SWORD')
     battle = Battle(r)
+    battle.look_down()
+    from survival_stronghold import eat
+    eat(r)
+    battle.look_down()
+    r.select('STONE_SWORD')
     side = 11
     while True:
         battle.scan()

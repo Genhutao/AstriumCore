@@ -39,7 +39,7 @@ class Encounter:
                 row = parse_add_entity(raw)
                 if row['type'] == 6:
                     row['moving'] = time.monotonic()
-                if row['type'] in (6, 14, 41, 52, 71, 118, 150, 115, 32, 124):
+                if row['type'] in (6, 14, 41, 52, 57, 71, 118, 150, 115, 32, 124):
                     self.actors[row['id']] = row
                 if row['type'] == 118:
                     self.last_volley = time.monotonic()
@@ -218,6 +218,14 @@ class Encounter:
         time.sleep(.16)
         return True
 
+    def ledge_opening(self, uid, guard):
+        """A two-block lip obscures a standing attack and can prevent a counterattack."""
+        mob = self.actors[uid]
+        # The tenth jump tick in swing raises our eyes from 1.62 to 2.115.
+        # Keep a small margin, and avoid opening while surrounded or under fire.
+        return (guard.target == uid and guard.active and 1.62 < mob['y'] - self.r.pos[1] <= 2.05
+                and self.incoming(20.)[1] is None and self.nearest(41, {uid})[0] > 5.5)
+
     def counter_opening(self, uid, guard):
         """Watch for a single blocked Normal enderman hit before starting a jump."""
         mob = self.actors[uid]
@@ -376,6 +384,15 @@ def pearls(route, amount=1):
             time.sleep(.02)
             encounter.scan()
 
+    def watch(food):
+        # Never keep waiting in open terrain for passive regeneration while
+        # a ghast can launch another volley. Cover a shot already in flight
+        # before freeing the hand to eat, then keep moving.
+        cover()
+        if guard:
+            guard.release()
+        return food < 20 or encounter.nearest(57)[0] > 64.
+
     def walk(cell):
         # Look at the ground while travelling, not into the eyes of a
         # second enderman directly behind the current target.
@@ -473,9 +490,10 @@ def pearls(route, amount=1):
             guard.raise_shield()
             if uid not in encounter.actors:
                 continue
-            if dist <= 2.75 and elapsed >= .7 and encounter.counter_opening(uid, guard):
+            if dist <= 3.15 and elapsed >= .7 and (encounter.ledge_opening(uid, guard)
+                    or dist <= 2.75 and encounter.counter_opening(uid, guard)):
                 jump = guard
-            if elapsed < .7 or (elapsed < 5 and guard.damage() == blocked_before):
+            if elapsed < .7 or (not jump and elapsed < 5 and guard.damage() == blocked_before):
                 time.sleep(.04)
                 continue
         elif uid == engaged and elapsed < .7:
@@ -532,7 +550,7 @@ def pearls(route, amount=1):
                 encounter.deadline += 45
             if any(route.pocket.total(food) for food in ('CARROT', 'BAKED_POTATO', 'BREAD')):
                 from survival_stronghold import eat
-                eat(route, target=17)
+                eat(route, target=17, watch=watch if guard else None)
                 route.select('STONE_SWORD')
             if (guard and guard.damage() > 255 and route.pocket.total('SHIELD') and
                     route.pocket.total('ENDER_PEARL') < amount):

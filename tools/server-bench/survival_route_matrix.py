@@ -20,7 +20,7 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
 
 
-def checked_stock(directory, release, wire):
+def checked_stock(directory, release, wire, *, require_movement=True):
     """Only count an independent run through its own release's stock decoder."""
     report = read_json(directory / 'readback.json')
     check(report['trace'] == wire['trace_sha256'] and
@@ -42,7 +42,8 @@ def checked_stock(directory, release, wire):
     moves = sum(wire['outbound'].get(k, 0) for k in ('MOVE_PLAYER_POS', 'MOVE_PLAYER_POS_ROT'))
     terrain = wire['terrain']
     check(raw['joins'] == raw['sessions'] == raw['full'] == 1 and raw['known'] == 0 and
-          raw['movements'] == moves > 0 and raw['inventories'] > 0 and raw['recipes'] > 0 and
+          raw['movements'] == moves and (not require_movement or moves > 0)
+          and raw['inventories'] > 0 and raw['recipes'] > 0 and
           raw['chunks'] == len(terrain) and raw['sections'] == 16 * len(terrain) + 8 * terrain.count('O'),
           'incomplete stock decode', release)
     return values

@@ -127,6 +127,10 @@ class Attempt:
         else:
             summary.pop('runtime', None)
         summary['attempt'] = dict(self.run)
+        summary.pop('performance', None)
+        performance = out / 'survival-metrics.json'
+        if performance.is_file():
+            summary['performance'] = json.loads(performance.read_text(encoding='utf8'))
         (out / 'results.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf8')
         self.report('saved', digest=record_hash(summary), health=summary['health'], food=summary['food'],
                     eyes=summary['items'].get('ENDER_EYE', 0), pos=summary['saved_pos'])
@@ -181,6 +185,14 @@ def check_history(root, current, *, runtimes=None):
         check(frames == placed[:expected], 'unexpected portal frame history', stage, frames)
         trophies = sum(tag == 'egg' for tag, _ in travel)
         prior_stage = previous.get('stage') if previous else None
+        if previous and ('wire' in previous or 'wire' in row):
+            wire = row.get('wire', {})
+            older = previous.get('wire', {})
+            check(older.get('release') and older['release'] == wire.get('release')
+                  and older['protocol'] == wire.get('protocol')
+                  and wire.get('stage') == stage and older.get('stage') == wire.get('source_stage')
+                  and wire.get('trace_sha256') != older.get('trace_sha256'),
+                  'missing or mismatched wire stage', stage)
         if stage == 'cache':
             from survival_cache import check_deposit
             check_deposit(previous, row)
@@ -259,6 +271,8 @@ def verify(root, *, quiet=False):
     data = json.loads((root / 'results.json').read_text(encoding='utf8'))
     recorded = json.loads((root / 'sha256.json').read_text(encoding='utf8'))
     check(recorded and recorded == hashes(root / 'world'), 'save hash mismatch', root)
+    from survival_route_metrics import validate
+    validate(root, data)
     if 'wire' in data:
         from survival_route_compat import check_trace
         check_trace(root, data['wire'])
@@ -410,10 +424,19 @@ def saved_inventory(route, data):
 
 
 class Checkpoint:
-    def __init__(self, root):
+    def __init__(self, root, compatibility=None):
         self.root = root.resolve()
         self.data = data = json.loads((self.root / 'results.json').read_text(encoding='utf8'))
-        check('wire' not in data, 'cross-version trials are independent and cannot seed a 774 journey')
+        from survival_route_metrics import validate
+        validate(self.root, data)
+        if compatibility is None:
+            check('wire' not in data, 'cross-version trials are independent and cannot seed a 774 journey')
+        else:
+            from survival_route_compat import check_trace
+            wire = data.get('wire', {})
+            check(wire.get('release') == compatibility.profile.release and
+                  wire.get('stage') == data.get('stage', 'eye'), 'mismatched release or stage on resume')
+            check_trace(self.root, wire, profile=compatibility.profile)
         check_history(self.root, data)
         if 'cache' in data:
             from survival_cache import read_disk
@@ -503,7 +526,7 @@ def health(r, start=0):
     raise AssertionError('no Set Health packet')
 
 
-def eat(r, target=0):
+def eat(r, target=0, *, watch=None):
     deadline = time.monotonic() + (90 if target else 35)
     beginning = len(r.bot.packets)
     while time.monotonic() < deadline:
@@ -512,6 +535,8 @@ def eat(r, target=0):
         # A full-health player with only one empty hunger point should
         # keep the remaining supplies for a later injury or a long chase.
         if hp >= max(19., target) and food >= 18:
+            return
+        if watch and not watch(food):
             return
         if food >= 20:
             if hp >= target:
@@ -962,6 +987,8 @@ def finish(r, checkpoint, out, stage, elapsed, attempt):
                    blaze_kills=r.blaze_kills, enderman_kills=r.enderman_kills,
                    mined=r.breaks, elapsed_seconds=round(checkpoint.data['elapsed_seconds'] + elapsed, 2),
                    outgoing_play={hex(pid): n for pid, n in sorted(r.bot.sent.items())})
+    if hasattr(r.bot, 'evidence'):
+        summary['wire'] = r.bot.evidence()
     if hasattr(r, 'battle'):
         summary['battle'] = r.battle
         summary['xp_before_dragon'] = checkpoint.player['XpTotal']
@@ -988,7 +1015,8 @@ def bundle(out):
             rel = path.relative_to(out)
             if path.is_file() and (rel.parts[0] in ('world', 'history') or
                                    rel.as_posix() in ('results.json', 'sha256.json', 'host.log',
-                                                      'server.properties', 'survival-trace.bin.gz')):
+                                                      'server.properties', 'survival-trace.bin.gz',
+                                                      'survival-metrics.json', 'survival-ticks.csv')):
                 z.write(path, rel.as_posix())
     with zipfile.ZipFile(archive) as z:
         check(z.testzip() is None, 'corrupt checkpoint archive')
@@ -1057,7 +1085,7 @@ def journey(args, registry, source):
     """Run the remaining legs once, keeping each successful world as evidence."""
     leg = copy(args)
     for index in range(1, 33):
-        checkpoint = Checkpoint(source)
+        checkpoint = Checkpoint(source, getattr(args, 'compatibility', None))
         leg.stage, leg.eyes = next_stage(checkpoint, args.via_crystal, args.take_egg, args.armor)
         print('JOURNEY', index, leg.stage, 'eyes', checkpoint.data['items'].get('ENDER_EYE', 0),
               'target', leg.eyes or '-', flush=True)
@@ -1068,7 +1096,7 @@ def journey(args, registry, source):
 
 
 def continue_route(args, registry, parent, *, checkpoint=None):
-    checkpoint = checkpoint or Checkpoint(parent)
+    checkpoint = checkpoint or Checkpoint(parent, getattr(args, 'compatibility', None))
     stages = (*PRE_PORTAL, 'eye', 'village', 'equipped', 'mine', 'supplies', 'farm', 'harvest',
               'stock', 'shields', 'wing', 'foray', 'gather', 'cache',
               'shaft', 'room', 'frame', *IN_END, 'home')

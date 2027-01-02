@@ -126,21 +126,33 @@ def world(args, out, resume=None):
         cmd.extend([f'--compat-{compatibility.protocol}', str(compatibility.folder)])
         if compatibility.protocol < 767:
             env['MCCHAJIAN_WORLDGEN_STRUCTURE_PROTOCOL'] = str(compatibility.protocol)
+    metrics = None
+    if getattr(args, 'metrics', False):
+        from survival_route_metrics import ExpeditionMetrics
+        metrics = ExpeditionMetrics(out, env)
     log = out / 'host.log'
     with log.open('wb') as stream:
         proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=stream, stderr=subprocess.STDOUT)
         bot = Survivor(port) if compatibility is None else compatibility.create(port, out)
         try:
+            if compatibility is not None:
+                bot.prepare_stage(args.attempt.leg['stage'], resume, combat=args.blaze or args.pearls)
             wait_for_host(proc, log, args.startup_timeout)
+            if metrics:
+                metrics.begin(proc.pid)
             yield login(bot)
             bot.close()
             check(not bot.is_alive(), 'survivor is still online')
+            if metrics:
+                metrics.end(proc.pid)
             shutdown = fp.Bot(port, 2, SHUTDOWN, [])
             try:
                 login(shutdown).command('/stop')
                 check(proc.wait(timeout=45) == 0, 'host shutdown')
             finally:
                 shutdown.close()
+            if metrics:
+                metrics.save()
         finally:
             if bot.is_alive():
                 bot.close()
@@ -357,6 +369,7 @@ class Route:
         check(self.block(pos) in allowed, 'rollback', pos, self.block(pos))
 
     def check_alive(self):
+        check(not getattr(self.bot, 'error', None), 'lost connection', getattr(self.bot, 'error', None))
         # Death may arrive between the preceding action and this one's
         # start offset. Never misreport that as a rejected break or pickup.
         stop = len(self.bot.packets)
@@ -371,16 +384,23 @@ class Route:
         start = len(self.bot.packets)
         self.bot.player_action(0, *pos, face, self.next_seq())
         time.sleep((ticks + 2) / 20)
-        self.bot.player_action(2, *pos, face, self.next_seq())
+        # Instant breaks (crops, torches and fire) complete on START. A
+        # delayed plugin callback can leave the old block visible for two
+        # ticks. Never send a redundant STOP while it is still outstanding.
+        if ticks:
+            self.bot.player_action(2, *pos, face, self.next_seq())
         self.update(start, pos, AIR)
         self.breaks[kind] += 1
 
-    def wait_for(self, key, count, timeout=6):
+    def wait_for(self, key, count, timeout=6, *, offhand=None):
         until = time.monotonic() + timeout
         while time.monotonic() < until:
             self.check_alive()
             self.pocket.refresh()
-            if self.pocket.total(key) == count:
+            # The held slot and the offhand travel in separate frames.
+            # A count in the 36 storage slots alone cannot confirm both.
+            if (self.pocket.total(key) == count and
+                    (offhand is None or self.pocket.slots[45] == offhand)):
                 return
             time.sleep(.04)
         raise AssertionError(('inventory count', key, count, self.pocket.slots, self.pos))
@@ -1031,8 +1051,9 @@ class Route:
         result('placed and opened crafting table and equipped first wooden pickaxe')
 
 
-def main():
-    parser = arguments(__doc__)
+def route_arguments(description):
+    parser = arguments(description)
+    parser.add_argument('--metrics', action='store_true', help='Capture host CPU and native hold tick durations')
     parser.add_argument('--input-first', action='store_true',
                         help='Insert the raw iron before the fuel and verify cursor return across ignition.')
     parser.add_argument('--materials', action='store_true',
@@ -1068,11 +1089,19 @@ def main():
                         help='Check a local JSONL attempt and all its saves offline. Exit 3 if failed, 4 if open.')
     parser.add_argument('--bundle', action='store_true',
                         help='Pack the final world and results into a verified ZIP beside the run.')
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    parser = route_arguments(__doc__)
+    run_arguments(parser, parser.parse_args())
+
+
+def run_arguments(parser, args):
     if args.verify or args.verify_attempt:
         if any((args.verify and args.verify_attempt, args.resume, args.stage, args.bundle, args.journey,
                 args.eyes, args.via_crystal, args.take_egg, args.armor, args.materials, args.blaze, args.pearls, args.eye,
-                args.fortress, args.input_first)):
+                args.fortress, args.input_first, args.metrics)):
             parser.error('choose one read-only check without any stages')
         from survival_stronghold import verify, verify_attempt
         if args.verify_attempt:

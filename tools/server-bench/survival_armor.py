@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import Counter
 import math
+import struct
+import time
 
 import functional_probe as fp
 from survival_route_probe import AIR, EMPTY, OVEN, TABLE, check, click_raw, item, result
@@ -64,13 +66,57 @@ def expedition(stock=False):
             north[-2::-1] + cross[::-1] + ((40, 61, -19),))
 
 
+def starting_wear(stops, mined):
+    """Account for every paid pick use before the shield mine."""
+    # The iron branch spends 132 durability across two picks. Optional
+    # two-high cover before a foray is mined back with the same tool.
+    after_iron = 45 + int(any(label == 'armor' for label, _ in stops))
+    return after_iron + sum(mined.get(block, 0) for block in (
+        'basalt', 'blackstone', 'netherrack', 'nether_quartz_ore',
+        'nether_gold_ore', 'nether_brick_fence', 'cobblestone'))
+
+
+def guard_mine(r, start, hp):
+    """Stop the pick before engaging a pursuer that got past the plug."""
+    end = len(r.bot.packets)
+    hurt = False
+    for pid, raw, _ in r.bot.packets[start:end]:
+        if pid == 0x66:
+            value, = struct.unpack_from('>f', raw)
+            hurt |= value < hp
+            hp = value
+    if hurt:
+        from survival_stronghold import health
+        from survival_supplies import clear_worksite
+        mark = r.pos
+        # The block update may precede the main-thread tool settlement.
+        # Keep the pick equipped until its paid wear is visible on the wire.
+        until = time.monotonic() + 2.
+        while True:
+            r.check_alive()
+            r.pocket.refresh()
+            if any(key == item('STONE_PICKAXE') and patch.get(3, 0) == r.stone_wear
+                   for _, key, patch in r.pocket.slots[9:45]):
+                break
+            check(time.monotonic() < until, 'unsettled pick before combat', mark, r.stone_wear)
+            time.sleep(.02)
+        clear_worksite(r, minimum=2.)
+        check(r.pos == mark, 'lost footing in the mine', mark, r.pos)
+        r.select('STONE_PICKAXE', wear=r.stone_wear)
+        r.check_alive()
+        return len(r.bot.packets), health(r)[0]
+    return end, hp
+
+
 def extract(r, *, stock=False):
     from survival_supplies import clear_worksite
     if r.pocket.total('SHIELD'):
         clear_worksite(r)
     original = r.stone_wear
-    check(r.pos == (39.5, 67., -13.5) and (original in (106, 107) if stock else original == 45)
-          and r.pocket.total('STONE_PICKAXE') == 1, 'unexpected starting tool', r.pos, original)
+    expected_wear = starting_wear(r.stops, r.breaks) if stock else 45
+    check(r.pos == (39.5, 67., -13.5) and r.pocket.total('STONE_PICKAXE') == 1
+          and r.tool_wear('STONE_PICKAXE') == original == expected_wear < 131,
+          'unexpected starting tool', r.pos, original, expected_wear)
     expected = (Counter(stone=81, iron_ore=6, coal_ore=1) if stock else
                 Counter(stone=115, iron_ore=15, coal_ore=2))
     stone = r.pocket.total('COBBLESTONE')
@@ -85,11 +131,15 @@ def extract(r, *, stock=False):
         # Crafting takes long enough for a pursuer to reach the bench even
         # when it was safe to open. Clear the stairs before entering them.
         clear_worksite(r, minimum=3.)
+    from survival_stronghold import health
+    observation = len(r.bot.packets), health(r)[0]
     r.select('STONE_PICKAXE', wear=r.stone_wear)
     r.descend()
     mined = Counter()
 
     def dig(cell, face):
+        nonlocal observation
+        observation = guard_mine(r, *observation)
         kind = r.block(cell)
         if kind in AIR:
             return

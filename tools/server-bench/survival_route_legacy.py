@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Run the same command-free Nether expedition with a 1.17–1.19.2 client.
+"""Run a command-free Nether expedition or extended journey over 1.17–1.19.2.
 
 The original packets go to the recording. This adapter translates incoming
-state only for the route's shared inventory and block assertions.
+state for the shared controller and its inventory, block and combat checks.
 """
 from collections import deque
 from hashlib import sha256
@@ -67,7 +67,7 @@ class LegacyClient(Client):
         super().__init__(adapter, port, out)
         self.chunk = self.menu = None
         self.pending = deque()
-        self.replies = self.cursors = self.lights = 0
+        self.replies = self.cursors = self.lights = self.hand_actions = 0
         self.listed = False
 
     def send_raw(self, payload):
@@ -80,9 +80,13 @@ class LegacyClient(Client):
             if name == 'PLAYER_ACTION':
                 pos = bytes(data.read(8))
                 face, = data.unpack('>B')
-                check(first in (0, 1, 2) and face < 6, 'unexpected dig action', first, face)
+                check(first in (0, 1, 2, 5, 6) and face < 6, 'unexpected player action', first, face)
                 end = data.offset
-                self.pending.append((pos, first))
+                if first in (5, 6):
+                    check(pos == bytes(8) and face == 0, 'unexpected hand-action target')
+                    self.hand_actions += 1
+                else:
+                    self.pending.append((pos, first))
             elif name == 'USE_ITEM_ON':
                 data.read(8)
                 check(first <= 1 and data.varint() < 6, 'invalid hit vector')
@@ -126,7 +130,7 @@ class LegacyClient(Client):
         names = {data.string() for _ in range(bounded(data, 3, 'dimension names'))}
         check(names == set(DIMENSIONS), 'incorrect dimension names', names)
         compound(data, named=True)
-        check(self.read_dimension(data) == 'minecraft:overworld', 'unexpected initial world')
+        check(DIMENSIONS[self.read_dimension(data)][1] == self.dimension, 'unexpected initial world')
         data.varint()
         data.varint()
         if self.protocol >= 757:
@@ -224,16 +228,20 @@ class LegacyClient(Client):
                 body = body[:1] + b'\0' + body[1:]
         return super().translate(pid, body)
 
+    def at_boundary(self):
+        return super().at_boundary() and self.chunk is self.menu is None and not self.pending
+
     def evidence(self):
         report = super().evidence()
         check(self.listed and self.chunk is self.menu is None and not self.pending,
               'incomplete profile, chunk, menu or break receipt')
         if self.protocol <= 758:
-            check(self.replies == self.outbound['PLAYER_ACTION'], 'missing dig ACK', self.replies)
+            check(self.replies + self.hand_actions == self.outbound['PLAYER_ACTION'], 'missing dig ACK', self.replies)
         if self.protocol <= 756:
             check(self.lights == len(self.terrain), 'incomplete terrain lighting')
         if self.protocol == 755:
-            check(self.cursors > 0, 'no carried item observations')
+            check(self.cursors > 0 or (self.stage != 'route' and not self.outbound['CONTAINER_CLICK']),
+                  'no carried item observations')
         report.update(position_acks=self.replies, split_lights=self.lights, split_cursors=self.cursors)
         return report
 
