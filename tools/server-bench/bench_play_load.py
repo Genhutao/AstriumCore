@@ -34,7 +34,30 @@ def distribution(samples):
                 maximum=round(values[-1], 3))
 
 
-def ticks(file, start, end):
+def network_delays(text, selected):
+    """Break down slow network ticks inside the same trimmed movement interval."""
+    phases = ('chunks', 'blocks', 'health', 'objects', 'mobs', 'combat', 'survival',
+              'views', 'effects', 'movement')
+    # CSV records the tick at entry. The host advances world time before the
+    # network phase, so a trace at world tick N belongs to CSV tick N-1.
+    ticks_in_window = {row['tick'] + 1 for row in selected}
+    records = []
+    for line in re.findall(r'slow net tick=\d+ [^\r\n]+', text):
+        row = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line)}
+        if row['tick'] not in ticks_in_window:
+            continue
+        if any(key not in row for key in (*phases, 'us', 'clients')):
+            raise ValueError(('incomplete network phase trace', line))
+        if sum(row[key] for key in phases) != row['us']:
+            raise ValueError(('invalid network phase total', line))
+        records.append(row)
+    records.sort(key=lambda row: -row['us'])
+    return dict(minimum_ms=20, count=len(records), worst_us=records[:8],
+                phase_ms={phase: distribution(row[phase] / 1000 for row in records)
+                          for phase in phases} if records else {})
+
+
+def ticks(file, start, end, text=None):
     with file.open(encoding='utf8') as stream:
         rows = [{k: int(v) for k, v in row.items()} for row in csv.DictReader(stream)]
     # Readiness is polled in the log. Trim the edges of the movement window
@@ -52,6 +75,8 @@ def ticks(file, start, end):
                                      for row in selected)}
     for key in ('work', 'store', 'blocks', 'flush', 'plugins', 'java', 'net', 'tail'):
         result[key + '_ms'] = distribution(row[key + '_ns'] / 1e6 for row in selected)
+    if text is not None:
+        result['slow_network'] = network_delays(text, selected)
     return result
 
 
@@ -467,9 +492,11 @@ def run(args, folder, result):
         drivers.channels[0].send('done')
         if result['exit'] != 0:
             raise RuntimeError(('host exit', result['exit']))
-        result['ticks'] = ticks(folder / 'ticks.csv', start - ready, end - ready)
-        print('ticks', result['ticks'], flush=True)
         text = log.read_text(encoding='utf8', errors='replace')
+        result['ticks'] = ticks(folder / 'ticks.csv', start - ready, end - ready, text)
+        print('ticks', {k: v for k, v in result['ticks'].items() if k != 'slow_network'}, flush=True)
+        delays = result['ticks']['slow_network']
+        print('slow network ticks', delays['count'], 'worst (us)', delays['worst_us'][:1], flush=True)
         result['movement']['receipts'] = movement_receipts(text, args.players, len(drift))
         result['movement']['relative_packets'] = sum(row['relative_packets'] for row in players)
         result['tick_wait'] = 'high-resolution' if 'tick wait=high-resolution' in text else 'standard'

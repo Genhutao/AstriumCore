@@ -22758,6 +22758,18 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
     }
+    // Opt-in: identify the long phase of a delayed network tick. The
+    // connection codec counters alone cannot distinguish a chunk crossing
+    // from AI or visibility work on the host thread.
+    using Clock = std::chrono::steady_clock;
+    auto previous_mark = net_profile_ ? Clock::now() : Clock::time_point{};
+    const auto split = [&]() -> long long {
+        if (!net_profile_) return 0;
+        const auto end = Clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - previous_mark);
+        previous_mark = end;
+        return elapsed.count();
+    };
     // round2 红石输入：世界时间（阳光传感器）+ 在线玩家坐标（压力板）。
     // 下一 tick 的 host_blockupdates_tick → mc_redstone_tick_pump 消费这些值。
     {
@@ -22790,9 +22802,11 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
         }
         mc_redstone_set_entities(xs, ys, zs, n);
     }
+    const auto chunks_us = split();
     block_actions::drain();
     play_furnace_tick();
     play_container_tick();
+    const auto blocks_us = split();
     // P0（受伤血量同步）：上一 tick 真实伤害（HIT/KILL）→ 受害者 Set Health(0x66) +
     // Set Entity Data(0x61)。必须在 combat_net_tick 之前：上一 tick 的 EV_ENTITY_DAMAGE
     // 已由 jvm.tick 派发完毕，插件取消回滚后的血量才是最终值（回滚项不发过期血量）。
@@ -22802,6 +22816,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     player_death_watch_tick();
     flush_combat_health_sync();
     experience_net_tick();
+    const auto health_us = split();
     // Projectile teleports publish the owner's position synchronously.
     (void)projectile_net_tick();
     eye_tick::tick();
@@ -22809,12 +22824,14 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     // 全部在宿主 tick 线程执行（itemdrop 侧车单写者 = 本线程）；无掉落物/无线上玩家时
     // 只做一次"空队列 + active=0"判断即返回（默认运行零额外成本、零输出）。
     itemdrop_net_tick();
+    const auto objects_us = split();
     // 生物子系统：AI/刷怪/近战攻击 → 玩家掉血/事件；mob 快照 → Add/Move/Hurt/Remove。
     // 无 mob 时一次空判断即返回（默认运行零输出、零成本）。
     static thread_local std::vector<std::int32_t> end_players;
     end_players.clear();
     end_world::before_mobs();
     mob_net_tick(world_time, end_players);
+    const auto mobs_us = split();
     {
         const auto battle = mc::mobs::end::state();
         static thread_local bool bar_active = false;
@@ -22837,9 +22854,11 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     // 事件生产者修复：真实客户端攻击实体（Use Entity 0x19）→ C++ 战斗结算 →
     // EV_ENTITY_DAMAGE 入环（下一行 jvm.tick 派发 EntityDamageEvent）。无攻击时零成本。
     combat_net_tick();
+    const auto combat_us = split();
     // B1c：生存结算（药水效果/摔落/火/岩浆/溺水/饥饿/虚空/自然回血）→ 真实扣血/回血
     // + Set Health/Damage Event/Hurt；死亡交由下一 tick 在伤害事件回滚之后统一处理。
     survival_tick();
+    const auto survival_us = split();
     // fix-potion-equip：ext 侧车（状态效果 0x82/0x4C、装备 0x64、乘客 0x69）。
     // 无 PLAY 连接时各自一次计数判断即返回（默认运行零额外成本、零输出）。效果 tick
     // 只走活跃位图置位项 / 影子列表，绝不每 tick 全量遍历实体或 1,024 效果槽。
@@ -22852,14 +22871,28 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     }();
     const auto equipment_slots = play_slots_snapshot_all();
     equipment_net_tick(equipment_slots, !pe_sync_disabled);
+    const auto views_us = split();
     if (!pe_sync_disabled) {
         effects_net_tick();
         passengers_net_tick(equipment_slots);
     }
+    const auto effects_us = split();
     // 实体追踪 tick（ServerEntity#sendChanges 等价）：把本 tick 收敛后的玩家位置/朝向
     // 按 0x33/0x34/0x36/0x51/0x23 下发给观察者。无 PLAY 连接时一次空判断即返回
     // （默认运行零成本、零输出，43 行基线逐字不变）。
     entity_tracking_net_tick();
+    const auto movement_us = split();
+    if (net_profile_) {
+        const auto us = chunks_us + blocks_us + health_us + objects_us + mobs_us +
+                        combat_us + survival_us + views_us + effects_us + movement_us;
+        if (us >= 20000) {
+            log_net("slow net tick=%lld clients=%zu us=%lld chunks=%lld blocks=%lld health=%lld "
+                    "objects=%lld mobs=%lld combat=%lld survival=%lld views=%lld effects=%lld movement=%lld",
+                    static_cast<long long>(mc_worldtime_ticks(world_time)), equipment_slots.size(), us,
+                    chunks_us, blocks_us, health_us, objects_us, mobs_us, combat_us, survival_us,
+                    views_us, effects_us, movement_us);
+        }
+    }
     fishing::tick();
     PlayWorldSnapshot snapshot = make_world_snapshot(*world_time);
     PlayWorldSnapshot previous;
