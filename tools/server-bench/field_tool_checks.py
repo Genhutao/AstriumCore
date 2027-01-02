@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 
 import functional_probe as fp
@@ -206,6 +207,14 @@ def run(args):
         command(admin, '/execute in the_nether run tp ' + RUNNER + ' 15.5 111 7.5', 'Teleported')
         check(bot.wait_packet(lambda packet: packet[0] == 0x46 and parse_sync_pos(packet[1])[1:] == position,
                               15, mark), 'missing Nether position')
+        # Position precedes terrain. The independent admin connection can issue
+        # /fill before the target's adjacent chunk has loaded. Require both
+        # chunks of this particular Nether batch, never an old overworld packet.
+        changes = [i for i, packet in enumerate(bot.packets[mark:], mark) if packet[0] == 0x50]
+        check(len(changes) == 1, 'missing or duplicate Nether respawn')
+        for cx in (0, 1):
+            check(bot.wait_packet(lambda p: p[0] == 0x2c and p[1][:8] == struct.pack('>ii', cx, 0),
+                                  15, changes[0] + 1), 'missing Nether field chunk', cx)
         bot.move(*position)
         command(admin, '/execute in the_nether run fill 14 110 4 18 113 9 stone', 'Successfully filled')
         command(admin, '/execute in the_nether run fill 14 110 4 18 113 9 air', 'Successfully filled')
