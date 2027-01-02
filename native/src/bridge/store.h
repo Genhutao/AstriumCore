@@ -232,6 +232,7 @@ int snapshot_light_chunk(const mc_chunk_store* store, int cx, int cz, LightChunk
                          char* error = nullptr, std::size_t error_n = 0);
 
 const mc::flat::Preset& flat_preset(const mc_chunk_store* store);
+bool is_flat_overworld(const mc_chunk_store* store) noexcept;
 mc::flat::Completion flat_completion(const mc_chunk_store* store, int cx, int cz);
 void flat_saved(mc_chunk_store* store, int cx, int cz);
 // Synchronous JNI fallback. Returns whether this record reached the store.

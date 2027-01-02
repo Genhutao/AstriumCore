@@ -252,6 +252,7 @@ struct mc_chunk_store {
     bool                    has_modblock_entries = false;
     std::unordered_map<std::uint64_t, std::vector<mc::modblocks::Entry>> modblocks;
     mc::flat::Preset        flat_preset;
+    bool                    flat_overworld = false;
 
     // P0 动态世界生成：装载时解析一次（env 开关 / overworld / flat / seed）。
     // worldgen_active() = worldgen_enabled && flat_preset.data_version == 0；
@@ -340,6 +341,7 @@ void store_clear(mc_chunk_store* s) noexcept {
     s->has_modblock_entries = false;
     s->modblocks.clear();
     s->flat_preset = {};
+    s->flat_overworld = false;
     s->worldgen_enabled = false;
     s->worldgen_seed = mc::worldgen::kDefaultSeed;
 }
@@ -724,6 +726,7 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
         const auto wg = mc::worldgen::resolve_config(
             region_dir, s->flat_preset.data_version != 0, s->dimension);
         s->worldgen_enabled = wg.enabled;
+        s->flat_overworld = wg.flat_overworld;
         s->worldgen_seed = wg.seed;
         s->biome_overrides = mc::biomeoverrides::load(s->source_dir);
     } catch (...) {
@@ -2566,6 +2569,10 @@ int mc::store_detail::snapshot_light_chunk(const mc_chunk_store* store, int cx, 
 
 const mc::flat::Preset& mc::store_detail::flat_preset(const mc_chunk_store* store) {
     return store->flat_preset;
+}
+
+bool mc::store_detail::is_flat_overworld(const mc_chunk_store* store) noexcept {
+    return store && store->dimension == 0 && store->flat_overworld;
 }
 
 mc::flat::Completion mc::store_detail::flat_completion(const mc_chunk_store* store, int cx, int cz) {

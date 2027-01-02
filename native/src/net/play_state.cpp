@@ -348,7 +348,12 @@ PlaySession make_play_session(std::uint64_t connection_index) noexcept {
     // vanilla SpawnInfo.hashedSeed = BiomeManager.obfuscateSeed(levelSeed)；
     // 由 join_game 模块的 SHA-256 实现（Guava hashLong/asLong 语义，已抓包核对）。
     session.hashed_seed = mc_net_join_game_hashed_seed(config.level_seed);
-    session.is_flat = 1;  // fixture 是超平坦世界（isFlat=true，与 Paper 抓包一致）
+    // Without an attached save the original in-memory fixture is superflat.
+    // An attached generator can be flat even if its layer preset cannot be
+    // synthesized, and noise terrain can be served with generation disabled.
+    const auto* primary = mc_store_dimension_store(0);
+    if (!primary) primary = mc_store_current();
+    session.overworld_is_flat = !primary || mc::store_detail::is_flat_overworld(primary);
     session.teleport_id = 1;
     // Only the player lands at the block center; 0x5F uses the integer block position.
     const auto spawn = play_world_spawn();
@@ -391,10 +396,9 @@ bool append_play_join_game(WriteBuffer& out, const PlaySession& session, std::st
     params.do_limited_crafting = 0;
     params.hashed_seed = session.hashed_seed;       // obfuscateSeed(levelSeed)，非 0
     params.is_debug = 0;
-    params.is_flat = session.is_flat;               // fixture 超平坦 → true
-    // seaLevel：普通世界 63；**超平坦世界 -63**（FlatLevelSource.getSeaLevel()
-    // 反汇编 = bipush -63）。Paper 抓包实测平坦世界即 -63（VarInt 5 字节）。
-    params.sea_level = session.is_flat ? kPlayFlatSeaLevel : kPlayNormalSeaLevel;
+    const auto terrain = play_spawn_terrain(session, session.dimension);
+    params.is_flat = terrain.is_flat;
+    params.sea_level = terrain.sea_level;
     params.enforces_secure_chat = 0;
     // B2：当前维度（overworld=0 / the_nether=1 / the_end=2）→ 维度类型注册表 id 与名。
     const int join_dim = (session.dimension >= 0 && session.dimension <= 2)

@@ -857,10 +857,12 @@ inline constexpr std::size_t kPlayChunkPayloadMaxBytes = MC_NET_CHUNK_DATA_MAX_B
 
 // 超平坦世界的 Sea Level = -63：vanilla `FlatLevelSource.getSeaLevel()` 直接返回
 // -63（Paper 1.21.11 jar 反汇编 `bipush -63; ireturn` 确认）；普通世界才是 63。
-// 本运行时的世界是 fixtures 的超平坦快照，所以 Join Game 必须发 -63。
 inline constexpr std::int32_t kPlayFlatSeaLevel = -63;
 // 普通（噪声）世界 Sea Level（`Level.getSeaLevel()` 默认 63）。
 inline constexpr std::int32_t kPlayNormalSeaLevel = 63;
+// 1.21.11 data/minecraft/worldgen/noise_settings/{nether,end}.json.
+inline constexpr std::int32_t kPlayNetherSeaLevel = 32;
+inline constexpr std::int32_t kPlayEndSeaLevel = 0;
 
 // 由宿主配置（server.properties / CLI）决定的 Join Game 全局字段。
 // **在 Acceptor 启动前**由宿主调用 play_set_join_game_config 设置一次；之后
@@ -929,7 +931,9 @@ struct PlaySession {
     std::int32_t simulation_distance = kPlayDebugViewDistance;
     std::int32_t max_players = 20;          // 5.  Max Players（来自宿主配置）
     std::int64_t hashed_seed = 0;           // 13. Hashed Seed（level_seed 的混淆值）
-    std::int8_t is_flat = 1;                // 17. Is Flat（fixture 是超平坦世界）
+    // The primary generator remains stable as the player travels. Only the
+    // overworld can inherit this flag in Join Game and Respawn.
+    std::int8_t overworld_is_flat = 1;
     std::int32_t teleport_id = 1;           // 客户端 Teleport Confirm 时原样带回
     double spawn_x = 8.5;                   // 默认出生点（区块 (0,0) 内）
     // fixture 超平坦世界：y=-60 是草方块，可站立面 y=-59（Paper 实测 y=-59.0）。
@@ -957,11 +961,21 @@ struct PlaySession {
     PlayDeathLocation last_death{};
 };
 
-// Join Game 的 20. Sea Level（VarInt）：普通（噪声）世界 63；超平坦世界 -63。
-// 与 append_play_join_game() 的编码取值**同一公式**；日志/自测通过本函数读
-// "实际发送值"，避免文案里再硬编码 63（join-game-fields 交接的残留项）。
+struct PlaySpawnTerrain {
+    std::int8_t is_flat;
+    std::int32_t sea_level;
+};
+
+// Shared by initial login, saved-dimension reconnect, respawn and portal travel.
+inline constexpr PlaySpawnTerrain play_spawn_terrain(const PlaySession& session, int dimension) noexcept {
+    if (dimension == 1) return {0, kPlayNetherSeaLevel};
+    if (dimension == 2) return {0, kPlayEndSeaLevel};
+    return session.overworld_is_flat ? PlaySpawnTerrain{1, kPlayFlatSeaLevel}
+                                     : PlaySpawnTerrain{0, kPlayNormalSeaLevel};
+}
+
 inline std::int32_t play_join_game_sea_level(const PlaySession& session) noexcept {
-    return session.is_flat != 0 ? kPlayFlatSeaLevel : kPlayNormalSeaLevel;
+    return play_spawn_terrain(session, session.dimension).sea_level;
 }
 
 // B2：维度名（0=overworld / 1=the_nether / 2=the_end）与 minecraft:dimension_type

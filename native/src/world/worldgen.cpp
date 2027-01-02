@@ -1025,6 +1025,7 @@ namespace {
 std::string level_dat_path(const char* region_dir) {
     if (region_dir == nullptr || region_dir[0] == '\0') return {};
     std::filesystem::path p = std::filesystem::path(region_dir).lexically_normal();
+    if (!p.has_filename()) p = p.parent_path();
     if (p.has_filename() && p.filename() == "region") p = p.parent_path();
     // B2：DIM-1/region 或 DIM1/region → 世界根（level.dat 在根目录）。
     if (p.has_filename() && (p.filename() == "DIM-1" || p.filename() == "DIM1")) {
@@ -1071,8 +1072,12 @@ Config resolve_config(const char* region_dir, bool flat_world, int dimension) {
     Config out;
     out.seed = kDefaultSeed;
     const int sw = env_switch();
-    if (sw == 0) return out;                       // 显式关闭
     const std::string ld_path = level_dat_path(region_dir);
+    // A custom flat preset may have unsupported layers or enabled features.
+    // Its clients still require the flat spawn flag even with worldgen off.
+    out.flat_overworld = dimension == 0 && is_overworld_region(region_dir) &&
+                         (flat_world || leveldat_generator_is_flat(ld_path));
+    if (sw == 0 || out.flat_overworld) return out;
     mc_leveldat ld{};
     const bool ld_ok =
         !ld_path.empty() && mc_leveldat_load(ld_path.c_str(), &ld) == MC_LEVELDAT_OK;
@@ -1089,10 +1094,6 @@ Config resolve_config(const char* region_dir, bool flat_world, int dimension) {
         return out;
     }
     if (!is_overworld_region(region_dir)) return out; // overworld 路径仅 overworld
-    if (flat_world) return out;                    // 已识别 flat preset 永不生成
-    // flat generator（含 load_preset 不支持的 flat 变体：features=1/自定义图层）
-    // 永不生成——即使 MCCHAJIAN_WORLDGEN=1。
-    if (leveldat_generator_is_flat(ld_path)) return out;
     const bool has_ld_seed = ld_ok && ld.has_random_seed != 0;
     // 自动模式要求 level.dat 可解析（真实存档）；显式 =1 允许无 level.dat（seed 常量）。
     out.enabled = (sw == 1) || ld_ok;

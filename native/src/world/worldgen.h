@@ -71,6 +71,8 @@ struct Config {
     bool enabled = false;
     std::int64_t seed = kDefaultSeed;
     bool level_dat_ok = false;
+    // Generator identity is independent of whether missing terrain can be generated.
+    bool flat_overworld = false;
 };
 
 // ---- 开关 / 种子解析 --------------------------------------------------------

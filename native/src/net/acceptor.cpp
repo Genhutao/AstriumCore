@@ -14578,9 +14578,9 @@ bool handle_play_client_command(std::uint64_t conn_index,
     respawn_info.dimension = spawn_dimension;
     respawn_info.data_to_keep = runtime.slot->keep_on_respawn.load(std::memory_order_acquire) ? 1 : 0;
     respawn_info.hashed_seed = session.hashed_seed;
-    respawn_info.is_flat = session.is_flat;
-    respawn_info.sea_level =
-        (session.is_flat != 0) ? mc::net::kPlayFlatSeaLevel : mc::net::kPlayNormalSeaLevel;
+    const auto terrain = mc::net::play_spawn_terrain(session, spawn_dimension);
+    respawn_info.is_flat = terrain.is_flat;
+    respawn_info.sea_level = terrain.sea_level;
     mc::net::PlaySession sync_session = session;
     sync_session.teleport_id = teleport_id;
     // Use the same snapshot as server-side movement, not the saved reconnect position.
@@ -22143,8 +22143,9 @@ bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
     info.last_death = player_registry_last_death(runtime.slot->entity_id);
     info.gamemode = runtime.gamemode;
     info.hashed_seed = runtime.session.hashed_seed;
-    info.is_flat = runtime.session.is_flat;
-    info.sea_level = mc::net::play_join_game_sea_level(runtime.session);
+    const auto terrain = mc::net::play_spawn_terrain(runtime.session, target_dim);
+    info.is_flat = terrain.is_flat;
+    info.sea_level = terrain.sea_level;
     info.dimension = target_dim;
     // A live dimension transfer must retain attributes and entity data.
     // Death has a separate inventory policy and resets transient state.
