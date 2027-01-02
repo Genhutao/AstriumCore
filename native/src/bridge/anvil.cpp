@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <functional>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -762,7 +764,7 @@ region_file_stamp stat_region_info(const struct stat& info) {
 
 // Include file identity and change time so a replacement or a rewrite with the
 // original mtime still invalidates saved packet data.
-region_file_stamp stat_region_file(const char* path) {
+region_file_stamp observe_region_file(const char* path) {
 #ifdef _WIN32
     const HANDLE handle = CreateFileA(path, FILE_READ_ATTRIBUTES | FILE_READ_DATA,
                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -795,6 +797,36 @@ region_file_stamp stat_region_file(const char* path) {
     version.size = static_cast<std::uint64_t>(size);
     version.modified = static_cast<std::int64_t>(modified.time_since_epoch().count());
     return {version, nullptr, true, false};
+}
+
+// Concurrent chunk encoders often inspect the same region thousands of
+// times in a burst. Coalesce only calls that started before the underlying
+// file observation began. There is no interval during which a later call
+// may bypass revalidation, even if it follows another request immediately.
+region_file_stamp stat_region_file(const char* path) {
+    struct Lane {
+        std::atomic<std::uint64_t> requests{0};
+        std::mutex mutex;
+        std::uint64_t observed = 0;
+        std::string path;
+        region_file_stamp stamp{};
+    };
+    alignas(64) static std::array<Lane, 128> lanes;
+    static std::atomic<unsigned> next{0};
+    static thread_local const unsigned group = next.fetch_add(1, std::memory_order_relaxed) % 4;
+    const std::string_view name(path);
+    auto& lane = lanes[(std::hash<std::string_view>{}(name) % 32) * 4 + group];
+    const auto ticket = lane.requests.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::lock_guard lock(lane.mutex);
+    if (ticket <= lane.observed && lane.path == name) return lane.stamp;
+    // Take the cutoff before opening the file. A follower arriving during
+    // the I/O must inspect the path again to catch a concurrent replacement.
+    const auto cutoff = lane.requests.load(std::memory_order_acquire);
+    const auto stamp = observe_region_file(path);
+    if (lane.path != name) lane.path.assign(name);
+    lane.stamp = stamp;
+    lane.observed = cutoff;
+    return stamp;
 }
 
 // 把 path 的当前内容读入 out（错误信息与原先 impl 的措辞保持一致）。
