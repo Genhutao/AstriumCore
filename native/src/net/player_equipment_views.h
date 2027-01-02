@@ -216,6 +216,23 @@ struct Observer {
         return found != players.end() && found->id == id && found->epoch == epoch ? found->pairing : 0;
     }
 
+    // A single viewer's movement batch normally visits subjects in roughly
+    // increasing order. Reuse the last lower bound on contiguous runs, and
+    // fall back to binary search for sparse movement or reordered logins.
+    // A cursor lives only for this immutable publication snapshot.
+    std::uint64_t pairing(std::int32_t id, std::uint32_t epoch, std::size_t& cursor) const {
+        if (cursor > players.size() || (cursor && players[cursor - 1].id >= id)) {
+            cursor = static_cast<std::size_t>(lower(id) - players.begin());
+        } else if (cursor < players.size() && players[cursor].id < id) {
+            ++cursor;
+            if (cursor < players.size() && players[cursor].id < id)
+                cursor = static_cast<std::size_t>(lower(id) - players.begin());
+        }
+        if (cursor == players.size()) return 0;
+        const auto& entry = players[cursor];
+        return entry.id == id && entry.epoch == epoch ? entry.pairing : 0;
+    }
+
     void remove(WriteBuffer& out, std::int32_t id) {
         const auto found = lower(id);
         if (found != players.end() && found->id == id) {

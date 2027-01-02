@@ -309,7 +309,34 @@ static void sparse_benchmark() {
     assert(run(true) == count * (count - 1));
 }
 
+static void pairing_order() {
+    std::mt19937 random{4297};
+    std::size_t comparisons = 0;
+    for (int stride : {1, 2, 4, 9, 512}) {
+        Observer view;
+        std::size_t pos = 0;
+        assert(view.pairing(1, 0, pos) == 0);
+        for (int id = stride; id <= 512; id += stride)
+            view.players.push_back({id, static_cast<std::uint32_t>(id % 5), 7,
+                                    static_cast<std::uint64_t>(id * 11), 0});
+        const auto compare = [&](int id) {
+            for (const auto epoch : {0u, static_cast<std::uint32_t>(id % 5), 15u}) {
+                assert(view.pairing(id, epoch) == view.pairing(id, epoch, pos));
+                assert(pos <= view.players.size());
+                ++comparisons;
+            }
+        };
+        for (int id = 0; id <= 520; ++id) compare(id);
+        for (int id = 520; id >= 0; --id) compare(id);
+        for (int i = 0; i < 20000; ++i) compare(static_cast<int>(random() % 528u));
+        view.players.clear();
+        compare(1);
+    }
+    std::printf("PASS %zu ordered, shuffled, repeated and stale pairing lookups\n", comparisons);
+}
+
 int main() {
+    pairing_order();
     equipment();
     movement();
     benchmark();

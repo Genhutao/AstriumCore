@@ -6307,12 +6307,15 @@ bool sees_mob(const PlaySlotPtr& slot, int dimension, std::int32_t wire) {
 
 // Caller holds only the receiving slot's view mutex. Entity packets are legal
 // after Add Entity and only for that exact generation of the subject.
+bool player_tracking_ready_locked(const PlaySlot& viewer, const PlaySlot& subject) {
+    return !viewer.closed && !subject.closed && viewer.player_ready && subject.player_ready &&
+           viewer.mob_scope.radius > 0 && !viewer.respawning && !subject.respawning &&
+           !viewer.portal_travel_pending && !subject.portal_travel_pending &&
+           viewer.dimension == subject.dimension.load(std::memory_order_acquire);
+}
+
 std::uint64_t player_pair_locked(const PlaySlot& viewer, const PlaySlot& subject) {
-    if (viewer.closed || subject.closed || !viewer.player_ready || !subject.player_ready ||
-            viewer.mob_scope.radius <= 0 || viewer.respawning || subject.respawning || viewer.portal_travel_pending ||
-            subject.portal_travel_pending || viewer.dimension != subject.dimension.load(std::memory_order_acquire)) {
-        return 0;
-    }
+    if (!player_tracking_ready_locked(viewer, subject)) return 0;
     return viewer.player_view.pairing(subject.entity_id, subject.player_epoch.load(std::memory_order_acquire));
 }
 
@@ -7267,9 +7270,11 @@ void entity_tracking_net_tick() {
             if (!viewer || viewer->closed || !viewer->player_ready) return;
             std::lock_guard publish(viewer->mob_publish_mutex);
             if (viewer->respawning || viewer->portal_travel_pending || viewer->player_view.players.empty()) return;
+            std::size_t cursor = 0;
             build([&](std::size_t index, std::uint32_t epoch) {
                 const auto& actor = *slots[index];
-                return player_pair_locked(*viewer, actor) != 0 &&
+                return viewer->player_view.pairing(actor.entity_id, epoch, cursor) != 0 &&
+                       player_tracking_ready_locked(*viewer, actor) &&
                        actor.player_epoch.load(std::memory_order_acquire) == epoch;
             }, [&](RelativeMoveBatch::Bytes bytes) {
                 return play_slot_send(viewer, bytes.data(), bytes.size());
