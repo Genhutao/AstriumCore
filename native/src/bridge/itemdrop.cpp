@@ -859,17 +859,15 @@ void mc_itemdrop_ensure_init(void) {
         h->picked_items_total = 0ull;
         h->merge_interval = MC_ITEMDROP_MERGE_INTERVAL_TICKS;
         h->timeout_ticks = MC_ITEMDROP_TIMEOUT_TICKS;
-        // magic 最后写（普通写；单线程初始化期，Java/网络层使用前只会读到 0 或完整头）。
-        h->magic = MC_ITEMDROP_MAGIC;
-    }
-    // 把侧车基址交给 JVM（宿主在 JVM_Create 之前调本函数；Java 0 JNI 直读直写）。
-    // 十进制字符串，与 MCCHAJIAN_ENTITY_POOL / MCCHAJIAN_CMD_RING 同风格。
-    {
+        // The block address never changes. Publish it before JVM startup once.
+        // Pool reads during player/mob movement must not mutate the process
+        // environment. Runtime block registrations below still refresh on demand.
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%llu",
                       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(
                           static_cast<void*>(&g_itemdrop_block))));
         set_env(kEnvItemDropBase, buf);
+        h->magic = MC_ITEMDROP_MAGIC;
     }
 
     /* state → 是否实心 的直查表（幂等；注册表是编译期生成表，进程内不变）。
